@@ -661,3 +661,290 @@ fn render_taskbar_and_sidebar_audit_screenshots() -> Result<(), Box<dyn std::err
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "manual offscreen processes anomaly 1-2-3 screenshot generator"]
+fn render_processes_anomaly_123_screenshot() -> Result<(), Box<dyn std::error::Error>> {
+    // SAFETY: COM STA initialization paired with ComGuard drop.
+    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let _com = ComGuard(hr.is_ok());
+    // SAFETY: Standard WIC imaging factory creation on an initialized STA thread.
+    let wic: IWICImagingFactory =
+        unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? };
+
+    let out_dir = std::env::var_os("VELT_AUDIT_OUT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"D:\Project\pulse\target\audit_processes"));
+    std::fs::create_dir_all(&out_dir)?;
+
+    let mb: u64 = 1024 * 1024;
+    let make_proc = |pid: u32,
+                     name: &str,
+                     desc: &str,
+                     cat: velt_core::ProcessCategory,
+                     grp: velt_core::ProcessGroup,
+                     cpu: f32,
+                     gpu: f32,
+                     mem_mb: u64,
+                     disk: u64,
+                     net: u64,
+                     threads: u32,
+                     eco: bool,
+                     suspended: bool| velt_core::ProcessSample {
+        pid,
+        ppid: 5104,
+        name: name.into(),
+        group: grp,
+        cpu_percent: cpu,
+        private_working_set: mem_mb * mb,
+        working_set_size: mem_mb * mb,
+        disk_bytes_per_sec: disk,
+        net_bps: net,
+        threads,
+        handles: threads * 24,
+        priority_base: 8,
+        is_suspended: suspended,
+        session_id: 1,
+        commit_bytes: (mem_mb + 200) * mb,
+        kernel_percent: cpu * 0.28,
+        user_percent: cpu * 0.72,
+        read_total_bytes: 418 * mb,
+        write_total_bytes: 126 * mb,
+        create_time: 133_800_000_000_000_000 + i64::from(pid),
+        exe_path: Arc::from(format!("C:\\Apps\\{name}")),
+        file_description: Arc::from(desc),
+        window_title: String::new(),
+        subprocess_role: String::new(),
+        semantic_tag: String::new(),
+        user: Arc::from("XingLingQAQ"),
+        arch: "x64".into(),
+        integrity: "中".into(),
+        is_efficiency_mode: eco,
+        is_hung: false,
+        has_visible_window: cat == velt_core::ProcessCategory::App,
+        category: cat,
+        gpu_percent: gpu,
+        context_switches: 1200,
+        hard_faults: 0,
+        paged_pool_bytes: 0,
+        non_paged_pool_bytes: 0,
+        gpu_dedicated_bytes: 0,
+        gpu_shared_bytes: 0,
+        command_line: Arc::from(""),
+        file_version: Arc::from("1.0.0"),
+    };
+
+    let mut state = build_realistic_state();
+    let base_summary = state
+        .latest
+        .as_ref()
+        .expect("realistic state has summary")
+        .summary
+        .clone();
+
+    // Feed 95 seconds of snapshots so rust-analyzer.exe and msedge.exe enter Active Memory anomaly.
+    for t in 0..=95u64 {
+        let ra_mem_mb = 1980 + t * 6;
+        let edge_mem_mb = 1580 + t * 5;
+        let mut ra = make_proc(
+            18204,
+            "rust-analyzer.exe",
+            "Rust Language Server",
+            velt_core::ProcessCategory::App,
+            velt_core::ProcessGroup::App,
+            4.9,
+            0.0,
+            ra_mem_mb,
+            410 * 1024,
+            0,
+            24,
+            false,
+            false,
+        );
+        ra.commit_bytes = ra_mem_mb * mb;
+
+        let mut edge = make_proc(
+            9312,
+            "msedge.exe",
+            "Microsoft Edge",
+            velt_core::ProcessCategory::App,
+            velt_core::ProcessGroup::App,
+            3.8,
+            4.2,
+            edge_mem_mb,
+            614 * 1024,
+            1126,
+            62,
+            false,
+            false,
+        );
+        edge.commit_bytes = edge_mem_mb * mb;
+
+        let procs = vec![
+            make_proc(
+                14820,
+                "Code.exe",
+                "Visual Studio Code",
+                velt_core::ProcessCategory::App,
+                velt_core::ProcessGroup::App,
+                6.4,
+                1.8,
+                1423,
+                1_258_291,
+                125_952,
+                48,
+                false,
+                false,
+            ),
+            ra,
+            edge,
+            make_proc(
+                11208,
+                "WeChat.exe",
+                "WeChat",
+                velt_core::ProcessCategory::App,
+                velt_core::ProcessGroup::App,
+                0.8,
+                0.2,
+                486,
+                104_448,
+                83_968,
+                39,
+                true,
+                false,
+            ),
+            make_proc(
+                20112,
+                "velt.exe",
+                "Velt Task Manager",
+                velt_core::ProcessCategory::App,
+                velt_core::ProcessGroup::App,
+                0.4,
+                0.6,
+                24,
+                0,
+                0,
+                9,
+                false,
+                false,
+            ),
+            make_proc(
+                16440,
+                "WindowsTerminal.exe",
+                "Windows Terminal",
+                velt_core::ProcessCategory::App,
+                velt_core::ProcessGroup::App,
+                0.3,
+                0.4,
+                112,
+                0,
+                0,
+                16,
+                false,
+                false,
+            ),
+            make_proc(
+                7824,
+                "node.exe",
+                "Node.js Runtime",
+                velt_core::ProcessCategory::Background,
+                velt_core::ProcessGroup::Background,
+                1.2,
+                0.0,
+                318,
+                314_368,
+                251_904,
+                14,
+                false,
+                false,
+            ),
+            make_proc(
+                6210,
+                "dockerd.exe",
+                "Docker Engine",
+                velt_core::ProcessCategory::Background,
+                velt_core::ProcessGroup::Background,
+                0.5,
+                0.0,
+                214,
+                838_656,
+                115_712,
+                28,
+                false,
+                false,
+            ),
+            make_proc(
+                4910,
+                "SearchHost.exe",
+                "Search Host",
+                velt_core::ProcessCategory::Background,
+                velt_core::ProcessGroup::Background,
+                0.0,
+                0.0,
+                94,
+                0,
+                0,
+                18,
+                false,
+                true,
+            ),
+            make_proc(
+                1640,
+                "dwm.exe",
+                "Desktop Window Manager",
+                velt_core::ProcessCategory::Windows,
+                velt_core::ProcessGroup::System,
+                1.1,
+                3.8,
+                142,
+                0,
+                0,
+                21,
+                false,
+                false,
+            ),
+        ];
+
+        state.apply_snapshot(Arc::new(SystemSnapshot {
+            timestamp_ms: 1_765_000_020_000 + t * 1000,
+            summary: base_summary.clone(),
+            processes: procs,
+            ports: Vec::new(),
+        }));
+    }
+
+    let _ = state
+        .process_watch
+        .toggle_watch("C:\\Apps\\Code.exe", "Code.exe", None, 1_765_000_085);
+    let _ = state.process_watch.toggle_watch(
+        "C:\\Apps\\rust-analyzer.exe",
+        "rust-analyzer.exe",
+        None,
+        1_765_000_085,
+    );
+    let _ = state
+        .process_watch
+        .toggle_watch("C:\\Apps\\velt.exe", "velt.exe", None, 1_765_000_085);
+    state.mode = velt_state::ViewMode::Pro;
+    state.select_process(14820);
+
+    let mut ui = VeltUi::new(96)?;
+    ui.tab_fade = 1.0;
+    ui.active_tab = ActiveTab::Processes;
+    ui.drawer_open = false;
+    ui.drawer_progress = 0.0;
+    ui.dock_progress = 1.0;
+
+    render_frame_to_png(
+        &wic,
+        &mut ui,
+        &state,
+        &out_dir.join("01_processes_anomaly_123.png"),
+    )?;
+    println!(
+        "Rendered 01_processes_anomaly_123.png (alerts={}) to {}",
+        state.leak_alerts().len(),
+        out_dir.display()
+    );
+    Ok(())
+}

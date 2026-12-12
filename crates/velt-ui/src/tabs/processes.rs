@@ -406,6 +406,15 @@ impl VeltUi {
             write_mem_unit(&mut self.label_buf, primary.baseline_value, self.byte_unit);
             self.label_buf.push_str(" 升至 ");
             write_mem_unit(&mut self.label_buf, primary.current_value, self.byte_unit);
+            if primary.current_value > primary.baseline_value {
+                self.label_buf.push_str(" (+");
+                write_mem_unit(
+                    &mut self.label_buf,
+                    primary.current_value - primary.baseline_value,
+                    self.byte_unit,
+                );
+                self.label_buf.push(')');
+            }
             self.label_buf.push('）');
         }
         let text_x = r.x + 34.0;
@@ -418,7 +427,15 @@ impl VeltUi {
             &t.text_1,
         );
 
-        widgets::draw_card_frame(&self.painter, loc_r, 5.0, t.surface, t.border_strong);
+        let allow_hover = !self.any_overlay_open() && !self.col_menu_open;
+        let loc_hov = allow_hover && loc_r.contains(self.hover_pos.0, self.hover_pos.1);
+        widgets::draw_card_frame(
+            &self.painter,
+            loc_r,
+            5.0,
+            if loc_hov { t.hover } else { t.surface },
+            t.border_strong,
+        );
         self.painter.draw_text(
             "定位进程",
             loc_r,
@@ -428,18 +445,27 @@ impl VeltUi {
         );
         self.push_hit(loc_r, UiAction::RevealAnomaly(primary.key));
 
-        self.painter.fill_rounded_rect(act_r, 5.0, &t.accent);
+        self.painter.fill_rounded_rect(act_r, 5.0, &t.ink);
         self.painter.draw_text(
             act_label,
             act_r,
             FontStyle::Small,
             TextAlign::Center,
-            &t.accent_inv,
+            &t.ink_inv,
         );
         self.push_hit(act_r, act_action);
 
-        self.painter
-            .draw_text("×", close_r, FontStyle::Body, TextAlign::Center, &t.text_2);
+        let close_hov = allow_hover && close_r.contains(self.hover_pos.0, self.hover_pos.1);
+        if close_hov {
+            self.painter.fill_rounded_rect(close_r, 5.0, &t.hover);
+        }
+        self.painter.draw_text(
+            "×",
+            close_r,
+            FontStyle::Body,
+            TextAlign::Center,
+            &if close_hov { t.text_1 } else { t.text_2 },
+        );
         self.push_hit(close_r, UiAction::DismissAnomalyBanner);
     }
 
@@ -818,30 +844,30 @@ impl VeltUi {
             widgets::UnderlineTabItem {
                 label: tab_label(0, filters[0].1),
                 width: filters[0].3,
-                active: state.filter == filters[0].0,
+                active: !state.leak_filter_only && state.filter == filters[0].0,
             },
             widgets::UnderlineTabItem {
                 label: tab_label(1, filters[1].1),
                 width: filters[1].3,
-                active: state.filter == filters[1].0,
+                active: !state.leak_filter_only && state.filter == filters[1].0,
             },
             widgets::UnderlineTabItem {
                 label: tab_label(2, filters[2].1),
                 width: filters[2].3,
-                active: state.filter == filters[2].0,
+                active: !state.leak_filter_only && state.filter == filters[2].0,
             },
             widgets::UnderlineTabItem {
                 label: tab_label(3, filters[3].1),
                 width: filters[3].3,
-                active: state.filter == filters[3].0,
+                active: !state.leak_filter_only && state.filter == filters[3].0,
             },
             widgets::UnderlineTabItem {
                 label: tab_label(4, filters[4].1),
                 width: filters[4].3,
-                active: state.filter == filters[4].0,
+                active: !state.leak_filter_only && state.filter == filters[4].0,
             },
         ];
-        let target_ul = widgets::draw_underline_tabs(
+        let mut target_ul = widgets::draw_underline_tabs(
             &self.painter,
             &t,
             self.hover_pos,
@@ -864,19 +890,65 @@ impl VeltUi {
         .map_or((x + 8.0, 32.0), |(tx, tw)| {
             (tx + 8.0, (tw - 16.0).max(12.0))
         });
+
+        let leak_count = state.leak_alerts().len();
+        let tabs_end_x =
+            x + filters.iter().map(|f| f.3).sum::<f32>() + (filters.len() as f32) * 4.0;
+        let ctrl_y = (r.y + (r.h - 26.0) * 0.5).round();
+        let pause_w = 64.0;
+        let pause_r = Rect::new(r.x + r.w - 20.0 - pause_w, ctrl_y, pause_w, 26.0);
+        let view_lbl = if state.tree_view {
+            "视图·树 ▾"
+        } else {
+            "视图 ▾"
+        };
+        let view_w = if state.tree_view { 74.0 } else { 62.0 };
+        let cols_r = Rect::new(pause_r.x - 8.0 - view_w, ctrl_y, view_w, 26.0);
+        let seg_r = Rect::new(cols_r.x - 8.0 - 96.0, ctrl_y, 96.0, 26.0);
+
+        let mut left_tabs_right = tabs_end_x;
+        if leak_count > 0 || state.leak_filter_only {
+            let anom_w = if show_counts { 64.0 } else { 44.0 };
+            if tabs_end_x + anom_w <= seg_r.x - 6.0 {
+                let anom_r = Rect::new(tabs_end_x, r.y, anom_w, r.h - 1.0);
+                left_tabs_right = anom_r.x + anom_r.w;
+                let anom_lbl = if show_counts {
+                    format_text(&mut self.fmt_buf, format_args!("异常 {leak_count}"))
+                } else {
+                    "异常"
+                };
+                self.painter.draw_text(
+                    anom_lbl,
+                    anom_r,
+                    if state.leak_filter_only {
+                        FontStyle::BodyMedium
+                    } else {
+                        FontStyle::Small
+                    },
+                    TextAlign::Center,
+                    &t.amber,
+                );
+                self.push_hit(anom_r, UiAction::ToggleLeakFilter);
+                if state.leak_filter_only {
+                    target_ul = (anom_r.x + 8.0, (anom_r.w - 16.0).max(12.0));
+                }
+            }
+        }
+
         self.filter_underline_target = target_ul;
         let ul_x = *self.filter_underline_x.get_or_insert(target_ul.0);
         let ul_w = *self.filter_underline_w.get_or_insert(target_ul.1);
         self.painter.fill_rounded_rect(
             Rect::new(ul_x.round(), r.y + r.h - 2.5, ul_w.round(), 2.0),
             1.0,
-            &t.accent,
+            &if state.leak_filter_only {
+                t.amber
+            } else {
+                t.accent
+            },
         );
 
         // Right: streamlined 3-control cluster (Normal|Pro + View menu + Live/Paused pill)
-        let ctrl_y = (r.y + (r.h - 26.0) * 0.5).round();
-        let pause_w = 64.0;
-        let pause_r = Rect::new(r.x + r.w - 20.0 - pause_w, ctrl_y, pause_w, 26.0);
         let pause_hov = !self.any_overlay_open()
             && !self.col_menu_open
             && pause_r.contains(self.hover_pos.0, self.hover_pos.1);
@@ -923,13 +995,6 @@ impl VeltUi {
         );
         self.push_hit(pause_r, UiAction::TogglePause);
 
-        let view_lbl = if state.tree_view {
-            "视图·树 ▾"
-        } else {
-            "视图 ▾"
-        };
-        let view_w = if state.tree_view { 74.0 } else { 62.0 };
-        let cols_r = Rect::new(pause_r.x - 8.0 - view_w, ctrl_y, view_w, 26.0);
         self.draw_outline_btn(
             cols_r,
             view_lbl,
@@ -941,8 +1006,7 @@ impl VeltUi {
             self.col_menu_anchor = cols_r;
         }
 
-        let seg_r = Rect::new(cols_r.x - 8.0 - 96.0, ctrl_y, 96.0, 26.0);
-        let mut left_cluster_x = seg_r.x;
+        let left_cluster_x = seg_r.x;
         let hover_paused = self.is_process_hover_sort_paused();
         if (state.ctrl_frozen || hover_paused) && !state.paused {
             let (freeze_w, freeze_lbl) = if state.ctrl_frozen {
@@ -951,8 +1015,7 @@ impl VeltUi {
                 (96.0, "排序已暂停")
             };
             let freeze_x = left_cluster_x - 10.0 - freeze_w;
-            if freeze_x >= x + 6.0 {
-                left_cluster_x = freeze_x;
+            if freeze_x >= left_tabs_right + 8.0 {
                 let freeze_r = Rect::new(freeze_x, ctrl_y + 1.0, freeze_w, 24.0);
                 self.painter.fill_rounded_rect(
                     freeze_r,
@@ -984,56 +1047,6 @@ impl VeltUi {
                     TextAlign::Left,
                     &t.text_2,
                 );
-            }
-        }
-        let leak_count = state.leak_alerts().len();
-        if leak_count > 0 || state.leak_filter_only {
-            let badge_w = 104.0;
-            let badge_x = left_cluster_x - 8.0 - badge_w;
-            if badge_x >= x + 6.0 {
-                let badge_r = Rect::new(badge_x, ctrl_y + 1.0, badge_w, 24.0);
-                let hovered = !self.any_overlay_open()
-                    && !self.col_menu_open
-                    && badge_r.contains(self.hover_pos.0, self.hover_pos.1);
-                let active = state.leak_filter_only;
-                self.painter.fill_rounded_rect(
-                    badge_r,
-                    12.0,
-                    &D2D1_COLOR_F {
-                        r: t.amber.r,
-                        g: t.amber.g,
-                        b: t.amber.b,
-                        a: if active {
-                            0.22
-                        } else if hovered {
-                            0.16
-                        } else {
-                            0.10
-                        },
-                    },
-                );
-                self.painter.stroke_rounded_rect(
-                    badge_r,
-                    12.0,
-                    1.0,
-                    &D2D1_COLOR_F {
-                        r: t.amber.r,
-                        g: t.amber.g,
-                        b: t.amber.b,
-                        a: if active { 0.65 } else { 0.38 },
-                    },
-                );
-                self.painter
-                    .fill_circle(badge_r.x + 10.0, badge_r.y + 12.0, 2.5, &t.amber);
-                let lbl = format_text(&mut self.fmt_buf, format_args!("{leak_count} 项异常"));
-                self.painter.draw_text(
-                    lbl,
-                    Rect::new(badge_r.x + 17.0, badge_r.y, badge_r.w - 22.0, badge_r.h),
-                    FontStyle::Small,
-                    TextAlign::Left,
-                    &if active { t.amber } else { t.text_1 },
-                );
-                self.push_hit(badge_r, UiAction::ToggleLeakFilter);
             }
         }
         let mode_items = [
@@ -1655,6 +1668,10 @@ impl VeltUi {
             } else {
                 (label_x + primary_measured.min(cell_layout.primary_rect_w) + 6.0).round()
             };
+            let max_inline_x = (rr.x + 10.0 + name_w - inline_icons_w - 4.0).max(label_x);
+            if inline_x > max_inline_x {
+                inline_x = max_inline_x.round();
+            }
             let inline_y = (rr.y + (rr.h - 13.0) * 0.5).round();
             if is_watched {
                 self.painter.draw_ui_glyph(
