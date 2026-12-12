@@ -5560,7 +5560,8 @@ impl WindowHandler for VeltApp {
         };
         let lh = view.layout.height;
         let handler = AppPopupMenuHandler { view };
-        let Some(cmd) = show_popup_menu(hwnd, POPUP_MENU_WIDTH, lh, true, handler) else {
+        let Some(cmd) = velt_win32::show_tray_popup_menu(hwnd, POPUP_MENU_WIDTH, lh, handler)
+        else {
             return;
         };
         match cmd {

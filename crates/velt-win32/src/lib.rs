@@ -21,7 +21,7 @@ pub use pill::{
     set_pill_click_through, set_pill_opacity, set_pill_visible, sync_floating_pill_position,
     sync_pill_exact_rect, toggle_main_window_visibility,
 };
-pub use popup_menu::{PopupMenuHandler, show_popup_menu};
+pub use popup_menu::{PopupMenuHandler, show_popup_menu, show_tray_popup_menu};
 use velt_core::{Fixed, HotkeyConfig, to_wide_null as to_wide};
 
 use std::cell::{Cell, RefCell};
@@ -98,13 +98,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WINDOWPLACEMENT, WM_APP,
-    WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
-    WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_HOTKEY, WM_IME_STARTCOMPOSITION, WM_KEYDOWN,
-    WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS,
-    WM_SETICON, WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_SIZE, WM_SYSCOLORCHANGE, WM_SYSCOMMAND,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN,
-    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WindowFromPoint,
+    WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_CONTEXTMENU, WM_CREATE, WM_DESTROY,
+    WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_HOTKEY,
+    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SETFOCUS, WM_SETICON, WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_SIZE,
+    WM_SYSCOLORCHANGE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_THEMECHANGED, WM_TIMER,
+    WNDCLASSEXW, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+    WS_THICKFRAME, WindowFromPoint,
 };
 use windows_core::{PCWSTR, PWSTR, w};
 
@@ -2774,13 +2775,17 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             LRESULT(0)
         }
         WM_APP_TRAY => {
-            let event = lparam.0 as u32;
+            // Legacy callbacks use the full LPARAM. The context-menu notification
+            // can also arrive packed with the icon id in its high word.
+            let event = lparam.0 as u16 as u32;
             match event {
-                WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
-                    restore_from_tray(hwnd);
-                    invalidate(hwnd);
+                WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
+                    if popup_menu::tray_left_activates(hwnd, event) {
+                        restore_from_tray(hwnd);
+                        invalidate(hwnd);
+                    }
                 }
-                WM_RBUTTONUP => {
+                WM_RBUTTONUP | WM_CONTEXTMENU => {
                     state.with_handler(hwnd, |handler| handler.on_tray_right_click(hwnd));
                 }
                 _ => {}
@@ -2888,6 +2893,9 @@ fn is_immersive_color_set_lparam(lparam: LPARAM) -> bool {
     // SAFETY: All 17 preceding code units matched non-NUL characters, so the next code unit is in-bounds.
     unsafe { *ptr.add(TARGET.len()) == 0 }
 }
+
+#[cfg(test)]
+mod tray_tests;
 
 #[cfg(test)]
 mod tests {

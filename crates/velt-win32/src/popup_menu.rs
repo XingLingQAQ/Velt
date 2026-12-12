@@ -37,11 +37,35 @@ const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 struct ActiveMenu {
     owner: HWND,
     hwnd: HWND,
+    tray_left_down: Option<Cell<bool>>,
     cancelled: Rc<Cell<bool>>,
 }
 
 thread_local! {
     static ACTIVE_MENUS: RefCell<Vec<ActiveMenu>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The popup runs a nested message loop. A loose release from before the
+/// menu opened is not a new click. Outside that loop retain the Shell's
+/// legacy single-release and double-click behavior.
+pub(crate) fn tray_left_activates(owner: HWND, event: u32) -> bool {
+    ACTIVE_MENUS.with_borrow(|menus| {
+        let down = menus
+            .iter()
+            .rev()
+            .find(|menu| menu.owner == owner)
+            .and_then(|menu| menu.tray_left_down.as_ref());
+        match event {
+            WM_LBUTTONDOWN => {
+                if let Some(down) = down {
+                    down.set(true);
+                }
+                false
+            }
+            WM_LBUTTONUP => down.is_none_or(Cell::take),
+            _ => true,
+        }
+    })
 }
 
 pub(crate) fn cancel_owner_menus(owner: HWND) -> bool {
@@ -71,6 +95,8 @@ struct MenuState {
     dpi: Cell<u32>,
     hover: Cell<Option<(f32, f32)>>,
     pressed: Cell<bool>,
+    // Tray actions require a fresh press and release on the same command.
+    tray_press: Option<Cell<Option<usize>>>,
     tracking_leave: Cell<bool>,
     selected: Cell<Option<usize>>,
     done: Cell<bool>,
@@ -94,6 +120,14 @@ impl MenuState {
             crate::invalidate(hwnd);
         }
         Some(result)
+    }
+
+    fn command_at(&self, lparam: LPARAM) -> Option<usize> {
+        let dpi = self.dpi.get().max(96);
+        self.hit_test(
+            crate::physical_to_dip(lparam.0 as i16, dpi),
+            crate::physical_to_dip((lparam.0 >> 16) as i16, dpi),
+        )
     }
 
     fn hit_test(&self, x: f32, y: f32) -> Option<usize> {
@@ -145,8 +179,44 @@ pub fn show_popup_menu<H: PopupMenuHandler>(
     logical_w: f32,
     logical_h: f32,
     prefer_above: bool,
+    handler: H,
+) -> Option<usize> {
+    show_menu(
+        owner,
+        logical_w,
+        logical_h,
+        MenuSource::Window { prefer_above },
+        handler,
+    )
+}
+
+/// The application HWND remains the logical owner for DPI and forced shutdown,
+/// but is not a native owner: activating an owned popup also raises its owner.
+pub fn show_tray_popup_menu<H: PopupMenuHandler>(
+    owner: HWND,
+    logical_w: f32,
+    logical_h: f32,
+    handler: H,
+) -> Option<usize> {
+    show_menu(owner, logical_w, logical_h, MenuSource::Tray, handler)
+}
+
+enum MenuSource {
+    Window { prefer_above: bool },
+    Tray,
+}
+
+fn show_menu<H: PopupMenuHandler>(
+    owner: HWND,
+    logical_w: f32,
+    logical_h: f32,
+    source: MenuSource,
     mut handler: H,
 ) -> Option<usize> {
+    let (native_owner, prefer_above) = match source {
+        MenuSource::Window { prefer_above } => (Some(owner), prefer_above),
+        MenuSource::Tray => (None, true),
+    };
     // SAFETY: Win32 popup window creation, cursor/monitor queries, and modal message pump run on the owner UI thread.
     unsafe {
         let hinstance = GetModuleHandleW(None).ok()?;
@@ -188,6 +258,7 @@ pub fn show_popup_menu<H: PopupMenuHandler>(
             dpi: Cell::new(dpi),
             hover: Cell::new(None),
             pressed: Cell::new(false),
+            tray_press: native_owner.is_none().then(Cell::default),
             tracking_leave: Cell::new(false),
             selected: Cell::new(None),
             done: Cell::new(false),
@@ -205,7 +276,7 @@ pub fn show_popup_menu<H: PopupMenuHandler>(
             y,
             pw,
             ph,
-            Some(owner),
+            native_owner,
             None,
             Some(hinstance.into()),
             Some(state_ptr as *const c_void),
@@ -219,6 +290,7 @@ pub fn show_popup_menu<H: PopupMenuHandler>(
             menus.push(ActiveMenu {
                 owner,
                 hwnd,
+                tray_left_down: native_owner.is_none().then(Cell::default),
                 cancelled: cancelled.clone(),
             })
         });
@@ -469,6 +541,9 @@ unsafe extern "system" fn menu_wnd_proc(
         }
         WM_LBUTTONDOWN => {
             state.pressed.set(true);
+            if let Some(start) = &state.tray_press {
+                start.set(state.command_at(lparam));
+            }
             // SAFETY: hwnd is a live window handle.
             unsafe {
                 let _ = InvalidateRect(Some(hwnd), None, false);
@@ -476,11 +551,14 @@ unsafe extern "system" fn menu_wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            let scale = state.dpi.get().max(96) as f32 / 96.0;
-            let px = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
-            let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
-            state.pressed.set(false);
-            if let Some(cmd) = state.hit_test(px, py) {
+            let pressed = state.pressed.replace(false);
+            let command = state.command_at(lparam);
+            if let Some(cmd) = command
+                && state
+                    .tray_press
+                    .as_ref()
+                    .is_none_or(|start| pressed && start.take() == command)
+            {
                 state.selected.set(Some(cmd));
                 state.done.set(true);
             } else {
@@ -566,6 +644,7 @@ mod tests {
             dpi: Cell::new(96),
             hover: Cell::new(None),
             pressed: Cell::new(false),
+            tray_press: None,
             tracking_leave: Cell::new(false),
             selected: Cell::new(None),
             done: Cell::new(false),
