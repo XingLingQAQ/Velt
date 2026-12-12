@@ -1,15 +1,122 @@
 //! User sessions tab with expandable per-session process breakdown.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
+use std::sync::Arc;
 
 use crate::components::table::{self, InlineAction, StaticCol};
 use crate::components::widgets;
 use crate::painter::{FontStyle, Rect, TextAlign};
 use crate::*;
 use velt_core::SessionState;
-use velt_state::AppState;
+use velt_state::{AppState, UserSessionRow};
+
+struct SessionProcessGroup<'a> {
+    group_key: String,
+    children: Vec<(u32, &'a str, f32, u64)>,
+    total_cpu: f32,
+    total_mem: u64,
+}
+
+pub(crate) fn build_users_flat_rows(
+    cached_users: &[UserSessionRow],
+    expanded_sessions: &HashSet<u32>,
+    expanded_user_groups: &HashSet<(u32, Arc<str>)>,
+    state: &AppState,
+) -> Vec<UserFlatEntry> {
+    let mut flat = Vec::new();
+    for (idx, u) in cached_users.iter().enumerate() {
+        let expanded = expanded_sessions.contains(&u.session_id);
+        flat.push(UserFlatEntry::Session {
+            idx,
+            expanded,
+            badge_num: idx + 1,
+        });
+        if expanded && let Some(snap) = state.latest.as_ref() {
+            let mut by_name: HashMap<String, Vec<(u32, &str, f32, u64)>> = HashMap::new();
+            for p in snap
+                .processes
+                .iter()
+                .filter(|p| p.session_id == u.session_id)
+            {
+                by_name.entry(p.name.to_lowercase()).or_default().push((
+                    p.pid,
+                    p.name.as_str(),
+                    p.cpu_percent,
+                    p.private_working_set,
+                ));
+            }
+            let mut groups: Vec<SessionProcessGroup<'_>> = by_name
+                .into_iter()
+                .map(|(group_key, mut children)| {
+                    children.sort_unstable_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
+                    let total_cpu: f32 = children.iter().map(|c| c.2).sum();
+                    let total_mem: u64 = children.iter().map(|c| c.3).sum();
+                    SessionProcessGroup {
+                        group_key,
+                        children,
+                        total_cpu,
+                        total_mem,
+                    }
+                })
+                .collect();
+            groups.sort_unstable_by(|a, b| {
+                b.total_mem
+                    .cmp(&a.total_mem)
+                    .then_with(|| a.group_key.cmp(&b.group_key))
+            });
+
+            for group in groups {
+                if group.children.len() == 1 {
+                    let (pid, name, cpu_percent, memory_bytes) = group.children[0];
+                    flat.push(UserFlatEntry::Process {
+                        pid,
+                        name: name.to_owned(),
+                        cpu_percent,
+                        memory_bytes,
+                        in_group: false,
+                    });
+                } else {
+                    let group_key: Arc<str> = Arc::from(group.group_key);
+                    let group_expanded =
+                        expanded_user_groups.contains(&(u.session_id, Arc::clone(&group_key)));
+                    let display_name = group.children[0].1.to_owned();
+                    flat.push(UserFlatEntry::ProcessGroup {
+                        session_id: u.session_id,
+                        group_key,
+                        name: display_name,
+                        count: group.children.len(),
+                        expanded: group_expanded,
+                        cpu_percent: group.total_cpu,
+                        memory_bytes: group.total_mem,
+                    });
+                    if group_expanded {
+                        for (pid, name, cpu_percent, memory_bytes) in group.children {
+                            flat.push(UserFlatEntry::Process {
+                                pid,
+                                name: name.to_owned(),
+                                cpu_percent,
+                                memory_bytes,
+                                in_group: true,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    flat
+}
 
 impl VeltUi {
+    pub fn toggle_expand_user_group(&mut self, session_id: u32, group_key: Arc<str>) {
+        let key = (session_id, group_key);
+        if !self.expanded_user_groups.remove(&key) {
+            self.expanded_user_groups.insert(key);
+        }
+        self.users_expanded_rev = self.users_expanded_rev.wrapping_add(1);
+    }
+
     #[inline(never)]
     pub(crate) fn draw_users_tab(&mut self, r: Rect, state: &AppState) {
         let t = self.theme;
@@ -48,33 +155,12 @@ impl VeltUi {
                     state.search_query.as_str(),
                 )
         }) {
-            let mut flat = Vec::new();
-            for (idx, u) in self.cached_users.iter().enumerate() {
-                let expanded = self.expanded_sessions.contains(&u.session_id);
-                flat.push(UserFlatEntry::Session {
-                    idx,
-                    expanded,
-                    badge_num: idx + 1,
-                });
-                if expanded && let Some(snap) = state.latest.as_ref() {
-                    let mut children: Vec<(u32, &str, f32, u64)> = snap
-                        .processes
-                        .iter()
-                        .filter(|p| p.session_id == u.session_id)
-                        .map(|p| (p.pid, p.name.as_str(), p.cpu_percent, p.private_working_set))
-                        .collect();
-                    children.sort_unstable_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
-                    for (pid, name, cpu_percent, memory_bytes) in children {
-                        flat.push(UserFlatEntry::Process {
-                            pid,
-                            name: name.to_owned(),
-                            cpu_percent,
-                            memory_bytes,
-                        });
-                    }
-                }
-            }
-            self.users_flat_rows = flat;
+            self.users_flat_rows = build_users_flat_rows(
+                &self.cached_users,
+                &self.expanded_sessions,
+                &self.expanded_user_groups,
+                state,
+            );
             self.users_flat_key = Some((
                 state.view_rev,
                 self.sessions.len(),
@@ -329,28 +415,110 @@ impl VeltUi {
                         },
                     });
                 }
-                UserFlatEntry::Process {
-                    pid,
+                UserFlatEntry::ProcessGroup {
+                    session_id,
+                    group_key,
                     name,
+                    count,
+                    expanded,
                     cpu_percent,
                     memory_bytes,
                 } => {
                     if hovered {
                         self.painter.fill_rounded_rect(rr, 6.0, &t.hover);
                     }
+                    let chev_r = Rect::new(rr.x + 34.0, rr.y + (rr.h - 16.0) * 0.5, 16.0, 16.0);
+                    widgets::draw_chevron(
+                        &self.painter,
+                        chev_r,
+                        *expanded,
+                        if hovered { t.text_1 } else { t.text_3 },
+                    );
+                    self.push_hit(
+                        Rect::new(rr.x + 28.0, rr.y, (rr.w - 28.0).max(40.0), rr.h),
+                        UiAction::ToggleExpandUserGroup(*session_id, Arc::clone(group_key)),
+                    );
+
+                    let name_x = rr.x + 52.0;
+                    let cnt_str = format_text(&mut label_buf, format_args!("{count}"));
+                    let badge_w = (self
+                        .painter
+                        .measure_text_width(cnt_str, FontStyle::SmallMono)
+                        + 12.0)
+                        .max(22.0);
+                    let name_avail = (rr.x + 10.0 + user_w - name_x - badge_w - 12.0).max(40.0);
+                    let name_w = self
+                        .painter
+                        .measure_text_width(name, FontStyle::Body)
+                        .min(name_avail);
+                    self.painter.draw_text(
+                        name,
+                        Rect::new(name_x, rr.y, name_w + 2.0, rr.h),
+                        FontStyle::Body,
+                        TextAlign::Left,
+                        &t.text_1,
+                    );
+                    let badge_x = name_x + name_w + 8.0;
+                    if badge_x + badge_w <= rr.x + 10.0 + user_w - 4.0 {
+                        let badge_r = Rect::new(badge_x, rr.y + (rr.h - 18.0) * 0.5, badge_w, 18.0);
+                        widgets::draw_card_frame(&self.painter, badge_r, 9.0, t.subtle, t.border);
+                        self.painter.draw_text(
+                            cnt_str,
+                            badge_r,
+                            FontStyle::SmallMono,
+                            TextAlign::Center,
+                            &t.text_2,
+                        );
+                    }
+
+                    let cpu_x = rr.x + 10.0 + user_w + sess_w + st_w;
+                    self.painter.draw_text(
+                        format_text(
+                            &mut self.fmt_buf,
+                            format_args!("{:.1}%", Fixed::new(*cpu_percent)),
+                        ),
+                        Rect::new(cpu_x, rr.y, (cpu_w - 8.0).max(20.0), rr.h),
+                        FontStyle::Mono,
+                        TextAlign::Right,
+                        &t.text_2,
+                    );
+                    let mem_x = cpu_x + cpu_w;
+                    self.painter.draw_text(
+                        format_mem_unit_into(&mut self.fmt_buf, *memory_bytes, self.byte_unit),
+                        Rect::new(mem_x, rr.y, (mem_w - 8.0).max(20.0), rr.h),
+                        FontStyle::Mono,
+                        TextAlign::Right,
+                        &t.text_2,
+                    );
+                }
+                UserFlatEntry::Process {
+                    pid,
+                    name,
+                    cpu_percent,
+                    memory_bytes,
+                    in_group,
+                } => {
+                    if hovered {
+                        self.painter.fill_rounded_rect(rr, 6.0, &t.hover);
+                    }
+                    let (tree_x, name_x, name_w_pad, name_style, name_color) = if *in_group {
+                        (rr.x + 52.0, rr.x + 70.0, 68.0, FontStyle::Small, &t.text_2)
+                    } else {
+                        (rr.x + 34.0, rr.x + 52.0, 50.0, FontStyle::Body, &t.text_1)
+                    };
                     self.painter.draw_text(
                         "└",
-                        Rect::new(rr.x + 34.0, rr.y, 16.0, rr.h),
+                        Rect::new(tree_x, rr.y, 16.0, rr.h),
                         FontStyle::SmallMono,
                         TextAlign::Center,
                         &t.text_3,
                     );
                     self.painter.draw_text(
                         name,
-                        Rect::new(rr.x + 52.0, rr.y, (user_w - 50.0).max(40.0), rr.h),
-                        FontStyle::Body,
+                        Rect::new(name_x, rr.y, (user_w - name_w_pad).max(40.0), rr.h),
+                        name_style,
                         TextAlign::Left,
-                        &t.text_1,
+                        name_color,
                     );
                     let vx = rr.x + 10.0 + user_w + sess_w;
                     let pid_str = format_text(&mut self.fmt_buf, format_args!("PID {pid}"));
@@ -393,5 +561,163 @@ impl VeltUi {
         self.cached_users = rows;
         self.users_flat_rows = flat;
         self.label_buf = label_buf;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use velt_core::{ProcessSample, SystemSnapshot, UserSession};
+
+    fn make_proc(
+        base: &ProcessSample,
+        pid: u32,
+        session_id: u32,
+        name: &str,
+        cpu: f32,
+        mem_mb: u64,
+    ) -> ProcessSample {
+        let mut p = base.clone();
+        p.pid = pid;
+        p.session_id = session_id;
+        p.name = name.to_owned();
+        p.cpu_percent = cpu;
+        p.private_working_set = mem_mb * 1024 * 1024;
+        p
+    }
+
+    #[test]
+    fn users_tab_groups_same_name_processes_and_toggles_expand()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut collector = velt_core::SystemCollector::new()?;
+        let mut snap: SystemSnapshot = collector.collect()?;
+        let base = snap.processes[0].clone();
+        snap.processes = vec![
+            make_proc(&base, 200, 1, "msedge.exe", 1.5, 160),
+            make_proc(&base, 201, 1, "MsEdge.EXE", 2.0, 260),
+            make_proc(&base, 202, 1, "MSEDGE.exe", 0.5, 180),
+            make_proc(&base, 300, 1, "explorer.exe", 0.8, 400),
+            make_proc(&base, 400, 1, "chrome.exe", 1.0, 150),
+            make_proc(&base, 401, 1, "chrome.exe", 0.4, 150),
+            make_proc(&base, 999, 2, "msedge.exe", 9.9, 999),
+        ];
+
+        let mut state = AppState::new();
+        state.apply_snapshot(Arc::new(snap));
+        let sessions = vec![UserSession {
+            session_id: 1,
+            username: "XingLingQAQ".to_owned(),
+            domain: "WIN-HOST".to_owned(),
+            session_name: "RDP-Tcp#1".to_owned(),
+            state: SessionState::Active,
+            logon_time: 100,
+        }];
+        let cached_users = state.aggregate_user_sessions(&sessions);
+
+        let mut ui = VeltUi::new(96)?;
+        ui.expanded_sessions.insert(1);
+
+        // Default: groups are collapsed, ordered by total memory desc:
+        // msedge.exe (600 MB, 3) > explorer.exe (400 MB, 1) > chrome.exe (300 MB, 2)
+        let rows = build_users_flat_rows(
+            &cached_users,
+            &ui.expanded_sessions,
+            &ui.expanded_user_groups,
+            &state,
+        );
+        assert_eq!(rows.len(), 4);
+        assert!(matches!(
+            rows[0],
+            UserFlatEntry::Session { expanded: true, .. }
+        ));
+        match &rows[1] {
+            UserFlatEntry::ProcessGroup {
+                session_id,
+                group_key,
+                name,
+                count,
+                expanded,
+                cpu_percent,
+                memory_bytes,
+            } => {
+                assert_eq!(*session_id, 1);
+                assert_eq!(group_key.as_ref(), "msedge.exe");
+                assert_eq!(name, "MsEdge.EXE");
+                assert_eq!(*count, 3);
+                assert!(!*expanded);
+                assert!((*cpu_percent - 4.0).abs() < 1e-4);
+                assert_eq!(*memory_bytes, 600 * 1024 * 1024);
+            }
+            other => panic!("expected msedge ProcessGroup, got {other:?}"),
+        }
+        match &rows[2] {
+            UserFlatEntry::Process {
+                pid,
+                name,
+                in_group,
+                memory_bytes,
+                ..
+            } => {
+                assert_eq!(*pid, 300);
+                assert_eq!(name, "explorer.exe");
+                assert!(!*in_group);
+                assert_eq!(*memory_bytes, 400 * 1024 * 1024);
+            }
+            other => panic!("expected standalone explorer Process, got {other:?}"),
+        }
+        match &rows[3] {
+            UserFlatEntry::ProcessGroup {
+                count,
+                expanded,
+                cpu_percent,
+                memory_bytes,
+                ..
+            } => {
+                assert_eq!(*count, 2);
+                assert!(!*expanded);
+                assert!((*cpu_percent - 1.4).abs() < 1e-4);
+                assert_eq!(*memory_bytes, 300 * 1024 * 1024);
+            }
+            other => panic!("expected chrome ProcessGroup, got {other:?}"),
+        }
+
+        // Expand msedge.exe group: 3 child rows appear in memory-descending order (201, 202, 200).
+        let rev_before = ui.users_expanded_rev;
+        ui.toggle_expand_user_group(1, Arc::from("msedge.exe"));
+        assert_ne!(ui.users_expanded_rev, rev_before);
+        let expanded_rows = build_users_flat_rows(
+            &cached_users,
+            &ui.expanded_sessions,
+            &ui.expanded_user_groups,
+            &state,
+        );
+        assert_eq!(expanded_rows.len(), 7);
+        assert!(matches!(
+            expanded_rows[1],
+            UserFlatEntry::ProcessGroup { expanded: true, .. }
+        ));
+        let child_pids: Vec<u32> = expanded_rows[2..5]
+            .iter()
+            .map(|e| match e {
+                UserFlatEntry::Process { pid, in_group, .. } => {
+                    assert!(*in_group);
+                    *pid
+                }
+                other => panic!("expected grouped child Process, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(child_pids, vec![201, 202, 200]);
+
+        // Collapse msedge.exe group back.
+        ui.toggle_expand_user_group(1, Arc::from("msedge.exe"));
+        let collapsed_rows = build_users_flat_rows(
+            &cached_users,
+            &ui.expanded_sessions,
+            &ui.expanded_user_groups,
+            &state,
+        );
+        assert_eq!(collapsed_rows.len(), 4);
+        Ok(())
     }
 }

@@ -988,6 +988,35 @@ impl VeltUi {
                             nodes.push(n);
                         }
                     }
+                    A::ToggleExpandUserGroup(session_id, ref group_key)
+                        if self.active_tab == ActiveTab::Users =>
+                    {
+                        if let Some(super::UserFlatEntry::ProcessGroup {
+                            name,
+                            count,
+                            expanded,
+                            ..
+                        }) = self.users_flat_rows.iter().find(|entry| {
+                            matches!(
+                                entry,
+                                super::UserFlatEntry::ProcessGroup {
+                                    session_id: sid,
+                                    group_key: key,
+                                    ..
+                                } if *sid == session_id && key == group_key
+                            )
+                        }) {
+                            let mut n = Node::new(
+                                format!("user.group.{session_id}.{group_key}"),
+                                format!("{name}，{count} 个进程"),
+                                UIA_GroupControlTypeId,
+                                layout.rect(h.rect),
+                            );
+                            n.expanded = Some(*expanded);
+                            n.keyboard_stop = false;
+                            nodes.push(n);
+                        }
+                    }
                     _ => {
                         if let Some(n) = self.panel_control(state, &h.action, layout.rect(h.rect))
                             && !nodes.iter().any(|existing| existing.id == n.id)

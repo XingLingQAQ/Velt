@@ -76,6 +76,7 @@ pub(crate) fn dispatch(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Disp
         | UiAction::SelectCpuCore(..)
         | UiAction::DismissAnomalyBanner
         | UiAction::ToggleExpandSession(..)
+        | UiAction::ToggleExpandUserGroup(..)
         | UiAction::ZoomHistoryIn
         | UiAction::ZoomHistoryOut
         | UiAction::CycleSort

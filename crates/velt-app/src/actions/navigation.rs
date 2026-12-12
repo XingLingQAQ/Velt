@@ -140,6 +140,11 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 ui.users_expanded_rev = ui.users_expanded_rev.wrapping_add(1);
             }
         }
+        UiAction::ToggleExpandUserGroup(session_id, group_key) => {
+            if let Some(ui) = &mut app.ui {
+                ui.toggle_expand_user_group(*session_id, std::sync::Arc::clone(group_key));
+            }
+        }
         UiAction::ZoomHistoryIn => {
             if let Some(ui) = &mut app.ui {
                 let cx = ui.history_plot.x + ui.history_plot.w * 0.5;
