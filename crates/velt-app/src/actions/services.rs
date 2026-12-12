@@ -8,8 +8,8 @@ use windows::Win32::Foundation::HWND;
 
 use super::DispatchFlow;
 use crate::{
-    VeltApp, copy_to_clipboard, format_takeover_args, get_window_bounds, open_file_location,
-    pick_startup_file_dialog, post_snapshot_ready, relaunch_elevated_with_args,
+    VeltApp, format_takeover_args, get_window_bounds, open_file_location, pick_startup_file_dialog,
+    relaunch_elevated_with_args,
 };
 
 pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option<DispatchFlow> {
@@ -242,7 +242,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 .map(|s| s.command.clone());
             match cmd {
                 Some(cmd) => {
-                    let ok = !cmd.is_empty() && copy_to_clipboard(hwnd, &cmd);
+                    let ok = !cmd.is_empty() && app.write_input_clipboard(hwnd, &cmd);
                     if let Some(ui) = &mut app.ui {
                         ui.show_toast(if ok {
                             "已复制启动命令"
@@ -344,25 +344,17 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 if let Some(ui) = &mut app.ui {
                     ui.show_toast(super::concat_str("正在重启服务 ", &svc.name, "..."));
                 }
-                let toast_slot = app.pending_toast.clone();
                 let svc_slot = app.pending_services.clone();
-                let raw_hwnd = hwnd.0 as isize;
-                std::thread::spawn(Box::new(move || {
-                    let msg = match restart_service(&svc.name) {
-                        Ok(()) => {
-                            if let Ok(mut g) = svc_slot.lock() {
-                                *g = Some(());
-                            }
-                            super::concat_str("已重启服务 ", &svc.name, "")
+                app.run_task(move || match restart_service(&svc.name) {
+                    Ok(()) => {
+                        if let Ok(mut g) = svc_slot.lock() {
+                            *g = Some(());
                         }
-                        Err(CoreError::AccessDenied) => "需要管理员权限重启服务".to_owned(),
-                        Err(e) => super::fmt_err("重启失败", &e),
-                    };
-                    if let Ok(mut g) = toast_slot.lock() {
-                        *g = Some(msg);
+                        super::concat_str("已重启服务 ", &svc.name, "")
                     }
-                    post_snapshot_ready(raw_hwnd);
-                }) as Box<dyn FnOnce() + Send>);
+                    Err(CoreError::AccessDenied) => "需要管理员权限重启服务".to_owned(),
+                    Err(e) => super::fmt_err("重启失败", &e),
+                });
             } else if let Some(ui) = &mut app.ui {
                 ui.show_toast("未找到目标服务（列表已更新）");
             }
@@ -375,7 +367,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 .map(|s| s.name.clone());
             match name {
                 Some(name) => {
-                    let ok = !name.is_empty() && copy_to_clipboard(hwnd, &name);
+                    let ok = !name.is_empty() && app.write_input_clipboard(hwnd, &name);
                     if let Some(ui) = &mut app.ui {
                         ui.show_toast(if ok {
                             super::concat_str("已复制名称 ", &name, "")
@@ -399,7 +391,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 .map(velt_state::format_startup_row_detail);
             match detail {
                 Some(text) => {
-                    let ok = copy_to_clipboard(hwnd, &text);
+                    let ok = app.write_input_clipboard(hwnd, &text);
                     if let Some(ui) = &mut app.ui {
                         ui.show_toast(if ok {
                             "已复制启动项整行详情"
@@ -423,7 +415,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 .map(|s| s.name.clone());
             match svc_name {
                 Some(svc_name) => {
-                    let ok = !svc_name.is_empty() && copy_to_clipboard(hwnd, &svc_name);
+                    let ok = !svc_name.is_empty() && app.write_input_clipboard(hwnd, &svc_name);
                     if let Some(ui) = &mut app.ui {
                         ui.show_toast(if ok {
                             "已复制服务名"
@@ -447,7 +439,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 .map(velt_state::format_service_row_detail);
             match detail {
                 Some(text) => {
-                    let ok = copy_to_clipboard(hwnd, &text);
+                    let ok = app.write_input_clipboard(hwnd, &text);
                     if let Some(ui) = &mut app.ui {
                         ui.show_toast(if ok {
                             "已复制服务整行详情"

@@ -8,7 +8,7 @@ mod worker;
 
 use maintenance::{MaintenanceQueue, acknowledge_rules, flush_rules};
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -29,11 +29,10 @@ use velt_core::{
     normalize_lock_path, now_unix_secs, parse_lock_paths, parse_palette_command,
     parse_physical_drive_index, query_disk_smart_health, query_memory_overview,
     query_system_dark_mode, query_system_taskbar_dark_mode, remove_taskmgr_replacement,
-    restart_service, resume_process_for_instance, save_clean_history, save_rules,
-    set_taskmgr_replacement, start_service, stop_service, suspend_process_for_instance,
-    sync_run_at_startup_if_needed, sync_taskmgr_replacement_if_needed,
-    terminate_process_for_instance, top5_from_processes, trim_current_working_set,
-    verify_process_trust,
+    restart_service, resume_process_for_instance, save_clean_history, save_rules, start_service,
+    stop_service, suspend_process_for_instance, sync_run_at_startup_if_needed,
+    sync_taskmgr_replacement_if_needed, terminate_process_for_instance, top5_from_processes,
+    trim_current_working_set, verify_process_trust,
 };
 use velt_state::{AppState, CollectorLoop, DrawerTab, SharedSnapshot, ViewMode};
 use velt_ui::menu::{POPUP_MENU_WIDTH, PopupMenuEntry, PopupMenuView};
@@ -50,19 +49,19 @@ use velt_ui::{
 use velt_win32::{
     CursorKind, PillHandler, PopupMenuHandler, SingleInstanceGuard, TaskbarDockLayout,
     TaskbarDockSide as Win32DockSide, TrayIconStyle, TrayMenuCmd, TrayMenuState, WindowBounds,
-    WindowConfig, WindowHandler, activate_existing_instance, apply_pill_region, begin_window_spy,
-    close_and_wait_takeover, close_window, compute_taskbar_dock_plan, copy_to_clipboard,
-    create_pill_window, end_window_spy_at_cursor, force_close_window, get_window_bounds,
-    hide_to_tray, init_dpi_awareness, invalidate, is_foreground_fullscreen, is_shift_down,
-    is_window_maximized, launch_native_taskmgr, open_file_location, pick_files_dialog,
-    pick_folder_dialog, pick_open_json_dialog, pick_save_csv_dialog, pick_save_json_dialog,
-    pick_startup_file_dialog, post_deferred_init, post_icon_ready, post_snapshot_ready,
-    query_taskbar_edge, read_from_clipboard, relaunch_elevated, relaunch_elevated_with_args,
-    release_capture, resize_pill_window, restore_and_focus_window, run_window, set_animation_timer,
-    set_capture, set_caret_timer, set_pill_click_through, set_pill_opacity, set_pill_visible,
-    set_window_dark_mode, set_window_topmost, show_message_box, show_popup_menu,
-    sync_floating_pill_position, sync_pill_exact_rect, toggle_main_window_visibility,
-    toggle_maximize_window, trigger_existing_instance_update_check, try_acquire_single_instance,
+    WindowConfig, WindowHandler, acquire_single_instance_checked, activate_existing_instance,
+    apply_pill_region, begin_window_spy, close_and_wait_takeover, close_window,
+    compute_taskbar_dock_plan, copy_to_clipboard_if_current, create_pill_window,
+    end_window_spy_instance_at_cursor, force_close_window, get_window_bounds, hide_to_tray,
+    init_dpi_awareness, invalidate, is_foreground_fullscreen, is_shift_down, is_window_maximized,
+    launch_native_taskmgr, open_file_location, pick_files_dialog, pick_folder_dialog,
+    pick_open_json_dialog, pick_save_csv_dialog, pick_save_json_dialog, pick_startup_file_dialog,
+    post_deferred_init, post_icon_ready, post_snapshot_ready, query_taskbar_edge,
+    read_from_clipboard_checked, relaunch_elevated_with_args, release_capture, resize_pill_window,
+    restore_and_focus_window, run_window, set_animation_timer, set_capture, set_caret_timer,
+    set_pill_click_through, set_pill_opacity, set_pill_visible, set_window_dark_mode,
+    set_window_topmost, show_message_box, show_popup_menu, sync_floating_pill_position,
+    sync_pill_exact_rect, toggle_main_window_visibility, toggle_maximize_window,
     update_tray_icon_metrics,
 };
 use windows::Win32::Foundation::HWND;
@@ -159,12 +158,14 @@ struct PillShared {
     settings_load_failed: bool,
     settings_dirty: bool,
     settings_save_failed: bool,
+    settings_unwritten: bool,
+    settings_revision: u64,
     theme: Theme,
-    cpu_pct: f32,
+    cpu_pct: Option<f32>,
     mem_pct: f32,
     mem_used_bytes: u64,
-    rx_bps: u64,
-    tx_bps: u64,
+    rx_bps: Option<u64>,
+    tx_bps: Option<u64>,
     gpu_pct: Option<f32>,
     npu_pct: Option<f32>,
     disk_pct: Option<f32>,
@@ -179,40 +180,117 @@ struct PillShared {
     clean_in_flight: Arc<AtomicBool>,
 }
 
+fn cpu_label(cpu: Option<f32>) -> String {
+    cpu.map_or_else(
+        || "待采样".to_owned(),
+        |value| format!("{:.0}%", Fixed::new(value)),
+    )
+}
+
 impl PillShared {
+    fn apply_network_sample(&mut self, summary: &velt_core::SystemSummary) {
+        let network = summary.network_rates();
+        self.rx_bps = network.map(|(rx, _)| rx);
+        self.tx_bps = network.map(|(_, tx)| tx);
+    }
+
     fn apply_loaded_settings(&mut self, outcome: velt_core::SettingsLoadOutcome) {
         self.settings_load_failed = outcome.is_error();
         self.settings = outcome.into_settings();
+        self.settings_revision = self.settings_revision.wrapping_add(1);
         self.settings_dirty = false;
+        self.settings_unwritten = false;
+        self.settings_save_failed = false;
+    }
+
+    fn settings_warning(&self) -> Option<&'static str> {
+        if self.settings_load_failed {
+            Some("读取失败，设置仅本次有效")
+        } else if self.data_dir.is_none() {
+            Some("无数据目录，设置仅本次有效")
+        } else if self.settings_unwritten {
+            Some("写入失败，设置尚未保存")
+        } else {
+            None
+        }
+    }
+
+    fn acknowledge_settings(&mut self, revision: u64, ok: bool) {
+        if self.settings_revision == revision {
+            self.settings_dirty = !ok;
+            self.settings_unwritten = !ok;
+            self.settings_save_failed = !ok;
+        }
     }
 
     fn save_settings(&mut self) {
-        if self.settings_load_failed {
-            return;
+        self.settings_dirty = true;
+        self.settings_revision = self.settings_revision.wrapping_add(1);
+        let revision = self.settings_revision;
+        if self.settings_load_failed || self.data_dir.is_none() {
+            self.acknowledge_settings(revision, false);
+        } else if let Some(dir) = &self.data_dir {
+            let path = dir.join("settings.json");
+            if let Some(queue) = &self.maintenance {
+                queue.send(Maintenance::Settings(SettingsWrite {
+                    path,
+                    revision,
+                    value: Box::new(self.settings.clone()),
+                }));
+                return;
+            }
+            // Never block a live window when the background worker could not start.
+            let ok = self.main_hwnd.is_none()
+                && velt_core::save_settings_to(&path, &self.settings).is_ok();
+            self.acknowledge_settings(revision, ok);
         }
-        let Some(dir) = &self.data_dir else {
-            return;
-        };
-        let res = velt_core::save_settings_to(&dir.join("settings.json"), &self.settings);
-        match res {
-            Ok(()) => {
-                self.settings_dirty = false;
-                self.settings_save_failed = false;
-            }
-            Err(_) => {
-                self.settings_dirty = true;
-                self.settings_save_failed = true;
-                if let Some(hwnd) = self.main_hwnd {
-                    post_snapshot_ready(hwnd.0 as isize);
-                }
-            }
+        if self.settings_save_failed
+            && let Some(hwnd) = self.main_hwnd
+        {
+            post_snapshot_ready(hwnd.0 as isize);
         }
     }
 
-    fn flush_dirty_settings(&mut self) {
-        if self.settings_dirty && !self.settings_load_failed {
-            self.save_settings();
+    fn retry_settings(&mut self) -> &'static str {
+        let Some(dir) = &self.data_dir else {
+            return "无数据目录，请先导出本次设置，恢复目录后重启";
+        };
+        if self.settings_load_failed {
+            // Never replace a repaired file with the in-memory defaults. Back up the
+            // session separately, then let the next startup reapply all OS preferences.
+            return match velt_core::load_settings_checked_from(&dir.join("settings.json")) {
+                velt_core::SettingsLoadOutcome::Loaded(_) => {
+                    "原配置已可读取，请导出本次设置后重启以载入原件"
+                }
+                velt_core::SettingsLoadOutcome::LoadError(_) => {
+                    "原配置仍不可读，已保护原件，请导出本次设置"
+                }
+                velt_core::SettingsLoadOutcome::Missing(_) => {
+                    "未找到原配置，请先导出本次设置，重启后再导入"
+                }
+            };
         }
+        self.save_settings();
+        if self.settings_save_failed {
+            "设置仍无法保存，请先导出本次设置"
+        } else if self.settings_dirty {
+            "已重新提交保存，完成后警告会消失"
+        } else {
+            "设置已保存"
+        }
+    }
+
+    fn pending_settings(&mut self) -> Option<SettingsWrite> {
+        self.maintenance = None;
+        self.main_hwnd = None;
+        if !self.settings_dirty || self.settings_load_failed {
+            return None;
+        }
+        Some(SettingsWrite {
+            path: self.data_dir.as_ref()?.join("settings.json"),
+            revision: self.settings_revision,
+            value: Box::new(self.settings.clone()),
+        })
     }
 }
 
@@ -542,8 +620,8 @@ impl PillHandler for AppPillHandler {
         let entries = match self.role {
             PillRole::Taskbar => vec![
                 PopupMenuEntry::Header(format!(
-                    "任务栏显示 · CPU {cpu:.0}% · MEM {mem:.0}%",
-                    cpu = Fixed::new(cpu),
+                    "任务栏显示 · CPU {cpu} · MEM {mem:.0}%",
+                    cpu = cpu_label(cpu),
                     mem = Fixed::new(mem)
                 )),
                 PopupMenuEntry::Action {
@@ -581,8 +659,8 @@ impl PillHandler for AppPillHandler {
             ],
             PillRole::Floating => vec![
                 PopupMenuEntry::Header(format!(
-                    "桌面悬浮窗 · CPU {cpu:.0}% · MEM {mem:.0}%",
-                    cpu = Fixed::new(cpu),
+                    "桌面悬浮窗 · CPU {cpu} · MEM {mem:.0}%",
+                    cpu = cpu_label(cpu),
                     mem = Fixed::new(mem)
                 )),
                 PopupMenuEntry::Action {
@@ -797,19 +875,83 @@ enum TabData {
     Services(Vec<ServiceInfo>),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadIssue {
+    Denied,
+    Temporary,
+}
+impl ReadIssue {
+    fn from_error(error: &CoreError) -> Self {
+        if matches!(error, CoreError::AccessDenied | CoreError::Win32(5)) {
+            Self::Denied
+        } else {
+            Self::Temporary
+        }
+    }
+}
+
+#[derive(Default)]
+struct ReadRetry {
+    failures: u8,
+    skip: u8,
+    blocked: bool,
+}
+impl ReadRetry {
+    fn can_start(&mut self) -> bool {
+        if self.blocked {
+            return false;
+        }
+        if self.skip > 0 {
+            self.skip -= 1;
+            return false;
+        }
+        true
+    }
+    fn observed(&mut self, issue: Option<ReadIssue>) -> Option<&'static str> {
+        match issue {
+            None => {
+                *self = Self::default();
+                None
+            }
+            Some(ReadIssue::Denied) => {
+                self.blocked = true;
+                Some("权限不足，按 F5 重试")
+            }
+            Some(ReadIssue::Temporary) => {
+                self.failures = self.failures.saturating_add(1);
+                if self.failures > 3 {
+                    self.blocked = true;
+                    Some("读取失败，按 F5 重试")
+                } else {
+                    self.skip = (1 << (self.failures - 1)) - 1;
+                    Some("读取异常，将自动重试")
+                }
+            }
+        }
+    }
+}
+
 struct DetailData {
     pid: u32,
     create_time: i64,
     tab: DrawerTab,
     page: u64,
     exited: bool,
+    issue: Option<ReadIssue>,
     detail: Option<velt_core::ProcessDetail>,
     env: Option<velt_core::ProcessEnvInfo>,
     threads: Vec<velt_core::ThreadInfo>,
     modules: Vec<velt_core::ModuleInfo>,
 }
 
+struct SettingsWrite {
+    path: std::path::PathBuf,
+    revision: u64,
+    value: Box<VeltSettings>,
+}
+
 enum Maintenance {
+    Settings(SettingsWrite),
     Snapshot(Arc<velt_core::SystemSnapshot>, Arc<[WatchdogRule]>),
     History(Option<u64>),
     Rules(Arc<[WatchdogRule]>),
@@ -817,6 +959,8 @@ enum Maintenance {
 }
 
 enum MaintenanceResult {
+    SettingsSaved(u64, bool),
+    HistoryWarning(String),
     RulesSaved(Arc<[WatchdogRule]>, Result<(), CoreError>),
     History(u64, Arc<[HistoryPoint]>),
     Alert(velt_core::RuleAlert, u64),
@@ -829,6 +973,7 @@ pub(crate) enum UpdateCheckReason {
 }
 
 enum UpdateWorkerMsg {
+    StartupDue(u64),
     Checked {
         reason: UpdateCheckReason,
         completed_at: u64,
@@ -857,16 +1002,141 @@ type LockerWorker =
 type SmartQueryWorker = QueryWorker<(u64, Vec<u32>), (u64, Vec<DiskSmartHealth>)>;
 type IconReadyQueue = Arc<Mutex<Vec<(String, Option<IconPixels>)>>>;
 
+// Test-only boundary for exercising the window callbacks without dispatching
+// external work, reading the clipboard, or opening a real application session.
+#[cfg(test)]
+#[derive(Default)]
+struct InputProbe {
+    commands: Vec<String>,
+    tasks: usize,
+    clipboard: Option<String>,
+    clipboard_writable: bool,
+    clipboard_sequence: u32,
+    csv: Option<String>,
+}
+
+#[derive(Default)]
+struct ActionReceipts {
+    sequence: u64,
+    in_flight: usize,
+    ready: VecDeque<String>,
+}
+impl ActionReceipts {
+    fn start(&mut self) -> Option<u64> {
+        // Apply backpressure before starting work, never evict a pending result.
+        if self.in_flight + self.ready.len() >= 12 {
+            return None;
+        }
+        self.sequence = self.sequence.wrapping_add(1);
+        self.in_flight += 1;
+        Some(self.sequence)
+    }
+    fn finish(&mut self, id: u64, message: String) {
+        self.in_flight = self.in_flight.saturating_sub(1);
+        if !message.is_empty() {
+            self.ready.push_back(format!("#{id} · {message}"));
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct CopyTicket {
+    request: u64,
+    sequence: u32,
+}
+#[derive(Default)]
+struct PendingCopy {
+    request: u64,
+    ready: Option<(CopyTicket, String)>,
+}
+impl PendingCopy {
+    fn begin(&mut self, sequence: u32) -> CopyTicket {
+        self.request = self.request.wrapping_add(1);
+        self.ready = None;
+        CopyTicket {
+            request: self.request,
+            sequence,
+        }
+    }
+    fn finish(&mut self, ticket: CopyTicket, value: String) {
+        if ticket.request == self.request {
+            self.ready = Some((ticket, value))
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct WindowPick {
+    identity: (u32, i64),
+    previous: Option<(u32, i64)>,
+    page: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InitStage {
+    Pending,
+    Posted,
+    Done,
+}
+impl InitStage {
+    fn post(&mut self, send: impl FnOnce() -> bool) -> bool {
+        if *self != Self::Pending {
+            return false;
+        }
+        if send() {
+            *self = Self::Posted;
+            false
+        } else {
+            true
+        }
+    }
+    fn run_once(&mut self) -> bool {
+        std::mem::replace(self, Self::Done) != Self::Done
+    }
+}
+
+fn replace_binding(
+    previous: Option<velt_core::HotkeyConfig>,
+    requested: Option<velt_core::HotkeyConfig>,
+    release: impl FnOnce() -> Result<(), &'static str>,
+    mut set: impl FnMut(Option<velt_core::HotkeyConfig>) -> Result<(), &'static str>,
+) -> (Option<velt_core::HotkeyConfig>, Option<&'static str>) {
+    if previous == requested {
+        return (previous, None);
+    }
+    if previous.is_some()
+        && let Err(reason) = release()
+    {
+        return (previous, Some(reason));
+    }
+    if requested.is_none() {
+        return (None, None);
+    }
+    match set(requested) {
+        Ok(()) => (requested, None),
+        Err(error) => match previous {
+            Some(old) if set(Some(old)).is_ok() => (previous, Some(error)),
+            Some(_) => (None, Some("新快捷键冲突，且原快捷键恢复失败，当前未注册")),
+            None => (None, Some(error)),
+        },
+    }
+}
+
 struct VeltApp {
+    #[cfg(test)]
+    input_probe: Option<InputProbe>,
     state: AppState,
     shared: SharedSnapshot,
     tab_worker: Option<TabWorker>,
     detail_worker: Option<QueryWorker<(u32, i64, DrawerTab, u64), DetailData>>,
     handles_worker: Option<HandlesWorker>,
     trust_worker: Option<TrustWorker>,
-    copy_path_worker: Option<QueryWorker<u32, String>>,
+    copy_path_worker: Option<QueryWorker<(CopyTicket, u32), (CopyTicket, String)>>,
     detail_request: Option<(u32, i64, DrawerTab, u64)>,
     detail_in_flight: bool,
+    detail_retry: ReadRetry,
+    handles_in_flight: Option<(u32, i64, u64)>,
+    handles_retry: ReadRetry,
     maintenance: Option<Arc<MaintenanceQueue>>,
     unsaved_rules: Option<Arc<[WatchdogRule]>>,
     maintenance_thread: Option<std::thread::JoinHandle<()>>,
@@ -877,8 +1147,8 @@ struct VeltApp {
     smart_worker: Option<SmartQueryWorker>,
     smart_request_seq: u64,
     smart_request_page_gen: u64,
-    pending_toast: Arc<Mutex<Option<String>>>,
-    pending_clipboard: Arc<Mutex<Option<String>>>,
+    pending_toast: Arc<Mutex<ActionReceipts>>,
+    pending_clipboard: Arc<Mutex<PendingCopy>>,
     pending_clean: PendingCleanQueue,
     clean_in_flight: Arc<AtomicBool>,
     launched_command: Arc<Mutex<Option<String>>>,
@@ -899,10 +1169,12 @@ struct VeltApp {
     dpi: u32,
     animating: bool,
     caret_timer_on: bool,
-    post_first_paint_pending: bool,
+    deferred_start: InitStage,
     start_minimized: bool,
+    pressed_action: Option<(UiAction, Option<(u32, i64)>)>,
     window_spy_active: bool,
-    registered_memory_hotkey: Option<velt_core::HotkeyConfig>,
+    pending_window_pick: Option<WindowPick>,
+    registered_hotkeys: [Option<velt_core::HotkeyConfig>; 4],
     takeover_pid: Option<u32>,
     data_dir: Option<std::path::PathBuf>,
     initial_tab: Option<u8>,
@@ -910,8 +1182,20 @@ struct VeltApp {
     update_tx: mpsc::Sender<UpdateWorkerMsg>,
     update_rx: mpsc::Receiver<UpdateWorkerMsg>,
     update_in_flight: bool,
+    update_generation: u64,
     pending_update_popup_tag: Option<String>,
     shown_update_popup_tag: Option<String>,
+}
+
+// Existing history formats require a measured CPU value. An incomplete
+// interval cannot consume the minute slot: retry at the next valid observation.
+fn history_cpu_due(
+    summary: &velt_core::SystemSummary,
+    last: &mut Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> Option<f32> {
+    let cpu = summary.cpu_rate()?;
+    history_sample_due(last, now).then_some(cpu)
 }
 
 fn history_sample_due(last: &mut Option<std::time::Instant>, now: std::time::Instant) -> bool {
@@ -922,36 +1206,161 @@ fn history_sample_due(last: &mut Option<std::time::Instant>, now: std::time::Ins
     true
 }
 
+// Called after the native window has been destroyed. Preserve the process lock
+// until the very last write completes; a timeout is not permission to race a
+// second writer or leave the user with partially persisted state.
+fn drain_after_close(
+    job: impl FnOnce() -> Vec<String> + Send + 'static,
+    deadline: std::time::Duration,
+    on_slow: impl FnOnce(),
+) -> Vec<String> {
+    let slot = Arc::new(Mutex::new(Some(job)));
+    let worker = slot.clone();
+    let (tx, rx) = mpsc::sync_channel(1);
+    let handle = std::thread::Builder::new()
+        .name("velt-finish".into())
+        .spawn(move || {
+            let job = worker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .unwrap();
+            let result = job();
+            let _ = tx.send(());
+            result
+        });
+    match handle {
+        Ok(handle) => {
+            if matches!(
+                rx.recv_timeout(deadline),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ) {
+                on_slow();
+            }
+            handle
+                .join()
+                .unwrap_or_else(|_| vec!["保存工作线程异常终止".into()])
+        }
+        Err(_) => {
+            // Resource exhaustion must not drop the final settings/watch edit.
+            let job = slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .unwrap();
+            job()
+        }
+    }
+}
+
 impl Drop for VeltApp {
     fn drop(&mut self) {
-        if let Some(mut writer) = self.watch_writer.take() {
-            if self.state.process_watch.dirty || writer.take_error().is_some() {
-                writer.save_async(&mut self.state.process_watch);
-            }
-            if let Err(error) = writer.finish() {
-                eprintln!("Could not save process watch: {error}");
-            }
-        } else if self.instance_guard.is_some()
-            && self.state.process_watch.dirty
-            && let Some(path) = velt_state::ProcessWatchStore::default_file_path()
-        {
-            let _ = self.state.process_watch.save_to_path(&path);
+        let mut collector = self.collector.take();
+        if let Some(worker) = &collector {
+            worker.request_stop();
         }
         if let Some(tx) = self.maintenance.take() {
             tx.send(Maintenance::Shutdown);
         }
-        if let Some(handle) = self.maintenance_thread.take() {
-            let _ = handle.join();
+        let mut writer = self.watch_writer.take();
+        if let Some(writer) = &writer
+            && (self.state.process_watch.dirty || writer.take_error().is_some())
+        {
+            writer.save_async(&mut self.state.process_watch);
         }
-        while let Ok(result) = self.maintenance_ready.try_recv() {
-            if let MaintenanceResult::RulesSaved(rules, result) = result {
-                acknowledge_rules(&mut self.unsaved_rules, &rules, &result);
+        let fallback = if self.instance_guard.is_some()
+            && writer.is_none()
+            && self.state.process_watch.dirty
+        {
+            self.data_dir.as_ref().map(|dir| {
+                (
+                    dir.join("process_watch.bin"),
+                    std::mem::take(&mut self.state.process_watch),
+                )
+            })
+        } else {
+            None
+        };
+        let pending = self.pill_shared.borrow_mut().pending_settings();
+        let thread = self.maintenance_thread.take();
+        let mut rules = self.unsaved_rules.take();
+        if collector.is_none()
+            && writer.is_none()
+            && fallback.is_none()
+            && pending.is_none()
+            && thread.is_none()
+            && rules.is_none()
+        {
+            return;
+        }
+        let ready = std::mem::replace(&mut self.maintenance_ready, mpsc::channel().1);
+        let errors = drain_after_close(
+            move || {
+                let mut errors = Vec::new();
+                if let Some(writer) = writer.as_mut() {
+                    let result = match writer.finish_timeout(std::time::Duration::from_millis(250))
+                    {
+                        Err(err) if err.kind() == std::io::ErrorKind::TimedOut => {
+                            eprintln!("Velt: waiting for the final watch write");
+                            writer.finish()
+                        }
+                        other => other,
+                    };
+                    if let Err(error) = result {
+                        errors.push(format!("观察记录：{error}"));
+                    }
+                }
+                if let Some((path, store)) = fallback
+                    && let Err(error) = store.save_to_path(&path)
+                {
+                    errors.push(format!("观察记录：{error}"));
+                }
+                if let Some(handle) = thread
+                    && handle.join().is_err()
+                {
+                    errors.push("维护工作线程异常终止".into());
+                }
+                let mut settings = pending;
+                while let Ok(result) = ready.try_recv() {
+                    match result {
+                        MaintenanceResult::SettingsSaved(revision, true)
+                            if settings
+                                .as_ref()
+                                .is_some_and(|pending| revision == pending.revision) =>
+                        {
+                            settings = None
+                        }
+                        MaintenanceResult::RulesSaved(saved, result) => {
+                            acknowledge_rules(&mut rules, &saved, &result)
+                        }
+                        _ => {}
+                    }
+                }
+                if let Err(error) = flush_rules(&mut rules, save_rules) {
+                    errors.push(format!("监控规则：{error}"));
+                }
+                if let Some(write) = settings
+                    && let Err(error) = velt_core::save_settings_to(&write.path, &write.value)
+                {
+                    errors.push(format!("设置：{error}"));
+                }
+                if let Some(worker) = collector.as_mut()
+                    && !worker.stop_with_timeout(std::time::Duration::from_millis(250))
+                {
+                    eprintln!("Velt: a native sampler did not stop within its shutdown budget");
+                }
+                errors
+            },
+            std::time::Duration::from_secs(2),
+            || eprintln!("Velt: waiting for pending data after window close"),
+        );
+        if !errors.is_empty() {
+            let message = errors.join("\n");
+            eprintln!("Velt: {message}");
+            if self.instance_guard.is_some() {
+                show_message_box("Velt · 部分数据未保存", &message, true);
             }
         }
-        if let Err(error) = flush_rules(&mut self.unsaved_rules, save_rules) {
-            eprintln!("Could not save rules: {error}");
-        }
-        self.pill_shared.borrow_mut().flush_dirty_settings();
     }
 }
 
@@ -1012,7 +1421,9 @@ impl VeltApp {
         if self.instance_guard.is_none() {
             return;
         }
-        if let Some(path) = velt_state::ProcessWatchStore::default_file_path() {
+        if self.state.process_watch.load_issue().is_none()
+            && let Some(path) = self.data_dir.as_ref().map(|d| d.join("process_watch.bin"))
+        {
             self.watch_writer = velt_state::ProcessWatchWriter::new(path).ok();
         }
         self.tab_worker = QueryWorker::start(
@@ -1032,6 +1443,7 @@ impl VeltApp {
                 let expected_create_time = (create_time > 0).then_some(create_time);
                 let detail_res = inspect_process_for_instance(pid, expected_create_time);
                 let mut exited = matches!(detail_res, Err(CoreError::NotFound));
+                let issue = detail_res.as_ref().err().map(ReadIssue::from_error);
                 let detail = detail_res.ok();
                 let mut result = DetailData {
                     pid,
@@ -1039,6 +1451,7 @@ impl VeltApp {
                     tab,
                     page,
                     exited,
+                    issue,
                     detail,
                     env: None,
                     threads: Vec::new(),
@@ -1051,14 +1464,14 @@ impl VeltApp {
                             match inspect_process_modules_for_instance(pid, expected_create_time) {
                                 Ok(modules) => result.modules = modules,
                                 Err(CoreError::NotFound) => exited = true,
-                                Err(_) => {}
+                                Err(error) => result.issue = Some(ReadIssue::from_error(&error)),
                             }
                         }
                         DrawerTab::ThreadsHandles => {
                             match inspect_process_threads_for_instance(pid, expected_create_time) {
                                 Ok(threads) => result.threads = threads,
                                 Err(CoreError::NotFound) => exited = true,
-                                Err(_) => {}
+                                Err(error) => result.issue = Some(ReadIssue::from_error(&error)),
                             }
                         }
                     }
@@ -1120,7 +1533,7 @@ impl VeltApp {
         )
         .ok();
         self.copy_path_worker = QueryWorker::start(
-            |pid| resolve_process_path(pid, String::new()),
+            |(ticket, pid)| (ticket, resolve_process_path(pid, String::new())),
             move || post_snapshot_ready(raw_hwnd),
         )
         .ok();
@@ -1207,6 +1620,13 @@ impl VeltApp {
             .name("velt-maintenance".into())
             .spawn(Box::new(move || {
                 let mut history = HistoryStore::load();
+                if let Some(issue) = history.load_issue() {
+                    let _ = output.send(MaintenanceResult::HistoryWarning(format!(
+                        "{issue}，已保留原件；本次仅在内存中采样"
+                    )));
+                    post_snapshot_ready(raw_hwnd);
+                }
+                let mut history_save_failed = false;
                 let mut published_history: Option<Arc<[HistoryPoint]>> = None;
                 let mut evaluator = RuleEvaluator::new();
                 let mut rule_alerts = Vec::with_capacity(64);
@@ -1215,8 +1635,18 @@ impl VeltApp {
                 loop {
                     match rx.recv() {
                         Maintenance::Shutdown => {
-                            history.save();
+                            if history.load_issue().is_none()
+                                && let Err(error) = history.save()
+                            {
+                                eprintln!("Could not save history: {error}");
+                            }
                             break;
+                        }
+                        Maintenance::Settings(write) => {
+                            let ok = velt_core::save_settings_to(&write.path, &write.value).is_ok();
+                            let _ =
+                                output.send(MaintenanceResult::SettingsSaved(write.revision, ok));
+                            post_snapshot_ready(raw_hwnd);
                         }
                         Maintenance::Rules(rules) => {
                             evaluator.update_rules(&rules);
@@ -1238,6 +1668,10 @@ impl VeltApp {
                             published_history = None;
                         }
                         Maintenance::Snapshot(snap, rules) => {
+                            // A warmup frame cannot trigger alerts or spend the minute slot.
+                            if snap.summary.telemetry_pending {
+                                continue;
+                            }
                             evaluator.evaluate_into(&rules, &snap.processes, &mut rule_alerts);
                             for alert in rule_alerts.drain(..) {
                                 let _ =
@@ -1245,16 +1679,17 @@ impl VeltApp {
                                 post_snapshot_ready(raw_hwnd);
                             }
                             let now = now_unix_secs();
-                            if !history_sample_due(
+                            let s = &snap.summary;
+                            let Some(cpu_percent) = history_cpu_due(
+                                s,
                                 &mut last_history_sample,
                                 std::time::Instant::now(),
-                            ) {
+                            ) else {
                                 continue;
-                            }
-                            let s = &snap.summary;
+                            };
                             history.push(HistoryPoint {
                                 timestamp_secs: now,
-                                cpu_percent: s.total_cpu_percent,
+                                cpu_percent,
                                 memory_percent: if s.memory_total_bytes == 0 {
                                     0.0
                                 } else {
@@ -1263,15 +1698,19 @@ impl VeltApp {
                                 },
                                 disk_kbps: (s.disk_total_bytes_per_sec / 1024).min(u32::MAX as u64)
                                     as u32,
-                                net_kbps: (s
-                                    .net_rx_bytes_per_sec
-                                    .saturating_add(s.net_tx_bytes_per_sec)
-                                    / 1024)
-                                    .min(u32::MAX as u64)
-                                    as u32,
+                                net_kbps: s.history_network_kbps(),
                                 top_processes: top5_from_processes(&snap.processes),
                             });
-                            history.save();
+                            if history.load_issue().is_none() {
+                                let result = history.save();
+                                if !history_save_failed && let Err(err) = &result {
+                                    let _ = output.send(MaintenanceResult::HistoryWarning(
+                                        format!("历史保存失败，将重试：{err}"),
+                                    ));
+                                    post_snapshot_ready(raw_hwnd);
+                                }
+                                history_save_failed = result.is_err();
+                            }
                             if let Some(page) = history_page {
                                 let published: Arc<[HistoryPoint]> =
                                     history.entries().iter().cloned().collect::<Vec<_>>().into();
@@ -1321,11 +1760,29 @@ impl VeltApp {
         instance_guard: Option<SingleInstanceGuard>,
         data_dir: Option<&std::path::Path>,
     ) -> Self {
+        Self::new_with_environment(
+            takeover_pid,
+            initial_tab,
+            instance_guard,
+            data_dir,
+            query_system_taskbar_dark_mode().unwrap_or(true),
+        )
+    }
+
+    fn new_with_environment(
+        takeover_pid: Option<u32>,
+        initial_tab: Option<u8>,
+        instance_guard: Option<SingleInstanceGuard>,
+        data_dir: Option<&std::path::Path>,
+        taskbar_dark: bool,
+    ) -> Self {
         let (maintenance_output, maintenance_ready) = mpsc::channel();
         let (update_tx, update_rx) = mpsc::channel();
         let pending_clean = Arc::new(Mutex::new(Vec::new()));
         let clean_in_flight = Arc::new(AtomicBool::new(false));
         Self {
+            #[cfg(test)]
+            input_probe: None,
             state: AppState::new(),
             shared: SharedSnapshot::new(),
             tab_worker: None,
@@ -1335,6 +1792,9 @@ impl VeltApp {
             copy_path_worker: None,
             detail_request: None,
             detail_in_flight: false,
+            detail_retry: ReadRetry::default(),
+            handles_in_flight: None,
+            handles_retry: ReadRetry::default(),
             maintenance: None,
             unsaved_rules: None,
             maintenance_ready,
@@ -1345,8 +1805,8 @@ impl VeltApp {
             smart_worker: None,
             smart_request_seq: 0,
             smart_request_page_gen: 0,
-            pending_toast: Arc::new(Mutex::new(None)),
-            pending_clipboard: Arc::new(Mutex::new(None)),
+            pending_toast: Arc::default(),
+            pending_clipboard: Arc::default(),
             pending_clean: pending_clean.clone(),
             clean_in_flight: clean_in_flight.clone(),
             launched_command: Arc::new(Mutex::new(None)),
@@ -1369,13 +1829,15 @@ impl VeltApp {
                     settings_load_failed,
                     settings_dirty: false,
                     settings_save_failed: false,
+                    settings_unwritten: false,
+                    settings_revision: 0,
                     settings,
                     theme: Theme::light(),
-                    cpu_pct: 0.0,
+                    cpu_pct: None,
                     mem_pct: 0.0,
                     mem_used_bytes: 0,
-                    rx_bps: 0,
-                    tx_bps: 0,
+                    rx_bps: None,
+                    tx_bps: None,
                     gpu_pct: None,
                     npu_pct: None,
                     disk_pct: None,
@@ -1384,7 +1846,7 @@ impl VeltApp {
                     pill_hwnd: None,
                     taskbar_hwnd: None,
                     taskbar_vertical: false,
-                    taskbar_dark: query_system_taskbar_dark_mode().unwrap_or(true),
+                    taskbar_dark,
                     main_hwnd: None,
                     pending_clean,
                     clean_in_flight,
@@ -1401,10 +1863,12 @@ impl VeltApp {
             dpi: 96,
             animating: false,
             caret_timer_on: false,
-            post_first_paint_pending: true,
+            deferred_start: InitStage::Pending,
             start_minimized: false,
+            pressed_action: None,
             window_spy_active: false,
-            registered_memory_hotkey: None,
+            pending_window_pick: None,
+            registered_hotkeys: [None; 4],
             takeover_pid,
             data_dir: data_dir.map(std::path::Path::to_owned),
             initial_tab,
@@ -1412,6 +1876,7 @@ impl VeltApp {
             update_tx,
             update_rx,
             update_in_flight: false,
+            update_generation: 0,
             pending_update_popup_tag: None,
             shown_update_popup_tag: None,
         }
@@ -1421,17 +1886,42 @@ impl VeltApp {
         if self.update_in_flight {
             return;
         }
+        self.update_generation = self.update_generation.wrapping_add(1);
+        if delay_secs > 0 {
+            let turn = self.update_generation;
+            #[cfg(test)]
+            if self.input_probe.is_some() {
+                let _ = self.update_tx.send(UpdateWorkerMsg::StartupDue(turn));
+                return;
+            }
+            let tx = self.update_tx.clone();
+            if let Err(err) = std::thread::Builder::new()
+                .name("velt-startup-clock".into())
+                .spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(delay_secs));
+                    if tx.send(UpdateWorkerMsg::StartupDue(turn)).is_ok() {
+                        post_snapshot_ready(raw_hwnd);
+                    }
+                })
+                && let Some(ui) = &mut self.ui
+            {
+                ui.update_status = UpdateStatus::Error(err.to_string());
+            }
+            return;
+        }
         self.update_in_flight = true;
         if let Some(ui) = &mut self.ui {
             ui.update_status = UpdateStatus::Checking;
+        }
+        #[cfg(test)]
+        if let Some(probe) = &mut self.input_probe {
+            probe.tasks += 1;
+            return;
         }
         let tx = self.update_tx.clone();
         let spawned = std::thread::Builder::new()
             .name("velt-update-check".to_owned())
             .spawn(move || {
-                if delay_secs > 0 {
-                    std::thread::sleep(std::time::Duration::from_secs(delay_secs));
-                }
                 let res =
                     check_latest_release(env!("CARGO_PKG_VERSION")).map_err(|e| e.to_string());
                 let completed_at = now_unix_secs();
@@ -1454,7 +1944,13 @@ impl VeltApp {
         if self.update_in_flight {
             return;
         }
+        self.update_generation = self.update_generation.wrapping_add(1);
         self.update_in_flight = true;
+        #[cfg(test)]
+        if let Some(probe) = &mut self.input_probe {
+            probe.tasks += 1;
+            return;
+        }
         if let Some(ui) = &mut self.ui {
             ui.update_status = UpdateStatus::Downloading {
                 latest_tag: tag_name.clone(),
@@ -1471,6 +1967,130 @@ impl VeltApp {
             });
             post_snapshot_ready(raw_hwnd);
         }) as Box<dyn FnOnce() + Send>);
+    }
+
+    fn consume_update_messages(&mut self, hwnd: HWND) -> bool {
+        let mut dirty = false;
+        while let Ok(msg) = self.update_rx.try_recv() {
+            if let UpdateWorkerMsg::StartupDue(turn) = &msg {
+                let permitted = self.pill_shared.borrow().settings.effective_update_policy()
+                    != UpdatePolicy::Manual;
+                if *turn == self.update_generation && !self.update_in_flight && permitted {
+                    self.spawn_update_check(hwnd.0 as isize, 0, UpdateCheckReason::Startup);
+                    dirty = true;
+                }
+                continue;
+            }
+            dirty = true;
+            self.update_in_flight = false;
+            match msg {
+                UpdateWorkerMsg::StartupDue(_) => continue,
+                UpdateWorkerMsg::Checked {
+                    reason,
+                    completed_at,
+                    result,
+                } => {
+                    let skipped_version = {
+                        let mut st = self.pill_shared.borrow_mut();
+                        if reason == UpdateCheckReason::Startup
+                            && st.settings.effective_update_policy() == UpdatePolicy::Manual
+                        {
+                            if let Some(ui) = &mut self.ui
+                                && ui.update_status == UpdateStatus::Checking
+                            {
+                                ui.update_status = UpdateStatus::Idle;
+                            }
+                            continue;
+                        }
+                        st.settings.last_update_check = Some(completed_at);
+                        st.save_settings();
+                        st.settings.skipped_version.clone()
+                    };
+                    if let Some(ui) = &mut self.ui {
+                        ui.last_update_check = Some(completed_at);
+                    }
+                    match result {
+                        Ok(info) => {
+                            if info.is_newer {
+                                let skipped =
+                                    skipped_version.as_deref() == Some(info.tag_name.as_str());
+
+                                let tag = info.tag_name.clone();
+                                let visible = !hwnd.0.is_null()
+                                    // SAFETY: hwnd is the live main window handle.
+                                    && unsafe {
+                                        IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool()
+                                    };
+                                if let Some(ui) = &mut self.ui {
+                                    ui.update_status = UpdateStatus::Available {
+                                        latest_tag: info.tag_name,
+                                        html_url: info.html_url,
+                                        // No automatic install until the release identity can be verified.
+                                        download_url: None,
+                                        summary: info.body_summary,
+                                        asset_size_bytes: info.asset_size_bytes,
+                                        published_at: info.published_at,
+                                        prerelease: info.prerelease,
+                                        skipped,
+                                    };
+                                    if skipped {
+                                        if self.pending_update_popup_tag.as_deref()
+                                            == Some(tag.as_str())
+                                        {
+                                            self.pending_update_popup_tag = None;
+                                        }
+                                        ui.update_popup_visible = false;
+                                    } else if reason == UpdateCheckReason::Manual
+                                        || self.shown_update_popup_tag.as_deref()
+                                            != Some(tag.as_str())
+                                    {
+                                        if visible {
+                                            ui.update_popup_visible = true;
+                                            self.shown_update_popup_tag = Some(tag.clone());
+                                            self.pending_update_popup_tag = None;
+                                        } else {
+                                            self.pending_update_popup_tag = Some(tag.clone());
+                                        }
+                                    }
+                                }
+                            } else {
+                                self.pending_update_popup_tag = None;
+                                if let Some(ui) = &mut self.ui {
+                                    ui.update_status = UpdateStatus::UpToDate {
+                                        latest_tag: info.tag_name,
+                                    };
+                                    ui.update_popup_visible = false;
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            if let Some(ui) = &mut self.ui {
+                                ui.update_status = UpdateStatus::Error(err);
+                            }
+                        }
+                    }
+                }
+                UpdateWorkerMsg::Downloaded {
+                    tag_name,
+                    result: Ok(()),
+                } => {
+                    if let Some(ui) = &mut self.ui {
+                        let warning = format!("{tag_name} 需要人工核验；当前版本将继续运行");
+                        ui.update_status = UpdateStatus::Error(warning.clone());
+                        ui.show_toast(warning);
+                    }
+                }
+                UpdateWorkerMsg::Downloaded {
+                    result: Err(err), ..
+                } => {
+                    if let Some(ui) = &mut self.ui {
+                        ui.update_status = UpdateStatus::Error(err.clone());
+                        ui.show_toast(actions::concat_str("自动更新失败：", &err, ""));
+                    }
+                }
+            }
+        }
+        dirty
     }
 
     fn request_elevated_takeover(&self, hwnd: Option<HWND>) -> bool {
@@ -1609,21 +2229,51 @@ impl VeltApp {
     }
 
     fn run_task(&mut self, task: impl FnOnce() -> String + Send + 'static) {
+        #[cfg(test)]
+        if let Some(probe) = &mut self.input_probe {
+            probe.tasks += 1;
+            return;
+        }
         self.run_boxed_task(Box::new(task));
     }
 
     // Share the completion adapter instead of specializing it for every action.
     #[inline(never)]
     fn run_boxed_task(&mut self, task: Box<dyn FnOnce() -> String + Send>) {
+        let id = self
+            .pending_toast
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .start();
+        let Some(id) = id else {
+            if let Some(ui) = &mut self.ui {
+                ui.show_toast("待处理的任务已满，未执行本次操作，请稍后再试");
+            }
+            return;
+        };
         let slot = self.pending_toast.clone();
         let hwnd = self.hwnd.map_or(0, |h| h.0 as isize);
-        std::thread::spawn(Box::new(move || {
-            let msg = task();
-            if let Ok(mut slot) = slot.lock() {
-                *slot = Some(msg);
+        if let Err(err) = std::thread::Builder::new()
+            .name("velt-action".into())
+            .spawn(Box::new(move || {
+                let msg = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task))
+                    .unwrap_or_else(|_| "后台任务中断，操作结果未确认".to_owned());
+                slot.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .finish(id, msg);
+                if hwnd != 0 {
+                    post_snapshot_ready(hwnd);
+                }
+            }) as Box<dyn FnOnce() + Send>)
+        {
+            self.pending_toast
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .finish(id, format!("无法启动任务：{err}"));
+            if hwnd != 0 {
+                post_snapshot_ready(hwnd);
             }
-            post_snapshot_ready(hwnd);
-        }) as Box<dyn FnOnce() + Send>);
+        }
     }
 
     fn run_flush_dns(&mut self) {
@@ -1671,71 +2321,55 @@ impl VeltApp {
         hotkey: Option<velt_core::HotkeyConfig>,
         save: bool,
     ) {
-        if slot == 2 {
-            self.configure_memory_hotkey(hwnd, hotkey, save);
-            return;
-        }
         let id = match slot {
             0 => velt_win32::HOTKEY_ID_TOGGLE_WINDOW,
             1 => velt_win32::HOTKEY_ID_TOGGLE_PILL,
-            _ => velt_win32::HOTKEY_ID_HUNTER,
+            2 => velt_win32::HOTKEY_ID_MEMORY_CLEAN,
+            3 => velt_win32::HOTKEY_ID_HUNTER,
+            _ => return,
         };
-        let result = velt_win32::set_global_hotkey(hwnd, id, hotkey);
-        let applied = if result.is_ok() { hotkey } else { None };
+        let registered = &mut self.registered_hotkeys[slot as usize];
+        let (actual, error) = replace_binding(
+            *registered,
+            hotkey,
+            || velt_win32::release_registered_hotkey(hwnd, id),
+            |key| velt_win32::register_free_hotkey(hwnd, id, key),
+        );
+        *registered = actual;
         let mut shared = self.pill_shared.borrow_mut();
-        if save && result.is_ok() {
-            match slot {
-                0 => shared.settings.toggle_window_hotkey = applied,
-                1 => shared.settings.toggle_pill_hotkey = applied,
-                _ => shared.settings.hunter_hotkey = applied,
-            }
+        let field = match slot {
+            0 => &mut shared.settings.toggle_window_hotkey,
+            1 => &mut shared.settings.toggle_pill_hotkey,
+            2 => &mut shared.settings.memory_clean_hotkey,
+            _ => &mut shared.settings.hunter_hotkey,
+        };
+        *field = actual;
+        if save {
             shared.save_settings();
         }
         if let Some(ui) = &mut self.ui {
-            if result.is_ok() {
-                match slot {
-                    0 => ui.toggle_window_hotkey = applied,
-                    1 => ui.toggle_pill_hotkey = applied,
-                    _ => ui.hunter_hotkey = applied,
-                }
+            match slot {
+                0 => ui.toggle_window_hotkey = actual,
+                1 => ui.toggle_pill_hotkey = actual,
+                2 => ui.memory_clean_hotkey = actual,
+                _ => ui.hunter_hotkey = actual,
             }
             ui.hotkey_recording = false;
             ui.hotkey_recording_slot = None;
-            ui.hotkey_error = result.err();
-            if let Some(error) = ui.hotkey_error {
-                ui.show_toast(error);
+            ui.hotkey_error = error;
+            if let Some(message) = error {
+                ui.queue_alert(message.into());
             }
         }
     }
 
-    #[inline(never)]
     fn configure_memory_hotkey(
         &mut self,
         hwnd: HWND,
         hotkey: Option<velt_core::HotkeyConfig>,
         save: bool,
     ) {
-        let previous = self.registered_memory_hotkey;
-        let result = velt_win32::set_memory_clean_hotkey(hwnd, hotkey);
-        self.registered_memory_hotkey = if result.is_ok() {
-            hotkey
-        } else {
-            previous.filter(|old| velt_win32::set_memory_clean_hotkey(hwnd, Some(*old)).is_ok())
-        };
-        let mut shared = self.pill_shared.borrow_mut();
-        if save {
-            shared.settings.memory_clean_hotkey = self.registered_memory_hotkey;
-            shared.save_settings();
-        }
-        if let Some(ui) = &mut self.ui {
-            ui.memory_clean_hotkey = self.registered_memory_hotkey;
-            ui.hotkey_recording = false;
-            ui.hotkey_recording_slot = None;
-            ui.hotkey_error = result.err();
-            if let Some(error) = ui.hotkey_error {
-                ui.show_toast(error);
-            }
-        }
+        self.configure_global_hotkey(hwnd, 2, hotkey, save);
     }
 
     fn run_memory_clean_targets_with_trigger(
@@ -1861,9 +2495,11 @@ impl VeltApp {
         }
         if !needed
             && let Some(snapshot) = self.state.latest.as_mut().and_then(Arc::get_mut)
-            && snapshot.ports.capacity() != 0
+            && (snapshot.ports.capacity() != 0
+                || snapshot.summary.port_status != velt_core::SampleStatus::NotRequested)
         {
             snapshot.ports = Vec::new();
+            snapshot.summary.port_status = velt_core::SampleStatus::NotRequested;
             self.state.view_rev = self.state.view_rev.wrapping_add(1);
         }
     }
@@ -1981,33 +2617,116 @@ impl VeltApp {
         }
     }
 
+    fn queue_initialization(&mut self, hwnd: HWND) {
+        if self.instance_guard.is_some()
+            && self
+                .deferred_start
+                .post(|| post_deferred_init(hwnd.0 as isize))
+        {
+            // A full message queue must not silently skip initialization.
+            self.on_deferred_init(hwnd);
+        }
+    }
+
+    fn accept_window_pick(&mut self, hwnd: HWND, identity: (u32, i64), retry: bool) {
+        let (pid, created) = identity;
+        if created > 0 && self.state.is_process_live(identity) && self.state.reveal_process(pid) {
+            if let Some(ui) = &mut self.ui {
+                ui.drawer_open = true;
+                ui.set_active_tab(ActiveTab::Processes);
+                ui.scroll_to_pid(&self.state, pid);
+                let name = self
+                    .state
+                    .latest
+                    .as_ref()
+                    .and_then(|s| {
+                        s.processes
+                            .iter()
+                            .find(|p| (p.pid, p.create_time) == identity)
+                    })
+                    .map_or("进程", |p| p.name.as_str());
+                ui.show_toast(format!("已锁定窗口进程: {name} (PID {pid})"));
+            }
+            self.refresh_selected_detail();
+        } else if let Some(ui) = &mut self.ui {
+            if retry && created > 0 && !self.state.paused && !self.state.ctrl_frozen {
+                self.pending_window_pick = Some(WindowPick {
+                    identity,
+                    previous: self.state.selected_process,
+                    page: ui.page_generation,
+                });
+                ui.show_toast("窗口进程尚未确认，等待下一次采样");
+            } else {
+                ui.show_toast("窗口进程已退出或身份不符，未更改选择");
+            }
+        }
+        self.ensure_animating(hwnd);
+    }
+
+    fn retry_window_pick(&mut self, hwnd: HWND) {
+        if let Some(pick) = self.pending_window_pick.take()
+            && self.state.selected_process == pick.previous
+            && self
+                .ui
+                .as_ref()
+                .is_some_and(|ui| ui.page_generation == pick.page && !ui.any_overlay_open())
+        {
+            self.accept_window_pick(hwnd, pick.identity, false);
+        }
+    }
+
     fn refresh_selected_detail(&mut self) {
         let Some(ui) = &mut self.ui else { return };
-        if !ui.drawer_open || ui.active_tab != ActiveTab::Processes {
+        let target = self
+            .state
+            .selected_process
+            .filter(|(pid, created)| *created > 0 && self.state.is_process_live((*pid, *created)));
+        let Some((pid, create_time)) =
+            target.filter(|_| ui.drawer_open && ui.active_tab == ActiveTab::Processes)
+        else {
             self.detail_request = None;
             self.detail_in_flight = false;
+            self.handles_in_flight = None;
+            ui.detail_notice = None;
+            ui.handles_notice = None;
+            ui.detail_loading = false;
+            if let Some(worker) = &self.detail_worker {
+                worker.cancel();
+            }
+            if let Some(worker) = &self.handles_worker {
+                worker.cancel();
+            }
+            if let Some(worker) = &self.trust_worker {
+                worker.cancel();
+            }
+            if ui.drawer_open && ui.active_tab == ActiveTab::Processes {
+                ui.selected_detail = None;
+                ui.selected_env = None;
+                ui.selected_threads.clear();
+                ui.selected_handles.clear();
+                ui.selected_modules.clear();
+                ui.selected_trust = None;
+                ui.detail_notice = Some("进程身份待确认或已退出");
+            }
             return;
-        }
-        let pid = self.state.selected_pid();
-        let Some(pid) = pid else { return };
-        let sample = self
-            .state
-            .latest
-            .as_ref()
-            .and_then(|s| s.processes.iter().find(|p| p.pid == pid));
-        let create_time = sample.map_or(0, |p| p.create_time);
+        };
         let key = (pid, create_time, self.state.drawer_tab, ui.page_generation);
-        let same_request = self.detail_request == Some(key);
-        if same_request && (self.detail_in_flight || ui.selected_detail.is_none()) {
-            return;
-        }
+        let same = self.detail_request == Some(key);
         let changed_process = self
             .detail_request
             .is_none_or(|old| (old.0, old.1, old.3) != (key.0, key.1, key.3));
-        self.detail_request = Some(key);
-        self.detail_in_flight = self.detail_worker.is_some();
-        if !same_request {
-            ui.detail_loading = self.detail_in_flight;
+        if !same {
+            self.detail_request = Some(key);
+            self.detail_in_flight = false;
+            self.handles_in_flight = None;
+            if let Some(worker) = &self.handles_worker {
+                worker.cancel();
+            }
+            self.detail_retry = ReadRetry::default();
+            self.handles_retry = ReadRetry::default();
+            ui.detail_notice = None;
+            ui.handles_notice = None;
+            ui.detail_loading = self.detail_worker.is_some();
             ui.selected_detail = None;
             ui.selected_env = None;
             ui.selected_threads.clear();
@@ -2016,27 +2735,60 @@ impl VeltApp {
         }
         if changed_process {
             ui.selected_trust = None;
-            if let Some(worker) = &self.trust_worker {
-                let name = sample.map_or_else(String::new, |p| p.name.clone());
-                let path = sample.map_or_else(String::new, |p| p.exe_path.to_string());
-                worker.request((pid, create_time, ui.page_generation, path, name));
+            if let Some(worker) = &self.trust_worker
+                && let Some(sample) = self.state.latest.as_ref().and_then(|s| {
+                    s.processes
+                        .iter()
+                        .find(|p| (p.pid, p.create_time) == (pid, create_time))
+                })
+            {
+                worker.request((
+                    pid,
+                    create_time,
+                    ui.page_generation,
+                    sample.exe_path.to_string(),
+                    sample.name.clone(),
+                ));
             }
         }
-        if let Some(worker) = &self.detail_worker {
-            worker.request(key);
+        if !self.detail_in_flight && self.detail_retry.can_start() {
+            if let Some(worker) = &self.detail_worker {
+                self.detail_in_flight = true;
+                worker.request(key);
+            } else {
+                ui.detail_notice = Some("详情查询服务不可用");
+            }
         }
+        // A fast detail refresh must never supersede an unfinished handle query.
+        let handles_key = (pid, create_time, ui.page_generation);
         if self.state.drawer_tab == DrawerTab::ThreadsHandles
-            && let Some(worker) = &self.handles_worker
+            && self.handles_in_flight != Some(handles_key)
+            && self.handles_retry.can_start()
         {
-            worker.request((pid, create_time, ui.page_generation));
+            if let Some(worker) = &self.handles_worker {
+                self.handles_in_flight = Some(handles_key);
+                ui.handles_notice = Some(if ui.selected_handles.is_empty() {
+                    "正在读取句柄…"
+                } else {
+                    "正在更新，以下是上次结果"
+                });
+                worker.request(handles_key);
+            } else {
+                ui.handles_notice = Some("句柄查询服务不可用");
+            }
         }
     }
 
     fn is_pid_visible(&self, pid: u32) -> bool {
-        self.state
-            .visible_process_items()
-            .iter()
-            .any(|item| item.category_header.is_none() && item.row.pid == pid)
+        self.state.selected_process.is_some_and(|identity| {
+            identity.0 == pid
+                && self.state.is_process_live(identity)
+                && self
+                    .state
+                    .visible_process_items()
+                    .iter()
+                    .any(|item| item.focus_key(self.state.mode) == Some(identity))
+        })
     }
 
     fn clear_selection_if_hidden(&mut self) {
@@ -2246,59 +2998,62 @@ impl VeltApp {
         }
     }
 
+    fn fill_palette_suggestion(&mut self, index: usize) {
+        let Some(ui) = &mut self.ui else { return };
+        if !ui.palette_open || ui.close_modal_open {
+            return;
+        }
+        let suggestions = ui.palette_suggestions(&self.state);
+        if let Some((_, _, text)) = suggestions.get(index) {
+            ui.palette_input.clone_from(text);
+            ui.text_selected_all = false;
+            ui.palette_selected = 0;
+            ui.reset_caret();
+        }
+    }
+
     fn execute_palette_command(&mut self, raw: &str) {
         let cmd = parse_palette_command(raw);
+        if matches!(cmd, PaletteCommand::Elevate)
+            && let Some(ui) = &mut self.ui
+            && ui.is_elevated
+        {
+            ui.show_toast("当前已是管理员，无需重启");
+            return;
+        }
+        #[cfg(test)]
+        if let Some(probe) = &mut self.input_probe {
+            probe.commands.push(raw.to_owned());
+            if !matches!(cmd, PaletteCommand::KillPort(_)) {
+                return;
+            }
+        }
         match cmd {
             PaletteCommand::Empty => {}
             PaletteCommand::KillPort(port) => {
+                // A port identifies neither a unique owner nor a process instance.
+                // Only navigate to its results; require a separate explicit row action.
                 if let Some(ui) = &mut self.ui {
-                    ui.set_active_tab(ActiveTab::Hunter);
                     ui.hunter_mode = HunterMode::Port;
                     ui.hunter_port_input = actions::fmt_u64(":", port as u64, "");
                     ui.clear_text_focus();
-                    ui.reset_scroll();
+                    ui.show_toast("请核对端口和进程，在列表中选择目标。尚未结束任何进程。");
                 }
-                let snapshot = self.state.latest.clone();
-                self.run_task(move || {
-                    let ports = list_listening_ports(
-                        snapshot.as_ref().map_or(&[], |s| s.processes.as_slice()),
-                    );
-                    match ports {
-                        Ok(ports) => match ports.iter().find(|p| p.local_port == port) {
-                            Some(p) => match snapshot
-                                .as_ref()
-                                .and_then(|s| s.processes.iter().find(|sample| sample.pid == p.pid))
-                                .ok_or(CoreError::NotFound)
-                                .and_then(|sample| {
-                                    terminate_process_for_instance(
-                                        sample.pid,
-                                        Some(sample.create_time),
-                                    )
-                                }) {
-                                Ok(()) => actions::fmt_u64("已结束进程 PID ", p.pid as u64, ""),
-                                Err(e) => actions::fmt_err("结束失败", &e),
-                            },
-                            None => actions::fmt_u64("未找到监听 :", port as u64, " 的进程"),
-                        },
-                        Err(e) => actions::fmt_err("查询端口失败", &e),
-                    }
-                });
+                self.select_tab(ActiveTab::Hunter);
             }
             PaletteCommand::FindLock(path) => self.inspect_file_locks(&path),
             PaletteCommand::ServiceControl { op, name } => {
                 if let Some(ui) = &mut self.ui {
                     ui.show_toast(actions::concat_str("正在执行服务 ", &name, "..."));
                 }
-                let toast_slot = self.pending_toast.clone();
                 let svc_slot = self.pending_services.clone();
-                let raw_hwnd = self.hwnd.map_or(0, |h| h.0 as isize);
-                std::thread::spawn(Box::new(move || {
+                self.run_task(move || {
                     let res = match op {
                         ServiceOp::Start => start_service(&name),
                         ServiceOp::Stop => stop_service(&name),
                         ServiceOp::Restart => restart_service(&name),
                     };
-                    let msg = match res {
+                    match res {
                         Ok(()) => {
                             if let Ok(mut g) = svc_slot.lock() {
                                 *g = Some(());
@@ -2306,14 +3061,8 @@ impl VeltApp {
                             actions::concat_str("已执行服务 ", &name, "")
                         }
                         Err(e) => actions::fmt_err("服务操作失败", &e),
-                    };
-                    if let Ok(mut g) = toast_slot.lock() {
-                        *g = Some(msg);
                     }
-                    if raw_hwnd != 0 {
-                        post_snapshot_ready(raw_hwnd);
-                    }
-                }) as Box<dyn FnOnce() + Send>);
+                });
             }
             PaletteCommand::EcoMode(target) => {
                 let instances = self.resolve_target_instances(&target);
@@ -2386,7 +3135,7 @@ impl VeltApp {
             }
             PaletteCommand::RestartExplorer => {
                 if let Some(ui) = &mut self.ui {
-                    ui.restart_explorer_modal_open = true;
+                    ui.open_restart_explorer_confirm();
                 }
             }
             PaletteCommand::FuzzyJump(q) => {
@@ -2454,10 +3203,114 @@ impl VeltApp {
             .is_some_and(|ui| ui.pop_word_focused_text(&mut self.state.search_query))
     }
 
+    fn read_input_clipboard(&mut self, hwnd: HWND) -> Option<String> {
+        #[cfg(test)]
+        if let Some(probe) = &self.input_probe {
+            return probe.clipboard.clone();
+        }
+        match read_from_clipboard_checked(hwnd)? {
+            velt_win32::ClipboardRead::Text(text) => Some(text),
+            other => {
+                if let Some(ui) = &mut self.ui {
+                    ui.show_toast(if matches!(other, velt_win32::ClipboardRead::TooLong) {
+                        "剪贴板文字超过 32768 个 UTF-16 单元，未粘贴"
+                    } else {
+                        "剪贴板不是完整的 Unicode 文本，未粘贴"
+                    });
+                }
+                self.ensure_animating(hwnd);
+                invalidate(hwnd);
+                None
+            }
+        }
+    }
+
+    fn copy_sequence(&self) -> u32 {
+        #[cfg(test)]
+        if let Some(probe) = &self.input_probe {
+            return probe.clipboard_sequence;
+        }
+        velt_win32::clipboard_sequence()
+    }
+
+    fn begin_copy(&self) -> CopyTicket {
+        if let Some(worker) = &self.copy_path_worker {
+            worker.cancel();
+        }
+        let sequence = self.copy_sequence();
+        self.pending_clipboard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .begin(sequence)
+    }
+
+    fn write_input_clipboard(&mut self, hwnd: HWND, text: &str) -> bool {
+        self.begin_copy();
+        self.commit_clipboard(hwnd, text, None)
+    }
+
+    fn commit_clipboard(&mut self, hwnd: HWND, text: &str, expected: Option<u32>) -> bool {
+        #[cfg(test)]
+        if let Some(probe) = &mut self.input_probe {
+            if expected.is_some_and(|seq| seq == 0 || seq != probe.clipboard_sequence) {
+                return false;
+            }
+            if probe.clipboard_writable {
+                probe.clipboard = Some(text.to_owned());
+                probe.clipboard_sequence = probe.clipboard_sequence.wrapping_add(1);
+            }
+            return probe.clipboard_writable;
+        }
+        copy_to_clipboard_if_current(hwnd, text, expected)
+    }
+
+    fn finish_copy(&mut self, hwnd: HWND, ticket: CopyTicket, text: &str, success: &str) -> bool {
+        if ticket.request
+            != self
+                .pending_clipboard
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .request
+        {
+            return false;
+        }
+        let message = if text.is_empty() {
+            "无可用内容可复制"
+        } else if ticket.sequence == 0 || ticket.sequence != self.copy_sequence() {
+            "剪贴板状态已改变或无法确认，未覆盖"
+        } else if self.commit_clipboard(hwnd, text, Some(ticket.sequence)) {
+            success
+        } else {
+            "复制失败，未确认写入剪贴板"
+        };
+        if let Some(ui) = &mut self.ui {
+            ui.show_toast(message);
+        }
+        self.ensure_animating(hwnd);
+        true
+    }
+
+    fn handle_close_key(&mut self, hwnd: HWND, vk: u16) -> bool {
+        let Some(ui) = &mut self.ui else { return false };
+        if !ui.close_modal_open {
+            return false;
+        }
+        if vk == 0x1B {
+            ui.dismiss_close_modal();
+            self.sync_caret_timer(hwnd, true);
+            self.ensure_animating(hwnd);
+            invalidate(hwnd);
+        }
+        true
+    }
+
     fn insert_str_focused_text(&mut self, text: &str) -> bool {
-        self.ui
-            .as_mut()
-            .is_some_and(|ui| ui.insert_str_focused_text(&mut self.state.search_query, text))
+        let Some(ui) = &mut self.ui else { return false };
+        let changed = ui.insert_str_focused_text(&mut self.state.search_query, text);
+        if changed && ui.is_input_focused(FocusedInput::Search) {
+            self.clear_selection_if_hidden();
+        }
+        changed
     }
 
     fn insert_char_focused_text(&mut self, ch: char) -> bool {
@@ -2533,6 +3386,7 @@ impl WindowHandler for VeltApp {
                 ui.close_behavior = settings_copy.close_behavior;
                 ui.esc_closes_window = settings_copy.esc_closes_window;
                 ui.always_on_top = settings_copy.always_on_top;
+                ui.default_run_as_admin = settings_copy.default_run_as_admin;
                 ui.trim_on_tray_hide = settings_copy.trim_on_tray_hide;
                 if !settings_copy.hardware_acceleration {
                     ui.set_render_preference(RenderPreference::Software);
@@ -2586,14 +3440,17 @@ impl WindowHandler for VeltApp {
                 if settings_copy.auto_clean_interval_mins.is_some() {
                     self.last_interval_clean = Some(std::time::Instant::now());
                 }
+                if let Some(issue) = self.state.process_watch.load_issue() {
+                    ui.show_toast(format!("{issue}，原件已保留，本次更改仅在内存保存"));
+                }
+                if let Some(msg) = self.pill_shared.borrow().settings_warning() {
+                    ui.queue_alert(format!("{msg}。可在设置页重试或导出备份"));
+                }
                 self.ui = Some(ui);
                 self.refresh_autostart_settings();
             }
-            Err(_) => {
-                if is_taskmgr_replaced() {
-                    let _ = set_taskmgr_replacement(false);
-                    let _ = launch_native_taskmgr();
-                }
+            Err(error) => {
+                report_startup_error(error);
                 force_close_window(hwnd);
                 return;
             }
@@ -2614,32 +3471,30 @@ impl WindowHandler for VeltApp {
         std::thread::spawn(Box::new(move || {
             while let Ok(path) = rx.recv() {
                 let pixels = extract_exe_icon(&path);
-                let notify = if let Ok(mut guard) = ready.lock() {
-                    let notify = guard.is_empty();
-                    guard.push((path, pixels));
-                    notify
-                } else {
-                    false
-                };
-                if notify {
-                    post_icon_ready(raw_hwnd);
+                ready
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((path, pixels));
+                // Timer coalescing happens in the receiver. A dropped notification
+                // cannot prevent later completions from waking it.
+                if !post_icon_ready(raw_hwnd) {
+                    post_snapshot_ready(raw_hwnd);
                 }
             }
         }) as Box<dyn FnOnce() + Send>);
         self.icon_tx = Some(tx);
-        if self.start_minimized && self.post_first_paint_pending {
-            if self.instance_guard.is_some() {
-                velt_core::signal_update_ready();
-            }
-            self.post_first_paint_pending = false;
-            post_deferred_init(hwnd.0 as isize);
+        if self.start_minimized {
+            self.queue_initialization(hwnd);
         }
     }
 
     fn on_paint(&mut self, hwnd: HWND) {
         if let Some(ui) = &mut self.ui {
             let shared = self.pill_shared.borrow();
+            ui.settings_warning = shared.settings_warning();
             let pill_settings = &shared.settings;
+            ui.default_run_as_admin = pill_settings.default_run_as_admin;
+            ui.default_permission_pending &= shared.settings_dirty;
             ui.floating_pill_enabled = pill_settings.floating_pill_enabled;
             ui.floating_pill_metrics = pill_settings.floating_pill_metrics;
             ui.floating_pill_style = pill_settings.floating_pill_style;
@@ -2667,22 +3522,17 @@ impl WindowHandler for VeltApp {
         };
         if let Some(tx) = &self.icon_tx {
             for path in missing {
-                if self.icon_queued.insert(path.to_ascii_lowercase()) {
-                    let _ = tx.send(path);
+                let key = path.to_ascii_lowercase();
+                if self.icon_queued.insert(key.clone()) && tx.send(path).is_err() {
+                    self.icon_queued.remove(&key);
                 }
             }
         }
-        if self.post_first_paint_pending {
-            if self.instance_guard.is_some() {
-                velt_core::signal_update_ready();
-            }
-            self.post_first_paint_pending = false;
-            post_deferred_init(hwnd.0 as isize);
-        }
+        self.queue_initialization(hwnd);
     }
 
     fn on_deferred_init(&mut self, hwnd: HWND) {
-        if self.instance_guard.is_none() {
+        if self.instance_guard.is_none() || !self.deferred_start.run_once() {
             return;
         }
         let pill_cfg = self.pill_shared.borrow().settings.clone();
@@ -2706,6 +3556,7 @@ impl WindowHandler for VeltApp {
         {
             tx.send(Maintenance::Snapshot(snap.clone(), self.rules.clone()));
         }
+        velt_core::signal_update_ready();
         invalidate(hwnd);
     }
 
@@ -2756,30 +3607,18 @@ impl WindowHandler for VeltApp {
         }
     }
 
-    fn on_mouse_up(&mut self, hwnd: HWND, _x: f32, _y: f32) {
+    fn on_mouse_up(&mut self, hwnd: HWND, x: f32, y: f32) {
         if self.window_spy_active {
             self.window_spy_active = false;
             if let Some(ui) = &mut self.ui {
                 ui.mouse_down = false;
                 ui.window_spy_active = false;
             }
-            if let Some(pid) = end_window_spy_at_cursor(hwnd) {
-                self.state.reveal_process(pid);
-                if let Some(ui) = &mut self.ui {
-                    ui.drawer_open = true;
-                    ui.set_active_tab(ActiveTab::Processes);
-                    ui.scroll_to_pid(&self.state, pid);
-                    let name = self
-                        .state
-                        .latest
-                        .as_ref()
-                        .and_then(|s| s.processes.iter().find(|p| p.pid == pid))
-                        .map(|p| p.name.as_str())
-                        .unwrap_or("进程");
-                    ui.show_toast(format!("已锁定窗口进程: {name} (PID {pid})"));
-                }
-                self.refresh_selected_detail();
-                self.ensure_animating(hwnd);
+            self.pending_window_pick = None;
+            if let Some(identity) = end_window_spy_instance_at_cursor(hwnd) {
+                self.accept_window_pick(hwnd, identity, true);
+            } else if let Some(ui) = &mut self.ui {
+                ui.show_toast("无法确认窗口所属进程，未更改选择");
             }
             invalidate(hwnd);
             return;
@@ -2790,11 +3629,27 @@ impl WindowHandler for VeltApp {
             ui.stop_scrollbar_drag();
             ui.stop_resize_drag();
         }
+        let pressed = self.pressed_action.take();
         release_capture();
+        if let Some((action, selection)) = pressed
+            && selection == self.state.selected_process
+            && self
+                .ui
+                .as_ref()
+                .is_some_and(|ui| ui.hit_test(x, y) == action)
+        {
+            if let Some(ui) = &mut self.ui {
+                ui.close_context_menu();
+            }
+            actions::dispatch(self, hwnd, &action);
+            self.sync_caret_timer(hwnd, false);
+            self.ensure_animating(hwnd);
+        }
         invalidate(hwnd);
     }
 
     fn on_capture_lost(&mut self, hwnd: HWND) {
+        self.pressed_action = None;
         self.window_spy_active = false;
         if let Some(ui) = &mut self.ui {
             ui.mouse_down = false;
@@ -2810,11 +3665,13 @@ impl WindowHandler for VeltApp {
         if let Some(ui) = &mut self.ui {
             ui.window_focused = focused;
             if !focused {
+                ui.clear_permission_focus();
                 ui.close_context_menu();
                 ui.hotkey_recording = false;
             }
         }
         if !focused {
+            self.pressed_action = None;
             self.sync_ctrl_freeze(hwnd, false);
         }
         self.sync_caret_timer(hwnd, focused);
@@ -2832,9 +3689,8 @@ impl WindowHandler for VeltApp {
                 invalidate(t);
             }
         }
-        if self.pill_shared.borrow().settings.theme_follow_system {
-            self.sync_theme(hwnd);
-        }
+        Theme::refresh_system_colors();
+        self.sync_theme(hwnd);
     }
 
     fn on_key_up(&mut self, hwnd: HWND, _vk: u16, ctrl: bool) {
@@ -2864,7 +3720,9 @@ impl WindowHandler for VeltApp {
 
     #[inline(never)]
     fn on_mouse_down(&mut self, hwnd: HWND, x: f32, y: f32) {
+        self.pressed_action = None;
         if let Some(ui) = &mut self.ui {
+            ui.clear_permission_focus();
             ui.mouse_down = true;
             ui.hotkey_recording = false;
             if ui.start_scrollbar_drag(x, y) || ui.start_resize_drag(x, y) {
@@ -2884,6 +3742,40 @@ impl WindowHandler for VeltApp {
             Some(ui) => ui.hit_test(x, y),
             None => UiAction::None,
         };
+
+        // A press is not consent. Re-hit-test on release against the original
+        // target, and drop the pending action on focus or capture loss.
+        if matches!(
+            action,
+            UiAction::EndSelected
+                | UiAction::EndTreeSelected
+                | UiAction::EndProcessPid(..)
+                | UiAction::KillProcessTreePid(..)
+                | UiAction::KillPortPid(..)
+                | UiAction::ConfirmEndProcess(_)
+                | UiAction::ConfirmDeleteService(_)
+                | UiAction::ConfirmDeleteStartup(_)
+                | UiAction::ConfirmLogoffSession(_)
+                | UiAction::ConfirmRestartExplorer
+                | UiAction::CloseModalExit
+                | UiAction::DisconnectSession(_)
+                | UiAction::ToggleSuspendPid(..)
+                | UiAction::ToggleSuspendSelected
+                | UiAction::SuspendThread(_)
+                | UiAction::ResumeThread(_)
+                | UiAction::DeleteRule(_)
+                | UiAction::RemoveWatchProgram(_)
+                | UiAction::RestartService(_)
+                | UiAction::ToggleStartup(_)
+                | UiAction::SubmitRunModal
+                | UiAction::RequestElevation
+                | UiAction::SetDefaultRunAsAdmin(_)
+        ) {
+            self.pressed_action = Some((action, self.state.selected_process));
+            set_capture(hwnd);
+            invalidate(hwnd);
+            return;
+        }
 
         if self.ui.as_ref().is_some_and(|u| u.is_context_menu_open())
             && action == UiAction::CloseContextMenu
@@ -2944,17 +3836,6 @@ impl WindowHandler for VeltApp {
             ui.set_focused_input(next_focus);
         }
 
-        if matches!(
-            action,
-            UiAction::CopyHunterPortAddress(_)
-                | UiAction::CopyProcessPid(_)
-                | UiAction::CopyCommandLine
-                | UiAction::CopyStartupCommand(_)
-                | UiAction::CopyServiceName(_)
-        ) && let Some(worker) = &self.copy_path_worker
-        {
-            worker.cancel();
-        }
         if actions::dispatch(self, hwnd, &action) == actions::DispatchFlow::ReturnEarly {
             return;
         }
@@ -3014,12 +3895,20 @@ impl WindowHandler for VeltApp {
                 self.state.toggle_tree_node(pid);
             }
             DoubleClickAction::OpenProInspector(pid) => actions::open_pro_inspector(self, pid),
+            DoubleClickAction::OpenProInspectorInstance(pid, created) => {
+                if self.state.is_process_live((pid, created)) {
+                    actions::open_pro_inspector(self, pid)
+                }
+            }
         }
         self.ensure_animating(hwnd);
         invalidate(hwnd);
     }
 
     fn on_mouse_wheel(&mut self, hwnd: HWND, x: f32, y: f32, delta: f32) {
+        if self.ui.as_ref().is_some_and(|ui| ui.close_modal_open) {
+            return;
+        }
         if let Some(ui) = &mut self.ui
             && ui.palette_open
         {
@@ -3045,6 +3934,15 @@ impl WindowHandler for VeltApp {
     }
 
     fn on_shortcut_key(&mut self, hwnd: HWND, vk: u16, modifiers: u8) -> bool {
+        if self.ui.as_ref().is_some_and(|ui| ui.close_modal_open)
+            && modifiers & velt_core::HotkeyConfig::CTRL == 0
+            && matches!(vk, 9 | 13 | 32 | 0x25..=0x28)
+        {
+            return false;
+        }
+        if self.handle_close_key(hwnd, vk) {
+            return true;
+        }
         let Some(ui) = &mut self.ui else {
             return false;
         };
@@ -3060,7 +3958,27 @@ impl WindowHandler for VeltApp {
         true
     }
 
+    fn on_hotkey_overflow(&mut self, hwnd: HWND) {
+        if let Some(ui) = &mut self.ui {
+            ui.queue_alert("快捷键队列已满，多余操作未执行".into());
+        }
+        self.ensure_animating(hwnd);
+        invalidate(hwnd);
+    }
+
     fn on_global_hotkey(&mut self, hwnd: HWND, id: i32, hotkey: velt_core::HotkeyConfig) {
+        let slot = match id {
+            velt_win32::HOTKEY_ID_TOGGLE_WINDOW => 0,
+            velt_win32::HOTKEY_ID_TOGGLE_PILL => 1,
+            velt_win32::HOTKEY_ID_HUNTER => 3,
+            _ => return,
+        };
+        if self.registered_hotkeys[slot] != Some(hotkey) {
+            return;
+        }
+        if self.ui.as_ref().is_some_and(|ui| ui.any_overlay_open()) {
+            return;
+        }
         if self.on_shortcut_key(hwnd, hotkey.key(), hotkey.modifiers()) {
             return;
         }
@@ -3086,7 +4004,9 @@ impl WindowHandler for VeltApp {
     }
 
     fn on_memory_clean_hotkey(&mut self, hwnd: HWND, hotkey: velt_core::HotkeyConfig) {
-        if self.registered_memory_hotkey != Some(hotkey) {
+        if self.ui.as_ref().is_some_and(|ui| ui.any_overlay_open())
+            || self.registered_hotkeys[2] != Some(hotkey)
+        {
             return;
         }
         if self.on_shortcut_key(hwnd, hotkey.key(), hotkey.modifiers()) {
@@ -3099,6 +4019,67 @@ impl WindowHandler for VeltApp {
 
     #[inline(never)]
     fn on_key_down(&mut self, hwnd: HWND, vk: u16, ctrl: bool) {
+        // Keyboard routing follows paint order. Never let overlay input
+        // reach lower text fields or selected process actions.
+        if ctrl
+            && vk == b'C' as u16
+            && let Some(text) = self
+                .ui
+                .as_ref()
+                .and_then(VeltUi::visible_message)
+                .map(str::to_owned)
+        {
+            let ok = self.write_input_clipboard(hwnd, &text);
+            if let Some(ui) = &mut self.ui {
+                ui.set_message_copy_result(ok);
+            }
+            invalidate(hwnd);
+            return;
+        }
+        if ctrl
+            && matches!(vk, 9 | 13 | 32)
+            && self.ui.as_ref().is_some_and(|ui| {
+                ui.close_modal_open
+                    || ui.restart_explorer_modal_open
+                    || (ui.any_overlay_open() && !ui.run_modal_open && !ui.palette_open)
+                    || ui.is_context_menu_open()
+                    || ui.wait_chain_modal.is_some()
+                    || ui.col_picker_open
+                    || ui.col_menu_open
+                    || ui.update_popup_visible
+            })
+        {
+            return;
+        }
+        if let Some(action) = self
+            .ui
+            .as_mut()
+            .and_then(|ui| ui.overlay_key(vk, vk == 9 && is_shift_down()))
+        {
+            if action != UiAction::None {
+                if let Some(ui) = &mut self.ui
+                    && ui.is_context_menu_open()
+                    && !matches!(action, UiAction::OpenContextSubmenu(_))
+                {
+                    ui.close_context_menu();
+                }
+                actions::dispatch(self, hwnd, &action);
+            }
+            self.sync_caret_timer(hwnd, true);
+            self.ensure_animating(hwnd);
+            invalidate(hwnd);
+            return;
+        }
+        if !ctrl
+            && matches!(vk, 9 | 13 | 27 | 32 | 37 | 39)
+            && let Some(action) = self.ui.as_mut().and_then(|ui| ui.permission_key(vk))
+        {
+            if action != UiAction::None {
+                actions::dispatch(self, hwnd, &action);
+            }
+            invalidate(hwnd);
+            return;
+        }
         self.sync_ctrl_freeze(hwnd, ctrl);
         if vk == 0x1B && self.window_spy_active {
             self.on_capture_lost(hwnd);
@@ -3130,13 +4111,20 @@ impl WindowHandler for VeltApp {
                 ui.sync_search_caret_bounds(&self.state.search_query);
                 if let Some((s0, s1)) = ui.search_selection_range(self.state.search_query.len()) {
                     let copied = self.state.search_query[s0..s1].to_owned();
-                    let _ = copy_to_clipboard(hwnd, &copied);
-                    if cut {
-                        self.state.search_query.replace_range(s0..s1, "");
-                        ui.search_caret = s0;
-                        ui.search_sel_anchor = None;
-                        ui.text_selected_all = false;
-                        ui.reset_scroll();
+                    let ok = self.write_input_clipboard(hwnd, &copied);
+                    if let Some(ui) = &mut self.ui {
+                        if !ok {
+                            ui.show_toast("剪贴板不可用，原文本已保留");
+                        } else if cut {
+                            self.state.search_query.replace_range(s0..s1, "");
+                            ui.search_caret = s0;
+                            ui.search_sel_anchor = None;
+                            ui.text_selected_all = false;
+                            ui.reset_scroll();
+                        }
+                    }
+                    if ok && cut {
+                        self.clear_selection_if_hidden();
                     }
                     self.sync_caret_timer(hwnd, true);
                     invalidate(hwnd);
@@ -3161,7 +4149,7 @@ impl WindowHandler for VeltApp {
         }
 
         if ctrl && (vk == b'V' as u16) {
-            if let Some(clip) = read_from_clipboard(hwnd) {
+            if let Some(clip) = self.read_input_clipboard(hwnd) {
                 let text = clip.lines().next().unwrap_or("").trim();
                 if !text.is_empty() && self.insert_str_focused_text(text) {
                     self.sync_caret_timer(hwnd, true);
@@ -3242,17 +4230,6 @@ impl WindowHandler for VeltApp {
             {
                 ui.text_selected_all = false;
                 self.sync_caret_timer(hwnd, true);
-                invalidate(hwnd);
-            }
-            return;
-        }
-
-        if self.ui.as_ref().is_some_and(|u| u.close_modal_open) {
-            if vk == 0x1B {
-                if let Some(ui) = &mut self.ui {
-                    ui.dismiss_close_modal();
-                }
-                self.ensure_animating(hwnd);
                 invalidate(hwnd);
             }
             return;
@@ -3344,23 +4321,31 @@ impl WindowHandler for VeltApp {
                         self.clear_focused_text();
                     }
                 }
+                0x09 => {
+                    if let Some(index) = self.ui.as_ref().map(|ui| ui.palette_selected) {
+                        self.fill_palette_suggestion(index);
+                    }
+                }
                 0x0D => {
-                    let raw = self.ui.as_ref().map_or_else(String::new, |ui| {
-                        let input = ui.palette_input.trim();
-                        if input.contains(' ') || input.starts_with(':') {
-                            input.to_owned()
-                        } else {
-                            ui.palette_suggestions(&self.state)
-                                .get(ui.palette_selected)
-                                .map(|s| s.2.clone())
-                                .unwrap_or_else(|| input.to_owned())
-                        }
-                    });
-                    if let Some(ui) = &mut self.ui {
+                    let Some(ui) = &mut self.ui else { return };
+                    let input = ui.palette_input.trim();
+                    if input.is_empty() {
+                        // Suggestions are examples, never an implicit command.
+                        return;
+                    }
+                    let raw = input.to_owned();
+                    let index = ui.palette_selected;
+                    if !input.contains(char::is_whitespace)
+                        && !input.starts_with(':')
+                        && matches!(parse_palette_command(input), PaletteCommand::FuzzyJump(_))
+                        && !ui.palette_suggestions(&self.state).is_empty()
+                    {
+                        self.fill_palette_suggestion(index);
+                    } else if !input.eq_ignore_ascii_case("kill :") {
                         ui.palette_open = false;
                         ui.text_selected_all = false;
+                        self.execute_palette_command(&raw);
                     }
-                    self.execute_palette_command(&raw);
                 }
                 _ => {}
             }
@@ -3468,7 +4453,7 @@ impl WindowHandler for VeltApp {
                 collector.refresh();
             }
             if let Some(ui) = &mut self.ui {
-                ui.show_toast("已刷新");
+                ui.show_toast("已请求刷新");
             }
             self.detail_request = None;
             self.refresh_selected_detail();
@@ -3562,16 +4547,36 @@ impl WindowHandler for VeltApp {
             if vk == 0x0D {
                 let query = self.state.search_query.trim().to_owned();
                 if query.starts_with(':') {
-                    if let Some(first_pid) = self.state.visible_rows().first().map(|r| r.pid) {
-                        self.state.select_process(first_pid);
-                        self.state.mode = ViewMode::Pro;
-                        if let Some(ui) = &mut self.ui {
-                            ui.drawer_open = true;
-                            ui.set_active_tab(ActiveTab::Processes);
-                            ui.clear_text_focus();
+                    let matches = self.state.matching_process_instances();
+                    self.state.mode = ViewMode::Pro;
+                    self.state.selected_process = None;
+                    let target = match matches.as_slice() {
+                        [row]
+                            if self.state.is_process_live((row.pid, row.create_time))
+                                && self.state.reveal_process(row.pid) =>
+                        {
+                            Some(row.pid)
                         }
-                        self.refresh_selected_detail();
+                        _ => None,
+                    };
+                    if let Some(ui) = &mut self.ui {
+                        ui.set_active_tab(ActiveTab::Processes);
+                        ui.clear_text_focus();
+                        ui.drawer_open = target.is_some();
+                        if let Some(pid) = target {
+                            ui.scroll_to_pid(&self.state, pid);
+                        } else if matches.len() > 1 {
+                            for row in &matches {
+                                self.state.collapsed_categories[row.category.index()] = false;
+                            }
+                            self.state.tree_view = false;
+                            ui.reset_scroll();
+                            ui.show_toast("多个进程匹配，请选择具体实例");
+                        } else {
+                            ui.show_toast("未找到匹配的端口进程");
+                        }
                     }
+                    self.refresh_selected_detail();
                 } else if query.contains('\\') || query.contains('/') {
                     self.inspect_file_locks(&query);
                 } else if !query.is_empty()
@@ -3622,12 +4627,12 @@ impl WindowHandler for VeltApp {
             match vk {
                 // Up / Down arrow selection
                 0x26 | 0x28 => {
-                    if let Some((next_idx, pid)) = self
+                    if let Some((next_idx, (pid, created))) = self
                         .ui
                         .as_mut()
                         .and_then(|ui| ui.adjacent_process(&self.state, vk == 0x26))
                     {
-                        self.state.select_process(pid);
+                        self.state.select_process_instance(pid, created);
                         self.refresh_selected_detail();
                         if let Some(ui) = &mut self.ui {
                             ui.ensure_row_visible(next_idx);
@@ -3638,21 +4643,25 @@ impl WindowHandler for VeltApp {
                 }
                 // Enter: expand/collapse group or open Pro inspector
                 0x0D => {
-                    if let Some(pid) = self.state.selected_pid() {
-                        if active_tab == Some(ActiveTab::Processes) {
-                            let items = self.state.visible_process_items();
-                            if let Some(item) = items.iter().find(|i| i.row.pid == pid)
-                                && item.has_children
-                            {
-                                if self.state.mode == ViewMode::Pro && self.state.tree_view {
-                                    self.state.toggle_tree_node(pid);
-                                } else {
-                                    self.state.toggle_group_expanded(&item.row.name);
-                                }
-                                self.ensure_animating(hwnd);
-                                invalidate(hwnd);
-                                return;
+                    if let Some(identity @ (pid, _)) = self.state.selected_process {
+                        if !self.is_pid_visible(pid) {
+                            self.clear_selection_if_hidden();
+                            return;
+                        }
+                        let items = self.state.visible_process_items();
+                        if let Some(item) = items
+                            .iter()
+                            .find(|i| i.focus_key(self.state.mode) == Some(identity))
+                            && item.has_children
+                        {
+                            if self.state.mode == ViewMode::Pro && self.state.tree_view {
+                                self.state.toggle_tree_node(pid);
+                            } else {
+                                self.state.toggle_group_expanded(&item.row.name);
                             }
+                            self.ensure_animating(hwnd);
+                            invalidate(hwnd);
+                            return;
                         }
                         self.state.mode = ViewMode::Pro;
                         if let Some(ui) = &mut self.ui {
@@ -3668,7 +4677,7 @@ impl WindowHandler for VeltApp {
                 0x2E => {
                     if let Some((pid, created)) = self.state.selected_process {
                         if self.is_pid_visible(pid) {
-                            self.terminate_pid_with_toast(pid, created);
+                            actions::dispatch(self, hwnd, &UiAction::EndProcessPid(pid, created));
                         } else {
                             self.clear_selection_if_hidden();
                         }
@@ -3681,7 +4690,23 @@ impl WindowHandler for VeltApp {
         }
     }
 
+    fn on_get_object(
+        &mut self,
+        hwnd: HWND,
+        wp: windows::Win32::Foundation::WPARAM,
+        lp: windows::Win32::Foundation::LPARAM,
+    ) -> Option<windows::Win32::Foundation::LRESULT> {
+        self.ui.as_mut()?.uia_object(hwnd, wp, lp, &self.state)
+    }
+
     fn on_char(&mut self, hwnd: HWND, ch: char) {
+        if self
+            .ui
+            .as_mut()
+            .is_some_and(|ui| ui.swallow_overlay_char(ch))
+        {
+            return;
+        }
         if self.ui.as_ref().is_some_and(|ui| ui.hotkey_recording) {
             return;
         }
@@ -3690,6 +4715,7 @@ impl WindowHandler for VeltApp {
         }
         if self.ui.as_ref().is_some_and(|u| {
             u.close_modal_open
+                || u.visible_message().is_some()
                 || u.wait_chain_modal.is_some()
                 || u.is_context_menu_open()
                 || u.col_menu_open
@@ -3768,115 +4794,10 @@ impl WindowHandler for VeltApp {
 
     #[inline(never)]
     fn on_snapshot_ready(&mut self, hwnd: HWND) {
-        let mut dirty = false;
-        while let Ok(msg) = self.update_rx.try_recv() {
-            dirty = true;
-            self.update_in_flight = false;
-            match msg {
-                UpdateWorkerMsg::Checked {
-                    reason,
-                    completed_at,
-                    result,
-                } => {
-                    let (policy, skipped_version) = {
-                        let mut st = self.pill_shared.borrow_mut();
-                        st.settings.last_update_check = Some(completed_at);
-                        st.save_settings();
-                        (
-                            st.settings.effective_update_policy(),
-                            st.settings.skipped_version.clone(),
-                        )
-                    };
-                    if let Some(ui) = &mut self.ui {
-                        ui.last_update_check = Some(completed_at);
-                    }
-                    match result {
-                        Ok(info) => {
-                            if info.is_newer {
-                                let skipped =
-                                    skipped_version.as_deref() == Some(info.tag_name.as_str());
-                                let auto_dl = (!skipped && policy == UpdatePolicy::Auto)
-                                    .then(|| info.download_url.clone())
-                                    .flatten();
-                                let tag = info.tag_name.clone();
-                                let visible = !hwnd.0.is_null()
-                                    // SAFETY: hwnd is the live main window handle.
-                                    && unsafe {
-                                        IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool()
-                                    };
-                                if let Some(ui) = &mut self.ui {
-                                    ui.update_status = UpdateStatus::Available {
-                                        latest_tag: info.tag_name,
-                                        html_url: info.html_url,
-                                        download_url: info.download_url,
-                                        summary: info.body_summary,
-                                        asset_size_bytes: info.asset_size_bytes,
-                                        published_at: info.published_at,
-                                        prerelease: info.prerelease,
-                                        skipped,
-                                    };
-                                    if skipped {
-                                        if self.pending_update_popup_tag.as_deref()
-                                            == Some(tag.as_str())
-                                        {
-                                            self.pending_update_popup_tag = None;
-                                        }
-                                        ui.update_popup_visible = false;
-                                    } else if reason == UpdateCheckReason::Manual
-                                        || self.shown_update_popup_tag.as_deref()
-                                            != Some(tag.as_str())
-                                    {
-                                        if visible {
-                                            ui.update_popup_visible = true;
-                                            self.shown_update_popup_tag = Some(tag.clone());
-                                            self.pending_update_popup_tag = None;
-                                        } else {
-                                            self.pending_update_popup_tag = Some(tag.clone());
-                                        }
-                                    }
-                                }
-                                if let Some(url) = auto_dl {
-                                    self.spawn_update_download(hwnd.0 as isize, tag, url);
-                                }
-                            } else {
-                                self.pending_update_popup_tag = None;
-                                if let Some(ui) = &mut self.ui {
-                                    ui.update_status = UpdateStatus::UpToDate {
-                                        latest_tag: info.tag_name,
-                                    };
-                                    ui.update_popup_visible = false;
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            if let Some(ui) = &mut self.ui {
-                                ui.update_status = UpdateStatus::Error(err);
-                            }
-                        }
-                    }
-                }
-                UpdateWorkerMsg::Downloaded {
-                    tag_name,
-                    result: Ok(()),
-                } => {
-                    if let Some(ui) = &mut self.ui {
-                        ui.update_status = UpdateStatus::ReadyToRestart {
-                            latest_tag: tag_name,
-                        };
-                    }
-                    force_close_window(hwnd);
-                    return;
-                }
-                UpdateWorkerMsg::Downloaded {
-                    result: Err(err), ..
-                } => {
-                    if let Some(ui) = &mut self.ui {
-                        ui.update_status = UpdateStatus::Error(err.clone());
-                        ui.show_toast(actions::concat_str("自动更新失败：", &err, ""));
-                    }
-                }
-            }
+        if self.icon_ready.lock().is_ok_and(|icons| !icons.is_empty()) {
+            self.on_icon_ready(hwnd);
         }
+        let mut dirty = self.consume_update_messages(hwnd);
         if let Some(command) = self
             .launched_command
             .lock()
@@ -3956,39 +4877,44 @@ impl WindowHandler for VeltApp {
             }
             self.ensure_animating(hwnd);
         }
-        if let Some(text) = self
+        let pending = self
             .pending_clipboard
             .lock()
-            .ok()
-            .and_then(|mut g| g.take())
-        {
-            let _ = copy_to_clipboard(hwnd, &text);
+            .unwrap_or_else(|e| e.into_inner())
+            .ready
+            .take();
+        if let Some((ticket, text)) = pending {
+            dirty |= self.finish_copy(hwnd, ticket, &text, "已复制文件 SHA-256");
         }
         if let Some(ui) = &mut self.ui
             && std::mem::take(&mut self.pill_shared.borrow_mut().settings_save_failed)
         {
-            ui.queue_alert("设置未能保存，请检查磁盘空间和写入权限".to_owned());
+            ui.queue_alert("设置未能保存，当前改动仅本次有效。可在设置页重试或导出备份".to_owned());
             dirty = true;
         }
-        if let Some(msg) = self.pending_toast.lock().ok().and_then(|mut g| g.take()) {
-            if let Some(ui) = &mut self.ui {
-                dirty = true;
+        if let Some(ui) = &mut self.ui {
+            let mut results = std::mem::take(
+                &mut self
+                    .pending_toast
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .ready,
+            );
+            let n = results.len();
+            while let Some(mut msg) = results.pop_front() {
+                if n > 1 && results.is_empty() {
+                    msg.push_str(&format!(" · 本批 {n} 项，按 F8 查看"));
+                }
                 ui.show_toast(msg);
             }
-            self.ensure_animating(hwnd);
+            if n > 0 {
+                dirty = true;
+                self.ensure_animating(hwnd);
+            }
         }
         let copy_path = self.copy_path_worker.as_ref().and_then(QueryWorker::take);
-        if let Some(path) = copy_path {
-            let ok = !path.is_empty() && copy_to_clipboard(hwnd, &path);
-            if let Some(ui) = &mut self.ui {
-                ui.show_toast(if ok {
-                    "已复制进程路径"
-                } else {
-                    "无可用路径可复制"
-                });
-                dirty = true;
-            }
-            self.ensure_animating(hwnd);
+        if let Some((ticket, path)) = copy_path {
+            dirty |= self.finish_copy(hwnd, ticket, &path, "已复制进程路径");
         }
         if let Some((pid, created, page, trust)) =
             self.trust_worker.as_ref().and_then(QueryWorker::take)
@@ -3997,8 +4923,9 @@ impl WindowHandler for VeltApp {
                 .is_some_and(|key| (key.0, key.1, key.3) == (pid, created, page))
             && let Some(ui) = &mut self.ui
             && ui.active_tab == ActiveTab::Processes
+            && ui.drawer_open
             && ui.page_generation == page
-            && self.state.selected_pid() == Some(pid)
+            && self.state.selected_process == Some((pid, created))
         {
             dirty = true;
             if let Some(trust) = trust {
@@ -4010,17 +4937,22 @@ impl WindowHandler for VeltApp {
         if let Some(result) = self.detail_worker.as_ref().and_then(QueryWorker::take) {
             let key = (result.pid, result.create_time, result.tab, result.page);
             if self.detail_request == Some(key)
-                && self.state.selected_pid() == Some(result.pid)
+                && self.state.selected_process == Some((result.pid, result.create_time))
                 && self.state.mode == ViewMode::Pro
                 && let Some(ui) = &mut self.ui
                 && ui.active_tab == ActiveTab::Processes
+                && ui.drawer_open
                 && ui.page_generation == result.page
                 && self.state.drawer_tab == result.tab
             {
                 dirty = true;
                 self.detail_in_flight = false;
                 ui.detail_loading = false;
+                ui.detail_notice = self.detail_retry.observed(result.issue);
                 if result.exited {
+                    ui.detail_notice = Some("目标进程已退出");
+                    ui.handles_notice = None;
+                    self.handles_in_flight = None;
                     self.detail_request = None;
                     ui.selected_detail = None;
                     ui.selected_env = None;
@@ -4042,14 +4974,20 @@ impl WindowHandler for VeltApp {
             && self
                 .detail_request
                 .is_some_and(|key| (key.0, key.1, key.3) == (pid, created, page))
-            && self.state.selected_pid() == Some(pid)
+            && self.handles_in_flight == Some((pid, created, page))
+            && self.state.selected_process == Some((pid, created))
             && self.state.mode == ViewMode::Pro
             && let Some(ui) = &mut self.ui
             && ui.active_tab == ActiveTab::Processes
+            && ui.drawer_open
             && ui.page_generation == page
             && self.state.drawer_tab == DrawerTab::ThreadsHandles
         {
             dirty = true;
+            self.handles_in_flight = None;
+            ui.handles_notice = self
+                .handles_retry
+                .observed(handles_res.as_ref().err().map(ReadIssue::from_error));
             match handles_res {
                 Ok(handles) => {
                     ui.selected_handles = handles;
@@ -4064,9 +5002,11 @@ impl WindowHandler for VeltApp {
                     ui.selected_handles.clear();
                     ui.selected_modules.clear();
                     ui.selected_trust = None;
+                    ui.detail_notice = Some("目标进程已退出");
+                    ui.handles_notice = None;
                     ui.show_toast("目标进程已退出，无法读取详情");
                 }
-                Err(_) => {}
+                Err(_) => ui.selected_handles.clear(),
             }
         }
         if let Some((page, result)) = self.tab_worker.as_ref().and_then(QueryWorker::take)
@@ -4094,11 +5034,26 @@ impl WindowHandler for VeltApp {
                     .leak_detector
                     .observe_rule_alert(*alert, *timestamp);
             }
+            if let MaintenanceResult::SettingsSaved(revision, ok) = &result {
+                let mut shared = self.pill_shared.borrow_mut();
+                shared.acknowledge_settings(*revision, *ok);
+                if shared.settings_save_failed
+                    && let Some(ui) = &mut self.ui
+                {
+                    shared.settings_save_failed = false;
+                    ui.queue_alert("设置未能保存，可在设置页重试或导出备份".to_owned());
+                }
+                dirty = true;
+            }
             if let MaintenanceResult::RulesSaved(rules, result) = &result {
                 acknowledge_rules(&mut self.unsaved_rules, rules, result);
             }
             if let Some(ui) = &mut self.ui {
                 match result {
+                    MaintenanceResult::HistoryWarning(message) => {
+                        dirty = true;
+                        ui.show_toast(message);
+                    }
                     MaintenanceResult::RulesSaved(_, Err(_)) => {
                         dirty = true;
                         ui.show_toast("规则未能保存，退出时将重试");
@@ -4127,7 +5082,7 @@ impl WindowHandler for VeltApp {
         }
 
         if let Some(snap) = self.shared.take() {
-            let cpu = snap.summary.total_cpu_percent;
+            let cpu = snap.summary.cpu_rate();
             let mem_pct = if snap.summary.memory_total_bytes == 0 {
                 0.0
             } else {
@@ -4136,9 +5091,20 @@ impl WindowHandler for VeltApp {
             };
             self.state.leak_detector.set_rules(&self.rules);
             self.state.apply_snapshot(snap.clone());
+            self.retry_window_pick(hwnd);
             dirty = true;
             if !self.state.paused && !self.state.ctrl_frozen {
+                let previous = self.state.process_watch.omitted_instances;
                 self.state.record_process_watch(now_unix_secs());
+                let omitted = self.state.process_watch.omitted_instances;
+                if omitted > 0
+                    && previous != omitted
+                    && let Some(ui) = &mut self.ui
+                {
+                    ui.show_toast(format!(
+                        "每个程序最多观察 16 个实例，当前有 {omitted} 个超出上限未记录"
+                    ));
+                }
             }
             if self
                 .watch_writer
@@ -4225,8 +5191,7 @@ impl WindowHandler for VeltApp {
                 st.cpu_pct = cpu;
                 st.mem_pct = mem_pct;
                 st.mem_used_bytes = snap.summary.memory_used_bytes;
-                st.rx_bps = snap.summary.net_rx_bytes_per_sec;
-                st.tx_bps = snap.summary.net_tx_bytes_per_sec;
+                st.apply_network_sample(&snap.summary);
                 st.cpu_spark = cpu_spark;
                 st.gpu_pct = if snap.summary.telemetry_pending || snap.summary.gpu_name.is_empty() {
                     None
@@ -4395,6 +5360,12 @@ impl WindowHandler for VeltApp {
         }
     }
 
+    fn on_window_destroying(&mut self) {
+        if let Some(collector) = &self.collector {
+            collector.request_stop();
+        }
+    }
+
     fn on_close_requested(&mut self, hwnd: HWND) -> bool {
         let behavior = self.pill_shared.borrow().settings.close_behavior;
         match behavior {
@@ -4510,8 +5481,8 @@ impl WindowHandler for VeltApp {
             .unwrap_or_default();
 
         let mut entries = vec![PopupMenuEntry::Header(format!(
-            "Velt · CPU {cpu:.0}% · MEM {mem:.0}%",
-            cpu = Fixed::new(cpu),
+            "Velt · CPU {cpu} · MEM {mem:.0}%",
+            cpu = cpu_label(cpu),
             mem = Fixed::new(mem)
         ))];
         for (idx, (_, name, proc_cpu)) in top_procs.iter().enumerate() {
@@ -4597,7 +5568,13 @@ impl WindowHandler for VeltApp {
                 if let Some((pid, _, _)) = top_procs.get(cmd - 101) {
                     let pid = *pid;
                     restore_and_focus_window(hwnd);
-                    self.state.reveal_process(pid);
+                    if !self.state.reveal_process(pid) {
+                        if let Some(ui) = &mut self.ui {
+                            ui.show_toast("目标进程已退出或当前不可见");
+                        }
+                        invalidate(hwnd);
+                        return;
+                    }
                     if let Some(ui) = &mut self.ui {
                         ui.set_active_tab(ActiveTab::Processes);
                         ui.scroll_to_pid(&self.state, pid);
@@ -4687,6 +5664,7 @@ struct LaunchArgs {
     recover_taskmgr: bool,
     ifeo_taskmgr: bool,
     no_elevate: bool,
+    from_installer: bool,
     start_minimized: bool,
     takeover_pid: Option<u32>,
     bounds: Option<WindowBounds>,
@@ -4704,10 +5682,19 @@ fn parse_bounds(spec: &str) -> Option<WindowBounds> {
         "0" => false,
         _ => return None,
     };
-    if parts.next().is_some() || w <= 0 || h <= 0 {
+    let dpi = match parts.next() {
+        Some(value) => value
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|value| (48..=960).contains(value))?,
+        None => 0,
+    };
+    if parts.next().is_some() || w <= 0 || h <= 0 || w > 131072 || h > 131072 {
         return None;
     }
     Some(WindowBounds {
+        dpi,
         x,
         y,
         w,
@@ -4716,57 +5703,153 @@ fn parse_bounds(spec: &str) -> Option<WindowBounds> {
     })
 }
 
-fn parse_launch_args<I: IntoIterator<Item = String>>(args: I) -> LaunchArgs {
+fn parse_launch_args<I: IntoIterator<Item = String>>(args: I) -> Result<LaunchArgs, &'static str> {
     let mut out = LaunchArgs::default();
+    let mut seen = HashSet::new();
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
-        if arg.eq_ignore_ascii_case("--recover-taskmgr") {
-            out.recover_taskmgr = true;
-        } else if arg.eq_ignore_ascii_case("--ifeo-taskmgr") {
-            out.ifeo_taskmgr = true;
-        } else if arg.eq_ignore_ascii_case("--no-elevate") {
-            out.no_elevate = true;
-        } else if arg.eq_ignore_ascii_case("--minimized") {
-            out.start_minimized = true;
-        } else if arg.eq_ignore_ascii_case("--takeover-pid") {
-            if let Some(val) = iter.next() {
-                out.takeover_pid = val.trim().parse::<u32>().ok().filter(|&p| p > 0);
+        let flag = arg.to_ascii_lowercase();
+        if !seen.insert(flag.clone()) {
+            return Err("启动参数重复");
+        }
+        let mut value = || {
+            iter.next()
+                .filter(|v| !v.trim().is_empty() && !v.starts_with("--"))
+                .ok_or("启动参数缺少值")
+        };
+        match flag.as_str() {
+            "--recover-taskmgr" => out.recover_taskmgr = true,
+            "--ifeo-taskmgr" => {
+                if seen.len() != 1 {
+                    return Err("请勿混用任务管理器和其他启动选项");
+                }
+                out.ifeo_taskmgr = true;
+                // IFEO appends the native program and its own arguments. None of
+                // those arguments may be interpreted as further Velt options.
+                if let Some(native) = iter.next()
+                    && !native
+                        .rsplit(['\\', '/'])
+                        .next()
+                        .is_some_and(|name| name.eq_ignore_ascii_case("taskmgr.exe"))
+                {
+                    return Err("任务管理器启动参数无效");
+                }
+                break;
             }
-        } else if arg.eq_ignore_ascii_case("--bounds") {
-            if let Some(val) = iter.next() {
-                out.bounds = parse_bounds(&val);
+            "--no-elevate" => out.no_elevate = true,
+            "--from-installer" => out.from_installer = true,
+            "--minimized" => out.start_minimized = true,
+            "--takeover-pid" => {
+                out.takeover_pid = Some(
+                    value()?
+                        .trim()
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|pid| *pid > 0 && *pid != std::process::id())
+                        .ok_or("接管进程号无效")?,
+                )
             }
-        } else if arg.eq_ignore_ascii_case("--tab")
-            && let Some(val) = iter.next()
-        {
-            out.tab = val.trim().parse::<u8>().ok().filter(|&t| t <= 8);
+            "--bounds" => out.bounds = Some(parse_bounds(&value()?).ok_or("窗口位置或尺寸无效")?),
+            "--tab" => {
+                out.tab = Some(
+                    value()?
+                        .trim()
+                        .parse::<u8>()
+                        .ok()
+                        .filter(|idx| ActiveTab::from_nav_index(*idx).nav_index() == *idx as usize)
+                        .ok_or("页签编号无效")?,
+                )
+            }
+            _ => return Err("不支持的启动选项"),
         }
     }
-    out
+    if out.recover_taskmgr && seen.len() != 1 {
+        return Err("恢复选项必须单独使用");
+    }
+    Ok(out)
 }
 
-fn format_relaunch_args(launch: &LaunchArgs) -> String {
-    let mut parts = Vec::new();
-    if launch.ifeo_taskmgr {
-        parts.push("--ifeo-taskmgr".to_owned());
+#[derive(Debug, PartialEq, Eq)]
+enum LaunchUnavailable {
+    LockFailed(String),
+    AlreadyRunning,
+    TakeoverFailed,
+}
+
+/// No persistent work, update requests or elevation before successful handoff.
+/// Retain the guard until the initial process either continues or hands off.
+fn with_start_guard<G, T>(
+    launch: &LaunchArgs,
+    acquire: impl FnOnce() -> Result<Option<G>, String>,
+    takeover: impl FnOnce(u32) -> Option<G>,
+    initialize: impl FnOnce(G) -> T,
+) -> Result<T, LaunchUnavailable> {
+    let guard = match launch.takeover_pid {
+        Some(pid) => takeover(pid).ok_or(LaunchUnavailable::TakeoverFailed)?,
+        None => acquire()
+            .map_err(LaunchUnavailable::LockFailed)?
+            .ok_or(LaunchUnavailable::AlreadyRunning)?,
+    };
+    Ok(initialize(guard))
+}
+
+/// Only an unadorned, interactive cold start is eligible. Called *inside*
+/// with_start_guard: an existing instance never prompts, and the parent owns
+/// the guard throughout the single UAC request. The child waits for this PID
+/// using the same takeover path as a manual elevated restart.
+fn handoff_default_permission(
+    launch: &LaunchArgs,
+    elevated: impl FnOnce() -> bool,
+    opted_in: impl FnOnce() -> bool,
+    login_entry_is_marked_or_absent: impl FnOnce() -> bool,
+    request: impl FnOnce(&str) -> bool,
+) -> bool {
+    if launch != &LaunchArgs::default()
+        || elevated()
+        || !opted_in()
+        || !login_entry_is_marked_or_absent()
+    {
+        return false;
     }
-    if launch.start_minimized {
-        parts.push("--minimized".to_owned());
+    // A cancelled or failed ShellExecute returns false. Continue in the same
+    // process without retrying, closing a window, or changing the preference.
+    let args = format!("--no-elevate --takeover-pid {}", std::process::id());
+    request(&args)
+}
+
+fn startup_error_message(
+    error: &str,
+    owns_binding: bool,
+    remove: impl FnOnce() -> Result<IfeoRemoveOutcome, String>,
+    launch: impl FnOnce() -> bool,
+) -> String {
+    let mut message = format!("Velt 无法启动：{error}");
+    if !owns_binding {
+        return message;
     }
-    if let Some(b) = launch.bounds {
-        parts.push(format!(
-            "--bounds {},{},{},{},{}",
-            b.x,
-            b.y,
-            b.w,
-            b.h,
-            u8::from(b.maximized)
-        ));
+    match remove() {
+        Ok(IfeoRemoveOutcome::Removed | IfeoRemoveOutcome::Missing) => {
+            message.push_str("\n已确认 Windows 任务管理器未由 Velt 接管。");
+            if !launch() {
+                message.push_str("系统任务管理器未能打开，请稍后手动重试。");
+            }
+        }
+        Ok(IfeoRemoveOutcome::Foreign) => message.push_str("\n接管设置由其他程序管理，未作更改。"),
+        Err(reason) => message.push_str(&format!(
+            "\n恢复任务管理器失败：{reason}。可使用管理员权限运行 velt.exe --recover-taskmgr 重试。"
+        )),
     }
-    if let Some(tab) = launch.tab {
-        parts.push(actions::fmt_u64("--tab ", tab.min(8) as u64, ""));
-    }
-    parts.join(" ")
+    message
+}
+
+fn report_startup_error(error: impl std::fmt::Display) {
+    let message = startup_error_message(
+        &error.to_string(),
+        is_taskmgr_replaced(),
+        || remove_taskmgr_replacement().map_err(|e| e.to_string()),
+        launch_native_taskmgr,
+    );
+    show_message_box("Velt 启动失败", &message, true);
 }
 
 fn format_takeover_args(
@@ -4782,27 +5865,66 @@ fn format_takeover_args(
             " --bounds {},{},{},{},{}",
             b.x, b.y, b.w, b.h, max_flag
         ));
+        if b.dpi > 0 {
+            args.push_str(&format!(",{}", b.dpi));
+        }
     }
-    args.push_str(&actions::fmt_u64(" --tab ", tab.min(8) as u64, ""));
+    args.push_str(&actions::fmt_u64(
+        " --tab ",
+        ActiveTab::from_nav_index(tab).nav_index() as u64,
+        "",
+    ));
     if minimized {
         args.push_str(" --minimized");
     }
     args
 }
 
-fn main() {
-    let mut args = std::env::args_os().skip(1);
-    if args.next().is_some_and(|arg| arg == "--apply-update") {
-        if let (Some(path), Some(pid)) = (args.next(), args.next())
-            && let Some(pid) = pid.to_str().and_then(|pid| pid.parse::<u32>().ok())
-            && let Err(error) = velt_core::run_update_helper(std::path::Path::new(&path), pid)
-        {
-            show_message_box("更新未完成", &error, true);
-        }
-        return;
+fn main() -> std::process::ExitCode {
+    use std::process::ExitCode;
+    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    if args.len() == 1 && matches!(args[0].to_str(), Some("--help" | "-h" | "/?")) {
+        show_message_box(
+            "Velt 启动选项",
+            "velt.exe [--minimized] [--no-elevate] [--tab 0-7]\n恢复系统任务管理器：velt.exe --recover-taskmgr",
+            false,
+        );
+        return ExitCode::SUCCESS;
     }
+    if args.first().is_some_and(|arg| arg == "--apply-update") {
+        if args.len() != 3
+            || args[1].is_empty()
+            || !args[2]
+                .to_str()
+                .and_then(|raw| raw.parse::<u32>().ok())
+                .is_some_and(|pid| pid > 0)
+        {
+            show_message_box("Velt", "更新助手启动参数错误", true);
+            return ExitCode::from(2);
+        }
+        show_message_box(
+            "Velt",
+            "当前版本未启用可信自动安装，请在发布页人工核验并安装。",
+            true,
+        );
+        return ExitCode::FAILURE;
+    }
+    let Some(args) = args
+        .into_iter()
+        .map(|s| s.into_string().ok())
+        .collect::<Option<Vec<_>>>()
+    else {
+        show_message_box("Velt", "启动参数包含无法解析的字符", true);
+        return ExitCode::from(2);
+    };
+    let launch = match parse_launch_args(args) {
+        Ok(args) => args,
+        Err(message) => {
+            show_message_box("Velt 启动参数错误", message, true);
+            return ExitCode::from(2);
+        }
+    };
     init_dpi_awareness();
-    let launch = parse_launch_args(std::env::args().skip(1));
     if launch.recover_taskmgr {
         match remove_taskmgr_replacement() {
             Ok(IfeoRemoveOutcome::Removed) => {
@@ -4814,6 +5936,7 @@ fn main() {
                     "当前未检测到任务管理器替换项，无需恢复。",
                     false,
                 );
+                return ExitCode::from(3);
             }
             Ok(IfeoRemoveOutcome::Foreign) => {
                 show_message_box(
@@ -4821,6 +5944,7 @@ fn main() {
                     "当前任务管理器由其他位置或外部程序接管，未作更改，请从原程序关闭。",
                     true,
                 );
+                return ExitCode::FAILURE;
             }
             Err(e) => {
                 show_message_box(
@@ -4828,61 +5952,63 @@ fn main() {
                     &format!("恢复失败，请以管理员身份运行 velt.exe --recover-taskmgr：{e}"),
                     true,
                 );
+                return ExitCode::FAILURE;
             }
         }
-        return;
+        return ExitCode::SUCCESS;
     }
 
-    let mut start_minimized = launch.start_minimized && !launch.ifeo_taskmgr;
-    if !start_minimized
-        && !launch.ifeo_taskmgr
-        && launch.no_elevate
-        && launch.takeover_pid.is_none()
-        && is_elevated()
-        && let Ok(exe) = std::env::current_exe()
-        && velt_core::autostart_task::query(&exe)
-            == Ok(velt_core::autostart_task::TaskStatus::Enabled)
-    {
-        start_minimized = true;
-        let _ = velt_core::autostart_task::repair_security(&exe);
-    }
-
-    let mut instance_guard = if launch.takeover_pid.is_none() {
-        let Some(guard) = try_acquire_single_instance() else {
-            if !start_minimized {
-                let _ = activate_existing_instance();
+    let start_minimized = launch.start_minimized && !launch.ifeo_taskmgr;
+    let (instance_guard, start_minimized) = match with_start_guard(
+        &launch,
+        acquire_single_instance_checked,
+        close_and_wait_takeover,
+        |guard| {
+            if handoff_default_permission(
+                &launch,
+                is_elevated,
+                || velt_core::load_settings().default_run_as_admin,
+                || matches!(velt_core::has_unmarked_login_command(), Ok(false)),
+                relaunch_elevated_with_args,
+            ) {
+                return None;
             }
-            let _ = trigger_existing_instance_update_check();
-            return;
-        };
-        Some(guard)
-    } else {
-        None
+            let from_elevated_autostart = !start_minimized
+                && !launch.ifeo_taskmgr
+                && launch.no_elevate
+                && launch.takeover_pid.is_none()
+                && is_elevated()
+                && std::env::current_exe().is_ok_and(|exe| {
+                    velt_core::autostart_task::query(&exe)
+                        == Ok(velt_core::autostart_task::TaskStatus::Enabled)
+                });
+            sync_taskmgr_replacement_if_needed();
+            sync_run_at_startup_if_needed();
+            Some((guard, start_minimized || from_elevated_autostart))
+        },
+    ) {
+        Ok(Some(start)) => start,
+        Ok(None) => return ExitCode::SUCCESS,
+        Err(LaunchUnavailable::AlreadyRunning) => {
+            if !start_minimized && !activate_existing_instance() {
+                show_message_box("Velt", "已有实例未确认激活，请等待它启动后重试。", true);
+                return ExitCode::FAILURE;
+            }
+            return ExitCode::SUCCESS;
+        }
+        Err(LaunchUnavailable::LockFailed(error)) => {
+            show_message_box(
+                "Velt",
+                &format!("无法取得单实例锁：{error}。未修改任何启动设置。"),
+                true,
+            );
+            return ExitCode::FAILURE;
+        }
+        Err(LaunchUnavailable::TakeoverFailed) => {
+            show_message_box("Velt", "接管未完成，未修改启动设置。请稍后重试。", true);
+            return ExitCode::FAILURE;
+        }
     };
-
-    if launch.takeover_pid.is_none() && !launch.no_elevate && !is_elevated() {
-        drop(instance_guard.take());
-        let relaunch_args = format_relaunch_args(&launch);
-        let relaunched = if relaunch_args.is_empty() {
-            relaunch_elevated()
-        } else {
-            relaunch_elevated_with_args(&relaunch_args)
-        };
-        if relaunched {
-            return;
-        }
-        instance_guard = try_acquire_single_instance();
-        if instance_guard.is_none() {
-            if !start_minimized {
-                let _ = activate_existing_instance();
-            }
-            let _ = trigger_existing_instance_update_check();
-            return;
-        }
-    }
-
-    sync_taskmgr_replacement_if_needed();
-    sync_run_at_startup_if_needed();
 
     let mut config = WindowConfig {
         start_minimized,
@@ -4891,22 +6017,813 @@ fn main() {
     if let Some(b) = launch.bounds {
         config.x = Some(b.x);
         config.y = Some(b.y);
-        config.width = b.w.max(config.min_width);
-        config.height = b.h.max(config.min_height);
+        config.source_dpi = Some(b.dpi);
+        config.width = b.w;
+        config.height = b.h;
         config.maximized = b.maximized;
     }
 
-    let mut app = VeltApp::new(launch.takeover_pid, launch.tab, instance_guard);
+    let mut app = VeltApp::new(None, launch.tab, Some(instance_guard));
     app.start_minimized = start_minimized;
-    if run_window(config, app).is_err() && is_taskmgr_replaced() {
-        let _ = set_taskmgr_replacement(false);
-        let _ = launch_native_taskmgr();
+    if let Err(error) = run_window(config, app) {
+        report_startup_error(error);
+        return ExitCode::FAILURE;
     }
+    ExitCode::SUCCESS
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A hidden, test-owned HWND exercises production painting, hit-testing
+    // and WindowHandler callbacks. No startup path, worker, single-instance
+    // guard, preferences, system clipboard or external tasks are involved.
+    struct InputWindow(HWND);
+
+    impl Drop for InputWindow {
+        fn drop(&mut self) {
+            set_caret_timer(self.0, false);
+            set_animation_timer(self.0, false);
+            // SAFETY: Only the window created and owned by this test is closed.
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.0);
+            }
+        }
+    }
+
+    fn input_window() -> windows::core::Result<(VeltApp, InputWindow)> {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, WS_POPUP};
+        let mut app = VeltApp::new_with_environment(None, None, None, None, false);
+        app.input_probe = Some(InputProbe::default());
+        let mut ui = VeltUi::new(96)?;
+        ui.resize(1000, 720, 96);
+        app.ui = Some(ui);
+        app.state
+            .apply_snapshot(Arc::new(velt_core::SystemSnapshot {
+                timestamp_ms: 1000,
+                summary: Default::default(),
+                processes: vec![
+                    make_proc(1001, "alpha.exe", velt_core::ProcessCategory::App),
+                    make_proc(1002, "beta.exe", velt_core::ProcessCategory::App),
+                ],
+                ports: [1001, 1002]
+                    .map(|pid| velt_core::ListeningPort {
+                        protocol: velt_core::PortProtocol::Tcp,
+                        local_addr: "127.0.0.1".to_owned(),
+                        local_port: 8080,
+                        pid,
+                        process_name: format!("sample-{pid}"),
+                        state: "LISTENING",
+                    })
+                    .into(),
+            }));
+        // SAFETY: STATIC is a system class. WS_POPUP without WS_VISIBLE;
+        // no message loop, global registration or foreground activation.
+        let window = InputWindow(unsafe {
+            CreateWindowExW(
+                Default::default(),
+                windows::core::w!("STATIC"),
+                windows::core::w!("Velt isolated input checks"),
+                WS_POPUP,
+                0,
+                0,
+                1000,
+                720,
+                None,
+                None,
+                None,
+                None,
+            )?
+        });
+        Ok((app, window))
+    }
+
+    fn key(app: &mut VeltApp, hwnd: HWND, vk: u16, ctrl: bool) {
+        let modifiers = if ctrl {
+            velt_core::HotkeyConfig::CTRL
+        } else {
+            0
+        };
+        if !app.on_shortcut_key(hwnd, vk, modifiers) {
+            app.on_key_down(hwnd, vk, ctrl);
+        }
+        app.on_key_up(hwnd, vk, false);
+    }
+
+    fn make_proc(
+        pid: u32,
+        name: &str,
+        category: velt_core::ProcessCategory,
+    ) -> velt_core::ProcessSample {
+        use velt_core::{ProcessGroup, ProcessSample};
+        ProcessSample {
+            pid,
+            ppid: 4,
+            name: name.to_owned(),
+            group: ProcessGroup::Background,
+            cpu_percent: 1.0,
+            private_working_set: 1024,
+            working_set_size: 0,
+            disk_bytes_per_sec: 0,
+            net_bps: 0,
+            threads: 1,
+            handles: 10,
+            priority_base: 8,
+            is_suspended: false,
+            session_id: 1,
+            commit_bytes: 1024,
+            kernel_percent: 0.5,
+            user_percent: 0.5,
+            read_total_bytes: 0,
+            write_total_bytes: 0,
+            create_time: 100,
+            exe_path: Arc::<str>::from(""),
+            file_description: Arc::<str>::from(""),
+            window_title: String::new(),
+            subprocess_role: String::new(),
+            semantic_tag: String::new(),
+            user: Arc::<str>::from("user"),
+            arch: "x64".to_owned(),
+            integrity: "Medium".to_owned(),
+            is_efficiency_mode: false,
+            is_hung: false,
+            has_visible_window: false,
+            category,
+            gpu_percent: 0.0,
+            context_switches: 0,
+            hard_faults: 0,
+            paged_pool_bytes: 0,
+            non_paged_pool_bytes: 0,
+            gpu_dedicated_bytes: 0,
+            gpu_shared_bytes: 0,
+            command_line: Arc::from(""),
+            file_version: Arc::from(""),
+        }
+    }
+
+    #[test]
+    fn isolated_input_settings_permission_requires_deliberate_activation()
+    -> windows::core::Result<()> {
+        let (mut app, window) = input_window()?;
+        let hwnd = window.0;
+        // Stand in for the initial tab switch so the fixture never queries
+        // autostart. InputProbe stops commands before any real execution.
+        let ui = app.ui.as_mut().unwrap();
+        ui.set_active_tab(ActiveTab::Settings);
+        ui.set_render_preference(RenderPreference::Software);
+        ui.paint(hwnd, &app.state);
+        let point = |ui: &VeltUi, target: UiAction| {
+            (0..720)
+                .step_by(3)
+                .find_map(|y| {
+                    (0..1000).step_by(3).find_map(|x| {
+                        let pos = (x as f32, y as f32);
+                        (ui.hit_test(pos.0, pos.1) == target).then_some(pos)
+                    })
+                })
+                .expect("missing visible settings control")
+        };
+        let (x, y) = point(ui, UiAction::JumpSettingsSection(5));
+        app.on_mouse_down(hwnd, x, y);
+        app.on_mouse_up(hwnd, x, y);
+        let ui = app.ui.as_mut().unwrap();
+        assert_eq!(ui.settings_category, 5);
+        ui.paint(hwnd, &app.state);
+        let (x, y) = point(ui, UiAction::RequestElevation);
+        key(&mut app, hwnd, 13, false);
+        app.on_mouse_down(hwnd, x, y);
+        app.on_mouse_up(hwnd, 0.0, 0.0);
+        app.on_mouse_down(hwnd, x, y);
+        app.on_capture_lost(hwnd);
+        app.on_mouse_up(hwnd, x, y);
+        assert!(app.input_probe.as_ref().unwrap().commands.is_empty());
+        app.on_mouse_down(hwnd, x, y);
+        assert!(app.input_probe.as_ref().unwrap().commands.is_empty());
+        app.on_mouse_up(hwnd, x, y);
+        assert_eq!(app.input_probe.as_ref().unwrap().commands, ["elevate"]);
+        key(&mut app, hwnd, 9, false);
+        key(&mut app, hwnd, 27, false);
+        key(&mut app, hwnd, 13, false);
+        assert_eq!(app.input_probe.as_ref().unwrap().commands.len(), 1);
+        for activate in [13, 32] {
+            key(&mut app, hwnd, 9, false);
+            key(&mut app, hwnd, activate, false);
+            key(&mut app, hwnd, activate, false);
+        }
+        assert_eq!(app.input_probe.as_ref().unwrap().commands, ["elevate"; 3]);
+        app.on_mouse_down(hwnd, x, y);
+        app.ui.as_mut().unwrap().is_elevated = true;
+        app.on_mouse_up(hwnd, x, y);
+        app.execute_palette_command("elevate");
+        let ui = app.ui.as_mut().unwrap();
+        ui.paint(hwnd, &app.state);
+        assert_ne!(ui.hit_test(x, y), UiAction::RequestElevation);
+        assert_eq!(app.input_probe.as_ref().unwrap().commands.len(), 3);
+        assert_eq!(app.input_probe.as_ref().unwrap().tasks, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn default_run_permission_input_persists_without_restarting()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (mut app, window) = input_window()?;
+        let hwnd = window.0;
+        app.deferred_start = InitStage::Done;
+        let dir = std::env::temp_dir().join(format!("velt-policy-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let path = dir.join("settings.json");
+        app.pill_shared.borrow_mut().data_dir = Some(dir.clone());
+        let ui = app.ui.as_mut().unwrap();
+        ui.set_render_preference(RenderPreference::Software);
+        ui.set_active_tab(ActiveTab::Settings);
+        ui.set_settings_category(5);
+        ui.paint(hwnd, &app.state);
+        let (x, y, _) = find_action(ui, 1000, 720, |a| {
+            *a == UiAction::SetDefaultRunAsAdmin(true)
+        })
+        .unwrap();
+        app.on_mouse_down(hwnd, x, y);
+        app.on_mouse_up(hwnd, 0.0, 0.0);
+        assert!(!path.exists());
+        app.on_mouse_down(hwnd, x, y);
+        assert!(!path.exists());
+        app.on_mouse_up(hwnd, x, y);
+        assert!(velt_core::load_settings_from(&path).default_run_as_admin);
+        assert!(!app.ui.as_ref().unwrap().is_elevated);
+        let reloaded = VeltApp::new_with_environment(None, None, None, Some(&dir), false);
+        assert!(reloaded.pill_shared.borrow().settings.default_run_as_admin);
+        drop(reloaded);
+
+        // Already elevated: no restart target. Tab enters the ordinary choice.
+        let ui = app.ui.as_mut().unwrap();
+        ui.is_elevated = true;
+        ui.paint(hwnd, &app.state);
+        key(&mut app, hwnd, 9, false);
+        key(&mut app, hwnd, 13, false);
+        assert!(!velt_core::load_settings_from(&path).default_run_as_admin);
+        assert!(app.ui.as_ref().unwrap().is_elevated);
+        assert!(!app.pill_shared.borrow().settings.launch_at_startup);
+
+        // A blocked file destination mimics denied writes without altering ACLs.
+        std::fs::remove_file(&path)?;
+        std::fs::create_dir(&path)?;
+        actions::dispatch(&mut app, hwnd, &UiAction::SetDefaultRunAsAdmin(true));
+        assert!(app.ui.as_ref().unwrap().default_permission_pending);
+        assert!(app.pill_shared.borrow().settings_unwritten);
+        assert!(path.is_dir());
+        std::fs::remove_dir(&path)?;
+        app.pill_shared.borrow_mut().retry_settings();
+        assert!(velt_core::load_settings_from(&path).default_run_as_admin);
+
+        // Unreadable initial data remains protected; export is still possible.
+        std::fs::write(&path, "{ broken")?;
+        app.pill_shared
+            .borrow_mut()
+            .apply_loaded_settings(velt_core::load_settings_checked_from(&path));
+        actions::dispatch(&mut app, hwnd, &UiAction::SetDefaultRunAsAdmin(true));
+        assert!(app.ui.as_ref().unwrap().default_permission_pending);
+        assert!(app.pill_shared.borrow().settings_warning().is_some());
+        assert_eq!(std::fs::read_to_string(&path)?, "{ broken");
+        assert!(!velt_core::load_settings_from(&path).default_run_as_admin);
+        assert!(app.input_probe.as_ref().unwrap().commands.is_empty());
+        assert_eq!(app.input_probe.as_ref().unwrap().tasks, 0);
+        std::fs::remove_file(path)?;
+        std::fs::remove_dir(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn isolated_input_exact_port_shows_candidates_or_opens_the_only_owner()
+    -> windows::core::Result<()> {
+        let (mut app, window) = input_window()?;
+        let mut snap = app.state.latest.as_ref().unwrap().as_ref().clone();
+        snap.processes[0].name = "worker.exe".into();
+        snap.processes[1].name = "worker.exe".into();
+        snap.processes[0].private_working_set = 9999;
+        snap.ports[0].local_port = 80;
+        let mut another = snap.ports[1].clone();
+        another.local_port = 443;
+        snap.ports.push(another);
+        app.state.apply_snapshot(Arc::new(snap.clone()));
+        for (query, expected) in [
+            (":808", None),
+            (":8080", Some((1002, 100))),
+            (":80", Some((1001, 100))),
+        ] {
+            app.state.mode = ViewMode::Normal;
+            key(&mut app, window.0, b'F' as u16, true);
+            app.state.search_query = query.into();
+            key(&mut app, window.0, 0x0D, false);
+            assert_eq!(app.state.selected_process, expected);
+            assert_eq!(app.ui.as_ref().unwrap().drawer_open, expected.is_some());
+        }
+        snap.ports[0].local_port = 8080;
+        app.state.apply_snapshot(Arc::new(snap));
+        key(&mut app, window.0, b'F' as u16, true);
+        app.state.search_query = ":8080".into();
+        key(&mut app, window.0, 0x0D, false);
+        assert_eq!(app.state.selected_process, None);
+        assert!(!app.ui.as_ref().unwrap().drawer_open);
+        assert_eq!(app.state.matching_process_instances().len(), 2);
+        assert_eq!(app.input_probe.as_ref().unwrap().tasks, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn isolated_input_process_export_uses_instances_not_display_folds() -> windows::core::Result<()>
+    {
+        let (mut app, window) = input_window()?;
+        let mut snap = app.state.latest.as_ref().unwrap().as_ref().clone();
+        snap.processes[1].name = snap.processes[0].name.clone();
+        app.state.apply_snapshot(Arc::new(snap.clone()));
+        app.state.mode = ViewMode::Normal;
+        let export = |app: &mut VeltApp| {
+            actions::dispatch(app, window.0, &UiAction::ExportCsv(ActiveTab::Processes));
+            app.input_probe.as_mut().unwrap().csv.take().unwrap()
+        };
+        let grouped = export(&mut app);
+        assert_eq!(grouped.lines().count(), 3);
+        app.state.toggle_group_expanded("alpha.exe");
+        assert_eq!(export(&mut app), grouped);
+        snap.processes.clear();
+        app.state.apply_snapshot(Arc::new(snap));
+        assert!(!app.state.exited_rows.is_empty());
+        assert_eq!(export(&mut app).lines().count(), 1);
+        assert_eq!(app.input_probe.as_ref().unwrap().tasks, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn isolated_input_exited_rows_cannot_target_reused_or_hidden_instances()
+    -> windows::core::Result<()> {
+        use velt_core::ProcessCategory::App;
+        let (mut app, window) = input_window()?;
+        let hwnd = window.0;
+        let mut replacement = make_proc(1001, "replacement.exe", App);
+        replacement.create_time = 200;
+        app.state
+            .apply_snapshot(Arc::new(velt_core::SystemSnapshot {
+                timestamp_ms: 1500,
+                summary: Default::default(),
+                processes: vec![replacement],
+                ports: Vec::new(),
+            }));
+        assert_eq!(app.state.exited_rows.len(), 2);
+        app.ui
+            .as_mut()
+            .unwrap()
+            .set_active_tab(ActiveTab::Processes);
+        for query in ["alpha", "beta", "unrelated"] {
+            app.state.search_query = query.into();
+            for (mode, tree, leaks) in [
+                (ViewMode::Normal, false, false),
+                (ViewMode::Pro, false, false),
+                (ViewMode::Pro, true, false),
+                (ViewMode::Normal, false, true),
+            ] {
+                app.state.mode = mode;
+                app.state.tree_view = tree;
+                app.state.leak_filter_only = leaks;
+                let rows = app.state.visible_process_items();
+                let expect_exit = !tree && !leaks && query != "unrelated";
+                assert_eq!(rows.len(), usize::from(expect_exit));
+                assert!(
+                    rows.iter()
+                        .all(|i| i.focus_key(mode).is_none() && i.row.name.starts_with(query))
+                );
+                let ui = app.ui.as_mut().unwrap();
+                ui.paint(hwnd, &app.state);
+                for y in 0..720 {
+                    assert!(!matches!(
+                        ui.hit_test(300.0, y as f32),
+                        UiAction::SelectProcess(..)
+                    ));
+                }
+                for vk in [0x26, 0x28] {
+                    key(&mut app, hwnd, vk, false);
+                    assert_eq!(app.state.selected_process, None);
+                }
+                for target in [(1001, 100), (1001, 200), (1002, 100)] {
+                    app.state.selected_process = Some(target);
+                    key(&mut app, hwnd, 0x2E, false);
+                    assert_eq!(app.state.selected_process, None);
+                    assert_eq!(app.input_probe.as_ref().unwrap().tasks, 0);
+                }
+            }
+        }
+        app.state.search_query.clear();
+        app.state.leak_filter_only = false;
+        key(&mut app, hwnd, 0x28, false);
+        assert_eq!(app.state.selected_process, Some((1001, 200)));
+        Ok(())
+    }
+
+    #[test]
+    fn isolated_input_expanded_group_has_one_focus_stop_per_instance() -> windows::core::Result<()>
+    {
+        use velt_core::ProcessCategory::App;
+        let (mut app, window) = input_window()?;
+        app.ui
+            .as_mut()
+            .unwrap()
+            .set_active_tab(ActiveTab::Processes);
+        app.state.mode = ViewMode::Normal;
+        app.state.sort = velt_state::SortColumn::Memory;
+        app.state.sort_asc = false;
+        app.state.toggle_group_expanded("worker.exe");
+        for (first, second) in [(1001, 1002), (1002, 1001)] {
+            let mut larger = make_proc(first, "worker.exe", App);
+            larger.private_working_set = 4096;
+            let mut smaller = make_proc(second, "worker.exe", App);
+            smaller.private_working_set = 2048;
+            app.state
+                .apply_snapshot(Arc::new(velt_core::SystemSnapshot {
+                    timestamp_ms: u64::from(first) + 1000,
+                    summary: Default::default(),
+                    processes: vec![larger, smaller, make_proc(1003, "other.exe", App)],
+                    ports: Vec::new(),
+                }));
+            let keys: Vec<_> = app
+                .state
+                .visible_process_items()
+                .iter()
+                .filter_map(|i| i.focus_key(app.state.mode))
+                .collect();
+            assert_eq!(keys, [(first, 100), (second, 100), (1003, 100)]);
+            app.state.selected_process = None;
+            app.ui.as_mut().unwrap().paint(window.0, &app.state);
+            for (vk, pid) in [
+                (0x28, first),
+                (0x28, second),
+                (0x28, 1003),
+                (0x26, second),
+                (0x26, first),
+            ] {
+                key(&mut app, window.0, vk, false);
+                assert_eq!(app.state.selected_process, Some((pid, 100)));
+            }
+            assert_eq!(app.input_probe.as_ref().unwrap().tasks, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn isolated_input_palette_never_runs_a_suggestion_or_picks_a_port_owner()
+    -> windows::core::Result<()> {
+        let (mut app, window) = input_window()?;
+        let hwnd = window.0;
+        key(&mut app, hwnd, b'K' as u16, true);
+        for input in ["", "  ", "\u{3000}", "ki", "kill"] {
+            app.ui.as_mut().unwrap().palette_input = input.into();
+            key(&mut app, hwnd, 0x0D, false);
+            assert!(app.ui.as_ref().unwrap().palette_open);
+            assert!(app.input_probe.as_ref().unwrap().commands.is_empty());
+        }
+        let ui = app.ui.as_mut().unwrap();
+        ui.palette_input.clear();
+        ui.paint(hwnd, &app.state);
+        let y = (0..720)
+            .find(|y| ui.hit_test(500.0, *y as f32) == UiAction::ExecutePaletteIdx(0))
+            .expect("first suggestion must be painted and hit-testable") as f32;
+        app.on_mouse_down(hwnd, 500.0, y);
+        app.on_mouse_up(hwnd, 500.0, y);
+        assert_eq!(app.ui.as_ref().unwrap().palette_input, "kill :");
+        assert!(app.input_probe.as_ref().unwrap().commands.is_empty());
+        key(&mut app, hwnd, 0x0D, false);
+        assert!(app.input_probe.as_ref().unwrap().commands.is_empty());
+        for ch in "8080".chars() {
+            app.on_char(hwnd, ch);
+        }
+        key(&mut app, hwnd, 0x0D, false);
+        let probe = app.input_probe.as_ref().unwrap();
+        assert_eq!(probe.commands, ["kill :8080"]);
+        assert_eq!(probe.tasks, 0);
+        let ui = app.ui.as_ref().unwrap();
+        assert_eq!(ui.active_tab, ActiveTab::Hunter);
+        assert_eq!(ui.hunter_port_input, ":8080");
+        assert_eq!(app.state.latest.as_ref().unwrap().ports.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn isolated_input_overlay_navigation_and_message_copy_are_scoped() -> windows::core::Result<()>
+    {
+        let (mut app, window) = input_window()?;
+        let hwnd = window.0;
+        app.ui.as_mut().unwrap().open_close_modal();
+        key(&mut app, hwnd, 0x0D, false);
+        assert!(!app.ui.as_ref().unwrap().close_modal_remember);
+        key(&mut app, hwnd, 0x28, false);
+        key(&mut app, hwnd, 0x20, false);
+        assert!(app.ui.as_ref().unwrap().close_modal_remember);
+        key(&mut app, hwnd, 0x1b, false);
+        let msg = "测试：一段原本无法在单行内显示的操作说明。".repeat(12);
+        app.ui.as_mut().unwrap().show_toast(msg.clone());
+        key(&mut app, hwnd, 0x77, false);
+        assert_eq!(
+            app.ui.as_ref().unwrap().visible_message(),
+            Some(msg.as_str())
+        );
+        app.ui.as_mut().unwrap().paint(hwnd, &app.state);
+        key(&mut app, hwnd, 0x22, false);
+        app.input_probe.as_mut().unwrap().clipboard_writable = true;
+        key(&mut app, hwnd, b'C' as u16, true);
+        assert_eq!(
+            app.input_probe.as_ref().unwrap().clipboard.as_deref(),
+            Some(msg.as_str())
+        );
+        key(&mut app, hwnd, 0x1B, false);
+        assert!(app.ui.as_ref().unwrap().visible_message().is_none());
+        assert_eq!(app.input_probe.as_ref().unwrap().tasks, 0);
+        Ok(())
+    }
+
+    fn find_action(
+        ui: &VeltUi,
+        width: i32,
+        height: i32,
+        matches: impl Fn(&UiAction) -> bool,
+    ) -> Option<(f32, f32, UiAction)> {
+        for y in (0..height).step_by(6) {
+            for x in (0..width).step_by(8) {
+                let action = ui.hit_test(x as f32, y as f32);
+                if matches(&action) {
+                    return Some((x as f32, y as f32, action));
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn isolated_input_port_scope_requires_verified_release_and_fresh_confirmation()
+    -> windows::core::Result<()> {
+        let (mut app, window) = input_window()?;
+        let hwnd = window.0;
+        let mut snapshot = app.state.latest.as_ref().unwrap().as_ref().clone();
+        let mut extra = snapshot.ports[0].clone();
+        extra.local_port = 443;
+        snapshot.ports.push(extra);
+        app.state.apply_snapshot(Arc::new(snapshot.clone()));
+        let ui = app.ui.as_mut().unwrap();
+        ui.set_active_tab(ActiveTab::Hunter);
+        ui.hunter_mode = velt_ui::HunterMode::Port;
+        ui.hunter_port_input = ":8080".into();
+        ui.paint(hwnd, &app.state);
+        let (x, y, _) = find_action(
+            ui,
+            1000,
+            720,
+            |a| matches!(a,UiAction::KillPortPid(k,100) if k.pid==1001),
+        )
+        .expect("visible verified port owner");
+        for cancel in 0..3 {
+            app.on_mouse_down(hwnd, x, y);
+            assert!(!app.ui.as_ref().unwrap().any_overlay_open());
+            match cancel {
+                0 => app.on_mouse_up(hwnd, -1.0, -1.0),
+                1 => {
+                    app.on_capture_lost(hwnd);
+                    app.on_mouse_up(hwnd, x, y);
+                }
+                _ => {
+                    app.on_focus_changed(hwnd, false);
+                    app.on_mouse_up(hwnd, x, y);
+                }
+            }
+            assert!(!app.ui.as_ref().unwrap().any_overlay_open());
+            assert_eq!(app.input_probe.as_ref().unwrap().tasks, 0);
+        }
+        app.on_mouse_down(hwnd, x, y);
+        app.on_mouse_up(hwnd, x, y);
+        let ui = app.ui.as_mut().unwrap();
+        assert!(ui.any_overlay_open());
+        ui.paint(hwnd, &app.state);
+        let (cx, cy, confirm) = find_action(ui, 1000, 720, |a| {
+            matches!(a, UiAction::ConfirmEndProcess(_))
+        })
+        .unwrap();
+        let UiAction::ConfirmEndProcess(ref scope) = confirm else {
+            unreachable!()
+        };
+        assert_eq!(scope.root, (1001, 100));
+        assert_eq!(scope.name, "alpha.exe");
+        assert_eq!(scope.ports.len(), 2);
+        assert_eq!(scope.members, [(1001, 100)]);
+        key(&mut app, hwnd, 13, false);
+        assert!(app.ui.as_ref().unwrap().any_overlay_open());
+        app.on_mouse_down(hwnd, cx, cy);
+        app.on_mouse_up(hwnd, 0., 0.);
+        assert_eq!(app.input_probe.as_ref().unwrap().tasks, 0);
+        // A refreshed endpoint set invalidates even an otherwise exact click.
+        snapshot.ports.pop();
+        app.state.apply_snapshot(Arc::new(snapshot.clone()));
+        app.on_mouse_down(hwnd, cx, cy);
+        app.on_mouse_up(hwnd, cx, cy);
+        assert!(!app.ui.as_ref().unwrap().any_overlay_open());
+        assert_eq!(app.input_probe.as_ref().unwrap().tasks, 0);
+        snapshot.processes[0].create_time = 0;
+        app.state.apply_snapshot(Arc::new(snapshot));
+        let ui = app.ui.as_mut().unwrap();
+        ui.resize(720, 480, 96);
+        ui.paint(hwnd, &app.state);
+        assert!(
+            find_action(
+                ui,
+                720,
+                480,
+                |a| matches!(a,UiAction::KillPortPid(k,_) if k.pid==1001)
+            )
+            .is_none()
+        );
+        assert!(
+            find_action(
+                ui,
+                720,
+                480,
+                |a| matches!(a,UiAction::KillPortPid(k,_) if k.pid==1002)
+            )
+            .is_some()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn isolated_input_port_owner_below_first_screen_is_revealed() -> windows::core::Result<()> {
+        let (mut app, window) = input_window()?;
+        let mut snapshot = app.state.latest.as_ref().unwrap().as_ref().clone();
+        snapshot.processes = (1001..1100)
+            .map(|pid| make_proc(pid, "row.exe", velt_core::ProcessCategory::App))
+            .collect();
+        snapshot.ports[0].pid = 1099;
+        app.state.apply_snapshot(Arc::new(snapshot));
+        app.state.sort = velt_state::SortColumn::Pid;
+        app.state.sort_asc = true;
+        app.state.tree_view = false;
+        let ui = app.ui.as_mut().unwrap();
+        ui.set_active_tab(ActiveTab::Hunter);
+        ui.hunter_mode = HunterMode::Port;
+        ui.paint(window.0, &app.state);
+        actions::dispatch(&mut app, window.0, &UiAction::LocatePortPid(1099, 100));
+        let ui = app.ui.as_mut().unwrap();
+        ui.paint(window.0, &app.state);
+        assert!(ui.list_scroll.offset > 0.0);
+        assert!(
+            find_action(ui, 1000, 720, |a| matches!(
+                a,
+                UiAction::SelectProcess(1099, 100)
+            ))
+            .is_some()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn isolated_input_tree_delete_and_port_location_revalidate_exact_instances()
+    -> windows::core::Result<()> {
+        let (mut app, window) = input_window()?;
+        let hwnd = window.0;
+        let mut snapshot = app.state.latest.as_ref().unwrap().as_ref().clone();
+        snapshot.processes[1].ppid = 1001;
+        app.state.apply_snapshot(Arc::new(snapshot.clone()));
+        app.state.leak_filter_only = true;
+        app.state.search_query = "unrelated".into();
+        app.state.tree_view = true;
+        app.state.toggle_tree_node(1001);
+        app.ui.as_mut().unwrap().set_active_tab(ActiveTab::Hunter);
+        actions::dispatch(&mut app, hwnd, &UiAction::LocatePortPid(1002, 101));
+        assert_eq!(app.ui.as_ref().unwrap().active_tab, ActiveTab::Hunter);
+        actions::dispatch(&mut app, hwnd, &UiAction::LocatePortPid(1002, 100));
+        assert_eq!(app.ui.as_ref().unwrap().active_tab, ActiveTab::Processes);
+        assert_eq!(app.state.selected_process, Some((1002, 100)));
+        assert!(app.is_pid_visible(1002));
+        key(&mut app, hwnd, 0x2E, false);
+        assert!(app.ui.as_ref().unwrap().any_overlay_open());
+        key(&mut app, hwnd, 13, false);
+        key(&mut app, hwnd, 27, false);
+        assert_eq!(app.input_probe.as_ref().unwrap().tasks, 0);
+        actions::dispatch(&mut app, hwnd, &UiAction::KillProcessTreePid(1001, 100));
+        let ui = app.ui.as_mut().unwrap();
+        ui.paint(hwnd, &app.state);
+        let (_, _, confirm) = find_action(ui, 1000, 720, |a| {
+            matches!(a, UiAction::ConfirmEndProcess(_))
+        })
+        .unwrap();
+        let UiAction::ConfirmEndProcess(ref scope) = confirm else {
+            unreachable!()
+        };
+        assert_eq!(scope.members, [(1001, 100), (1002, 100)]);
+        assert!(scope.tree);
+        snapshot.processes[1].create_time = 200;
+        app.state.apply_snapshot(Arc::new(snapshot));
+        actions::dispatch(&mut app, hwnd, &confirm);
+        assert_eq!(app.input_probe.as_ref().unwrap().tasks, 0);
+        app.state.select_process_instance(1002, 200);
+        key(&mut app, hwnd, 0x2E, false);
+        let ui = app.ui.as_mut().unwrap();
+        ui.paint(hwnd, &app.state);
+        let (_, _, confirm) = find_action(ui, 1000, 720, |a| {
+            matches!(a, UiAction::ConfirmEndProcess(_))
+        })
+        .unwrap();
+        actions::dispatch(&mut app, hwnd, &confirm);
+        actions::dispatch(&mut app, hwnd, &confirm);
+        // Probe counts the request and discards the closure, never runs it.
+        assert_eq!(app.input_probe.as_ref().unwrap().tasks, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn isolated_input_listener_rows_never_request_a_bulk_disconnect() -> windows::core::Result<()> {
+        let (mut app, window) = input_window()?;
+        let key = velt_ui::PortKey {
+            protocol: velt_core::PortProtocol::Tcp,
+            local_addr: Arc::from("127.0.0.1"),
+            local_port: 8080,
+            pid: 1001,
+        };
+        actions::dispatch(
+            &mut app,
+            window.0,
+            &UiAction::DisconnectHunterTcp(Arc::new(key)),
+        );
+        assert_eq!(app.input_probe.as_ref().unwrap().tasks, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn isolated_input_exit_layer_owns_all_keys_before_lower_dialogs() -> windows::core::Result<()> {
+        let (mut app, window) = input_window()?;
+        let hwnd = window.0;
+        for layer in 0..3 {
+            let ui = app.ui.as_mut().unwrap();
+            ui.run_modal_open = layer == 0;
+            ui.restart_explorer_modal_open = layer == 1;
+            ui.palette_open = layer == 2;
+            ui.run_input = "sample-only".into();
+            ui.palette_input = "theme light".into();
+            ui.open_close_modal();
+            ui.paint(hwnd, &app.state);
+            for (vk, ctrl) in [
+                (0x0D, false),
+                (0x2e, false),
+                (0x08, true),
+                (b'K' as u16, true),
+                (b'V' as u16, true),
+            ] {
+                key(&mut app, hwnd, vk, ctrl);
+            }
+            app.on_key_down(hwnd, 0x0D, false);
+            app.on_char(hwnd, 'x');
+            app.on_mouse_wheel(hwnd, 500.0, 300.0, -120.0);
+            let ui = app.ui.as_ref().unwrap();
+            assert!(ui.close_modal_open);
+            assert_eq!(ui.run_modal_open, layer == 0);
+            assert_eq!(ui.restart_explorer_modal_open, layer == 1);
+            assert_eq!(ui.palette_open, layer == 2);
+            assert_eq!(ui.run_input, "sample-only");
+            assert_eq!(ui.palette_input, "theme light");
+            assert_eq!(ui.palette_selected, 0);
+            key(&mut app, hwnd, 0x1B, false);
+            let ui = app.ui.as_ref().unwrap();
+            assert!(!ui.close_modal_open);
+            assert_eq!(ui.run_modal_open, layer == 0);
+            assert_eq!(ui.restart_explorer_modal_open, layer == 1);
+            assert_eq!(ui.palette_open, layer == 2);
+            assert_eq!(app.input_probe.as_ref().unwrap().tasks, 0);
+            assert!(app.input_probe.as_ref().unwrap().commands.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn isolated_input_paste_and_cut_preserve_selection_on_clipboard_failure()
+    -> windows::core::Result<()> {
+        let (mut app, window) = input_window()?;
+        let hwnd = window.0;
+        app.state.select_process(1001);
+        key(&mut app, hwnd, b'F' as u16, true);
+        app.input_probe.as_mut().unwrap().clipboard = Some("beta".into());
+        key(&mut app, hwnd, b'V' as u16, true);
+        assert_eq!(app.state.search_query, "beta");
+        assert_eq!(app.state.selected_pid(), None);
+        key(&mut app, hwnd, b'A' as u16, true);
+        key(&mut app, hwnd, b'X' as u16, true);
+        assert_eq!(app.state.search_query, "beta");
+        assert_eq!(
+            app.ui.as_ref().unwrap().search_selection_range(4),
+            Some((0, 4))
+        );
+        app.input_probe.as_mut().unwrap().clipboard_writable = true;
+        key(&mut app, hwnd, b'X' as u16, true);
+        assert!(app.state.search_query.is_empty());
+        assert_eq!(
+            app.input_probe.as_ref().unwrap().clipboard.as_deref(),
+            Some("beta")
+        );
+        Ok(())
+    }
 
     #[test]
     fn missing_dock_plan_hides_both_pills_without_moving_and_recovers_when_ready()
@@ -5086,11 +7003,40 @@ mod tests {
     }
 
     #[test]
+    fn isolated_input_watch_rejects_stale_clicks_and_does_not_overwrite_failed_load()
+    -> windows::core::Result<()> {
+        let (mut app, window) = input_window()?;
+        let p = std::env::temp_dir().join(format!("velt-pending-watch-{}.bin", std::process::id()));
+        let original = b"VLWT";
+        std::fs::write(&p, original).unwrap();
+        app.state.process_watch = velt_state::ProcessWatchStore::load_from_path(&p);
+        assert!(app.state.process_watch.load_issue().is_some());
+        actions::dispatch(
+            &mut app,
+            window.0,
+            &UiAction::ToggleWatchProcessPid(1001, 200),
+        );
+        assert!(app.state.process_watch.programs.is_empty());
+        actions::dispatch(
+            &mut app,
+            window.0,
+            &UiAction::ToggleWatchProcessPid(1001, 100),
+        );
+        assert!(app.state.process_watch.is_watching_instance("", 1001, 100));
+        assert!(!app.state.process_watch.is_watching_instance("", 1002, 100));
+        app.watch_writer = Some(velt_state::ProcessWatchWriter::new(p.clone()).unwrap());
+        drop(app);
+        assert_eq!(std::fs::read(&p).unwrap(), original);
+        std::fs::remove_file(p).unwrap();
+        Ok(())
+    }
+
+    #[test]
     fn app_drop_flushes_watch_changes_inside_the_throttle_window() -> std::io::Result<()> {
         let dir = std::env::temp_dir().join(format!("velt-watch-drop-{}", std::process::id()));
         std::fs::create_dir_all(&dir)?;
         let path = dir.join("process_watch.bin");
-        let mut app = VeltApp::new_with_data_dir(None, None, None, Some(&dir));
+        let mut app = VeltApp::new_with_environment(None, None, None, Some(&dir), false);
         app.state.process_watch = velt_state::ProcessWatchStore::new();
         app.state
             .process_watch
@@ -5176,6 +7122,663 @@ mod tests {
     }
 
     #[test]
+    fn isolated_input_copy_tickets_ignore_stale_hashes_and_external_changes()
+    -> windows::core::Result<()> {
+        let (mut app, window) = input_window()?;
+        let hwnd = window.0;
+        let probe = app.input_probe.as_mut().unwrap();
+        probe.clipboard_sequence = 1;
+        probe.clipboard_writable = true;
+        let old = app.begin_copy();
+        actions::dispatch(&mut app, hwnd, &UiAction::CopyProcessNamePid(1001));
+        app.pending_clipboard
+            .lock()
+            .unwrap()
+            .finish(old, "old".into());
+        app.on_snapshot_ready(hwnd);
+        assert_eq!(
+            app.input_probe.as_ref().unwrap().clipboard.as_deref(),
+            Some("alpha.exe")
+        );
+
+        let first = app.begin_copy();
+        let last = app.begin_copy();
+        app.pending_clipboard
+            .lock()
+            .unwrap()
+            .finish(last, "latest".into());
+        app.pending_clipboard
+            .lock()
+            .unwrap()
+            .finish(first, "old".into());
+        app.on_snapshot_ready(hwnd);
+        assert_eq!(
+            app.input_probe.as_ref().unwrap().clipboard.as_deref(),
+            Some("latest")
+        );
+        assert!(
+            app.ui
+                .as_ref()
+                .unwrap()
+                .status_toast
+                .as_ref()
+                .unwrap()
+                .contains("已复制文件")
+        );
+
+        let before_external = app.begin_copy();
+        let probe = app.input_probe.as_mut().unwrap();
+        probe.clipboard_sequence += 1;
+        probe.clipboard = Some("outside".into());
+        app.pending_clipboard
+            .lock()
+            .unwrap()
+            .finish(before_external, "late".into());
+        app.on_snapshot_ready(hwnd);
+        assert_eq!(
+            app.input_probe.as_ref().unwrap().clipboard.as_deref(),
+            Some("outside")
+        );
+        assert!(
+            app.ui
+                .as_ref()
+                .unwrap()
+                .status_toast
+                .as_ref()
+                .unwrap()
+                .contains("未覆盖")
+        );
+
+        let denied = app.begin_copy();
+        app.input_probe.as_mut().unwrap().clipboard_writable = false;
+        app.pending_clipboard
+            .lock()
+            .unwrap()
+            .finish(denied, "denied".into());
+        app.on_snapshot_ready(hwnd);
+        assert_eq!(
+            app.input_probe.as_ref().unwrap().clipboard.as_deref(),
+            Some("outside")
+        );
+        assert!(
+            app.ui
+                .as_ref()
+                .unwrap()
+                .status_toast
+                .as_ref()
+                .unwrap()
+                .contains("复制失败")
+        );
+        assert!(!app.finish_copy(hwnd, old, "path", "success"));
+        Ok(())
+    }
+
+    #[test]
+    fn isolated_input_receipts_keep_both_results_before_a_single_wakeup()
+    -> windows::core::Result<()> {
+        let (mut app, window) = input_window()?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.run_boxed_task(Box::new(move || {
+            rx.recv().unwrap();
+            "error:first".into()
+        }));
+        app.run_boxed_task(Box::new(|| "ok:second".into()));
+        let wait_for = |n| {
+            let limit = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while app.pending_toast.lock().unwrap().ready.len() != n {
+                assert!(std::time::Instant::now() < limit, "completion timeout");
+                std::thread::yield_now();
+            }
+        };
+        wait_for(1);
+        tx.send(()).unwrap();
+        wait_for(2);
+        app.on_snapshot_ready(window.0);
+        let ui = app.ui.as_mut().unwrap();
+        ui.toggle_message_details();
+        assert!(ui.visible_message().unwrap().contains("#1 · error:first"));
+        ui.overlay_key(0x27, false);
+        assert!(ui.visible_message().unwrap().contains("#2 · ok:second"));
+        let mut q = ActionReceipts::default();
+        for _ in 0..12 {
+            let id = q.start().unwrap();
+            q.finish(id, "error".into());
+        }
+        assert!(q.start().is_none());
+        assert_eq!(q.ready.len(), 12);
+        assert!(q.ready.pop_back().unwrap().contains("#12"));
+        assert!(q.start().is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn meter_fix_history_slot_and_menu_distinguish_unknown_from_idle() {
+        let mut summary = velt_core::SystemSummary {
+            telemetry_pending: true,
+            ..Default::default()
+        };
+        let now = std::time::Instant::now();
+        let mut last = None;
+        assert_eq!(history_cpu_due(&summary, &mut last, now), None);
+        summary.telemetry_pending = false;
+        summary.cpu_pending = true;
+        assert_eq!(history_cpu_due(&summary, &mut last, now), None);
+        assert_eq!(last, None);
+        assert_eq!(cpu_label(summary.cpu_rate()), "待采样");
+        summary.cpu_pending = false;
+        assert_eq!(cpu_label(summary.cpu_rate()), "0%");
+        assert_eq!(history_cpu_due(&summary, &mut last, now), Some(0.0));
+        assert_eq!(history_cpu_due(&summary, &mut last, now), None);
+    }
+
+    #[test]
+    fn isolated_network_pill_drops_stale_values_then_accepts_real_zero() -> windows::core::Result<()>
+    {
+        use velt_core::{SampleStatus, SystemSummary};
+        let (app, _window) = input_window()?;
+        let mut pill = app.pill_shared.borrow_mut();
+        let mut summary = SystemSummary {
+            network_status: SampleStatus::Ready,
+            net_rx_bytes_per_sec: 2048,
+            net_tx_bytes_per_sec: 4096,
+            ..Default::default()
+        };
+        pill.apply_network_sample(&summary);
+        assert_eq!((pill.rx_bps, pill.tx_bps), (Some(2048), Some(4096)));
+        summary.network_status = SampleStatus::Unavailable;
+        pill.apply_network_sample(&summary);
+        assert_eq!((pill.rx_bps, pill.tx_bps), (None, None));
+        summary.network_status = SampleStatus::Ready;
+        summary.net_rx_bytes_per_sec = 0;
+        summary.net_tx_bytes_per_sec = 0;
+        pill.apply_network_sample(&summary);
+        assert_eq!((pill.rx_bps, pill.tx_bps), (Some(0), Some(0)));
+        summary.active_net_adapter_luid = Some(7);
+        pill.apply_network_sample(&summary);
+        assert_eq!((pill.rx_bps, pill.tx_bps), (None, None));
+        Ok(())
+    }
+
+    #[test]
+    fn isolated_window_provider_bridge_and_keyboard_owner() -> windows::core::Result<()> {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        let (mut app, window) = input_window()?;
+        let hwnd = window.0;
+        app.ui.as_mut().unwrap().paint(hwnd, &app.state);
+        assert!(app.on_get_object(hwnd, WPARAM(0), LPARAM(0)).is_none());
+        assert!(app.on_get_object(hwnd, WPARAM(0), LPARAM(-25)).is_some());
+        actions::dispatch(&mut app, hwnd, &UiAction::RequestRestartExplorer);
+        key(&mut app, hwnd, 13, true);
+        assert!(app.ui.as_ref().unwrap().restart_explorer_modal_open);
+        app.on_char(hwnd, 'x');
+        assert!(app.state.search_query.is_empty());
+        key(&mut app, hwnd, 27, false);
+        assert!(!app.ui.as_ref().unwrap().restart_explorer_modal_open);
+        assert_eq!(app.input_probe.as_ref().unwrap().tasks, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn isolated_window_shutdown_deadline_retains_one_writer_and_final_ack() {
+        let caller = std::thread::current().id();
+        let (release, gate) = mpsc::channel();
+        let errors = drain_after_close(
+            move || {
+                assert_ne!(caller, std::thread::current().id());
+                gate.recv_timeout(Duration::from_secs(3)).unwrap();
+                vec!["single completion".into()]
+            },
+            Duration::from_millis(5),
+            || {
+                release.send(()).unwrap();
+            },
+        );
+        assert_eq!(errors, ["single completion"]);
+    }
+
+    #[test]
+    fn isolated_window_binding_restores_the_actual_slot_and_initializes_once() {
+        let old = velt_core::HotkeyConfig::new(3, 0x4d);
+        let next = velt_core::HotkeyConfig::new(3, 0x4e);
+        let mut calls = vec![];
+        let (current, error) = replace_binding(
+            old,
+            next,
+            || Ok(()),
+            |key| {
+                calls.push(key);
+                if key == next { Err("busy") } else { Ok(()) }
+            },
+        );
+        assert_eq!(calls, [next, old]);
+        assert_eq!((current, error), (old, Some("busy")));
+        assert_eq!(
+            replace_binding(old, next, || Err("held"), |_| panic!()),
+            (old, Some("held"))
+        );
+        assert_eq!(
+            replace_binding(old, next, || Ok(()), |_| Err("busy")).0,
+            None
+        );
+        assert_eq!(
+            replace_binding(old, None, || Ok(()), |_| panic!()),
+            (None, None)
+        );
+        let mut init = InitStage::Pending;
+        assert!(init.post(|| false));
+        assert!(init.run_once());
+        assert!(!init.run_once());
+        let mut init = InitStage::Pending;
+        assert!(!init.post(|| true));
+        assert!(!init.post(|| panic!("startup event duplicated")));
+        assert!(init.run_once());
+        assert!(!init.post(|| panic!("already done")));
+    }
+
+    #[test]
+    fn isolated_window_pick_waits_for_exact_instance_and_drains_orphaned_icons()
+    -> windows::core::Result<()> {
+        let (mut app, window) = input_window()?;
+        let hwnd = window.0;
+        app.state.selected_process = Some((1001, 100));
+        app.accept_window_pick(hwnd, (1003, 100), true);
+        assert_eq!(app.state.selected_process, Some((1001, 100)));
+        assert!(
+            app.ui
+                .as_ref()
+                .unwrap()
+                .status_toast
+                .as_ref()
+                .unwrap()
+                .contains("尚未确认")
+        );
+        let mut snapshot = app.state.latest.as_ref().unwrap().as_ref().clone();
+        snapshot.timestamp_ms += 1000;
+        snapshot
+            .processes
+            .push(make_proc(1003, "new.exe", velt_core::ProcessCategory::App));
+        app.state.apply_snapshot(Arc::new(snapshot));
+        app.retry_window_pick(hwnd);
+        assert_eq!(app.state.selected_process, Some((1003, 100)));
+        app.accept_window_pick(hwnd, (1001, 999), true);
+        app.retry_window_pick(hwnd);
+        assert_eq!(app.state.selected_process, Some((1003, 100)));
+        assert!(app.pending_window_pick.is_none());
+        assert!(
+            !app.ui
+                .as_ref()
+                .unwrap()
+                .status_toast
+                .as_ref()
+                .unwrap()
+                .contains("已锁定")
+        );
+        for i in 0..3 {
+            let key = format!("fake-{i}.exe");
+            app.icon_queued.insert(key.clone());
+            app.icon_ready.lock().unwrap().push((key, None));
+        }
+        app.on_snapshot_ready(hwnd);
+        assert!(app.icon_ready.lock().unwrap().is_empty() && app.icon_queued.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn isolated_settings_recovery_keeps_original_and_exposes_controls()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (mut app, window) = input_window()?;
+        let hwnd = window.0;
+        app.deferred_start = InitStage::Done;
+        app.ui.as_mut().unwrap().active_tab = ActiveTab::Settings;
+        actions::dispatch(&mut app, hwnd, &UiAction::SetUpdateStrategy(1));
+        assert_eq!(
+            app.pill_shared.borrow().settings.effective_update_policy(),
+            UpdatePolicy::Notify
+        );
+        assert!(app.pill_shared.borrow().settings_dirty);
+        app.on_paint(hwnd);
+        let ui = app.ui.as_ref().unwrap();
+        assert!(
+            ui.settings_warning
+                .is_some_and(|msg| msg.contains("无数据目录"))
+        );
+        let (x, y, _) =
+            find_action(ui, 1000, 720, |a| matches!(a, UiAction::RetrySettingsSave)).unwrap();
+        assert!(
+            find_action(ui, 1000, 720, |a| matches!(a, UiAction::ExportSettingsJson)).is_some()
+        );
+        app.on_mouse_down(hwnd, x, y);
+        app.on_mouse_up(hwnd, x, y);
+        assert!(
+            app.ui
+                .as_ref()
+                .unwrap()
+                .status_toast
+                .as_ref()
+                .is_some_and(|msg| msg.contains("请先导出"))
+        );
+        let dir =
+            std::env::temp_dir().join(format!("velt-settings-synthetic-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let path = dir.join("settings.json");
+        std::fs::write(&path, "{ broken")?;
+        {
+            let mut st = app.pill_shared.borrow_mut();
+            st.data_dir = Some(dir.clone());
+            st.apply_loaded_settings(velt_core::load_settings_checked_from(&path));
+            st.settings.accent_color = 3;
+            st.save_settings();
+            assert!(st.settings_dirty && st.settings_warning().is_some());
+            assert!(st.retry_settings().contains("仍不可读"));
+            assert_eq!(std::fs::read_to_string(&path)?, "{ broken");
+            let fixed = VeltSettings {
+                accent_color: 6,
+                ..Default::default()
+            };
+            velt_core::save_settings_to(&path, &fixed).unwrap();
+            assert!(st.retry_settings().contains("重启"));
+            assert_eq!(st.settings.accent_color, 3);
+            assert_eq!(velt_core::load_settings_from(&path).accent_color, 6);
+        }
+        drop(app);
+        assert_eq!(velt_core::load_settings_from(&path).accent_color, 6);
+        std::fs::remove_file(path)?;
+        std::fs::remove_dir(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn isolated_settings_writes_coalesce_and_stale_ack_cannot_clear_last_failure()
+    -> windows::core::Result<()> {
+        let (app, _window) = input_window()?;
+        let q = Arc::new(MaintenanceQueue::default());
+        let mut st = app.pill_shared.borrow_mut();
+        st.maintenance = Some(q.clone());
+        st.data_dir = Some(std::env::temp_dir().join("synthetic-no-disk"));
+        for n in 0..250 {
+            st.settings.accent_color = (n % 6) as u8;
+            st.save_settings();
+        }
+        st.settings.accent_color = 5;
+        st.save_settings();
+        q.send(Maintenance::Shutdown);
+        let Maintenance::Settings(write) = q.recv() else {
+            panic!("settings must drain first")
+        };
+        assert_eq!(write.value.accent_color, 5);
+        assert_eq!(write.revision, 251);
+        assert!(matches!(q.recv(), Maintenance::Shutdown));
+        st.acknowledge_settings(write.revision, false);
+        st.acknowledge_settings(write.revision - 1, true);
+        assert!(st.settings_warning().unwrap().contains("写入失败"));
+        assert!(st.settings_dirty);
+        st.acknowledge_settings(write.revision, true);
+        assert!(!st.settings_dirty && st.settings_warning().is_none());
+        st.data_dir = None;
+        Ok(())
+    }
+
+    #[test]
+    fn isolated_startup_update_clock_checks_current_policy_and_supersession()
+    -> windows::core::Result<()> {
+        let (mut app, window) = input_window()?;
+        let hwnd = window.0;
+        app.spawn_update_check(0, 4, UpdateCheckReason::Startup);
+        assert!(!app.update_in_flight);
+        app.pill_shared
+            .borrow_mut()
+            .settings
+            .set_update_policy(UpdatePolicy::Manual);
+        assert!(!app.consume_update_messages(hwnd));
+        assert_eq!(app.input_probe.as_ref().unwrap().tasks, 0);
+        app.pill_shared
+            .borrow_mut()
+            .settings
+            .set_update_policy(UpdatePolicy::Auto);
+        app.spawn_update_check(0, 4, UpdateCheckReason::Startup);
+        app.spawn_update_check(0, 0, UpdateCheckReason::Manual);
+        assert!(!app.consume_update_messages(hwnd));
+        assert!(app.update_in_flight);
+        assert_eq!(app.input_probe.as_ref().unwrap().tasks, 1);
+        app.update_tx
+            .send(UpdateWorkerMsg::Checked {
+                reason: UpdateCheckReason::Manual,
+                completed_at: 1234,
+                result: Ok(ReleaseInfo {
+                    tag_name: "v2".into(),
+                    html_url: "https://example.invalid/".into(),
+                    body_summary: "demo".into(),
+                    download_url: Some("https://example.invalid/test".into()),
+                    asset_size_bytes: None,
+                    published_at: None,
+                    prerelease: None,
+                    is_newer: true,
+                }),
+            })
+            .unwrap();
+        assert!(app.consume_update_messages(hwnd));
+        assert!(matches!(
+            app.ui.as_ref().unwrap().update_status,
+            UpdateStatus::Available {
+                download_url: None,
+                ..
+            }
+        ));
+        assert_eq!(app.input_probe.as_ref().unwrap().tasks, 1);
+        app.ui.as_mut().unwrap().update_status = UpdateStatus::Checking;
+        app.pill_shared
+            .borrow_mut()
+            .settings
+            .set_update_policy(UpdatePolicy::Manual);
+        app.update_tx
+            .send(UpdateWorkerMsg::Checked {
+                reason: UpdateCheckReason::Startup,
+                completed_at: 5678,
+                result: Err("stale".into()),
+            })
+            .unwrap();
+        assert!(app.consume_update_messages(hwnd));
+        assert_eq!(app.ui.as_ref().unwrap().last_update_check, Some(1234));
+        assert_eq!(app.ui.as_ref().unwrap().update_status, UpdateStatus::Idle);
+        app.update_tx
+            .send(UpdateWorkerMsg::Downloaded {
+                tag_name: "v2".into(),
+                result: Ok(()),
+            })
+            .unwrap();
+        assert!(app.consume_update_messages(hwnd));
+        assert!(
+            matches!(app.ui.as_ref().unwrap().update_status,UpdateStatus::Error(ref msg) if msg.contains("人工核验"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn default_run_permission_only_prompts_once_after_ownership() {
+        use std::cell::Cell;
+        let requests = Cell::new(0);
+        let start = |owns: bool, elevated: bool, admin: bool, ordinary: bool, accepted: bool| {
+            let launch = LaunchArgs::default();
+            with_start_guard(
+                &launch,
+                || Ok(owns.then_some(42)),
+                |_| panic!("not a takeover"),
+                |guard| {
+                    let sent = handoff_default_permission(
+                        &launch,
+                        || elevated,
+                        || admin,
+                        || ordinary,
+                        |args| {
+                            requests.set(requests.get() + 1);
+                            assert_eq!(
+                                args,
+                                format!("--no-elevate --takeover-pid {}", std::process::id())
+                            );
+                            accepted
+                        },
+                    );
+                    (!sent).then_some(guard)
+                },
+            )
+        };
+        assert_eq!(
+            start(false, false, true, true, true),
+            Err(LaunchUnavailable::AlreadyRunning)
+        );
+        assert_eq!(start(true, true, true, true, true), Ok(Some(42)));
+        assert_eq!(start(true, false, false, true, true), Ok(Some(42)));
+        assert_eq!(start(true, false, true, false, true), Ok(Some(42)));
+        assert_eq!(requests.get(), 0);
+        // Cancel, denial and ShellExecute failure all return false; no loop.
+        assert_eq!(start(true, false, true, true, false), Ok(Some(42)));
+        assert_eq!(requests.get(), 1);
+        assert_eq!(start(true, false, true, true, true), Ok(None));
+        assert_eq!(requests.get(), 2);
+    }
+
+    #[test]
+    fn default_run_permission_skips_special_paths_without_loading_preferences() {
+        for args in [
+            "--no-elevate",
+            "--minimized",
+            "--no-elevate --minimized",
+            "--from-installer",
+            "--recover-taskmgr",
+            "--ifeo-taskmgr taskmgr.exe",
+            "--tab 5",
+            "--bounds 0,0,800,600,0",
+            "--takeover-pid 42",
+            "--no-elevate --takeover-pid 42",
+        ] {
+            let launch =
+                parse_launch_args(args.split_ascii_whitespace().map(String::from)).unwrap();
+            assert!(!handoff_default_permission(
+                &launch,
+                || panic!("unexpected token check"),
+                || panic!("unexpected read"),
+                || panic!("unexpected login query"),
+                |_| panic!("unexpected request"),
+            ));
+        }
+    }
+
+    #[test]
+    fn isolated_startup_claim_precedes_all_persistent_actions() {
+        use std::cell::Cell;
+        let calls = Cell::new(0);
+        for flags in [
+            vec![],
+            vec!["--minimized"],
+            vec!["--no-elevate"],
+            vec!["--ifeo-taskmgr"],
+        ] {
+            let launch = parse_launch_args(flags.into_iter().map(str::to_owned)).unwrap();
+            let before = calls.get();
+            assert_eq!(
+                with_start_guard(
+                    &launch,
+                    || Ok(Some(7)),
+                    |_| panic!("no takeover"),
+                    |g| {
+                        calls.set(calls.get() + 1);
+                        g
+                    }
+                ),
+                Ok(7)
+            );
+            assert_eq!(calls.get(), before + 1);
+            assert_eq!(
+                with_start_guard(
+                    &launch,
+                    || Ok(None::<u8>),
+                    |_| panic!("no takeover"),
+                    |_| panic!("must not initialize")
+                ),
+                Err(LaunchUnavailable::AlreadyRunning)
+            );
+        }
+        let launch = parse_launch_args(["--takeover-pid".to_owned(), "42".to_owned()]).unwrap();
+        assert_eq!(
+            with_start_guard(
+                &launch,
+                || panic!("must wait for handoff"),
+                |_| None::<u8>,
+                |_| panic!("must not initialize")
+            ),
+            Err(LaunchUnavailable::TakeoverFailed)
+        );
+        assert_eq!(
+            with_start_guard(&launch, || panic!("must wait for handoff"), Some, |g| g),
+            Ok(42)
+        );
+    }
+
+    #[test]
+    fn isolated_startup_reports_failures_without_silent_recovery() {
+        assert!(
+            startup_error_message("example", false, || panic!(), || panic!()).contains("example")
+        );
+        assert!(
+            startup_error_message(
+                "example",
+                true,
+                || Ok(IfeoRemoveOutcome::Foreign),
+                || panic!()
+            )
+            .contains("其他程序")
+        );
+        assert!(
+            startup_error_message("example", true, || Err("sample error".into()), || panic!())
+                .contains("sample error")
+        );
+        assert!(
+            startup_error_message("example", true, || Ok(IfeoRemoveOutcome::Removed), || false)
+                .contains("未能打开")
+        );
+        assert!(
+            startup_error_message("example", true, || Ok(IfeoRemoveOutcome::Missing), || true)
+                .contains("已确认")
+        );
+    }
+
+    #[test]
+    fn isolated_startup_parameter_errors_and_lock_failure_never_initialize() {
+        for args in [
+            vec!["--tab", "8"],
+            vec!["--unknown"],
+            vec!["--bounds", "--minimized"],
+            vec!["--tab"],
+            vec!["--no-elevate", "--no-elevATE"],
+            vec!["--recover-taskmgr", "--tab", "0"],
+            vec!["--takeover-pid", "0"],
+            vec!["--bounds", "0,0,800,600,0,1"],
+        ] {
+            assert!(parse_launch_args(args.into_iter().map(str::to_owned)).is_err());
+        }
+        let launch = parse_launch_args(
+            [
+                "--ifeo-taskmgr",
+                "taskmgr.exe",
+                "--minimized",
+                "--recover-taskmgr",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )
+        .unwrap();
+        assert!(launch.ifeo_taskmgr && !launch.start_minimized && !launch.recover_taskmgr);
+        let result: Result<(), _> = with_start_guard(
+            &launch,
+            || Err::<Option<()>, _>("sample".to_owned()),
+            |_| panic!(),
+            |_| panic!(),
+        );
+        assert_eq!(result, Err(LaunchUnavailable::LockFailed("sample".into())));
+        assert_eq!(parse_bounds("-100,20,1100,750,0,144").unwrap().dpi, 144);
+    }
+
+    #[test]
     fn launch_args_parse_takeover_bounds_and_tab() {
         let parsed = parse_launch_args([
             "--takeover-pid".to_string(),
@@ -5184,16 +7787,19 @@ mod tests {
             "120,80,1280,820,0".to_string(),
             "--tab".to_string(),
             "4".to_string(),
-        ]);
+        ])
+        .unwrap();
         assert_eq!(
             parsed,
             LaunchArgs {
                 recover_taskmgr: false,
                 ifeo_taskmgr: false,
                 no_elevate: false,
+                from_installer: false,
                 start_minimized: false,
                 takeover_pid: Some(4242),
                 bounds: Some(WindowBounds {
+                    dpi: 0,
                     x: 120,
                     y: 80,
                     w: 1280,
@@ -5204,13 +7810,15 @@ mod tests {
             }
         );
 
-        let autostart = parse_launch_args(["--no-elevate".to_string(), "--minimized".to_string()]);
+        let autostart =
+            parse_launch_args(["--no-elevate".to_string(), "--minimized".to_string()]).unwrap();
         assert_eq!(
             autostart,
             LaunchArgs {
                 recover_taskmgr: false,
                 ifeo_taskmgr: false,
                 no_elevate: true,
+                from_installer: false,
                 start_minimized: true,
                 takeover_pid: None,
                 bounds: None,
@@ -5221,20 +7829,22 @@ mod tests {
         let ifeo = parse_launch_args([
             "--ifeo-taskmgr".to_string(),
             r"C:\Windows\system32\taskmgr.exe".to_string(),
-        ]);
+        ])
+        .unwrap();
         assert!(ifeo.ifeo_taskmgr);
         assert!(!ifeo.start_minimized);
-        assert_eq!(format_relaunch_args(&ifeo), "--ifeo-taskmgr");
 
         let max_multi_mon = parse_launch_args([
             "--bounds".to_string(),
             "-1920,0,1920,1080,1".to_string(),
             "--tab".to_string(),
             "7".to_string(),
-        ]);
+        ])
+        .unwrap();
         assert_eq!(
             max_multi_mon.bounds,
             Some(WindowBounds {
+                dpi: 0,
                 x: -1920,
                 y: 0,
                 w: 1920,
@@ -5252,11 +7862,12 @@ mod tests {
             "--tab".to_string(),
             "99".to_string(),
         ]);
-        assert_eq!(invalid, LaunchArgs::default());
+        assert!(invalid.is_err());
 
         let formatted = format_takeover_args(
             4242,
             Some(WindowBounds {
+                dpi: 144,
                 x: -100,
                 y: 50,
                 w: 1100,
@@ -5268,7 +7879,7 @@ mod tests {
         );
         assert_eq!(
             formatted,
-            "--takeover-pid 4242 --bounds -100,50,1100,700,1 --tab 5"
+            "--takeover-pid 4242 --bounds -100,50,1100,700,1,144 --tab 5"
         );
 
         let formatted_minimized = format_takeover_args(4242, None, 0, true);
@@ -5276,22 +7887,151 @@ mod tests {
             formatted_minimized,
             "--takeover-pid 4242 --tab 0 --minimized"
         );
-        assert_eq!(format_relaunch_args(&LaunchArgs::default()), "");
-        assert_eq!(format_relaunch_args(&autostart), "--minimized");
     }
 
     use std::time::{Duration, Instant};
 
+    fn synthetic_detail(pid: u32) -> velt_core::ProcessDetail {
+        velt_core::ProcessDetail {
+            pid,
+            exe_path: "fake.exe".into(),
+            command_line: "test".into(),
+            affinity_mask: 1,
+            system_affinity_mask: 1,
+            priority_class: velt_core::PriorityClass::Normal,
+            io_priority: None,
+            memory_priority: None,
+        }
+    }
+
+    #[test]
+    fn isolated_detail_slow_handles_survive_fast_main_and_errors_clear_old_data()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (mut app, window) = input_window()?;
+        let hwnd = window.0;
+        app.state.mode = ViewMode::Pro;
+        app.state.drawer_tab = DrawerTab::ThreadsHandles;
+        app.state.selected_process = Some((1001, 100));
+        app.ui.as_mut().unwrap().drawer_open = true;
+        let (sent, done) = mpsc::channel();
+        let mut first = true;
+        app.detail_worker = Some(QueryWorker::start(
+            move |(pid, create_time, tab, page)| {
+                let fail = std::mem::take(&mut first);
+                DetailData {
+                    pid,
+                    create_time,
+                    tab,
+                    page,
+                    exited: false,
+                    issue: fail.then_some(ReadIssue::Temporary),
+                    detail: (!fail).then(|| synthetic_detail(pid)),
+                    env: None,
+                    threads: vec![],
+                    modules: vec![],
+                }
+            },
+            move || {
+                let _ = sent.send(());
+            },
+        )?);
+        let (start, running) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let (notice, arrived) = mpsc::channel();
+        app.handles_worker = Some(QueryWorker::start(
+            move |(pid, created, page)| {
+                let _ = start.send(pid);
+                let result = if gate.recv_timeout(Duration::from_secs(3)).unwrap_or(false) {
+                    Ok(vec![velt_core::ProcessHandleItem {
+                        kind: "sample".into(),
+                        target: format!("fake-{pid}"),
+                        handle_value: 1,
+                    }])
+                } else {
+                    Err(CoreError::AccessDenied)
+                };
+                (pid, created, page, result)
+            },
+            move || {
+                let _ = notice.send(());
+            },
+        )?);
+        let wait = Duration::from_secs(2);
+        for n in 0..5 {
+            app.refresh_selected_detail();
+            done.recv_timeout(wait)?;
+            app.on_snapshot_ready(hwnd);
+            let ui = app.ui.as_ref().unwrap();
+            assert_eq!(ui.selected_detail.is_some(), n > 0);
+            assert_eq!(ui.detail_notice.is_some(), n == 0);
+        }
+        assert_eq!(running.recv_timeout(wait)?, 1001);
+        release.send(true)?;
+        arrived.recv_timeout(wait)?;
+        app.on_snapshot_ready(hwnd);
+        assert_eq!(
+            app.ui.as_ref().unwrap().selected_handles[0].target,
+            "fake-1001"
+        );
+
+        app.refresh_selected_detail();
+        assert_eq!(running.recv_timeout(wait)?, 1001);
+        release.send(false)?;
+        arrived.recv_timeout(wait)?;
+        app.on_snapshot_ready(hwnd);
+        let ui = app.ui.as_ref().unwrap();
+        assert!(ui.selected_handles.is_empty() && ui.handles_notice.unwrap().contains("权限"));
+        app.refresh_selected_detail();
+        assert!(app.handles_in_flight.is_none());
+        app.detail_request = None; // manual retry
+        app.refresh_selected_detail();
+        assert_eq!(running.recv_timeout(wait)?, 1001);
+        app.state.selected_process = Some((1002, 100));
+        app.refresh_selected_detail();
+        release.send(true)?;
+        assert_eq!(running.recv_timeout(wait)?, 1002);
+        assert!(arrived.try_recv().is_err());
+        release.send(true)?;
+        arrived.recv_timeout(wait)?;
+        app.on_snapshot_ready(hwnd);
+        let ui = app.ui.as_ref().unwrap();
+        assert_eq!(ui.selected_handles[0].target, "fake-1002");
+        assert_eq!(ui.handles_notice, None);
+        Ok(())
+    }
+
+    #[test]
+    fn isolated_detail_retry_is_bounded_and_permission_errors_wait_for_manual_refresh() {
+        let mut retry = ReadRetry::default();
+        assert!(retry.can_start());
+        for skipped in [0, 1, 3] {
+            retry.observed(Some(ReadIssue::Temporary));
+            for _ in 0..skipped {
+                assert!(!retry.can_start());
+            }
+            assert!(retry.can_start());
+        }
+        assert!(
+            retry
+                .observed(Some(ReadIssue::Temporary))
+                .unwrap()
+                .contains("F5")
+        );
+        assert!(!retry.can_start());
+        retry.observed(None);
+        assert!(retry.can_start());
+        retry.observed(Some(ReadIssue::Denied));
+        assert!(!retry.can_start());
+    }
+
     #[test]
     fn detail_refresh_keeps_visible_data_and_does_not_queue_behind_slow_queries()
     -> Result<(), Box<dyn std::error::Error>> {
-        let mut app = VeltApp::new_with_data_dir(None, None, None, None);
-        let mut ui = VeltUi::new(96)?;
-        ui.drawer_open = true;
-        app.ui = Some(ui);
+        let (mut app, _window) = input_window()?;
+        app.ui.as_mut().unwrap().drawer_open = true;
         app.state.mode = ViewMode::Pro;
-        app.state.selected_process = Some((std::process::id(), 0));
-        let detail = inspect_process(std::process::id())?;
+        app.state.selected_process = Some((1001, 100));
+        let detail = synthetic_detail(1001);
         let (started, running) = mpsc::channel();
         let (release, gate) = mpsc::channel();
         let (notify, ready) = mpsc::channel();
@@ -5305,6 +8045,7 @@ mod tests {
                     tab,
                     page,
                     exited: false,
+                    issue: None,
                     detail: Some(detail.clone()),
                     env: None,
                     threads: Vec::new(),
@@ -5345,7 +8086,7 @@ mod tests {
 
     #[test]
     fn app_drop_drains_queued_rules_and_joins_maintenance() {
-        let mut app = VeltApp::new_with_data_dir(None, None, None, None);
+        let mut app = VeltApp::new_with_environment(None, None, None, None, false);
         let tx = Arc::new(MaintenanceQueue::default());
         let rx = tx.clone();
         let (done, completed) = mpsc::channel();
@@ -5834,57 +8575,13 @@ mod tests {
     fn filter_and_search_clear_hidden_selection_and_block_delete()
     -> Result<(), Box<dyn std::error::Error>> {
         use std::sync::Arc;
-        use velt_core::{
-            ProcessCategory, ProcessGroup, ProcessSample, SystemSnapshot, SystemSummary,
-        };
+        use velt_core::{ProcessCategory, SystemSnapshot, SystemSummary};
         use velt_state::ProcessFilter;
 
         let mut app = VeltApp::new_with_data_dir(None, None, None, None);
         app.ui = Some(VeltUi::new(96)?);
         let hwnd = HWND::default();
-        let make_proc = |pid: u32, name: &str, category: ProcessCategory| ProcessSample {
-            pid,
-            ppid: 4,
-            name: name.to_owned(),
-            group: ProcessGroup::Background,
-            cpu_percent: 1.0,
-            private_working_set: 1024,
-            working_set_size: 0,
-            disk_bytes_per_sec: 0,
-            net_bps: 0,
-            threads: 1,
-            handles: 10,
-            priority_base: 8,
-            is_suspended: false,
-            session_id: 1,
-            commit_bytes: 1024,
-            kernel_percent: 0.5,
-            user_percent: 0.5,
-            read_total_bytes: 0,
-            write_total_bytes: 0,
-            create_time: 100,
-            exe_path: Arc::<str>::from(""),
-            file_description: Arc::<str>::from(""),
-            window_title: String::new(),
-            subprocess_role: String::new(),
-            semantic_tag: String::new(),
-            user: Arc::<str>::from("user"),
-            arch: "x64".to_owned(),
-            integrity: "Medium".to_owned(),
-            is_efficiency_mode: false,
-            is_hung: false,
-            has_visible_window: false,
-            category,
-            gpu_percent: 0.0,
-            context_switches: 0,
-            hard_faults: 0,
-            paged_pool_bytes: 0,
-            non_paged_pool_bytes: 0,
-            gpu_dedicated_bytes: 0,
-            gpu_shared_bytes: 0,
-            command_line: Arc::from(""),
-            file_version: Arc::from(""),
-        };
+
         let snap = Arc::new(SystemSnapshot {
             timestamp_ms: 1,
             processes: vec![
@@ -5966,7 +8663,11 @@ mod tests {
         assert_eq!(app.state.search_query, "worker");
         assert!(!app.ui.as_ref().unwrap().has_focused_text_input());
         app.pill_shared.borrow_mut().settings_save_failed = true;
-        *app.pending_toast.lock().unwrap() = Some("已完成".into());
+        app.pending_toast
+            .lock()
+            .unwrap()
+            .ready
+            .push_back("已完成".into());
         app.on_snapshot_ready(HWND::default());
         let ui = app.ui.as_mut().unwrap();
         assert_eq!(ui.status_toast.as_deref(), Some("已完成"));
@@ -6079,7 +8780,7 @@ mod tests {
                 cpu_percent: 12.0,
                 memory_percent: 34.0,
                 disk_kbps: 0,
-                net_kbps: 0,
+                net_kbps: Some(0),
                 top_processes: Default::default(),
             }]));
         app.on_hidden_to_tray();

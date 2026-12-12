@@ -1,10 +1,9 @@
-use velt_core::{CoreError, disconnect_tcp_port_connections};
 use velt_state::ViewMode;
 use velt_ui::{ActiveTab, FocusedInput, HunterMode, UiAction};
 use windows::Win32::Foundation::HWND;
 
 use super::DispatchFlow;
-use crate::{VeltApp, copy_to_clipboard, pick_files_dialog, pick_folder_dialog};
+use crate::{VeltApp, pick_files_dialog, pick_folder_dialog};
 
 pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option<DispatchFlow> {
     match action {
@@ -118,7 +117,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 .map(|p| format!("{}:{}", p.local_addr, p.local_port));
             match target {
                 Some(addr) => {
-                    let ok = copy_to_clipboard(hwnd, &addr);
+                    let ok = app.write_input_clipboard(hwnd, &addr);
                     if let Some(ui) = &mut app.ui {
                         ui.show_toast(if ok {
                             super::concat_str("已复制端口地址 ", &addr, "")
@@ -134,43 +133,36 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 }
             }
         }
-        UiAction::LocatePortPid(pid) => {
-            app.state.select_process(*pid);
+        UiAction::LocatePortPid(pid, created) => {
+            if !app.state.is_process_live((*pid, *created)) {
+                if let Some(ui) = &mut app.ui {
+                    ui.show_toast("目标实例已退出，请刷新端口列表");
+                }
+                return Some(DispatchFlow::Continue);
+            }
             app.state.mode = ViewMode::Pro;
-            app.state.search_query.clear();
+            if !app.state.reveal_process(*pid) {
+                if let Some(ui) = &mut app.ui {
+                    ui.show_toast("目标进程当前不可见");
+                }
+                return Some(DispatchFlow::Continue);
+            }
             if let Some(ui) = &mut app.ui {
                 ui.drawer_open = true;
                 ui.set_active_tab(ActiveTab::Processes);
-                ui.reset_scroll();
+                ui.scroll_to_pid(&app.state, *pid);
                 ui.show_toast(super::fmt_u64("已定位 PID ", *pid as u64, ""));
             }
             app.refresh_selected_detail();
         }
-        UiAction::KillPortPid(pid, created) => {
-            app.terminate_pid_with_toast(*pid, *created);
+        UiAction::KillPortPid(key, created) => {
+            super::process::request_end(app, key.pid, *created, false, Some(key.clone()));
         }
-        UiAction::DisconnectHunterTcp(key) => {
-            let target = app
-                .state
-                .latest
-                .as_ref()
-                .and_then(|s| s.ports.iter().find(|p| key.matches(p)))
-                .map(|p| (p.local_addr.clone(), p.local_port, p.pid));
-            if let Some((addr, port, pid)) = target {
-                app.run_task(
-                    move || match disconnect_tcp_port_connections(&addr, port, pid) {
-                        Ok(0) => "该端口当前无活动 IPv4 TCP 连接可断开".to_owned(),
-                        Ok(n) => {
-                            super::fmt_u64("已断开 ", n as u64, " 条 TCP 连接（进程保留运行）")
-                        }
-                        Err(CoreError::AccessDenied) | Err(CoreError::Win32(5)) => {
-                            "需要管理员权限以断开 TCP 连接".to_owned()
-                        }
-                        Err(e) => super::fmt_err("断开 TCP 连接失败", &e),
-                    },
-                );
-            } else if let Some(ui) = &mut app.ui {
-                ui.show_toast("未找到目标端口条目（列表已更新）");
+        UiAction::DisconnectHunterTcp(_) => {
+            // A listener lacks the remote endpoint and a stable connection
+            // identity. Never interpret it as approval to drop all sessions.
+            if let Some(ui) = &mut app.ui {
+                ui.show_toast("监听端口无法唯一标识 TCP 会话，未断开任何连接");
             }
         }
         UiAction::CopyHunterPortName(key) => {
@@ -188,7 +180,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 });
             match name {
                 Some(name) => {
-                    let ok = copy_to_clipboard(hwnd, &name);
+                    let ok = app.write_input_clipboard(hwnd, &name);
                     if let Some(ui) = &mut app.ui {
                         ui.show_toast(if ok {
                             super::concat_str("已复制名称 ", &name, "")
@@ -213,7 +205,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 .map(velt_state::format_port_row_detail);
             match detail {
                 Some(text) => {
-                    let ok = copy_to_clipboard(hwnd, &text);
+                    let ok = app.write_input_clipboard(hwnd, &text);
                     if let Some(ui) = &mut app.ui {
                         ui.show_toast(if ok {
                             "已复制端口整行详情"

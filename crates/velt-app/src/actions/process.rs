@@ -11,9 +11,86 @@ use velt_ui::{AffinityPreset, UiAction};
 use windows::Win32::Foundation::HWND;
 
 use super::{DispatchFlow, fmt_err};
-use crate::{
-    VeltApp, copy_to_clipboard, open_file_location, post_snapshot_ready, resolve_process_path,
-};
+use crate::{VeltApp, open_file_location, resolve_process_path};
+
+/// Build a read-only confirmation from the displayed snapshot. The first
+/// request and the final click must resolve to the same process instances
+/// and listening endpoints. An unknown creation time cannot be confirmed.
+fn preview(
+    app: &VeltApp,
+    pid: u32,
+    created: i64,
+    tree: bool,
+    source_port: Option<std::sync::Arc<velt_ui::PortKey>>,
+) -> Option<velt_ui::ProcessEndPreview> {
+    let snapshot = app.state.latest.as_ref()?;
+    if pid <= 4 || created <= 0 || !app.state.is_process_live((pid, created)) {
+        return None;
+    }
+    let root = snapshot
+        .processes
+        .iter()
+        .find(|p| (p.pid, p.create_time) == (pid, created))?;
+    if source_port
+        .as_ref()
+        .is_some_and(|key| key.pid != pid || !snapshot.ports.iter().any(|port| key.matches(port)))
+    {
+        return None;
+    }
+    let mut members = vec![(pid, created)];
+    let mut ids = std::collections::HashSet::from([pid]);
+    if tree {
+        let mut children = std::collections::HashMap::<u32, Vec<_>>::new();
+        for sample in &snapshot.processes {
+            children.entry(sample.ppid).or_default().push(sample);
+        }
+        let mut index = 0;
+        while let Some(&(parent, born)) = members.get(index) {
+            index += 1;
+            for child in children.remove(&parent).into_iter().flatten() {
+                if child.pid <= 4 || child.create_time < born || !ids.insert(child.pid) {
+                    return None;
+                }
+                members.push((child.pid, child.create_time));
+            }
+        }
+        members.sort_unstable();
+    }
+    let mut ports: Vec<_> = snapshot
+        .ports
+        .iter()
+        .filter(|p| ids.contains(&p.pid))
+        .map(velt_ui::PortKey::from_port)
+        .collect();
+    ports.sort_by(|a, b| {
+        (a.pid, a.local_port, &a.local_addr).cmp(&(b.pid, b.local_port, &b.local_addr))
+    });
+    Some(velt_ui::ProcessEndPreview {
+        root: (pid, created),
+        name: root.name.clone(),
+        tree,
+        members,
+        ports,
+        source_port,
+    })
+}
+
+pub(super) fn request_end(
+    app: &mut VeltApp,
+    pid: u32,
+    created: i64,
+    tree: bool,
+    source_port: Option<std::sync::Arc<velt_ui::PortKey>>,
+) {
+    let request = preview(app, pid, created, tree, source_port);
+    if let Some(ui) = &mut app.ui {
+        if let Some(request) = request {
+            ui.open_process_end_confirm(request);
+        } else {
+            ui.show_toast("进程或监听端点已变化，无法确认操作范围");
+        }
+    }
+}
 
 #[inline(never)]
 fn kill_tree_task(app: &mut VeltApp, pid: u32, snap: std::sync::Arc<velt_core::SystemSnapshot>) {
@@ -87,12 +164,22 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             }
             app.refresh_selected_detail();
         }
-        UiAction::ToggleWatchProcessPid(pid) => {
+        UiAction::ToggleWatchProcessPid(pid, created) => {
+            if created <= 0 || !app.state.is_process_live((pid, created)) {
+                if let Some(ui) = &mut app.ui {
+                    ui.show_toast("目标进程实例已变化，未修改观察设置");
+                }
+                return Some(DispatchFlow::Continue);
+            }
             let target = app
                 .state
                 .latest
                 .as_ref()
-                .and_then(|s| s.processes.iter().find(|p| p.pid == pid))
+                .and_then(|s| {
+                    s.processes
+                        .iter()
+                        .find(|p| (p.pid, p.create_time) == (pid, created))
+                })
                 .cloned();
             if let Some(proc_item) = target {
                 let watching = app.state.process_watch.toggle_watch(
@@ -104,6 +191,12 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 app.save_process_watch();
                 if let Some(ui) = &mut app.ui {
                     ui.show_toast(match watching {
+                        Ok(_) if app.state.process_watch.load_issue().is_some() => {
+                            "原观察文件未能完整读取，仅临时更改，未覆盖原件".to_owned()
+                        }
+                        Ok(true) if proc_item.exe_path.is_empty() => {
+                            "已锁定当前实例，等待获取程序路径".to_owned()
+                        }
                         Ok(true) => super::concat_str("已开启进程观察: ", &proc_item.name, ""),
                         Ok(false) => super::concat_str("已停止进程观察: ", &proc_item.name, ""),
                         Err(_) => "最多保留 32 个程序的观察记录，已有记录未受影响".to_owned(),
@@ -190,14 +283,14 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         UiAction::CopyProcessPathPid(pid) => {
             let path = app.process_exe_path(pid);
             if path.is_empty() {
+                let ticket = app.begin_copy();
                 if let Some(worker) = &app.copy_path_worker {
-                    worker.request(pid);
+                    worker.request((ticket, pid));
+                } else if let Some(ui) = &mut app.ui {
+                    ui.show_toast("无法启动路径查询");
                 }
             } else {
-                if let Some(worker) = &app.copy_path_worker {
-                    worker.cancel();
-                }
-                let ok = copy_to_clipboard(hwnd, &path);
+                let ok = app.write_input_clipboard(hwnd, &path);
                 if let Some(ui) = &mut app.ui {
                     ui.show_toast(if ok {
                         "已复制进程路径"
@@ -209,6 +302,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         }
         UiAction::CopyProcessSha256Pid(pid) => {
             let path = app.process_exe_path(pid);
+            let ticket = app.begin_copy();
             let clip_slot = app.pending_clipboard.clone();
             app.run_task(move || {
                 let resolved = if !path.is_empty() {
@@ -221,10 +315,12 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 }
                 match compute_file_sha256(&resolved) {
                     Ok(sha256) => {
-                        if let Ok(mut slot) = clip_slot.lock() {
-                            *slot = Some(sha256);
-                        }
-                        "已复制文件 SHA-256".to_owned()
+                        clip_slot
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .finish(ticket, sha256);
+                        // The UI reports success only after the clipboard accepts the data.
+                        String::new()
                     }
                     Err(e) => super::fmt_err("计算 SHA-256 失败", &e),
                 }
@@ -254,7 +350,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             });
         }
         UiAction::CopyProcessPid(pid) => {
-            let ok = copy_to_clipboard(hwnd, &pid.to_string());
+            let ok = app.write_input_clipboard(hwnd, &pid.to_string());
             if let Some(ui) = &mut app.ui {
                 ui.show_toast(if ok {
                     super::fmt_u64("已复制 PID ", pid as u64, "")
@@ -302,26 +398,13 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             if let Some(ui) = &mut app.ui {
                 ui.show_toast(super::fmt_u64("正在为 PID ", pid as u64, " 生成转储..."));
             }
-            let toast_slot = app.pending_toast.clone();
-            let raw_hwnd = hwnd.0 as isize;
-            let spawned = std::thread::Builder::new()
-                .name("velt-minidump".into())
-                .spawn(Box::new(move || {
-                    let path = default_minidump_path(&name, pid);
-                    let msg = match write_minidump_for_instance(pid, Some(created), &path) {
-                        Ok(()) => super::concat_str("已生成转储: ", &path.to_string_lossy(), ""),
-                        Err(e) => super::fmt_err("创建转储失败", &e),
-                    };
-                    if let Ok(mut g) = toast_slot.lock() {
-                        *g = Some(msg);
-                    }
-                    post_snapshot_ready(raw_hwnd);
-                }) as Box<dyn FnOnce() + Send>);
-            if let Err(error) = spawned
-                && let Some(ui) = &mut app.ui
-            {
-                ui.show_toast(super::fmt_err("创建转储失败", &error));
-            }
+            app.run_task(move || {
+                let path = default_minidump_path(&name, pid);
+                match write_minidump_for_instance(pid, Some(created), &path) {
+                    Ok(()) => super::concat_str("已生成转储: ", &path.to_string_lossy(), ""),
+                    Err(e) => super::fmt_err("创建转储失败", &e),
+                }
+            });
         }
         UiAction::AnalyzeWaitChain(key) => {
             if app.state.contains_process_instance(key)
@@ -357,41 +440,58 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 ui.show_toast("本次运行不再提醒");
             }
         }
-        UiAction::EndSelected => {
+        UiAction::EndSelected | UiAction::EndTreeSelected => {
             if let Some((pid, created)) = app.state.selected_process {
                 if app.is_pid_visible(pid) {
-                    app.terminate_pid_with_toast(pid, created);
+                    request_end(
+                        app,
+                        pid,
+                        created,
+                        matches!(action, UiAction::EndTreeSelected),
+                        None,
+                    );
                 } else {
                     app.clear_selection_if_hidden();
                 }
             }
         }
-        UiAction::EndProcessPid(pid, created) => {
-            app.terminate_pid_with_toast(pid, created);
+        UiAction::EndProcessPid(pid, created) | UiAction::KillProcessTreePid(pid, created) => {
+            request_end(
+                app,
+                pid,
+                created,
+                matches!(action, UiAction::KillProcessTreePid(..)),
+                None,
+            );
         }
-        UiAction::EndTreeSelected => {
-            if let (Some((pid, created)), Some(snap)) =
-                (app.state.selected_process, app.state.latest.clone())
+        UiAction::ConfirmEndProcess(ref expected) => {
+            let (pid, created) = expected.root;
+            if !app
+                .ui
+                .as_mut()
+                .is_some_and(|ui| ui.take_delete_confirmation(action))
             {
-                if app.is_pid_visible(pid)
-                    && snap
-                        .processes
-                        .iter()
-                        .any(|p| p.pid == pid && p.create_time == created)
-                {
-                    kill_tree_task(app, pid, snap);
-                } else {
-                    app.clear_selection_if_hidden();
-                }
+                return Some(DispatchFlow::Continue);
             }
-        }
-        UiAction::KillProcessTreePid(pid, created) => {
-            if let Some(snap) = app.state.latest.clone().filter(|s| {
-                s.processes
-                    .iter()
-                    .any(|p| p.pid == pid && p.create_time == created)
-            }) {
-                kill_tree_task(app, pid, snap);
+            if preview(
+                app,
+                pid,
+                created,
+                expected.tree,
+                expected.source_port.clone(),
+            )
+            .as_ref()
+                != Some(expected.as_ref())
+            {
+                if let Some(ui) = &mut app.ui {
+                    ui.show_toast("进程或端口范围已变化，操作已取消");
+                }
+            } else if expected.tree {
+                if let Some(snapshot) = app.state.latest.clone() {
+                    kill_tree_task(app, pid, snapshot);
+                }
+            } else {
+                app.terminate_pid_with_toast(pid, created);
             }
         }
         UiAction::JumpToPpid(ppid) => {
@@ -529,7 +629,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                     }
                 })
                 .unwrap_or_default();
-            let msg = if !text.is_empty() && copy_to_clipboard(hwnd, &text) {
+            let msg = if !text.is_empty() && app.write_input_clipboard(hwnd, &text) {
                 "已复制命令行"
             } else {
                 "无可用命令行可复制"
@@ -561,7 +661,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                     detail.exe_path
                 };
             }
-            let msg = if !text.is_empty() && copy_to_clipboard(hwnd, &text) {
+            let msg = if !text.is_empty() && app.write_input_clipboard(hwnd, &text) {
                 "已复制命令行"
             } else {
                 "无可用命令行可复制"
@@ -694,7 +794,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 .and_then(|s| s.processes.iter().find(|p| p.pid == pid))
                 .map(|p| p.name.clone())
                 .unwrap_or_default();
-            let ok = !name.is_empty() && copy_to_clipboard(hwnd, &name);
+            let ok = !name.is_empty() && app.write_input_clipboard(hwnd, &name);
             if let Some(ui) = &mut app.ui {
                 ui.show_toast(if ok {
                     super::concat_str("已复制名称 ", &name, "")
@@ -721,7 +821,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 });
             let ok = detail
                 .as_deref()
-                .is_some_and(|text| copy_to_clipboard(hwnd, text));
+                .is_some_and(|text| app.write_input_clipboard(hwnd, text));
             if let Some(ui) = &mut app.ui {
                 ui.show_toast(if ok {
                     "已复制进程整行详情"

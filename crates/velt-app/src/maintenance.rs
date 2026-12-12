@@ -13,6 +13,7 @@ struct Pending {
     snapshot: Option<SnapshotWork>,
     history: Option<Option<u64>>,
     rules: Option<Arc<[WatchdogRule]>>,
+    settings: Option<crate::SettingsWrite>,
     stopping: bool,
 }
 
@@ -37,6 +38,7 @@ impl MaintenanceQueue {
                 }
                 pending.rules = Some(rules);
             }
+            Maintenance::Settings(write) => pending.settings = Some(write),
             Maintenance::Shutdown => {
                 pending.stopping = true;
                 pending.snapshot = None;
@@ -51,6 +53,9 @@ impl MaintenanceQueue {
         loop {
             if let Some(rules) = pending.rules.take() {
                 return Maintenance::Rules(rules);
+            }
+            if let Some(write) = pending.settings.take() {
+                return Maintenance::Settings(write);
             }
             if pending.stopping {
                 return Maintenance::Shutdown;

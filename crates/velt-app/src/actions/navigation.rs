@@ -327,7 +327,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         UiAction::RequestRestartExplorer => {
             if let Some(ui) = &mut app.ui {
                 ui.col_menu_open = false;
-                ui.restart_explorer_modal_open = true;
+                ui.open_restart_explorer_confirm();
             }
         }
         UiAction::CancelRestartExplorer => {
@@ -347,7 +347,15 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             if let Some(ui) = &mut app.ui {
                 ui.col_menu_open = false;
             }
-            if let Some(path) = crate::pick_save_csv_dialog(hwnd, default_name) {
+            #[cfg(test)]
+            let destination = if app.input_probe.is_some() {
+                Some(String::new())
+            } else {
+                crate::pick_save_csv_dialog(hwnd, default_name)
+            };
+            #[cfg(not(test))]
+            let destination = crate::pick_save_csv_dialog(hwnd, default_name);
+            if let Some(path) = destination {
                 let csv_data = match tab {
                     ActiveTab::Processes => {
                         let cols = app.ui.as_ref().map_or(
@@ -368,8 +376,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                                 show_threads: u.show_col_threads,
                             },
                         );
-                        let items = app.state.visible_process_items();
-                        velt_state::export_processes_csv(&items, cols)
+                        app.state.process_csv(cols)
                     }
                     ActiveTab::Services => {
                         let q = app.state.search_query.to_ascii_lowercase();
@@ -406,6 +413,11 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                     }
                     _ => String::new(),
                 };
+                #[cfg(test)]
+                if let Some(probe) = &mut app.input_probe {
+                    probe.csv = Some(csv_data);
+                    return Some(DispatchFlow::Continue);
+                }
                 let msg = match std::fs::write(&path, csv_data.as_bytes()) {
                     Ok(()) => super::concat_str("已导出 CSV: ", &path, ""),
                     Err(e) => super::fmt_err("导出 CSV 失败", &e),
@@ -439,6 +451,11 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 ui.reset_scroll();
             }
         }
+        UiAction::ToggleMessageDetails => {
+            if let Some(ui) = &mut app.ui {
+                ui.toggle_message_details();
+            }
+        }
         UiAction::OpenPalette => {
             if let Some(ui) = &mut app.ui {
                 ui.palette_open = true;
@@ -460,23 +477,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 ui.text_selected_all = false;
             }
         }
-        UiAction::ExecutePaletteIdx(idx) => {
-            let cmd_text = app
-                .ui
-                .as_ref()
-                .and_then(|ui| {
-                    ui.palette_suggestions(&app.state)
-                        .get(*idx)
-                        .map(|s| s.2.clone())
-                })
-                .unwrap_or_default();
-            if let Some(ui) = &mut app.ui {
-                ui.palette_open = false;
-            }
-            if !cmd_text.is_empty() {
-                app.execute_palette_command(&cmd_text);
-            }
-        }
+        UiAction::ExecutePaletteIdx(idx) => app.fill_palette_suggestion(*idx),
         _ => return None,
     }
     Some(DispatchFlow::Continue)

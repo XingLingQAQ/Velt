@@ -172,12 +172,34 @@ fn change_autostart(app: &mut VeltApp, elevated: bool) {
     }
 }
 
-fn apply_full_settings(app: &mut VeltApp, hwnd: HWND, next: VeltSettings, toast_msg: &'static str) {
-    {
-        let mut st = app.pill_shared.borrow_mut();
-        st.settings = next.clone();
-        st.save_settings();
+/// A configuration file is not consent to ask Windows for elevation.
+fn imported_permission(
+    requested: bool,
+    already_opted_in: bool,
+    confirm: impl FnOnce() -> bool,
+) -> bool {
+    requested && (already_opted_in || confirm())
+}
+
+fn confirm_import_permission(hwnd: HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_YESNO, MessageBoxW,
+    };
+    // SAFETY: The dialog is modal to the live window and uses static UTF-16 literals.
+    unsafe {
+        MessageBoxW(
+            Some(hwnd),
+            windows::core::w!(
+                "这份配置将默认运行权限设为管理员。下次手动启动时，Windows 会请求确认。是否导入此选择？选择“否”将使用普通用户，其他配置照常导入。"
+            ),
+            windows::core::w!("确认默认运行权限"),
+            MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
+        ) == IDYES
     }
+}
+
+fn apply_full_settings(app: &mut VeltApp, hwnd: HWND, next: VeltSettings, toast_msg: &'static str) {
+    app.pill_shared.borrow_mut().settings = next.clone();
     app.sync_theme(hwnd);
     set_window_topmost(hwnd, next.always_on_top);
     app.restart_collector(next.sample_interval_ms);
@@ -195,6 +217,7 @@ fn apply_full_settings(app: &mut VeltApp, hwnd: HWND, next: VeltSettings, toast_
     app.configure_global_hotkey(hwnd, 1, next.toggle_pill_hotkey, false);
     app.configure_memory_hotkey(hwnd, next.memory_clean_hotkey, false);
     app.configure_global_hotkey(hwnd, 3, next.hunter_hotkey, false);
+    app.pill_shared.borrow_mut().save_settings();
     app.set_floating_pill_enabled(next.floating_pill_enabled);
     app.set_taskbar_display_enabled(next.taskbar_display_enabled);
     sync_floating_pill_layout(&app.pill_shared);
@@ -221,6 +244,10 @@ fn apply_full_settings(app: &mut VeltApp, hwnd: HWND, next: VeltSettings, toast_
         ui.close_behavior = next.close_behavior;
         ui.esc_closes_window = next.esc_closes_window;
         ui.always_on_top = next.always_on_top;
+        ui.default_permission_pending = app.pill_shared.borrow().settings_dirty
+            && (ui.default_permission_pending
+                || ui.default_run_as_admin != next.default_run_as_admin);
+        ui.default_run_as_admin = next.default_run_as_admin;
         ui.trim_on_tray_hide = next.trim_on_tray_hide;
         ui.set_render_preference(if next.hardware_acceleration {
             velt_ui::painter::RenderPreference::Auto
@@ -253,12 +280,17 @@ fn apply_full_settings(app: &mut VeltApp, hwnd: HWND, next: VeltSettings, toast_
         };
         ui.taskbar_show_tray_preview = next.taskbar_show_tray_preview;
         ui.taskbar_display_auto_hide_fullscreen = next.taskbar_display_auto_hide_fullscreen;
-        ui.toggle_window_hotkey = next.toggle_window_hotkey;
-        ui.toggle_pill_hotkey = next.toggle_pill_hotkey;
-        ui.memory_clean_hotkey = next.memory_clean_hotkey;
-        ui.hunter_hotkey = next.hunter_hotkey;
+
         ui.sync_anomaly_notifications(&app.state.leak_detector);
-        ui.show_toast(toast_msg);
+        ui.show_toast(
+            if ui.default_permission_pending
+                && app.pill_shared.borrow().settings_warning().is_some()
+            {
+                "默认运行权限未保存，请重试或导出备份"
+            } else {
+                toast_msg
+            },
+        );
     }
 }
 
@@ -936,7 +968,6 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         }
         UiAction::SetUpdateStrategy(strategy) => {
             let policy = match strategy {
-                1 => velt_core::UpdatePolicy::Auto,
                 2 => velt_core::UpdatePolicy::Manual,
                 _ => velt_core::UpdatePolicy::Notify,
             };
@@ -951,11 +982,30 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 ui.auto_update = auto_upd;
             }
         }
+        UiAction::RetrySettingsSave => {
+            let msg = app.pill_shared.borrow_mut().retry_settings();
+            if let Some(ui) = &mut app.ui {
+                ui.show_toast(msg);
+            }
+        }
         UiAction::ExportSettingsJson => {
             if let Some(path) = pick_save_json_dialog(hwnd, "velt-settings.json") {
                 let json = serialize_settings_json(&app.pill_shared.borrow().settings);
-                let msg = match std::fs::write(&path, json) {
+                let result = if app.pill_shared.borrow().settings_warning().is_some() {
+                    // In recovery mode a backup must never replace the protected original.
+                    use std::io::Write;
+                    std::fs::File::create_new(&path).and_then(|mut out| {
+                        out.write_all(json.as_bytes())?;
+                        out.sync_all()
+                    })
+                } else {
+                    std::fs::write(&path, json)
+                };
+                let msg = match result {
                     Ok(()) => "配置已导出为 JSON 文件",
+                    Err(ref err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                        "备份文件已存在，请选择一个新文件名"
+                    }
                     Err(_) => "导出配置文件失败，请检查目标路径权限",
                 };
                 if let Some(ui) = &mut app.ui {
@@ -967,8 +1017,18 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             if let Some(path) = pick_open_json_dialog(hwnd) {
                 match std::fs::read_to_string(&path) {
                     Ok(text) => {
-                        if let Some(imported) = parse_settings_json(&text) {
-                            apply_full_settings(app, hwnd, imported, "已导入配置文件并生效");
+                        if let Some(mut imported) = parse_settings_json(&text) {
+                            let current = app.pill_shared.borrow().settings.default_run_as_admin;
+                            imported.default_run_as_admin =
+                                imported_permission(imported.default_run_as_admin, current, || {
+                                    confirm_import_permission(hwnd)
+                                });
+                            apply_full_settings(
+                                app,
+                                hwnd,
+                                imported,
+                                "已导入配置；默认运行权限在下次手动启动生效",
+                            );
                         } else if let Some(ui) = &mut app.ui {
                             ui.show_toast("配置文件格式无效");
                         }
@@ -1067,16 +1127,31 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 ui.show_toast(msg);
             }
         }
-        UiAction::RequestElevation => {
-            let ok = app.request_elevated_takeover(Some(hwnd));
+        UiAction::SetDefaultRunAsAdmin(admin) => {
+            let (pending, warning) = {
+                let mut st = app.pill_shared.borrow_mut();
+                if st.settings.default_run_as_admin != admin {
+                    st.settings.default_run_as_admin = admin;
+                    st.save_settings();
+                }
+                (st.settings_dirty, st.settings_warning())
+            };
             if let Some(ui) = &mut app.ui {
-                ui.show_toast(if ok {
-                    "正在请求 UAC 管理员提权..."
+                ui.default_run_as_admin = admin;
+                ui.default_permission_pending = pending;
+                ui.settings_warning = warning;
+                ui.show_toast(if warning.is_some() {
+                    "默认运行权限未保存，请重试或导出备份"
+                } else if admin {
+                    "保存后，下次手动启动将请求 Windows 管理员确认"
                 } else {
-                    "已取消或未能发起 UAC 提权"
+                    "保存后，下次手动启动不主动提权"
                 });
             }
         }
+        // The settings button and the command palette share one explicit
+        // restart path, including the already-elevated guard and UAC result.
+        UiAction::RequestElevation => app.execute_palette_command("elevate"),
         UiAction::CycleRuleAction => {
             if let Some(ui) = &mut app.ui {
                 ui.rule_action_idx = (ui.rule_action_idx + 1) % 3;
@@ -1297,6 +1372,36 @@ mod tests {
     use super::{apply_autostart_toggle, autostart_toggle_plan, normal_startup_error};
     use std::cell::RefCell;
     use velt_core::{CoreError, autostart_task::TaskStatus};
+
+    #[test]
+    fn default_run_permission_import_is_opt_in_and_reset_is_plain() {
+        use velt_core::{VeltSettings, parse_settings_json, serialize_settings_json};
+        let source = VeltSettings {
+            default_run_as_admin: true,
+            ..Default::default()
+        };
+        let imported = parse_settings_json(&serialize_settings_json(&source)).unwrap();
+        assert!(!super::imported_permission(
+            imported.default_run_as_admin,
+            false,
+            || false
+        ));
+        assert!(super::imported_permission(
+            imported.default_run_as_admin,
+            false,
+            || true
+        ));
+        assert!(super::imported_permission(true, true, || panic!(
+            "already opted in"
+        )));
+        let old = parse_settings_json("{}").unwrap();
+        assert!(!super::imported_permission(
+            old.default_run_as_admin,
+            true,
+            || panic!("old file")
+        ));
+        assert!(!VeltSettings::default().default_run_as_admin);
+    }
 
     #[test]
     fn disabling_normal_startup_never_queries_elevated_startup() {
