@@ -5,7 +5,7 @@
   <p>
     <a href="https://github.com/XingLingQAQ/Velt/releases/latest"><img src="https://img.shields.io/github/v/release/XingLingQAQ/Velt?style=flat-square&color=111827&label=release" alt="Latest Release" /></a>
     <img src="https://img.shields.io/badge/license-MIT-4b5563?style=flat-square" alt="MIT License" />
-    <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20%2F%20Server-1d4ed8?style=flat-square" alt="Windows 10/11 / Server" />
+    <img src="https://img.shields.io/badge/platform-Windows%2010%20(1703%2B)%20%2F%2011-1d4ed8?style=flat-square" alt="Windows 10 (1703+) / 11" />
     <img src="https://img.shields.io/badge/size-~1%20MB-047857?style=flat-square" alt="~1 MB" />
   </p>
 </div>
@@ -26,11 +26,11 @@
 
 ## 下载与安装
 
-前往 **[GitHub Releases](https://github.com/XingLingQAQ/Velt/releases/latest)** 下载最新版本，支持 **Windows 10 / Windows 11（x64 与 ARM64）** 及 Windows Server：
+前往 **[GitHub Releases](https://github.com/XingLingQAQ/Velt/releases/latest)** 下载最新版本，支持 **Windows 10（1703 及以上）/ Windows 11**（x64 与 ARM64）及带桌面体验的 Windows Server：
 
-- **安装版（推荐）**：下载 `*-setup.exe`，提供简洁的安装向导、开始菜单快捷方式与标准系统卸载入口，并支持自动检查更新。
+- **安装版（推荐）**：下载 `*-setup.exe`，提供安装向导、开始菜单快捷方式与标准系统卸载入口，支持检查稳定版更新并跳转发布页手动下载安装。
 - **绿色免安装版**：下载 `*-x64.exe` 或 `*-arm64.exe`，单文件体积约 **1.0 MB**，无需安装任何运行库，双击即可直接运行。
-- **权限说明**：Velt 默认以**普通用户权限**直接运行，启动不弹管理员提示；仅在需要结束受保护的系统进程或开启「替换系统任务管理器」等操作时，才会按需请求管理员权限。
+- **运行权限**：默认以普通用户权限启动。可在 **设置 → 系统与配置** 查看当前权限、立即以管理员身份重启，或将默认运行权限设为「管理员」（保存后在下次手动打开 `velt.exe` 时生效，不影响开机自启动策略）。
 
 ## 为什么选择 Velt
 
@@ -42,9 +42,9 @@
 ## 主要功能
 
 - **进程管理与详情检查**：支持按应用分组与专业列表切换，可查看父子进程层级、浏览器/编辑器子进程用途、数字签名、打开的文件与环境变量；支持**按住 `Ctrl` 暂时冻结列表**方便点选，也支持从标题栏拖出**十字准星**直接定位任意桌面窗口对应的进程。可随时调整优先级、开启省电效率模式或导出转储文件。
-- **性能监控与 7 天历史**：实时查看 CPU（总览与分核曲线）、内存、多块独立 GPU 与显存、多块硬盘的健康状态与温度、多网卡实时速率；后台自动记录最近 7 天趋势，在 24 小时和 7 天视图中悬停即可看到当时占用最高的前 3 个进程。
+- **性能监控与 30 天本地历史**：实时查看 CPU（总览与分核曲线）、内存、多块独立 GPU 与显存、多块硬盘的健康状态与温度、多网卡实时速率；后台约每分钟记录系统历史并保留 30 天，提供 24 小时 / 7 天趋势及 30 天热力图（手动进程观察窗口为 7 天，详见 [使用说明](docs/user-guide.md)）。
 - **一键内存清理与全局热键**：直观展示物理内存与缓存占用，提供温和与深度两级清理（自动跳过系统关键进程）；支持**按内存阈值或定时自动清理**，也可在设置中绑定**全局快捷键**（如 `Ctrl+Alt+M`）随时清理。
-- **文件占用与端口释放**：选择或直接拖入文件/文件夹，立刻查出哪个程序锁住了它；端口页支持按 `:80`、`:3000`、`:8080` 等常用端口快速筛选，支持不结束进程直接断开单条网络连接，以及一键刷新 DNS 缓存。
+- **文件占用与端口定位**：选择或直接拖入文件/文件夹，立刻查出占用它的进程；端口页支持按 `:80`、`:3000`、`:8080` 等常用端口精确筛选、定位并结束占用进程，以及一键刷新 DNS 缓存。
 - **桌面浮窗与任务栏停靠**：提供极简胶囊、双行卡片（带快捷清理按钮）和紧凑微标条三种置顶监控样式，可自选显示指标、调节透明度、开启鼠标穿透或全屏自动隐藏；支持直接停靠到 **Windows 11 任务栏左侧或右侧**。
 - **服务、启动项与用户会话**：直接管理 Windows 服务启停、开关开机自启项、查看当前登录会话，并支持**开机静默自启到托盘**。
 - **个性化主题与异常提醒**：内置浅色、深色与**跟随系统自动切换**三种模式，提供多套预设与**自定义强调色**；内置资源异常监控，进程内存持续异常上涨或触发自定义规则时会及时提醒。
@@ -90,9 +90,26 @@ cargo run -p velt-app
 # 运行全量测试
 cargo test --workspace
 
-# 编译发布版本（输出至 target/release/velt.exe）
-cargo build --release
+# 编译便携版主程序（输出至 target/release/velt.exe）
+cargo build --locked --release -p velt-app
 ```
+
+构建安装包时需通过 `VELT_PAYLOAD_PATH` 显式指定同版本 `velt.exe` 路径，并可用 `scripts/verify-pair.py` 校验便携版与安装包内嵌负载的一致性（PowerShell）：
+
+```powershell
+cargo build --locked --release -p velt-app
+$env:VELT_PAYLOAD_PATH = (Resolve-Path target/release/velt.exe)
+try {
+    cargo build --locked --release -p velt-setup
+    $version = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages |
+        Where-Object name -eq 'velt-app' | Select-Object -ExpandProperty version
+    python scripts/verify-pair.py target/release x64 "v$version"
+} finally {
+    Remove-Item Env:VELT_PAYLOAD_PATH -ErrorAction SilentlyContinue
+}
+```
+
+如需构建极致体积版本，可通过 `VELT_NIGHTLY=nightly-YYYY-MM-DD scripts/build-release-min.sh` 指定已安装的 nightly 工具链。
 
 欢迎通过 GitHub **Issue** 反馈问题与建议，或直接提交 **Pull Request**。
 
