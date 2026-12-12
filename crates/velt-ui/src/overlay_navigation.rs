@@ -319,20 +319,26 @@ impl VeltUi {
             return;
         };
         let t = self.theme;
+        let text_w = MESSAGE_MODAL_W - MESSAGE_MODAL_PAD_X * 2.0;
+        let wrapped_lines = count_wrapped_lines(&self.painter, message, text_w);
+        let layout = MessageModalLayout::for_line_count(wrapped_lines);
+        self.overlay.pages = layout.total_pages;
+        self.overlay.page = self.overlay.page.min(layout.total_pages.saturating_sub(1));
+
         let card = widgets::draw_modal_card(
             &self.painter,
             &t,
             &mut self.hit_regions,
             Rect::new(0., 0., self.width, self.height),
-            (460., 316.),
+            (layout.card_w, layout.card_h),
             0.28,
             UiAction::ToggleMessageDetails,
         );
-        let x = card.x + 18.;
-        let w = card.w - 36.;
+        let x = card.x + MESSAGE_MODAL_PAD_X;
+        let w = card.w - MESSAGE_MODAL_PAD_X * 2.0;
         self.painter.draw_text(
             "最近消息",
-            Rect::new(x, card.y + 14., w, 24.),
+            Rect::new(x, card.y + 16., w, 24.),
             FontStyle::Brand,
             TextAlign::Left,
             &t.text_1,
@@ -340,40 +346,43 @@ impl VeltUi {
         self.overlay.pages = draw_pages(
             &self.painter,
             message,
-            Rect::new(x, card.y + 49., w, 160.),
+            Rect::new(x, card.y + layout.body_y_off, w, layout.body_h),
             self.overlay.page,
-            8,
+            MESSAGE_MAX_ROWS,
             &t.text_1,
         );
-        let status = match self.overlay.copy_status {
-            Some(true) => "已复制完整内容",
-            Some(false) => "复制失败，请重试",
-            None => "Ctrl+C 复制全文",
-        };
+        let meta = format_message_meta(
+            &mut self.fmt_buf,
+            index + 1,
+            self.overlay.messages.len(),
+            self.overlay.page + 1,
+            self.overlay.pages,
+        );
         self.painter.draw_text(
-            format_text(
-                &mut self.fmt_buf,
-                format_args!(
-                    "← → 消息 {}/{}     PgUp/PgDn 页 {}/{}",
-                    index + 1,
-                    self.overlay.messages.len(),
-                    self.overlay.page + 1,
-                    self.overlay.pages
-                ),
-            ),
-            Rect::new(x, card.y + 218., w, 22.),
+            meta,
+            Rect::new(x, card.y + layout.meta_y_off, w, 20.),
             FontStyle::Small,
             TextAlign::Left,
             &t.text_2,
         );
+        let (status, status_color) = match self.overlay.copy_status {
+            Some(true) => ("已复制完整内容", &t.success),
+            Some(false) => ("复制失败，请重试", &t.danger),
+            None => ("Ctrl+C 复制全文", &t.text_2),
+        };
         self.painter.draw_text(
             status,
-            Rect::new(x, card.y + 264., w - 110., 30.),
+            Rect::new(x, card.y + layout.footer_y_off, w - 110., 30.),
             FontStyle::Small,
             TextAlign::Left,
-            &t.text_1,
+            status_color,
         );
-        let close = Rect::new(card.x + card.w - 112., card.y + 264., 94., 30.);
+        let close = Rect::new(
+            card.x + card.w - MESSAGE_MODAL_PAD_X - 94.,
+            card.y + layout.footer_y_off,
+            94.,
+            30.,
+        );
         self.draw_outline_btn_inner(
             close,
             "关闭 · Esc",
@@ -388,8 +397,101 @@ impl VeltUi {
     }
 }
 
+const MESSAGE_MODAL_W: f32 = 460.0;
+const MESSAGE_MODAL_PAD_X: f32 = 18.0;
+const MESSAGE_LINE_H: f32 = 20.0;
+const MESSAGE_MAX_ROWS: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct MessageModalLayout {
+    pub card_w: f32,
+    pub card_h: f32,
+    pub body_y_off: f32,
+    pub body_h: f32,
+    pub meta_y_off: f32,
+    pub footer_y_off: f32,
+    pub visible_rows: usize,
+    pub total_pages: usize,
+}
+
+impl MessageModalLayout {
+    pub(crate) fn for_line_count(wrapped_lines: usize) -> Self {
+        let lines = wrapped_lines.max(1);
+        let visible_rows = lines.min(MESSAGE_MAX_ROWS);
+        let total_pages = lines.div_ceil(MESSAGE_MAX_ROWS);
+        let body_y_off = 50.0;
+        let body_h = visible_rows as f32 * MESSAGE_LINE_H;
+        let meta_y_off = body_y_off + body_h + 14.0;
+        let footer_y_off = meta_y_off + 20.0 + 14.0;
+        let card_h = footer_y_off + 30.0 + 16.0;
+        Self {
+            card_w: MESSAGE_MODAL_W,
+            card_h,
+            body_y_off,
+            body_h,
+            meta_y_off,
+            footer_y_off,
+            visible_rows,
+            total_pages,
+        }
+    }
+}
+
+pub(crate) fn format_message_meta(
+    buf: &mut String,
+    msg_num: usize,
+    msg_total: usize,
+    page_num: usize,
+    total_pages: usize,
+) -> &str {
+    if total_pages > 1 {
+        format_text(
+            buf,
+            format_args!(
+                "← → 消息 {msg_num}/{msg_total}     PgUp/PgDn 页 {page_num}/{total_pages}"
+            ),
+        )
+    } else {
+        format_text(buf, format_args!("← → 消息 {msg_num}/{msg_total}"))
+    }
+}
+
 // Conservative character budget plus measured wrapping handles paths with no spaces.
 // Page through all Unicode scalar boundaries; never truncate the original clipboard data.
+fn for_each_wrapped_line(
+    painter: &Painter,
+    text: &str,
+    max_w: f32,
+    mut visit: impl FnMut(usize, &str),
+) -> usize {
+    let mut line = 0;
+    for paragraph in text.split('\n') {
+        let mut tail = paragraph;
+        loop {
+            let mut end = tail.char_indices().nth(52).map_or(tail.len(), |(n, _)| n);
+            while end > 0 && painter.measure_text_width(&tail[..end], FontStyle::Small) > max_w - 4.
+            {
+                let prev = tail[..end].char_indices().next_back().map_or(0, |(i, _)| i);
+                if prev == 0 {
+                    break;
+                }
+                end = prev;
+            }
+            visit(line, &tail[..end]);
+            line += 1;
+            if end == tail.len() {
+                break;
+            }
+            tail = &tail[end..];
+        }
+    }
+    line
+}
+
+pub(super) fn count_wrapped_lines(painter: &Painter, text: &str, max_w: f32) -> usize {
+    for_each_wrapped_line(painter, text, max_w, |_, _| {})
+}
+
 pub(super) fn draw_pages(
     painter: &Painter,
     text: &str,
@@ -398,36 +500,22 @@ pub(super) fn draw_pages(
     rows: usize,
     color: &D2D1_COLOR_F,
 ) -> usize {
-    let mut line = 0;
-    for paragraph in text.split('\n') {
-        let mut tail = paragraph;
-        loop {
-            let mut end = tail.char_indices().nth(52).map_or(tail.len(), |(n, _)| n);
-            while end > 0
-                && painter.measure_text_width(&tail[..end], FontStyle::Small) > area.w - 4.
-            {
-                let prev = tail[..end].char_indices().next_back().map_or(0, |(i, _)| i);
-                if prev == 0 {
-                    break;
-                }
-                end = prev;
-            }
-            if line / rows == page {
-                painter.draw_text(
-                    &tail[..end],
-                    Rect::new(area.x, area.y + (line % rows) as f32 * 20., area.w, 20.),
-                    FontStyle::Small,
-                    TextAlign::Left,
-                    color,
-                );
-            }
-            line += 1;
-            if end == tail.len() {
-                break;
-            }
-            tail = &tail[end..];
+    let line = for_each_wrapped_line(painter, text, area.w, |idx, slice| {
+        if idx / rows == page {
+            painter.draw_text(
+                slice,
+                Rect::new(
+                    area.x,
+                    area.y + (idx % rows) as f32 * MESSAGE_LINE_H,
+                    area.w,
+                    MESSAGE_LINE_H,
+                ),
+                FontStyle::Small,
+                TextAlign::Left,
+                color,
+            );
         }
-    }
+    });
     line.div_ceil(rows)
 }
 
@@ -776,6 +864,50 @@ mod tests {
         assert_eq!(ui.visible_message(), Some(visible.as_str()));
         ui.overlay_key(27, false);
         assert!(ui.visible_message().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn message_modal_layout_adapts_height_and_hides_single_page_hint() -> windows_core::Result<()> {
+        let ui = VeltUi::new(96)?;
+        let text_w = MESSAGE_MODAL_W - MESSAGE_MODAL_PAD_X * 2.0;
+
+        let short_lines = count_wrapped_lines(&ui.painter, "已设为系统默认任务管理器", text_w);
+        assert_eq!(short_lines, 1);
+        let short_layout = MessageModalLayout::for_line_count(short_lines);
+        assert_eq!(short_layout.visible_rows, 1);
+        assert_eq!(short_layout.total_pages, 1);
+        assert_eq!(short_layout.body_h, MESSAGE_LINE_H);
+        assert!(short_layout.card_h < 200.0);
+
+        let mid_lines = count_wrapped_lines(&ui.painter, "第一行\n第二行\n第三行", text_w);
+        assert_eq!(mid_lines, 3);
+        let mid_layout = MessageModalLayout::for_line_count(mid_lines);
+        assert_eq!(mid_layout.visible_rows, 3);
+        assert_eq!(mid_layout.total_pages, 1);
+        assert!(mid_layout.card_h > short_layout.card_h);
+
+        let long_msg = "详细诊断信息：服务与进程监控日志记录。".repeat(25);
+        let long_lines = count_wrapped_lines(&ui.painter, &long_msg, text_w);
+        assert!(long_lines > MESSAGE_MAX_ROWS);
+        let long_layout = MessageModalLayout::for_line_count(long_lines);
+        assert_eq!(long_layout.visible_rows, MESSAGE_MAX_ROWS);
+        assert!(long_layout.total_pages >= 2);
+        assert_eq!(long_layout.body_h, MESSAGE_MAX_ROWS as f32 * MESSAGE_LINE_H);
+        assert!(long_layout.card_h > mid_layout.card_h);
+        assert_eq!(
+            long_layout.card_h,
+            MessageModalLayout::for_line_count(100).card_h
+        );
+
+        let mut buf = String::new();
+        let single_meta = format_message_meta(&mut buf, 2, 12, 1, short_layout.total_pages);
+        assert_eq!(single_meta, "← → 消息 2/12");
+        assert!(!single_meta.contains("PgUp/PgDn"));
+
+        let multi_meta = format_message_meta(&mut buf, 2, 12, 1, long_layout.total_pages);
+        assert!(multi_meta.contains("← → 消息 2/12"));
+        assert!(multi_meta.contains("PgUp/PgDn 页 1/"));
         Ok(())
     }
 }
