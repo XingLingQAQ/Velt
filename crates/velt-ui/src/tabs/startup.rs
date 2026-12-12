@@ -93,11 +93,14 @@ impl VeltUi {
             (body.w - 40.0).max(40.0),
             COLHDR_H - 4.0,
         );
-        let name_w = self.col_w(3, 0, 200.0);
-        let impact_w = 72.0;
-        let src_w = self.col_w(3, 1, 104.0);
         let state_w = 64.0;
-        let cmd_w = (hdr.w - name_w - impact_w - src_w - state_w).max(80.0);
+        let [name_w, cmd_w, impact_w, src_w] = crate::shell_layout::table_columns(
+            hdr.w,
+            [self.col_w(3, 0, 200.0), 80., 72., self.col_w(3, 1, 104.0)],
+            [110., 72., 58., 70.],
+            1,
+            state_w,
+        );
 
         self.painter.draw_text(
             "应用",

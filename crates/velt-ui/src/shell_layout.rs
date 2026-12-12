@@ -26,10 +26,142 @@ impl ShellLayout {
     }
 }
 
+/// Keep the selected pill, click target, and footer rules on the same DIP grid.
+/// The footer never borrows space from the scrollable settings page.
+#[derive(Clone, Copy)]
+pub(crate) struct SidebarNav {
+    pub(crate) headings: bool,
+    pub(crate) divider: f32,
+    pub(crate) version_divider: f32,
+    top: f32,
+    step: f32,
+}
+
+impl SidebarNav {
+    pub(crate) fn new(height: f32) -> Self {
+        let bottom = height.round();
+        let divider = bottom - 80.5;
+        let headings = divider >= 349.0;
+        let top = if headings { 68.0 } else { 46.0 };
+        let step = if headings {
+            35.0
+        } else {
+            ((divider - 3.0 - top) / 7.0).floor().clamp(1.0, 35.0)
+        };
+        Self {
+            headings,
+            divider,
+            version_divider: bottom - 30.5,
+            top,
+            step,
+        }
+    }
+
+    pub(crate) fn button(self, index: usize) -> Rect {
+        let (y, h) = if index == 7 {
+            (self.divider + 8.5, 33.0)
+        } else {
+            let gap = if self.headings && index >= 5 {
+                30.0
+            } else {
+                0.0
+            };
+            (
+                self.top + self.step * index as f32 + gap,
+                (self.step - 2.0).max(1.0),
+            )
+        };
+        Rect::new(10.0, y, SIDEBAR_W - 20.0, h)
+    }
+
+    pub(crate) fn version(self) -> Rect {
+        Rect::new(18.0, self.version_divider + 4.5, SIDEBAR_W - 76.0, 22.0)
+    }
+
+    pub(crate) fn architecture(self) -> Rect {
+        Rect::new(SIDEBAR_W - 56.0, self.version().y, 38.0, self.version().h)
+    }
+}
+
+/// Reserve the complete action column first, including inter-button spacing.
+/// Apply the persisted widths as preferences, not hard minima. Restoring a
+/// wide window therefore restores a user's widths without clipped row hits.
+pub(crate) fn table_columns<const N: usize>(
+    available: f32,
+    desired: [f32; N],
+    minimum: [f32; N],
+    flex: usize,
+    action_width: f32,
+) -> [f32; N] {
+    let budget = (available - action_width).max(0.0);
+    let min_total = minimum.iter().sum::<f32>();
+    let mut widths: [f32; N] = std::array::from_fn(|i| {
+        if desired[i].is_finite() {
+            desired[i].max(minimum[i])
+        } else {
+            minimum[i]
+        }
+    });
+    let total = widths.iter().sum::<f32>();
+    if total > budget {
+        let available_extra = (budget - min_total).max(0.0);
+        let fraction = available_extra / (total - min_total).max(1.0);
+        let scale = (budget / min_total.max(1.0)).min(1.0);
+        for i in 0..N {
+            widths[i] = (minimum[i] * scale + (widths[i] - minimum[i]) * fraction).floor();
+        }
+    }
+    widths[flex] += budget - widths.iter().sum::<f32>();
+    widths
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use taffy::{AvailableSpace, Dimension, FlexDirection, Size, Style, TaffyError, TaffyTree};
+
+    #[test]
+    fn table_actions_fit_a_minimum_client_and_persisted_oversize_columns() {
+        for width in [683., 720., 800., 960., 1240.] {
+            let available = width - SIDEBAR_W - 40.;
+            for drag in [false, true] {
+                let name = if drag { 720. } else { 170. };
+                let secondary = if drag { 320. } else { 66. };
+                let users = table_columns(
+                    available,
+                    [140., 108., 94., 82., 102.],
+                    [110., 50., 56., 58., 76.],
+                    0,
+                    96.,
+                );
+                let services = table_columns(
+                    available,
+                    [name, secondary, 80., 84., 90.],
+                    [106., 48., 42., 58., 64.],
+                    2,
+                    128.,
+                );
+                let startup = table_columns(
+                    available,
+                    [name, 80., 72., secondary],
+                    [110., 72., 58., 70.],
+                    1,
+                    64.,
+                );
+                for (cols, reserved, controls) in [
+                    (users.as_slice(), 96., 74.),
+                    (services.as_slice(), 128., 114.),
+                    (startup.as_slice(), 64., 32.),
+                ] {
+                    assert!(cols.iter().all(|w| *w > 0.));
+                    let edge = cols.iter().sum::<f32>();
+                    assert_eq!(edge + reserved, available);
+                    let right = (edge + (reserved - controls) / 2.).round() + controls;
+                    assert!(right <= available);
+                }
+            }
+        }
+    }
 
     #[test]
     fn fixed_shell_matches_dynamic_flexbox_tree() -> Result<(), TaffyError> {

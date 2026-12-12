@@ -60,8 +60,10 @@ fn build_realistic_state() -> AppState {
         let snap = SystemSnapshot {
             timestamp_ms: 1_765_000_000_000 + (idx as u64) * 1000,
             summary: SystemSummary {
+                cpu_pending: false,
+                net_pending_luids: Vec::new(),
                 total_cpu_percent: cpu,
-                memory_used_bytes: used_mem,
+                memory_used_bytes: used_mem - (19 - idx as u64) * 96 * 1024 * 1024,
                 memory_total_bytes: total_mem,
                 memory_committed_bytes: 18_400_000_000,
                 memory_commit_limit_bytes: 36_800_000_000,
@@ -73,9 +75,9 @@ fn build_realistic_state() -> AppState {
                 disks: Vec::new(),
                 net_rx_bytes_per_sec: 1_887_436, // ~1.8 MB/s
                 net_tx_bytes_per_sec: 241_664,   // ~236 KB/s
-                cpu_name: "AMD Ryzen 9 9950X 16-Core Processor".to_owned(),
+                cpu_name: "示例处理器 · 16 核心".to_owned(),
                 cpu_mhz: 4300,
-                net_adapter_name: "Intel(R) Ethernet Controller I226-V".to_owned(),
+                net_adapter_name: "示例以太网适配器".to_owned(),
                 net_adapters: Vec::new(),
                 active_net_adapter_luid: None,
                 net_link_speed_bps: 2_500_000_000,
@@ -85,14 +87,14 @@ fn build_realistic_state() -> AppState {
                 handle_count: 118_420,
                 logical_cpus: 32,
                 per_core_cpu: vec![cpu; 32],
-                gpu_name: "NVIDIA GeForce RTX 4080 SUPER".to_owned(),
+                gpu_name: "示例显卡 · 16 GB".to_owned(),
                 gpu_vram_total_bytes: 16 * 1024 * 1024 * 1024,
                 gpu_vram_used_bytes: 3_600_000_000,
                 gpu_shared_vram_used_bytes: 420_000_000,
                 gpu_utilization_percent: 14.0,
                 gpus: vec![GpuAdapterSample {
                     luid: 1,
-                    name: "NVIDIA GeForce RTX 4080 SUPER".to_owned(),
+                    name: "示例显卡 · 16 GB".to_owned(),
                     vendor_id: 0x10DE,
                     utilization_percent: 14.0,
                     vram_used_bytes: 3_600_000_000,
@@ -110,6 +112,9 @@ fn build_realistic_state() -> AppState {
                 self_private_bytes: 28 * 1024 * 1024,
                 uptime_secs: 18_540,
                 telemetry_pending: false,
+                network_status: velt_core::SampleStatus::Ready,
+                port_status: velt_core::SampleStatus::Ready,
+                pid_rates_pending: Vec::new(),
             },
             processes: Vec::new(),
             ports: Vec::new(),
@@ -492,7 +497,7 @@ fn render_taskbar_sheet_png(
             Rect::new(pad_x, y, w, h),
             cfg,
             metrics,
-            metrics.cpu_pct,
+            metrics.cpu_pct.unwrap_or_default(),
             metrics.mem_pct,
             &mut text_buf,
             false,
@@ -522,11 +527,11 @@ fn render_taskbar_and_sidebar_audit_screenshots() -> Result<(), Box<dyn std::err
     std::fs::create_dir_all(&out_dir)?;
 
     let metrics = PillMetrics {
-        cpu_pct: 8.0,
+        cpu_pct: Some(8.0),
         mem_pct: 61.0,
         mem_used_bytes: 19_500_000_000,
-        rx_bps: 1_887_436, // 1.8M
-        tx_bps: 241_664,   // 236K
+        rx_bps: Some(1_887_436), // 1.8M
+        tx_bps: Some(241_664),   // 236K
         gpu_pct: Some(14.0),
         npu_pct: None,
         disk_pct: Some(5.0),
@@ -946,5 +951,239 @@ fn render_processes_anomaly_123_screenshot() -> Result<(), Box<dyn std::error::E
         state.leak_alerts().len(),
         out_dir.display()
     );
+    Ok(())
+}
+
+/// Reuse a single UI while changing height, zoom and token state. No desktop
+/// capture or system changes: optional PNGs contain solely this test fixture.
+#[test]
+fn settings_runtime_permissions_geometry_and_sidebar_footer()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::{AutostartState, UiAction as A, shell_layout::SidebarNav, theme::Theme};
+
+    let export = std::env::var_os("VELT_SETTINGS_QA_DIR").map(PathBuf::from);
+    if let Some(dir) = &export {
+        std::fs::create_dir(dir)?;
+    }
+    // SAFETY: WIC and the render targets stay in this COM apartment.
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
+    let _com = ComGuard(true);
+    // SAFETY: Created and released on the same initialized thread.
+    let wic: IWICImagingFactory =
+        unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? };
+    let state = AppState::new();
+    let mut ui = VeltUi::new(96)?;
+    ui.set_active_tab(ActiveTab::Settings);
+    ui.tab_fade = 1.0;
+    ui.launch_at_startup = AutostartState::Disabled;
+    for (w, h, dpi, zoom, admin, name) in [
+        (1240, 780, 96, 100, false, "normal"),
+        (1240, 780, 96, 100, false, "admin-default"),
+        (1240, 780, 96, 100, true, "administrator"),
+        (720, 480, 96, 110, false, "compact"),
+        (850, 410, 144, 110, false, "short-150"),
+        (720, 360, 192, 110, false, "short-200"),
+        (1240, 780, 96, 95, false, "restored"),
+    ] {
+        let (pw, ph) = (w * dpi / 96, h * dpi / 96);
+        ui.set_dpi(dpi);
+        ui.resize(pw, ph, dpi);
+        ui.set_font_scale_pct(zoom);
+        ui.theme = if admin || dpi == 144 {
+            Theme::dark()
+        } else {
+            Theme::light()
+        };
+        ui.is_elevated = admin;
+        ui.default_run_as_admin = matches!(name, "compact" | "admin-default");
+        ui.elevated_autostart = if dpi == 144 {
+            AutostartState::Enabled
+        } else {
+            AutostartState::Disabled
+        };
+        ui.set_settings_category(5);
+        let render = |ui: &mut VeltUi| -> windows_core::Result<_> {
+            let props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: dpi as f32,
+                dpiY: dpi as f32,
+                ..Default::default()
+            };
+            // SAFETY: Both factories outlive the in-memory bitmap and its surface.
+            let (bitmap, target) = unsafe {
+                let bitmap =
+                    wic.CreateBitmap(pw, ph, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad)?;
+                let target = ui
+                    .painter
+                    .d2d_factory()
+                    .CreateWicBitmapRenderTarget(&bitmap, &props)?;
+                (bitmap, target)
+            };
+            ui.painter
+                .begin_offscreen(target, pw, ph, ui.theme.surface)?;
+            ui.paint_body(&state);
+            ui.painter.end_offscreen()?;
+            Ok(bitmap)
+        };
+        let bitmap = render(&mut ui)?;
+        if let Some(dir) = &export {
+            save_wic_bitmap_png(&wic, &bitmap, pw, ph, &dir.join(format!("{name}.png")))?;
+        }
+        let nav = SidebarNav::new(ui.height);
+        let hit = |r: crate::Rect| ui.hit_test(r.x + r.w * 0.5, r.y + r.h * 0.5);
+        assert_eq!(ui.sidebar_nav_rects.len(), 8);
+        let mut bottom = 0.0;
+        for &(tab, btn, icon) in &ui.sidebar_nav_rects {
+            assert!(btn.y > bottom && icon.y >= btn.y && icon.y + icon.h <= btn.y + btn.h);
+            assert_eq!(hit(btn), A::SelectTab(tab));
+            if tab == ActiveTab::Settings {
+                assert!(bottom < nav.divider && nav.divider < btn.y);
+                assert_eq!(ui.nav_indicator_y, Some(btn.y + 7.5));
+                assert!(btn.y + btn.h < nav.version_divider);
+            }
+            bottom = btn.y + btn.h;
+        }
+        assert!(nav.version().x + nav.version().w < nav.architecture().x);
+        for label in [nav.version(), nav.architecture()] {
+            assert!(label.y > nav.version_divider && label.y + label.h <= ui.height);
+            assert_eq!(hit(label), A::None);
+        }
+        assert!(ui.list_scroll.viewport.x >= crate::SIDEBAR_W);
+        let status = ui.permission_status_rect.expect("visible permission row");
+        let mut buttons = ui
+            .hit_regions
+            .iter()
+            .filter(|r| r.action == A::RequestElevation);
+        let restart = buttons.next().map(|r| r.rect);
+        assert_eq!(restart.is_some(), !admin, "{name}");
+        assert!(buttons.next().is_none());
+        if let Some(r) = restart {
+            assert_eq!(hit(r), A::RequestElevation);
+            assert!(status.intersect(r).is_none());
+        }
+        if h >= 410 {
+            for admin_default in [false, true] {
+                let action = A::SetDefaultRunAsAdmin(admin_default);
+                let pref = ui
+                    .hit_regions
+                    .iter()
+                    .find(|r| r.action == action)
+                    .unwrap()
+                    .rect;
+                assert!(status.y + status.h < pref.y);
+                assert!(restart.is_none_or(|r| r.y + r.h < pref.y));
+                assert_eq!(hit(pref), action);
+                for region in &ui.hit_regions {
+                    if matches!(region.action, A::SetAutostartStrategy(_)) {
+                        assert!(pref.y + pref.h < region.rect.y);
+                    }
+                }
+            }
+        }
+        if h >= 480 {
+            for strategy in 0..=2 {
+                let action = A::SetAutostartStrategy(strategy);
+                let policy = ui
+                    .hit_regions
+                    .iter()
+                    .find(|r| r.action == action)
+                    .unwrap()
+                    .rect;
+                assert!(status.y + status.h < policy.y);
+                assert!(restart.is_none_or(|r| r.y + r.h < policy.y));
+                assert_eq!(hit(policy), action);
+            }
+        }
+        if h == 480 {
+            assert_eq!(ui.permission_key(9), Some(A::None));
+            ui.scroll_to_edge(true, 0);
+            render(&mut ui)?;
+            assert!(ui.permission_status_rect.is_none());
+            assert!(
+                !ui.hit_regions
+                    .iter()
+                    .any(|r| r.action == A::RequestElevation)
+            );
+            assert_eq!(ui.permission_key(13), None);
+            assert!(ui.permission_focus.is_none());
+        }
+        if name == "restored" {
+            ui.set_settings_category(0);
+            ui.settings_search = "运行权限".into();
+            render(&mut ui)?;
+            assert!(ui.permission_status_rect.is_some());
+            assert!(
+                ui.hit_regions
+                    .iter()
+                    .any(|r| r.action == A::RequestElevation)
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Generate public previews from fixed samples only. Keep diagnostic overlays
+/// in their own folder; never take screenshots of a live desktop or process list.
+#[test]
+#[ignore = "Manual Direct2D showcase export; requires a new VELT_SHOWCASE_OUT_DIR"]
+fn render_synthetic_showcase() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = PathBuf::from(
+        std::env::var_os("VELT_SHOWCASE_OUT_DIR")
+            .ok_or("Set VELT_SHOWCASE_OUT_DIR to a new directory")?,
+    );
+    std::fs::create_dir(&dir)?;
+    let diagnostics = dir.join("diagnostics");
+    std::fs::create_dir(&diagnostics)?;
+    // SAFETY: Each COM initialization is paired with one drop on this test thread.
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
+    let _com = ComGuard(true);
+    // SAFETY: The test thread has an initialized COM apartment.
+    let wic: IWICImagingFactory =
+        unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? };
+    let state = build_realistic_state();
+    let mut ui = VeltUi::new(96)?;
+    ui.tab_fade = 1.0;
+    ui.active_tab = ActiveTab::Performance;
+    // CPU details read the host ISA; memory uses only seeded sample fields.
+    ui.active_metric = crate::PerfMetric::Memory;
+    ui.theme = crate::theme::Theme::light();
+    render_frame_to_png(&wic, &mut ui, &state, &dir.join("memory-light.png"))?;
+
+    let mut ui = VeltUi::new(96)?;
+    ui.tab_fade = 1.0;
+    ui.active_tab = ActiveTab::Settings;
+    ui.settings_category = 0;
+    ui.theme = crate::theme::Theme::dark();
+    render_frame_to_png(&wic, &mut ui, &state, &dir.join("settings-dark.png"))?;
+
+    // Exercise the same modal paint and keyboard paths used by the desktop UI.
+    // No action is forwarded to the app or Windows.
+    let name: Arc<str> = "示例服务".repeat(80).into();
+    ui.open_delete_service_confirm(name.clone());
+    render_frame_to_png(&wic, &mut ui, &state, &diagnostics.join("confirmation.png"))?;
+    assert!(ui.overlay.pages > 1);
+    assert!(matches!(
+        ui.overlay_key(13, false),
+        Some(crate::UiAction::None)
+    ));
+    ui.overlay_key(0x22, false);
+    assert_eq!(ui.overlay.page, 1);
+    ui.overlay_key(9, false);
+    render_frame_to_png(&wic, &mut ui, &state, &diagnostics.join("focus.png"))?;
+    assert!(matches!(
+        ui.overlay_key(13, false),
+        Some(crate::UiAction::ConfirmDeleteService(id)) if id == name
+    ));
+    ui.cancel_delete_confirm();
+    let reason = "未找到示例文件。".repeat(100);
+    ui.show_toast(reason.clone());
+    ui.overlay_key(0x77, false);
+    render_frame_to_png(&wic, &mut ui, &state, &diagnostics.join("failure.png"))?;
+    assert_eq!(ui.visible_message(), Some(reason.as_str()));
+    assert!(ui.overlay.pages > 1);
     Ok(())
 }

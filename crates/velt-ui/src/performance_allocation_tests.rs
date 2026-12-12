@@ -29,13 +29,14 @@ fn performance_state(count: usize) -> AppState {
 #[test]
 fn compact_performance_layout_and_all_resources_have_zero_allocation_frames()
 -> Result<(), Box<dyn std::error::Error>> {
-    for (w, h, dpi) in [(720, 480, 96), (1440, 960, 192)] {
+    for (w, h, dpi) in [(720, 480, 96), (960, 540, 96), (1440, 960, 192)] {
         with_render_window(w, h, |hwnd| {
             let mut ui = VeltUi::new(dpi)?;
             ui.resize(w as u32, h as u32, dpi);
             ui.set_render_preference(RenderPreference::Software);
             ui.set_active_tab(ActiveTab::Performance);
             let state = performance_state(8);
+            let logical_w = w as f32 * 96.0 / dpi as f32;
             for theme in [Theme::light(), Theme::dark()] {
                 ui.theme = theme;
                 for metric in [
@@ -51,8 +52,17 @@ fn compact_performance_layout_and_all_resources_have_zero_allocation_frames()
                     assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
                     let full = ui.perf_chart_rect;
                     assert!(full.w > 0.0);
-                    for action in [UiAction::OpenRunModal, UiAction::TogglePerfCompact] {
-                        assert!(ui.hit_regions.iter().any(|region| region.action == action));
+                    assert!(
+                        ui.hit_regions
+                            .iter()
+                            .any(|region| region.action == UiAction::OpenRunModal)
+                    );
+                    if logical_w >= 820.0 {
+                        assert!(
+                            ui.hit_regions
+                                .iter()
+                                .any(|region| region.action == UiAction::TogglePerfCompact)
+                        );
                     }
                     if metric == PerfMetric::Cpu {
                         let title = &ui.perf_text.as_ref().unwrap().0;

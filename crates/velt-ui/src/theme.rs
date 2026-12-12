@@ -77,6 +77,9 @@ pub struct Theme {
     pub ink: D2D1_COLOR_F,
     pub ink_inv: D2D1_COLOR_F,
     pub accent: D2D1_COLOR_F,
+    /// A visible outline/text token even when the user's swatch matches the panel.
+    pub focus: D2D1_COLOR_F,
+    pub high_contrast: bool,
     pub accent_inv: D2D1_COLOR_F,
     pub accent_soft: D2D1_COLOR_F,
     pub success: D2D1_COLOR_F,
@@ -152,37 +155,155 @@ const fn accent_palette(
     }
 }
 
+fn luminance(color: D2D1_COLOR_F) -> f32 {
+    let channel = |s: f32| {
+        if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(color.r) + 0.7152 * channel(color.g) + 0.0722 * channel(color.b)
+}
+
+fn contrast(a: D2D1_COLOR_F, b: D2D1_COLOR_F) -> f32 {
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+fn foreground(bg: D2D1_COLOR_F) -> D2D1_COLOR_F {
+    if luminance(bg) > 0.179_129 {
+        rgb(0)
+    } else {
+        rgb(0xffffff)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SystemColors {
+    background: D2D1_COLOR_F,
+    text: D2D1_COLOR_F,
+    disabled: D2D1_COLOR_F,
+    highlight: D2D1_COLOR_F,
+    highlight_text: D2D1_COLOR_F,
+}
+
+#[cfg(windows)]
+fn system_colors() -> Option<SystemColors> {
+    use windows::Win32::{
+        Graphics::Gdi::{
+            COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT,
+            GetSysColor,
+        },
+        UI::{
+            Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
+            WindowsAndMessaging::{SPI_GETHIGHCONTRAST, SystemParametersInfoW},
+        },
+    };
+    let mut state = HIGHCONTRASTW {
+        cbSize: size_of::<HIGHCONTRASTW>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: read-only SPI query, state lives for the call; the scheme pointer is not retained.
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            state.cbSize,
+            Some((&raw mut state).cast()),
+            Default::default(),
+        )
+        .ok()?;
+    }
+    if state.dwFlags.0 & HCF_HIGHCONTRASTON.0 == 0 {
+        return None;
+    }
+    let color = |index| {
+        // SAFETY: these are system-defined COLOR_* indices. COLORREF stores BGR.
+        let bgr = unsafe { GetSysColor(index) };
+        rgb(bgr.swap_bytes() >> 8)
+    };
+    Some(SystemColors {
+        background: color(COLOR_WINDOW),
+        text: color(COLOR_WINDOWTEXT),
+        disabled: color(COLOR_GRAYTEXT),
+        highlight: color(COLOR_HIGHLIGHT),
+        highlight_text: color(COLOR_HIGHLIGHTTEXT),
+    })
+}
+
+#[cfg(not(windows))]
+fn system_colors() -> Option<SystemColors> {
+    None
+}
+
+// No system calls on the hot drawing path. Tests inject deterministic palettes.
+thread_local! {
+    static SYSTEM: std::cell::Cell<Option<SystemColors>> =
+        std::cell::Cell::new(if cfg!(test) { None } else { system_colors() });
+}
+
 impl Theme {
-    pub const fn light() -> Self {
+    pub fn refresh_system_colors() {
+        SYSTEM.set(system_colors());
+    }
+
+    fn apply_system_colors(mut self, p: SystemColors) -> Self {
+        self.high_contrast = true;
+        self.surface = p.background;
+        self.sidebar = p.background;
+        self.panel = p.background;
+        self.subtle = p.background;
+        self.track = p.background;
+        self.hover = p.background;
+        self.selected = p.background;
+        self.nav_active = p.background;
+        self.border = p.text;
+        self.border_strong = p.text;
+        self.text_1 = p.text;
+        self.text_2 = p.text;
+        self.text_3 = if contrast(p.disabled, p.background) >= 4.5 {
+            p.disabled
+        } else {
+            p.text
+        };
+        self.ink = p.text;
+        self.ink_inv = p.background;
+        self.accent = p.highlight;
+        self.accent_inv = p.highlight_text;
+        self.accent_soft = rgba(0, 0.);
+        self.focus = if contrast(p.highlight, p.background) >= 4.5 {
+            p.highlight
+        } else {
+            p.text
+        };
+        self.success = p.text;
+        self.amber = p.text;
+        self.danger = p.text;
+        self
+    }
+
+    pub fn light() -> Self {
         Self::with_accent(ThemeMode::Light, AccentColor::Mono)
     }
 
-    pub const fn dark() -> Self {
+    pub fn dark() -> Self {
         Self::with_accent(ThemeMode::Dark, AccentColor::Mono)
     }
 
-    pub const fn with_accent(mode: ThemeMode, accent_color: AccentColor) -> Self {
+    pub fn with_accent(mode: ThemeMode, accent_color: AccentColor) -> Self {
         Self::with_custom_accent(mode, accent_color, None)
     }
 
-    pub const fn with_custom_accent(
+    pub fn with_custom_accent(
         mode: ThemeMode,
         accent_color: AccentColor,
         custom_hex: Option<u32>,
     ) -> Self {
-        let custom_accent_hex = match custom_hex {
-            Some(hex) => Some(hex & 0x00FF_FFFF),
-            None => None,
-        };
-        let (accent, accent_inv, accent_soft) = match (accent_color, custom_accent_hex) {
+        let custom_accent_hex = custom_hex.map(|hex| hex & 0x00FF_FFFF);
+        let (accent, _, accent_soft) = match (accent_color, custom_accent_hex) {
             (AccentColor::Custom, Some(hex)) => {
                 let c = rgb(hex);
-                let lum = 0.299 * c.r + 0.587 * c.g + 0.114 * c.b;
-                let inv = if lum > 0.62 {
-                    rgb(0x111113)
-                } else {
-                    rgb(0xffffff)
-                };
+                let inv = foreground(c);
                 let soft_a = match mode {
                     ThemeMode::Light => 0.12,
                     ThemeMode::Dark => 0.18,
@@ -191,7 +312,8 @@ impl Theme {
             }
             _ => accent_palette(mode, accent_color),
         };
-        match mode {
+        let accent_inv = foreground(accent);
+        let mut theme = match mode {
             ThemeMode::Light => Self {
                 mode,
                 accent_color,
@@ -208,10 +330,12 @@ impl Theme {
                 border_strong: rgba(0x0f172a, 0.12),
                 text_1: rgb(0x111113),
                 text_2: rgb(0x52525b),
-                text_3: rgb(0x6b7280),
+                text_3: rgb(0x575b65),
                 ink: rgb(0x18181b),
                 ink_inv: rgb(0xffffff),
                 accent,
+                focus: accent,
+                high_contrast: false,
                 accent_inv,
                 accent_soft,
                 success: rgb(0x16a34a),
@@ -234,17 +358,47 @@ impl Theme {
                 border_strong: rgba(0xffffff, 0.13),
                 text_1: rgb(0xf4f4f5),
                 text_2: rgb(0xa1a1aa),
-                text_3: rgb(0x8c8c99),
+                text_3: rgb(0xa4a4b0),
                 ink: rgb(0xf4f4f5),
                 ink_inv: rgb(0x111113),
                 accent,
+                focus: accent,
+                high_contrast: false,
                 accent_inv,
                 accent_soft,
                 success: rgb(0x4ade80),
                 amber: rgb(0xfbbf24),
                 danger: rgb(0xf87171),
             },
+        };
+        if let Some(p) = SYSTEM.get() {
+            return theme.apply_system_colors(p);
         }
+        // Use the composited selection, not just a bare panel, for contrast.
+        let a = accent_soft.a;
+        let sel = theme.selected;
+        let selected = D2D1_COLOR_F {
+            r: sel.r * (1. - a) + accent_soft.r * a,
+            g: sel.g * (1. - a) + accent_soft.g * a,
+            b: sel.b * (1. - a) + accent_soft.b * a,
+            a: 1.,
+        };
+        if [
+            theme.surface,
+            theme.panel,
+            theme.hover,
+            theme.subtle,
+            selected,
+        ]
+        .iter()
+        .any(|bg| contrast(accent, *bg) < 4.5)
+        {
+            theme.focus = theme.ink;
+        }
+        if contrast(theme.text_3, selected) < 4.5 {
+            theme.text_3 = theme.text_1;
+        }
+        theme
     }
 
     pub fn set_accent(&mut self, accent: AccentColor) {
@@ -252,8 +406,8 @@ impl Theme {
     }
 
     pub const fn metric_color(&self, kind: MetricKind) -> D2D1_COLOR_F {
-        if !matches!(self.accent_color, AccentColor::Multi) {
-            return self.accent;
+        if self.high_contrast || !matches!(self.accent_color, AccentColor::Multi) {
+            return self.focus;
         }
         match (self.mode, kind) {
             (ThemeMode::Light, MetricKind::Cpu) => rgb(0x3a6898),
@@ -299,6 +453,43 @@ impl Theme {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_contrast_preserves_swatch_but_keeps_foreground_and_focus_visible() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            for hex in [
+                0x00ff00, 0xffffff, 0, 0x777777, 0xf7f7f8, 0x16171a, 0x25272d,
+            ] {
+                let t = Theme::with_custom_accent(mode, AccentColor::Custom, Some(hex));
+                assert_eq!(t.custom_accent_hex, Some(hex));
+                assert!(contrast(t.accent, t.accent_inv) >= 4.5);
+                for bg in [t.surface, t.panel, t.subtle, t.hover, t.selected] {
+                    assert!(contrast(t.focus, bg) >= 3.);
+                    assert!(contrast(t.text_3, bg) >= 4.5);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn high_contrast_overrides_manual_accents_without_losing_user_settings() {
+        for (bg, fg) in [(0, 0xffffff), (0xffffff, 0)] {
+            let p = SystemColors {
+                background: rgb(bg),
+                text: rgb(fg),
+                disabled: rgb(0x787878),
+                highlight: rgb(fg),
+                highlight_text: rgb(bg),
+            };
+            let t = Theme::with_custom_accent(ThemeMode::Dark, AccentColor::Custom, Some(0xff00ff))
+                .apply_system_colors(p);
+            assert!(t.high_contrast);
+            assert_eq!(t.custom_accent_hex, Some(0xff00ff));
+            assert!(contrast(t.surface, t.focus) >= 4.5);
+            assert!(contrast(t.accent, t.accent_inv) >= 4.5);
+            assert_eq!(t.accent_soft.a, 0.);
+        }
+    }
 
     #[test]
     fn theme_toggle_preserves_accent_and_updates_mode() {

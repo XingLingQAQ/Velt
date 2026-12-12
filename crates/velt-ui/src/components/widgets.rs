@@ -400,9 +400,9 @@ pub(crate) fn draw_checkbox(
         1.0,
         &fade_color(
             if checked || hovered {
-                active_bg
+                if use_ink { theme.ink } else { theme.focus }
             } else {
-                theme.border_strong
+                theme.text_3
             },
             alpha,
         ),
@@ -755,7 +755,7 @@ pub(crate) fn draw_outline_btn(
             1.0,
             &fade_color(
                 if active || hovered {
-                    theme.accent
+                    theme.focus
                 } else {
                     theme.border_strong
                 },
@@ -809,15 +809,12 @@ pub(crate) fn draw_primary_btn(
     alpha: f32,
 ) {
     let hovered = allow_hover && rect.contains(hover_pos.0, hover_pos.1);
-    let mut bg = theme.accent;
-    if hovered && mouse_down {
-        bg.a = 0.72 * alpha;
-    } else if hovered {
-        bg.a = 0.86 * alpha;
-    } else {
-        bg.a *= alpha;
+    // Keep an opaque fill for stable text contrast; indicate hover/press with a ring.
+    painter.fill_rounded_rect(rect, 6.0, &fade_color(theme.accent, alpha));
+    if hovered || theme.high_contrast {
+        let thickness = if hovered && mouse_down { 2. } else { 1. };
+        painter.stroke_rounded_rect(rect, 6.0, thickness, &fade_color(theme.focus, alpha));
     }
-    painter.fill_rounded_rect(rect, 6.0, &bg);
     painter.draw_text(
         label,
         rect,
@@ -911,6 +908,7 @@ pub(crate) fn draw_pill_switch(
     let track_col = lerp_color(theme.border_strong, theme.accent, pos);
     let knob_col = lerp_color(theme.ink_inv, theme.accent_inv, pos);
     painter.fill_rounded_rect(sw_r, 9.0, &track_col);
+    painter.stroke_rounded_rect(sw_r, 9.0, 1.0, &theme.focus);
     let knob_x = sw_r.x + 9.0 + 14.0 * pos;
     painter.fill_circle(knob_x, sw_r.y + 9.0, 7.0, &knob_col);
     push_hit(hit_regions, sw_r, action);

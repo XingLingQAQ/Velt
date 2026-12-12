@@ -18,6 +18,42 @@ use velt_core::{
 };
 use velt_state::AppState;
 
+#[cfg(test)]
+#[test]
+fn isolated_network_preview_uses_readiness_not_placeholders() -> windows_core::Result<()> {
+    use velt_core::{SampleStatus, SystemSnapshot, SystemSummary};
+    let ui = VeltUi::new(96)?;
+    let mut state = AppState::new();
+    for (i, status) in [
+        SampleStatus::NotRequested,
+        SampleStatus::Unavailable,
+        SampleStatus::Ready,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        state.apply_snapshot(std::sync::Arc::new(SystemSnapshot {
+            timestamp_ms: (i as u64 + 1) * 1000,
+            summary: SystemSummary {
+                network_status: status,
+                cpu_pending: i < 2,
+                net_tx_bytes_per_sec: 4096,
+                ..Default::default()
+            },
+            processes: vec![],
+            ports: vec![],
+        }));
+        let metrics = ui.live_preview_pill_metrics(&state);
+        assert_eq!(metrics.cpu_pct, (i == 2).then_some(0.0));
+        assert_eq!(metrics.rx_bps, (status == SampleStatus::Ready).then_some(0));
+        assert_eq!(
+            metrics.tx_bps,
+            (status == SampleStatus::Ready).then_some(4096)
+        );
+    }
+    Ok(())
+}
+
 pub(crate) const SETTINGS_CATEGORIES: [&str; 6] = [
     "外观与排版",
     "桌面浮窗",
@@ -33,9 +69,10 @@ const CATEGORY_SUBTITLES: [&str; 6] = [
     "独立任务栏常驻状态栏排版与系统托盘动态图标",
     "场景方案预设、告警阈值、全屏避让与看门狗规则",
     "全局热键录制、窗口行为与表格防跳动设置",
-    "开机自启、默认任务管理器、JSON 备份与版本更新",
+    "运行权限、开机自启、默认任务管理器、配置备份与版本更新",
 ];
 
+pub(crate) const ELEVATE_LABEL: &str = "以管理员身份重启 Velt";
 const SIDEBAR_W: f32 = 196.0;
 const GROUP_GAP: f32 = 22.0;
 const CARD_RADIUS: f32 = 10.0;
@@ -80,6 +117,57 @@ impl VeltUi {
         };
 
         self.painter.fill_rect(content_area, &t.surface);
+        // Keep recovery actions outside the scrolling viewport and its hit clipping.
+        let content_area = if let Some(msg) = self.settings_warning {
+            let narrow = content_area.w < 410.0;
+            let height = if narrow { 66.0 } else { 42.0 };
+            let left = content_area.x + 10.0;
+            let y = content_area.y;
+            let button_x = if narrow {
+                left
+            } else {
+                content_area.x + content_area.w - 166.0
+            };
+            let button_y = y + if narrow { 30.0 } else { 6.0 };
+            self.painter.draw_text(
+                msg,
+                Rect::new(
+                    left,
+                    y,
+                    if narrow {
+                        content_area.w - 20.0
+                    } else {
+                        button_x - left - 4.0
+                    },
+                    if narrow { 30.0 } else { height },
+                ),
+                FontStyle::Small,
+                TextAlign::Left,
+                &t.danger,
+            );
+            self.draw_system_icon_btn(
+                Rect::new(button_x, button_y, 74.0, 30.0),
+                "重试",
+                2,
+                false,
+                UiAction::RetrySettingsSave,
+            );
+            self.draw_system_icon_btn(
+                Rect::new(button_x + 82.0, button_y, 74.0, 30.0),
+                "导出",
+                0,
+                false,
+                UiAction::ExportSettingsJson,
+            );
+            Rect::new(
+                content_area.x,
+                y + height,
+                content_area.w,
+                (content_area.h - height).max(1.0),
+            )
+        } else {
+            content_area
+        };
         let pw = (content_area.w - 48.0).clamp(260.0, 820.0);
         let px = (content_area.x + (content_area.w - pw) * 0.5).floor();
         let searching = !self.settings_search.trim().is_empty();
@@ -100,6 +188,7 @@ impl VeltUi {
         let clip = self.painter.push_clip(viewport);
 
         for pass in 0..2 {
+            self.permission_status_rect = None;
             #[cfg(test)]
             self.settings_row_bounds.borrow_mut().clear();
             let offset = self.list_scroll.offset;
@@ -183,6 +272,13 @@ impl VeltUi {
 
         drop(clip);
         self.clip_regions_since(hit_start, dbl_start, rclick_start, viewport);
+        if self
+            .permission_focus
+            .as_ref()
+            .is_some_and(|a| !self.permission_available(a))
+        {
+            self.clear_permission_focus();
+        }
     }
 
     fn draw_settings_sidebar(&mut self, side: Rect, active: usize) {
@@ -596,6 +692,9 @@ impl VeltUi {
                 if *selected { &t.text_1 } else { &t.text_2 },
             );
             self.push_hit(ir, action.clone());
+            if self.permission_focus.as_ref() == Some(action) && !self.any_overlay_open() {
+                self.painter.stroke_rounded_rect(ir, 5.5, 2.0, &t.focus);
+            }
         }
     }
 
@@ -667,7 +766,7 @@ impl VeltUi {
             self.draw_hotkeys_interaction_page(page);
             any = true;
         }
-        if self.search_matches("开机自启 管理员 uac ifeo 默认任务管理器 硬件加速 direct2d 导出 导入 json 恢复默认 更新 版本 关于 autostart update") {
+        if self.search_matches("系统与配置 运行权限 默认运行权限 普通用户 管理员 以管理员身份重启 Velt 提权 elevate uac 开机自启动策略 ifeo 默认任务管理器 硬件加速 direct2d 导出 导入 json 恢复默认 更新 版本 关于 autostart update") {
             self.draw_system_config_page(page, state);
             any = true;
         }
@@ -1451,7 +1550,7 @@ impl VeltUi {
             pill_rect,
             &cfg,
             metrics,
-            metrics.cpu_pct,
+            metrics.cpu_pct.unwrap_or_default(),
             metrics.mem_pct,
             &mut text_buf,
             None,
@@ -1483,12 +1582,13 @@ impl VeltUi {
             } else {
                 snap.summary.gpus.first().map(|g| g.utilization_percent)
             };
+            let network = snap.summary.network_rates();
             PillMetrics {
-                cpu_pct: snap.summary.total_cpu_percent,
+                cpu_pct: snap.summary.cpu_rate(),
                 mem_pct,
                 mem_used_bytes: snap.summary.memory_used_bytes,
-                rx_bps: snap.summary.net_rx_bytes_per_sec,
-                tx_bps: snap.summary.net_tx_bytes_per_sec,
+                rx_bps: network.map(|(rx, _)| rx),
+                tx_bps: network.map(|(_, tx)| tx),
                 gpu_pct,
                 npu_pct: snap.summary.npus.first().map(|n| n.utilization_percent),
                 disk_pct: Some(snap.summary.disk_active_percent),
@@ -1497,11 +1597,11 @@ impl VeltUi {
             }
         } else {
             PillMetrics {
-                cpu_pct: 23.0,
+                cpu_pct: Some(23.0),
                 mem_pct: 52.0,
                 mem_used_bytes: 16_600_000_000,
-                rx_bps: 4_400_000,
-                tx_bps: 310_000,
+                rx_bps: Some(4_400_000),
+                tx_bps: Some(310_000),
                 gpu_pct: Some(18.0),
                 npu_pct: Some(4.0),
                 disk_pct: Some(9.0),
@@ -2138,7 +2238,11 @@ impl VeltUi {
         let mut buf = std::mem::take(&mut self.label_buf);
         buf.clear();
         let cpu_start = buf.len();
-        let _ = write!(&mut buf, "CPU {:.0}%", metrics.cpu_pct);
+        if let Some(cpu) = metrics.cpu_pct {
+            let _ = write!(&mut buf, "CPU {cpu:.0}%");
+        } else {
+            buf.push_str("CPU —");
+        }
         let cpu_end = buf.len();
         let mem_start = buf.len();
         let _ = write!(&mut buf, "内存 {:.0}%", metrics.mem_pct);
@@ -3178,16 +3282,163 @@ impl VeltUi {
     // Page 5: 系统与配置 (Screenshot 11)
     // =========================================================================
 
+    fn permission_available(&self, action: &UiAction) -> bool {
+        let min_height = match action {
+            UiAction::RequestElevation if !self.is_elevated => 29.5,
+            UiAction::SetDefaultRunAsAdmin(_) => 24.5,
+            _ => return false,
+        };
+        self.active_tab == ActiveTab::Settings
+            && !self.any_overlay_open()
+            && !self.update_popup_visible
+            && !self.col_menu_open
+            && !self.any_input_focused()
+            && self
+                .hit_regions
+                .iter()
+                .any(|h| h.action == *action && h.rect.h >= min_height)
+    }
+
+    pub fn clear_permission_focus(&mut self) {
+        self.permission_focus = None;
+    }
+
+    /// Moving focus never changes the saved policy or starts a process.
+    pub fn permission_key(&mut self, vk: u16) -> Option<UiAction> {
+        let controls = [
+            UiAction::RequestElevation,
+            UiAction::SetDefaultRunAsAdmin(false),
+            UiAction::SetDefaultRunAsAdmin(true),
+        ];
+        let current = self
+            .permission_focus
+            .take()
+            .filter(|a| self.permission_available(a));
+        if vk == 9 {
+            let next = current
+                .as_ref()
+                .and_then(|a| controls.iter().position(|c| a == c))
+                .map_or(0, |i| i + 1);
+            self.permission_focus = controls
+                .into_iter()
+                .skip(next)
+                .find(|a| self.permission_available(a));
+            return (current.is_some() || self.permission_focus.is_some())
+                .then_some(UiAction::None);
+        }
+        let current = current?;
+        match vk {
+            27 => {}
+            13 | 32 => return Some(current),
+            37 | 39 if matches!(current, UiAction::SetDefaultRunAsAdmin(_)) => {
+                let next = UiAction::SetDefaultRunAsAdmin(vk == 39);
+                self.permission_focus = Some(if self.permission_available(&next) {
+                    next
+                } else {
+                    current
+                });
+            }
+            _ => {
+                self.permission_focus = Some(current);
+                return None;
+            }
+        }
+        Some(UiAction::None)
+    }
+
     fn draw_system_config_page(&mut self, page: &mut Rect, _state: &AppState) {
         let t = self.theme;
-        // Group 1: Autostart & Windows integration
-        self.draw_group_header(page, "开机自启动与 Windows 集成", None);
+        // The current token and the persistent launch policy are independent.
+        self.draw_group_header(page, "运行权限与 Windows 集成", None);
+        let action_width = if self.is_elevated { 0.0 } else { 182.0 };
+        let permission_h = Self::grouped_row_height(page.w, action_width);
+        let default_h = Self::grouped_row_height(page.w, 182.0);
         let h1 = Self::grouped_row_height(page.w, 258.0);
         let h2 = Self::grouped_row_height(page.w, 34.0);
         let h3 = Self::grouped_row_height(page.w, 34.0);
-        let card1 = self.draw_grouped_card_shell(page.x, page.y, page.w, h1 + h2 + h3);
+        let card1 = self.draw_grouped_card_shell(
+            page.x,
+            page.y,
+            page.w,
+            permission_h + default_h + h1 + h2 + h3,
+        );
 
         let mut ry = card1.y;
+        let control = self.draw_grouped_row(
+            card1.x,
+            ry,
+            card1.w,
+            permission_h,
+            false,
+            "运行权限",
+            if self.is_elevated {
+                "当前：管理员"
+            } else {
+                "当前：普通用户"
+            },
+            (action_width, 30.0),
+        );
+        let status_w = if permission_h > 62.0 || self.is_elevated {
+            card1.w - ROW_PAD_X * 2.0
+        } else {
+            control.x - card1.x - ROW_PAD_X - 16.0
+        };
+        self.permission_status_rect = Rect::new(card1.x + ROW_PAD_X, ry + 10.0, status_w, 40.0)
+            .intersect(self.list_scroll.viewport);
+        if !self.is_elevated {
+            self.draw_outline_btn(
+                control,
+                ELEVATE_LABEL,
+                false,
+                false,
+                UiAction::RequestElevation,
+            );
+            if self.permission_focus == Some(UiAction::RequestElevation) && !self.any_overlay_open()
+            {
+                self.painter.stroke_rounded_rect(
+                    Rect::new(
+                        control.x - 3.0,
+                        control.y - 3.0,
+                        control.w + 6.0,
+                        control.h + 6.0,
+                    ),
+                    8.0,
+                    2.0,
+                    &t.focus,
+                );
+            }
+        }
+        ry += permission_h;
+        let default_control = self.draw_grouped_row(
+            card1.x,
+            ry,
+            card1.w,
+            default_h,
+            true,
+            if self.default_permission_pending {
+                "默认运行权限（未保存）"
+            } else {
+                "默认运行权限"
+            },
+            "下次手动启动，管理员需 Windows 确认",
+            (182.0, 30.0),
+        );
+        self.draw_segmented_control(
+            default_control,
+            &[
+                (
+                    "普通用户",
+                    !self.default_run_as_admin,
+                    UiAction::SetDefaultRunAsAdmin(false),
+                ),
+                (
+                    "管理员",
+                    self.default_run_as_admin,
+                    UiAction::SetDefaultRunAsAdmin(true),
+                ),
+            ],
+        );
+        ry += default_h;
         let auto_strategy = if matches!(self.elevated_autostart, AutostartState::Enabled) {
             2u8
         } else if matches!(self.launch_at_startup, AutostartState::Enabled) {
@@ -3205,7 +3456,7 @@ impl VeltUi {
             ry,
             card1.w,
             h1,
-            false,
+            true,
             "开机自启动策略",
             auto_desc,
             (258.0, 30.0),
@@ -3260,7 +3511,7 @@ impl VeltUi {
             self.painter.render_preference() == RenderPreference::Auto,
             UiAction::ToggleHardwareAcceleration,
         );
-        page.y += h1 + h2 + h3 + GROUP_GAP;
+        page.y += permission_h + default_h + h1 + h2 + h3 + GROUP_GAP;
 
         // Group 2: Backup, migration & reset
         self.draw_group_header(page, "配置备份、迁移与重置", None);
@@ -3391,7 +3642,6 @@ impl VeltUi {
             }
             UpdateStatus::Available {
                 latest_tag,
-                download_url,
                 asset_size_bytes,
                 published_at,
                 ..
@@ -3418,7 +3668,7 @@ impl VeltUi {
                     }
                     (None, None) => {}
                 }
-                (t.accent, if download_url.is_some() { 4u8 } else { 5u8 })
+                (t.accent, 5u8)
             }
             UpdateStatus::Downloading { latest_tag } => {
                 label_buf.clear();
@@ -3427,7 +3677,7 @@ impl VeltUi {
             }
             UpdateStatus::ReadyToRestart { latest_tag } => {
                 label_buf.clear();
-                let _ = write!(&mut label_buf, "更新 {latest_tag} 已就绪，即将安装重启");
+                let _ = write!(&mut label_buf, "请核验 {latest_tag} 后手动安装");
                 (t.accent, 3u8)
             }
             UpdateStatus::Error(err) => {
@@ -3470,38 +3720,27 @@ impl VeltUi {
             3 => {
                 self.painter.fill_rounded_rect(btn_r, 7.0, &t.accent_soft);
                 self.painter.draw_text(
-                    "即将重启",
+                    "手动安装",
                     btn_r,
                     FontStyle::Small,
                     TextAlign::Center,
                     &t.accent,
                 );
             }
-            4 | 5 => {
+            5 => {
                 let hov =
                     !self.any_overlay_open() && btn_r.contains(self.hover_pos.0, self.hover_pos.1);
                 let bg = if hov { fade_color(t.ink, 0.88) } else { t.ink };
                 self.painter.fill_rounded_rect(btn_r, 7.0, &bg);
                 self.draw_download_icon(btn_r.x + 12.0, btn_r.y + btn_r.h * 0.5, &t.ink_inv);
                 self.painter.draw_text(
-                    if btn_kind == 4 {
-                        "下载更新"
-                    } else {
-                        "前往下载"
-                    },
+                    "发布页",
                     Rect::new(btn_r.x + 24.0, btn_r.y, btn_r.w - 30.0, btn_r.h),
                     FontStyle::Small,
                     TextAlign::Center,
                     &t.ink_inv,
                 );
-                self.push_hit(
-                    btn_r,
-                    if btn_kind == 4 {
-                        UiAction::InstallUpdate
-                    } else {
-                        UiAction::OpenReleasePage
-                    },
-                );
+                self.push_hit(btn_r, UiAction::OpenReleasePage);
             }
             _ => {
                 self.draw_system_icon_btn(btn_r, "检查更新", 3, false, UiAction::CheckForUpdates);
@@ -3607,13 +3846,7 @@ impl VeltUi {
             1.0,
             &t.border,
         );
-        let upd_strat = if self.auto_update {
-            1u8
-        } else if self.auto_check_update {
-            0u8
-        } else {
-            2u8
-        };
+        let check_at_start = self.auto_update || self.auto_check_update;
         let uc1 = self.draw_grouped_row(
             card3.x,
             ry3,
@@ -3621,15 +3854,18 @@ impl VeltUi {
             u1,
             true,
             "更新策略",
-            "控制启动时检查 GitHub Release 新版本的方式",
+            "检查并提示，需手动核验和安装",
             (224.0, 30.0),
         );
         self.draw_segmented_control(
             uc1,
             &[
-                ("发现提醒", upd_strat == 0, UiAction::SetUpdateStrategy(0)),
-                ("自动更新", upd_strat == 1, UiAction::SetUpdateStrategy(1)),
-                ("仅手动", upd_strat == 2, UiAction::SetUpdateStrategy(2)),
+                ("启动时检查", check_at_start, UiAction::SetUpdateStrategy(0)),
+                (
+                    "仅手动检查",
+                    !check_at_start,
+                    UiAction::SetUpdateStrategy(2),
+                ),
             ],
         );
         page.y += hero_h + detail_h + u1 + GROUP_GAP;

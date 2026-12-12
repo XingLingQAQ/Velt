@@ -13,6 +13,26 @@ use velt_state::{
 };
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 
+/// Use a separate denominator: a missing reading is not a measured idle minute.
+fn measured_stats(series: &[f32]) -> Option<(f32, f32)> {
+    let mut count = 0_u32;
+    let (mut peak, mut sum) = (0.0_f32, 0.0_f64);
+    for &v in series.iter().filter(|v| v.is_finite()) {
+        count += 1;
+        peak = peak.max(v);
+        sum += f64::from(v);
+    }
+    (count != 0).then(|| ((sum / f64::from(count)) as f32, peak))
+}
+
+#[cfg(test)]
+#[test]
+fn isolated_network_history_stats_ignore_gaps_but_count_idle_minutes() {
+    assert_eq!(measured_stats(&[f32::NAN]), None);
+    assert_eq!(measured_stats(&[0.0, f32::NAN, 8.0]), Some((4.0, 8.0)));
+    assert_eq!(measured_stats(&[0.0]), Some((0.0, 0.0)));
+}
+
 fn history_fraction(timestamp: u64, range: (u64, u64)) -> f32 {
     (timestamp.saturating_sub(range.0) as f64 / range.1.saturating_sub(range.0).max(1) as f64)
         .clamp(0.0, 1.0) as f32
@@ -304,7 +324,9 @@ impl VeltUi {
                     HistoryMetric::Cpu => point.cpu_percent,
                     HistoryMetric::Memory => point.memory_percent,
                     HistoryMetric::Disk => point.disk_kbps as f32 / 1024.0,
-                    HistoryMetric::Network => point.net_kbps as f32 / 1024.0,
+                    HistoryMetric::Network => {
+                        point.net_kbps.map_or(f32::NAN, |v| v as f32 / 1024.0)
+                    }
                 };
                 self.history_cpu.push(val);
             }
@@ -357,22 +379,15 @@ impl VeltUi {
             &t.text_2,
         );
 
-        // Compute avg / peak
-        let (mut max_v, mut sum_v) = (0.0_f32, 0.0_f64);
-        for &v in &self.history_cpu {
-            max_v = max_v.max(v);
-            sum_v += v as f64;
-        }
-        let avg_v = if self.history_cpu.is_empty() {
-            0.0
-        } else {
-            (sum_v / self.history_cpu.len() as f64) as f32
-        };
+        let stats = measured_stats(&self.history_cpu);
+        let (avg_v, max_v) = stats.unwrap_or_default();
         let is_pct = matches!(
             self.history_metric,
             HistoryMetric::Cpu | HistoryMetric::Memory
         );
-        let stat_right = if is_pct {
+        let stat_right = if stats.is_none() {
+            "均值 —  ·  峰值 —"
+        } else if is_pct {
             format_text(
                 &mut tbuf,
                 format_args!(
@@ -460,9 +475,11 @@ impl VeltUi {
         self.history_plot = plot_r;
         self.history_hover_idx = None;
         let pts_len = self.history_end.saturating_sub(self.history_start);
-        if pts_len == 0 {
+        if pts_len == 0 || stats.is_none() {
             self.painter.draw_text(
-                if self.history_zoom_range.is_some() {
+                if pts_len != 0 {
+                    "当前时段没有可用采样"
+                } else if self.history_zoom_range.is_some() {
                     "当前缩放时段内暂无记录，可滚轮缩小或点击缩小按钮"
                 } else {
                     "每分钟自动记录一次资源使用情况"
@@ -510,6 +527,7 @@ impl VeltUi {
             self.history_hover_idx = hover_idx;
             if let Some(active_idx) = hover_idx.or(self.history_pinned_idx.filter(|&i| i < pts_len))
                 && pts_len >= 2
+                && self.history_cpu[active_idx].is_finite()
             {
                 let cx = plot_r.x + self.history_x[active_idx] * plot_r.w;
                 self.painter.draw_line(

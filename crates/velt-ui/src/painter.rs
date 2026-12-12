@@ -481,6 +481,22 @@ fn build_formats(
     ))
 }
 
+/// Split before constructing any Direct2D geometry. Missing seconds are
+/// represented by NaN, never by an invented measured value or coordinate.
+fn measured_segments(values: &[f32]) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    let mut start = 0;
+    std::iter::from_fn(move || {
+        while start < values.len() && !values[start].is_finite() {
+            start += 1;
+        }
+        let first = start;
+        while start < values.len() && values[start].is_finite() {
+            start += 1;
+        }
+        (first != start).then_some(first..start)
+    })
+}
+
 impl Painter {
     pub fn new(dpi: u32, font_scale_pct: u8) -> windows_core::Result<Self> {
         let clamped_scale = match font_scale_pct {
@@ -1071,17 +1087,18 @@ impl Painter {
             self.set_aa_mode(target, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             // SAFETY: target and brush are active render resources from the same target.
             unsafe {
-                let mut prev = Vector2 {
-                    X: rect.x,
-                    Y: rect.y + rect.h - (values[0].clamp(0.0, max_val) / max_val) * rect.h,
-                };
-                for (i, &v) in values.iter().enumerate().skip(1) {
-                    let cur = Vector2 {
-                        X: rect.x + i as f32 * step_x,
-                        Y: rect.y + rect.h - (v.clamp(0.0, max_val) / max_val) * rect.h,
-                    };
-                    target.DrawLine(prev, cur, brush, width, None);
-                    prev = cur;
+                for segment in measured_segments(values) {
+                    let mut previous = None;
+                    for i in segment {
+                        let cur = Vector2 {
+                            X: rect.x + i as f32 * step_x,
+                            Y: rect.y + rect.h - (values[i].clamp(0.0, max_val) / max_val) * rect.h,
+                        };
+                        if let Some(prev) = previous {
+                            target.DrawLine(prev, cur, brush, width, None);
+                        }
+                        previous = Some(cur);
+                    }
                 }
             }
         }
@@ -1627,33 +1644,41 @@ impl Painter {
             let geometry = unsafe {
                 (|| -> windows_core::Result<ChartGeometry> {
                     let area = self.factory.CreatePathGeometry()?;
-                    let first = point_at(0, values[0]);
                     if !dashed_only {
                         let sink = area.Open()?;
-                        sink.BeginFigure(
-                            Vector2 {
-                                X: first.X,
+                        for run in measured_segments(values).filter(|r| r.len() >= 2) {
+                            let start = point_at(run.start, 0.0).X;
+                            let end = point_at(run.end - 1, 0.0).X;
+                            sink.BeginFigure(
+                                Vector2 {
+                                    X: start,
+                                    Y: rect.y + rect.h,
+                                },
+                                D2D1_FIGURE_BEGIN_FILLED,
+                            );
+                            for idx in run {
+                                sink.AddLine(point_at(idx, values[idx]));
+                            }
+                            sink.AddLine(Vector2 {
+                                X: end,
                                 Y: rect.y + rect.h,
-                            },
-                            D2D1_FIGURE_BEGIN_FILLED,
-                        );
-                        for (idx, &v) in values.iter().enumerate() {
-                            sink.AddLine(point_at(idx, v));
+                            });
+                            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
                         }
-                        sink.AddLine(Vector2 {
-                            X: point_at(values.len() - 1, 0.0).X,
-                            Y: rect.y + rect.h,
-                        });
-                        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
                         sink.Close()?;
                     }
                     let line = self.factory.CreatePathGeometry()?;
                     let sink = line.Open()?;
-                    sink.BeginFigure(first, D2D1_FIGURE_BEGIN_HOLLOW);
-                    for (idx, &v) in values.iter().enumerate().skip(1) {
-                        sink.AddLine(point_at(idx, v));
+                    for run in measured_segments(values).filter(|r| r.len() >= 2) {
+                        sink.BeginFigure(
+                            point_at(run.start, values[run.start]),
+                            D2D1_FIGURE_BEGIN_HOLLOW,
+                        );
+                        for idx in run.skip(1) {
+                            sink.AddLine(point_at(idx, values[idx]));
+                        }
+                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
                     }
-                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
                     sink.Close()?;
                     Ok(ChartGeometry { key, area, line })
                 })()
@@ -2486,6 +2511,16 @@ impl VectorCanvas<'_> {
 mod tests {
     use super::*;
     use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+
+    #[test]
+    fn telemetry_review_gaps_split_both_line_and_area() {
+        let samples = [f32::NAN, 0.0, 1.0, f32::NAN, 4.0, 3.0, f32::NAN];
+        assert_eq!(
+            measured_segments(&samples).collect::<Vec<_>>(),
+            [1..3, 4..6]
+        );
+        assert!(measured_segments(&[f32::NAN; 60]).next().is_none());
+    }
 
     #[test]
     fn text_layouts_reuse_keys_evict_fifo_and_reset_with_fonts() -> windows_core::Result<()> {

@@ -9,6 +9,8 @@ pub mod painter;
 pub mod pill;
 pub mod theme;
 
+mod accessibility;
+mod overlay_navigation;
 mod shell_layout;
 mod tabs;
 
@@ -245,9 +247,43 @@ impl PortKey {
     }
 }
 
+/// The exact scope presented to the user. Equality on the complete preview
+/// prevents confirmation from being reused after a PID or membership change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessEndPreview {
+    pub root: (u32, i64),
+    pub name: String,
+    pub tree: bool,
+    pub members: Vec<(u32, i64)>,
+    pub ports: Vec<PortKey>,
+    pub source_port: Option<Arc<PortKey>>,
+}
+
+impl ProcessEndPreview {
+    fn description(&self) -> String {
+        let mut text = format!(
+            "PID {} · 实例 {} · {} 个进程 · {} 个已知监听端点\n{}",
+            self.root.0,
+            self.root.1,
+            self.members.len(),
+            self.ports.len(),
+            self.name
+        );
+        for port in &self.ports {
+            let _ = write!(
+                text,
+                "\n{:?} {}:{} · PID {}",
+                port.protocol, port.local_addr, port.local_port, port.pid
+            );
+        }
+        text
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiAction {
     None,
+    ToggleMessageDetails,
     SelectTab(ActiveTab),
     SelectMetric(PerfMetric),
     TogglePerfCompact,
@@ -346,8 +382,9 @@ pub enum UiAction {
     RestartService(Arc<str>),
     CopyServiceName(Arc<str>),
     CopyServiceRow(Arc<str>),
-    LocatePortPid(u32),
-    KillPortPid(u32, i64),
+    LocatePortPid(u32, i64),
+    KillPortPid(Arc<PortKey>, i64),
+    ConfirmEndProcess(Arc<ProcessEndPreview>),
     CopyHunterPortName(Arc<PortKey>),
     CopyHunterPortRow(Arc<PortKey>),
     ExportCsv(ActiveTab),
@@ -376,6 +413,7 @@ pub enum UiAction {
     ToggleFullscreenThrottleSampling,
     ToggleFullscreenSilenceAlerts,
     SetAutostartStrategy(u8),
+    RetrySettingsSave,
     ExportSettingsJson,
     ImportSettingsJson,
     ResetSettingsDefault,
@@ -409,7 +447,7 @@ pub enum UiAction {
     SetHistoryViewMode(HistoryViewMode),
     ResetHistoryZoom,
     JumpToHistoryRange(u64, u64),
-    ToggleWatchProcessPid(u32),
+    ToggleWatchProcessPid(u32, i64),
     StopWatchProgram(Arc<str>),
     RemoveWatchProgram(Arc<str>),
     SelectWatchProgram(usize),
@@ -436,6 +474,7 @@ pub enum UiAction {
     ToggleExtraProcCol(u32),
     ResetProcCols,
     RequestElevation,
+    SetDefaultRunAsAdmin(bool),
     SetMemoryCleanMode(bool),
     CleanSystemMemory,
     SetAutoCleanThreshold(Option<u8>),
@@ -492,10 +531,12 @@ pub enum DoubleClickAction {
     ToggleExpandGroup(u32),
     ToggleTreeNode(u32),
     OpenProInspector(u32),
+    OpenProInspectorInstance(u32, i64),
 }
 
 #[derive(Debug, Clone)]
 pub(crate) enum DeleteConfirmTarget {
+    Process(Arc<ProcessEndPreview>),
     Logoff {
         session: UserSession,
     },
@@ -511,6 +552,9 @@ pub(crate) enum DeleteConfirmTarget {
 
 fn confirmation_matches(target: Option<&DeleteConfirmTarget>, action: &UiAction) -> bool {
     match (target, action) {
+        (Some(DeleteConfirmTarget::Process(expected)), UiAction::ConfirmEndProcess(requested)) => {
+            expected == requested
+        }
         (
             Some(DeleteConfirmTarget::Service { name }),
             UiAction::ConfirmDeleteService(confirmed),
@@ -814,7 +858,7 @@ pub(crate) struct RClickRegion {
 
 pub(crate) type MetricCards = ([(PerfMetric, &'static str, String, String); 7], usize);
 pub(crate) type MetricText = (String, String, f32, [(&'static str, String); 4]);
-pub(crate) type PaletteCache = RefCell<(u64, String, Arc<[(String, String, String)]>)>;
+pub(crate) type PaletteCache = RefCell<(u64, String, Arc<[(String, String, String)]>, bool)>;
 
 /// Top-level Direct2D UI controller managing tabs, hit-testing, scroll state, and overlays.
 pub struct VeltUi {
@@ -853,6 +897,8 @@ pub struct VeltUi {
     pub is_maximized: bool,
     pub height: f32,
     pub status_toast: Option<String>,
+    overlay: overlay_navigation::OverlayNavigation,
+    ax_feed: Option<Arc<accessibility::Feed>>,
     pending_alerts: VecDeque<(
         String,
         Option<(velt_core::ProcessKey, velt_state::AnomalyKind)>,
@@ -861,6 +907,8 @@ pub struct VeltUi {
     anomaly_hover_text: String,
     pub selected_detail: Option<ProcessDetail>,
     pub detail_loading: bool,
+    pub detail_notice: Option<&'static str>,
+    pub handles_notice: Option<&'static str>,
     pub selected_env: Option<ProcessEnvInfo>,
     pub selected_trust: Option<(u32, TrustReport)>,
     pub wait_chain_modal: Option<WaitChainReport>,
@@ -886,6 +934,7 @@ pub struct VeltUi {
     pub hotkey_recording: bool,
     pub hotkey_recording_slot: Option<u8>,
     pub hotkey_error: Option<&'static str>,
+    pub settings_warning: Option<&'static str>,
     pub settings_search: String,
     pub pill_preview_dark: bool,
     pub floating_pill_enabled: bool,
@@ -920,6 +969,10 @@ pub struct VeltUi {
     pub custom_accent_hex: Option<u32>,
     pub custom_accent_input: String,
     pub settings_category: usize,
+    pub(crate) permission_status_rect: Option<Rect>,
+    pub(crate) permission_focus: Option<UiAction>,
+    pub default_run_as_admin: bool,
+    pub default_permission_pending: bool,
     #[cfg(test)]
     pub(crate) settings_row_bounds: std::cell::RefCell<Vec<Rect>>,
     pub(crate) settings_reveal_rules: bool,
@@ -1043,6 +1096,7 @@ pub struct VeltUi {
     pub(crate) port_display_cache_key:
         Option<(u64, String, PortProtoFilter, PortStateFilter, bool)>,
     pub(crate) cached_port_items: Vec<PortDisplayItem>,
+    pub(crate) cached_port_keys: Vec<Option<Arc<PortKey>>>,
     pub(crate) cached_port_matched_count: usize,
     pub(crate) port_group_keys: Vec<Arc<str>>,
     pub(crate) subbar_counts_key: Option<u64>,
@@ -1224,7 +1278,7 @@ impl VeltUi {
             perf_text: None,
             process_time_key: None,
             process_time_text: String::new(),
-            palette_cache: RefCell::new((u64::MAX, String::new(), Arc::from([]))),
+            palette_cache: RefCell::new((u64::MAX, String::new(), Arc::from([]), false)),
             kpi_key: None,
             kpi_text: std::array::from_fn(|_| (String::new(), String::new())),
             theme: Theme::light(),
@@ -1253,11 +1307,15 @@ impl VeltUi {
             is_maximized: false,
             height: 780.0,
             status_toast: None,
+            overlay: Default::default(),
+            ax_feed: None,
             pending_alerts: VecDeque::with_capacity(64),
             toast_target: None,
             anomaly_hover_text: String::with_capacity(512),
             selected_detail: None,
             detail_loading: false,
+            detail_notice: None,
+            handles_notice: None,
             selected_env: None,
             selected_trust: None,
             wait_chain_modal: None,
@@ -1283,6 +1341,7 @@ impl VeltUi {
             hotkey_recording: false,
             hotkey_recording_slot: None,
             hotkey_error: None,
+            settings_warning: None,
             settings_search: String::new(),
             pill_preview_dark: false,
             floating_pill_enabled: false,
@@ -1317,6 +1376,10 @@ impl VeltUi {
             custom_accent_hex: None,
             custom_accent_input: "#2563EB".to_owned(),
             settings_category: 0,
+            permission_status_rect: None,
+            permission_focus: None,
+            default_run_as_admin: false,
+            default_permission_pending: false,
             #[cfg(test)]
             settings_row_bounds: Default::default(),
             settings_reveal_rules: false,
@@ -1438,6 +1501,7 @@ impl VeltUi {
             expanded_port_groups: HashSet::new(),
             port_display_cache_key: None,
             cached_port_items: Vec::new(),
+            cached_port_keys: Vec::new(),
             cached_port_matched_count: 0,
             port_group_keys: Vec::new(),
             subbar_counts_key: None,
@@ -1531,6 +1595,10 @@ impl VeltUi {
             return;
         }
         self.set_perf_compact(false);
+        if self.active_tab == ActiveTab::Settings || tab == ActiveTab::Settings {
+            // The footer is a separate group, not a stop on the main animated rail.
+            self.nav_indicator_y = None;
+        }
         self.active_tab = tab;
         self.hotkey_recording = false;
         self.page_generation = self.page_generation.wrapping_add(1);
@@ -1598,6 +1666,7 @@ impl VeltUi {
     }
 
     pub fn clear_text_focus(&mut self) {
+        self.permission_focus = None;
         self.focused_input = FocusedInput::None;
         self.search_dragging = false;
         self.search_sel_anchor = None;
@@ -1613,6 +1682,7 @@ impl VeltUi {
     }
 
     pub fn set_focused_input(&mut self, input: FocusedInput) {
+        self.permission_focus = None;
         self.focused_input = input;
         if input != FocusedInput::Search {
             self.search_dragging = false;
@@ -1712,62 +1782,43 @@ impl VeltUi {
         self.startups = items;
     }
 
-    pub fn adjacent_process(&mut self, state: &AppState, previous: bool) -> Option<(usize, u32)> {
+    pub fn adjacent_process(
+        &mut self,
+        state: &AppState,
+        previous: bool,
+    ) -> Option<(usize, (u32, i64))> {
+        if self.active_tab != ActiveTab::Processes {
+            return None;
+        }
         self.prepare_process_items(state);
-        let len = self.cached_proc_items.len();
-        if len == 0 {
-            return None;
-        }
-        let position = self
+        let mut rows = self
             .cached_proc_items
             .iter()
-            .position(|item| {
-                item.category_header.is_none()
-                    && Some((item.row.pid, item.row.create_time)) == state.selected_process
-            })
-            .unwrap_or(0);
-        let mut next = if previous {
-            position.saturating_sub(1)
-        } else {
-            (position + 1).min(len - 1)
-        };
-        if self
-            .cached_proc_items
-            .get(next)
-            .is_some_and(|i| i.category_header.is_some())
-        {
-            if previous {
-                while next > 0 && self.cached_proc_items[next].category_header.is_some() {
-                    next -= 1;
+            .enumerate()
+            .filter_map(|(index, item)| {
+                item.focus_key(state.mode).map(|identity| (index, identity))
+            });
+        let candidate = if let Some(identity) = state.selected_process {
+            let mut seen = None;
+            let mut selected = None;
+            while let Some(current) = rows.next() {
+                if current.1 == identity {
+                    selected = Some(if previous {
+                        seen.unwrap_or(current)
+                    } else {
+                        rows.next().unwrap_or(current)
+                    });
+                    break;
                 }
-                if self.cached_proc_items[next].category_header.is_some() {
-                    next = position;
-                }
-            } else {
-                while next + 1 < len && self.cached_proc_items[next].category_header.is_some() {
-                    next += 1;
-                }
+                seen = Some(current);
             }
-        }
-        let item = self.cached_proc_items.get(next)?;
-        if item.category_header.is_some() {
-            return None;
-        }
-        Some((next, item.row.pid))
-    }
-
-    pub fn first_process_pid(&mut self, state: &AppState) -> Option<u32> {
-        self.cached_proc_items
-            .iter()
-            .find(|item| item.category_header.is_none())
-            .map(|item| item.row.pid)
-            .or_else(|| {
-                state
-                    .latest
-                    .as_ref()
-                    .and_then(|s| s.processes.first())
-                    .map(|p| p.pid)
-            })
+            selected?
+        } else if previous {
+            rows.next_back()?
+        } else {
+            rows.next()?
+        };
+        state.is_process_live(candidate.1).then_some(candidate)
     }
 
     pub fn set_services(&mut self, services: Vec<ServiceInfo>) {
@@ -1798,6 +1849,7 @@ impl VeltUi {
 
     pub fn needs_ports(&self, state: &AppState) -> bool {
         match self.active_tab {
+            ActiveTab::Performance => true,
             ActiveTab::Hunter => self.hunter_mode == HunterMode::Port,
             ActiveTab::Processes => {
                 state.mode == ViewMode::Pro || !state.search_query.trim().is_empty()
@@ -1910,7 +1962,11 @@ impl VeltUi {
     pub fn resize(&mut self, phys_w: u32, phys_h: u32, dpi: u32) {
         let scale = (dpi.max(96) as f32) / 96.0;
         self.width = (phys_w as f32 / scale).max(1.0);
-        self.height = (phys_h as f32 / scale).max(1.0);
+        let height = (phys_h as f32 / scale).max(1.0);
+        if self.height.round() != height.round() {
+            self.nav_indicator_y = None;
+        }
+        self.height = height;
         self.painter.resize(phys_w, phys_h);
     }
 
@@ -2036,7 +2092,9 @@ impl VeltUi {
         }
         self.toast_is_alert = false;
         self.toast_target = None;
-        self.status_toast = Some(msg.into());
+        let msg = msg.into();
+        self.remember_message(&msg);
+        self.status_toast = Some(msg);
         self.toast_alpha = 1.0;
         self.toast_hold_ticks = 110;
     }
@@ -2104,6 +2162,8 @@ impl VeltUi {
     }
 
     pub fn close_context_menu(&mut self) {
+        self.overlay.menu = None;
+        self.overlay.submenu = None;
         self.context_menu.open = false;
         self.context_menu.anchor = None;
         self.context_menu.active_submenu = None;
@@ -2276,8 +2336,11 @@ impl VeltUi {
     }
 
     pub fn scroll_to_pid(&mut self, state: &AppState, pid: u32) {
-        let items = state.visible_process_items();
-        if let Some(idx) = items.iter().position(|item| item.row.pid == pid) {
+        self.prepare_process_items(state);
+        if let Some(idx) = self.cached_proc_items.iter().position(|item| {
+            item.focus_key(state.mode)
+                .is_some_and(|key| key.0 == pid && Some(key) == state.selected_process)
+        }) {
             let stride = self.row_height() + 1.0;
             let view_h = self.list_scroll.viewport.h.max(200.0);
             let y = (idx as f32 * stride - view_h * 0.35).max(0.0);
@@ -2739,6 +2802,7 @@ impl VeltUi {
 
     pub fn any_overlay_open(&self) -> bool {
         self.run_modal_open
+            || self.overlay.details.is_some()
             || self.restart_explorer_modal_open
             || self.col_picker_open
             || self.delete_confirm.is_some()
@@ -2749,9 +2813,16 @@ impl VeltUi {
     }
 
     pub fn open_close_modal(&mut self) {
+        if !self.close_modal_open {
+            self.overlay.close_return = Some((self.active_tab, self.focused_input));
+        }
+        self.overlay.close = None;
+        self.overlay.confirm = None;
         self.context_menu.open = false;
         self.col_menu_open = false;
         self.clear_text_focus();
+        self.hotkey_recording = false;
+        self.hotkey_recording_slot = None;
         self.close_modal_open = true;
         self.close_modal_remember = false;
     }
@@ -2759,19 +2830,36 @@ impl VeltUi {
     pub fn dismiss_close_modal(&mut self) {
         self.close_modal_open = false;
         self.close_modal_remember = false;
+        let restore = self.overlay.close_return.take();
+        if self.run_modal_open && !self.restart_explorer_modal_open && !self.palette_open {
+            self.set_focused_input(FocusedInput::RunInput);
+        } else if let Some((tab, input)) = restore
+            && tab == self.active_tab
+            && !self.any_overlay_open()
+            && input != FocusedInput::RunInput
+        {
+            self.set_focused_input(input);
+        }
+    }
+
+    pub fn open_process_end_confirm(&mut self, preview: ProcessEndPreview) {
+        self.close_context_menu();
+        self.col_menu_open = false;
+        self.reset_confirm_focus();
+        self.delete_confirm = Some(DeleteConfirmTarget::Process(Arc::new(preview)));
     }
 
     pub fn open_delete_service_confirm(&mut self, name: Arc<str>) {
         self.context_menu.open = false;
         self.col_menu_open = false;
-        self.clear_text_focus();
+        self.reset_confirm_focus();
         self.delete_confirm = Some(DeleteConfirmTarget::Service { name });
     }
 
     pub fn open_delete_startup_confirm(&mut self, id: Arc<str>, name: Arc<str>, is_folder: bool) {
         self.context_menu.open = false;
         self.col_menu_open = false;
-        self.clear_text_focus();
+        self.reset_confirm_focus();
         self.delete_confirm = Some(DeleteConfirmTarget::Startup {
             id,
             name,
@@ -2782,11 +2870,11 @@ impl VeltUi {
     pub fn open_logoff_confirm(&mut self, session: UserSession) {
         self.context_menu.open = false;
         self.col_menu_open = false;
-        self.clear_text_focus();
         if session.logon_time <= 0 {
             self.show_toast("无法确认用户登录信息，请刷新后重试");
             return;
         }
+        self.reset_confirm_focus();
         self.delete_confirm = Some(DeleteConfirmTarget::Logoff { session });
     }
 
@@ -2830,8 +2918,26 @@ impl VeltUi {
         true
     }
 
+    fn reset_confirm_focus(&mut self) {
+        if self.delete_confirm.is_none() {
+            self.overlay.confirm_return = Some((self.active_tab, self.focused_input));
+        }
+        self.clear_text_focus();
+        self.overlay.confirm = None;
+        self.overlay.confirm_action = None;
+        self.overlay.page = 0;
+        self.overlay.pages = 1;
+    }
+
     pub fn cancel_delete_confirm(&mut self) {
-        self.delete_confirm = None;
+        if self.delete_confirm.take().is_some()
+            && let Some((tab, input)) = self.overlay.confirm_return.take()
+            && tab == self.active_tab
+            && !self.any_overlay_open()
+            && input != FocusedInput::RunInput
+        {
+            self.set_focused_input(input);
+        }
     }
 
     pub fn set_port_proto_filter(&mut self, filter: PortProtoFilter) {
@@ -3093,6 +3199,10 @@ impl VeltUi {
     pub fn update_hover(&mut self, x: f32, y: f32) -> bool {
         let old_pos = self.hover_pos;
         self.hover_pos = (x, y);
+        if old_pos != (x, y) && self.context_menu.open {
+            self.overlay.menu = None;
+            self.overlay.submenu = None;
+        }
         if self.process_hscroll.drag(x) || self.watch_hscroll.drag(x) || self.drag_scrollbar(y) {
             return true;
         }
@@ -3234,6 +3344,10 @@ impl VeltUi {
     }
 
     pub fn scroll_at(&mut self, x: f32, y: f32, wheel_steps: f32, total_rows: usize) -> bool {
+        if self.overlay.details.is_some() && !self.close_modal_open {
+            self.overlay_key(if wheel_steps < 0. { 0x22 } else { 0x21 }, false);
+            return true;
+        }
         if self.context_menu.open {
             if let Some(idx) = self.context_menu.active_submenu
                 && let Some(sub_r) = self.context_menu.submenu_rect
@@ -3577,7 +3691,7 @@ impl VeltUi {
             };
             self.painter.fill_rect(
                 Rect::new(bar_x, rect.y + rect.h - 2.0, bar_w, 1.5),
-                &t.accent,
+                &t.focus,
             );
         } else {
             self.painter
@@ -3888,16 +4002,10 @@ impl VeltUi {
     }
 
     fn target_nav_indicator_y(&self) -> f32 {
-        let idx = self.active_tab.nav_index();
-        if idx <= 4 {
-            68.0 + idx as f32 * 35.0 + 7.5
-        } else if idx == 5 {
-            68.0 + 5.0 * 35.0 + 30.0 + 7.5
-        } else if idx == 6 {
-            68.0 + 5.0 * 35.0 + 30.0 + 35.0 + 7.5
-        } else {
-            (self.height - 68.0).round() + 0.5 + 8.0 + 7.5
-        }
+        shell_layout::SidebarNav::new(self.height)
+            .button(self.active_tab.nav_index())
+            .y
+            + 7.5
     }
 
     pub fn hit_test(&self, x: f32, y: f32) -> UiAction {
@@ -3923,6 +4031,10 @@ impl VeltUi {
 
     pub fn open_context_menu_at(&mut self, x: f32, y: f32) -> bool {
         if self.run_modal_open
+            || self.overlay.details.is_some()
+            || self.delete_confirm.is_some()
+            || self.col_picker_open
+            || self.restart_explorer_modal_open
             || self.palette_open
             || self.wait_chain_modal.is_some()
             || self.col_menu_open
@@ -4186,10 +4298,10 @@ impl VeltUi {
                             "观察进程"
                         },
                         "",
-                        pid > 4,
+                        pid > 4 && create_time > 0,
                         false,
                         false,
-                        UiAction::ToggleWatchProcessPid(pid),
+                        UiAction::ToggleWatchProcessPid(pid, create_time),
                     ),
                     ContextMenuItem::action(
                         "分析等待链",
@@ -4485,22 +4597,18 @@ impl VeltUi {
             } => {
                 let pid = key.pid;
                 let key = Arc::new(key);
+                let verified = create_time.filter(|&created| created > 0 && pid > 0);
+                let locate = verified.map_or(UiAction::None, |created| {
+                    UiAction::LocatePortPid(pid, created)
+                });
                 let mut items = vec![
                     ContextMenuItem::action(
-                        "查看专业详情",
+                        "定位并查看进程详情",
                         "双击",
-                        pid > 0,
+                        verified.is_some(),
                         false,
                         false,
-                        UiAction::OpenProInspectorPid(pid),
-                    ),
-                    ContextMenuItem::action(
-                        "定位到对应进程",
-                        "",
-                        pid > 0,
-                        false,
-                        false,
-                        UiAction::LocatePortPid(pid),
+                        locate,
                     ),
                     ContextMenuItem::action(
                         "复制名称",
@@ -4529,28 +4637,37 @@ impl VeltUi {
                 ];
                 if is_tcp {
                     items.push(ContextMenuItem::action(
-                        "断开此 TCP 连接",
+                        "无法按监听端口断开单条连接",
                         "",
-                        pid > 0,
+                        false,
+                        false,
                         true,
-                        true,
-                        UiAction::DisconnectHunterTcp(key),
+                        UiAction::None,
                     ));
                 }
+                let can_end = verified.is_some() && pid > 4;
                 items.push(ContextMenuItem::action(
-                    "释放端口 (结束进程)",
+                    if can_end {
+                        "结束占用进程…"
+                    } else {
+                        "进程受保护或实例未确认"
+                    },
                     "",
-                    pid > 4 && create_time.is_some(),
+                    can_end,
                     true,
                     !is_tcp,
-                    create_time.map_or(UiAction::None, |created| {
-                        UiAction::KillPortPid(pid, created)
-                    }),
+                    verified
+                        .filter(|_| can_end)
+                        .map_or(UiAction::None, |created| {
+                            UiAction::KillPortPid(key, created)
+                        }),
                 ));
                 items
             }
         };
 
+        self.overlay.menu = None;
+        self.overlay.submenu = None;
         self.context_menu = ContextMenuState {
             open: true,
             x,
@@ -4610,6 +4727,7 @@ impl VeltUi {
         }
         self.paint_body(state);
         self.painter.end();
+        self.publish_accessibility(hwnd, state);
     }
 
     #[cfg(test)]
@@ -4632,6 +4750,7 @@ impl VeltUi {
     fn paint_body(&mut self, state: &AppState) {
         let t = self.theme;
 
+        self.permission_status_rect = None;
         self.hit_regions.clear();
         self.dbl_regions.clear();
         self.rclick_regions.clear();
@@ -4667,11 +4786,8 @@ impl VeltUi {
         }
         self.prepare_process_items(state);
         let proc_items = std::mem::take(&mut self.cached_proc_items);
-        let proc_badge = if self.active_tab == ActiveTab::Processes {
-            proc_items.len()
-        } else {
-            state.latest.as_ref().map_or(0, |s| s.processes.len())
-        };
+        // A sidebar badge counts processes, never filtered rows, groups or section headers.
+        let proc_badge = state.latest.as_ref().map_or(0, |s| s.processes.len());
         if !self.perf_compact {
             self.draw_sidebar(sidebar_r, state, proc_badge);
         }
@@ -4751,31 +4867,63 @@ impl VeltUi {
             self.draw_context_menu();
         }
 
-        if let Some(toast) = &self.status_toast {
+        if !self.any_overlay_open()
+            && let Some(toast) = &self.status_toast
+        {
             let alpha = self.toast_alpha.clamp(0.0, 1.0);
             if alpha > 0.02 {
-                let tw = 264.0;
-                let th = 30.0;
+                let details = self.toast_target.is_none();
+                let tw = (self.painter.measure_text_width(toast, FontStyle::Small)
+                    + if details { 104. } else { 24. })
+                .clamp(264., (self.width - 36.).clamp(264., 560.));
+                let th = 34.0;
                 let tr = Rect::new(self.width - tw - 18.0, self.height - th - 16.0, tw, th);
                 let mut bg = t.ink;
                 bg.a *= alpha;
                 let mut fg = t.ink_inv;
                 fg.a *= alpha;
                 self.painter.fill_rounded_rect(tr, 8.0, &bg);
+                let text_rect =
+                    Rect::new(tr.x + 12., tr.y, tw - if details { 96. } else { 24. }, tr.h);
                 self.painter
-                    .draw_text(toast, tr, FontStyle::Small, TextAlign::Center, &fg);
+                    .draw_text(toast, text_rect, FontStyle::Small, TextAlign::Left, &fg);
                 if let Some((key, _)) = self.toast_target {
                     self.push_hit(tr, UiAction::RevealAnomaly(key));
+                } else {
+                    self.painter.draw_text(
+                        "详情 F8",
+                        Rect::new(tr.x + tw - 78., tr.y, 66., tr.h),
+                        FontStyle::Small,
+                        TextAlign::Right,
+                        &fg,
+                    );
+                    self.push_hit(tr, UiAction::ToggleMessageDetails);
                 }
             }
         }
 
+        if self.overlay.details.is_some() {
+            self.draw_message_details();
+        }
         if self.update_popup_visible {
             self.draw_update_popup();
         }
 
         if self.close_modal_open {
             self.draw_close_modal();
+        }
+        self.draw_extra_focus();
+        if self.active_tab == ActiveTab::Processes
+            && self.theme.high_contrast
+            && !self.any_overlay_open()
+            && !self.col_menu_open
+            && let Some((pid, created)) = state.selected_process
+            && let Some(hit) = self
+                .hit_regions
+                .iter()
+                .find(|h| h.action == UiAction::SelectProcess(pid, created))
+        {
+            self.focus_ring(hit.rect);
         }
     }
 
@@ -4822,26 +4970,16 @@ impl VeltUi {
 
     #[inline(never)]
     fn draw_update_popup(&mut self) {
-        let (is_avail, is_dl, is_ready, has_dl_url, skipped, prerelease, asset_size) = match &self
-            .update_status
+        let (is_avail, is_dl, is_ready, skipped, prerelease, asset_size) = match &self.update_status
         {
             UpdateStatus::Available {
-                download_url,
                 asset_size_bytes,
                 prerelease,
                 skipped,
                 ..
-            } => (
-                true,
-                false,
-                false,
-                download_url.is_some(),
-                *skipped,
-                *prerelease,
-                *asset_size_bytes,
-            ),
-            UpdateStatus::Downloading { .. } => (false, true, false, false, false, None, None),
-            UpdateStatus::ReadyToRestart { .. } => (false, false, true, false, false, None, None),
+            } => (true, false, false, *skipped, *prerelease, *asset_size_bytes),
+            UpdateStatus::Downloading { .. } => (false, true, false, false, None, None),
+            UpdateStatus::ReadyToRestart { .. } => (false, false, true, false, None, None),
             _ => return,
         };
 
@@ -4947,9 +5085,9 @@ impl VeltUi {
             UpdateStatus::Available { summary, .. } if !summary.trim().is_empty() => {
                 summary.as_str()
             }
-            UpdateStatus::Downloading { .. } => "正在后台下载安装包，完成后将自动准备替换并重启…",
-            UpdateStatus::ReadyToRestart { .. } => "新版本已准备就绪，即将安装并重启 Velt。",
-            _ => "包含性能与稳定性改进，建议更新以获取最新体验。",
+            UpdateStatus::Downloading { .. } => "更新包需要手动核验后安装，不会自动重启。",
+            UpdateStatus::ReadyToRestart { .. } => "请核验版本和发布来源后手动安装。",
+            _ => "请在发布页核验版本和来源后手动安装。",
         };
         let (line1, line2) = self.split_two_lines(summary_str, body_w, FontStyle::Small);
         self.painter.draw_text(
@@ -5021,7 +5159,7 @@ impl VeltUi {
         } else if is_ready {
             self.painter.fill_rounded_rect(btn_r, 7.0, &t.accent_soft);
             self.painter.draw_text(
-                "即将重启",
+                "手动安装",
                 btn_r,
                 FontStyle::Small,
                 TextAlign::Center,
@@ -5037,24 +5175,13 @@ impl VeltUi {
             self.painter.fill_rounded_rect(btn_r, 7.0, &bg);
             self.draw_download_icon(btn_r.x + 12.0, btn_r.y + btn_r.h * 0.5, &t.ink_inv);
             self.painter.draw_text(
-                if has_dl_url {
-                    "下载更新"
-                } else {
-                    "前往下载"
-                },
+                "发布页",
                 Rect::new(btn_r.x + 24.0, btn_r.y, btn_r.w - 30.0, btn_r.h),
                 FontStyle::Small,
                 TextAlign::Center,
                 &t.ink_inv,
             );
-            self.push_hit(
-                btn_r,
-                if has_dl_url {
-                    UiAction::InstallUpdate
-                } else {
-                    UiAction::OpenReleasePage
-                },
-            );
+            self.push_hit(btn_r, UiAction::OpenReleasePage);
         }
     }
 
@@ -5191,7 +5318,11 @@ impl VeltUi {
 
         let user_count = (!self.sessions.is_empty()).then_some(self.sessions.len());
         let svc_count = (!self.services.is_empty()).then_some(self.services.len());
-        let port_count = state.latest.as_ref().map(|s| s.ports.len());
+        let port_count = state
+            .latest
+            .as_ref()
+            .filter(|s| s.summary.port_status == velt_core::SampleStatus::Ready)
+            .map(|s| s.ports.len());
 
         let primary_nav = [
             (
@@ -5216,80 +5347,66 @@ impl VeltUi {
             ),
         ];
 
-        let mut active_indicator_y = None;
-        let fallback_nav_y = self.target_nav_indicator_y();
-        let nav_y = *self.nav_indicator_y.get_or_insert(fallback_nav_y);
-        let nav_pill = Rect::new(r.x + 10.0, (nav_y - 7.5).round(), r.w - 20.0, 33.0);
+        let nav = shell_layout::SidebarNav::new(r.h);
+        let selected = nav.button(self.active_tab.nav_index());
+        let nav_y = *self.nav_indicator_y.get_or_insert(selected.y + 7.5);
+        let nav_pill = Rect::new(selected.x, (nav_y - 7.5).round(), selected.w, selected.h);
         self.painter
             .fill_rounded_rect(nav_pill, 8.0, &t.accent_soft);
         self.painter
             .stroke_rounded_rect(nav_pill, 8.0, 1.0, &fade_color(t.accent, 0.20));
 
-        self.painter.draw_text(
-            "系统监控",
-            Rect::new(r.x + 18.0, r.y + 48.0, r.w - 36.0, 16.0),
-            FontStyle::Small,
-            TextAlign::Left,
-            &t.text_3,
-        );
-        let mut y = r.y + 68.0;
-        for (tab, icon, label, badge) in primary_nav {
-            let btn = Rect::new(r.x + 10.0, y, r.w - 20.0, 33.0);
-            if self.active_tab == tab {
-                active_indicator_y = Some(btn.y + 7.5);
-            }
-            self.draw_nav_button(btn, tab, icon, label, badge);
-            y += 35.0;
+        if nav.headings {
+            self.painter.draw_text(
+                "系统监控",
+                Rect::new(r.x + 18.0, r.y + 48.0, r.w - 36.0, 16.0),
+                FontStyle::Small,
+                TextAlign::Left,
+                &t.text_3,
+            );
+            let tools_y = nav.button(ActiveTab::Hunter.nav_index()).y;
+            self.painter.draw_line(
+                r.x + 18.0,
+                tools_y - 24.5,
+                r.x + r.w - 18.0,
+                tools_y - 24.5,
+                1.0,
+                &t.border,
+            );
+            self.painter.draw_text(
+                "实用工具",
+                Rect::new(r.x + 18.0, tools_y - 19.0, r.w - 36.0, 16.0),
+                FontStyle::Small,
+                TextAlign::Left,
+                &t.text_3,
+            );
         }
-
-        let sep_y = (y + 5.0).round() + 0.5;
-        self.painter
-            .draw_line(r.x + 18.0, sep_y, r.x + r.w - 18.0, sep_y, 1.0, &t.border);
-        self.painter.draw_text(
-            "实用工具",
-            Rect::new(r.x + 18.0, y + 11.0, r.w - 36.0, 16.0),
-            FontStyle::Small,
-            TextAlign::Left,
-            &t.text_3,
-        );
-        y += 30.0;
+        for (tab, icon, label, badge) in primary_nav {
+            self.draw_nav_button(nav.button(tab.nav_index()), tab, icon, label, badge);
+        }
 
         let hunter_badge = match self.hunter_mode {
             HunterMode::File if !self.hunter_lockers.is_empty() => Some(self.hunter_lockers.len()),
             _ => port_count,
         };
-        let hunter_btn = Rect::new(r.x + 10.0, y, r.w - 20.0, 33.0);
-        if self.active_tab == ActiveTab::Hunter {
-            active_indicator_y = Some(hunter_btn.y + 7.5);
-        }
         self.draw_nav_button(
-            hunter_btn,
+            nav.button(ActiveTab::Hunter.nav_index()),
             ActiveTab::Hunter,
             SidebarIcon::Hunter,
             "占用与端口",
             hunter_badge,
         );
-        y += 35.0;
-
-        let cleaner_btn = Rect::new(r.x + 10.0, y, r.w - 20.0, 33.0);
-        if self.active_tab == ActiveTab::MemoryCleaner {
-            active_indicator_y = Some(cleaner_btn.y + 7.5);
-        }
         self.draw_nav_button(
-            cleaner_btn,
+            nav.button(ActiveTab::MemoryCleaner.nav_index()),
             ActiveTab::MemoryCleaner,
             SidebarIcon::MemoryCleaner,
             "内存清理",
             None,
         );
 
-        let footer_y = (r.y + r.h - 68.0).round() + 0.5;
         self.painter
-            .draw_line(r.x, footer_y, r.x + r.w, footer_y, 1.0, &t.border);
-        let settings_btn = Rect::new(r.x + 10.0, footer_y + 8.0, r.w - 20.0, 33.0);
-        if self.active_tab == ActiveTab::Settings {
-            active_indicator_y = Some(settings_btn.y + 7.5);
-        }
+            .draw_line(r.x, nav.divider, r.x + r.w, nav.divider, 1.0, &t.border);
+        let settings_btn = nav.button(ActiveTab::Settings.nav_index());
         self.draw_nav_button(
             settings_btn,
             ActiveTab::Settings,
@@ -5297,7 +5414,7 @@ impl VeltUi {
             "设置",
             None,
         );
-        let ver_div_y = (r.y + r.h - 28.0).round() + 0.5;
+        let ver_div_y = nav.version_divider;
         self.painter
             .draw_line(r.x, ver_div_y, r.x + r.w, ver_div_y, 1.0, &t.border);
         let arch_label = if cfg!(target_arch = "aarch64") {
@@ -5305,17 +5422,17 @@ impl VeltUi {
         } else {
             "x64"
         };
-        let footer_color = fade_color(t.text_3, 0.82);
+        let footer_color = t.text_3;
         self.painter.draw_text(
             concat!("Velt v", env!("CARGO_PKG_VERSION")),
-            Rect::new(r.x + 18.0, r.y + r.h - 22.0, r.w - 72.0, 14.0),
+            nav.version(),
             FontStyle::SmallMono,
             TextAlign::Left,
             &footer_color,
         );
         self.painter.draw_text(
             arch_label,
-            Rect::new(r.x + r.w - 54.0, r.y + r.h - 22.0, 36.0, 14.0),
+            nav.architecture(),
             FontStyle::SmallMono,
             TextAlign::Right,
             &footer_color,
@@ -5339,11 +5456,6 @@ impl VeltUi {
                 &t.accent,
             );
         }
-
-        let fallback_y = self.target_nav_indicator_y();
-        let _ = *self
-            .nav_indicator_y
-            .get_or_insert(active_indicator_y.unwrap_or(fallback_y));
     }
 
     fn draw_nav_button(
@@ -5435,24 +5547,15 @@ impl VeltUi {
         let compact_r = Rect::new(spy_r.x - 92.0, ctrl_y, 84.0, ctrl_h);
 
         let crumb = self.active_tab.title();
-        let crumb_w = 64.0;
-        let crumb_r = Rect::new(r.x + 20.0, r.y, crumb_w, r.h);
-        self.painter.draw_text(
-            crumb,
-            crumb_r,
-            FontStyle::BodyMedium,
-            TextAlign::Left,
-            &t.text_1,
-        );
-        #[cfg(test)]
-        self.header_control_rects.push(crumb_r);
-
-        let mut left_content_end = crumb_r.x + crumb_r.w;
-        let show_run = run_r.x >= left_content_end + 8.0;
-        let show_spy = show_run && spy_r.x >= left_content_end + 8.0;
+        // Reserve a real editor before optional summary, caption or shortcuts.
+        let min_search = 148.;
+        let search_start = r.x + 8.;
+        let reserve = search_start + min_search + 12.;
+        let show_run = run_r.x >= reserve;
+        let show_spy = show_run && spy_r.x >= reserve;
         let show_compact = self.active_tab == ActiveTab::Performance
             && self.active_metric != PerfMetric::History
-            && compact_r.x >= left_content_end + 8.0;
+            && compact_r.x >= reserve;
         let right_edge = if show_compact {
             compact_r.x - 12.0
         } else if show_spy {
@@ -5463,10 +5566,29 @@ impl VeltUi {
             sep_x - 12.0
         };
 
+        let crumb_w = self
+            .painter
+            .measure_text_width(crumb, FontStyle::BodyMedium)
+            .ceil()
+            + 6.;
+        let mut left_content_end = search_start - 12.;
+        if r.x + 20. + crumb_w + 12. + min_search <= right_edge {
+            let crumb_r = Rect::new(r.x + 20., r.y, crumb_w, r.h);
+            self.painter.draw_text(
+                crumb,
+                crumb_r,
+                FontStyle::BodyMedium,
+                TextAlign::Left,
+                &t.text_1,
+            );
+            #[cfg(test)]
+            self.header_control_rects.push(crumb_r);
+            left_content_end = crumb_r.x + crumb_r.w;
+        }
         let stat_w = 112.0;
         let div_x = (left_content_end + 4.0).round() + 0.5;
         let stat_x = div_x + 8.0;
-        if stat_x + stat_w <= right_edge {
+        if stat_x + stat_w + 12. + min_search <= right_edge {
             self.painter.draw_line(
                 div_x,
                 ctrl_y + 7.0,
@@ -5486,14 +5608,24 @@ impl VeltUi {
                 .fill_circle(stat_r.x + 10.0, stat_r.y + stat_r.h * 0.5, 3.0, &dot_c);
             let stat_text = if let Some(snap) = &state.latest {
                 let s = &snap.summary;
-                format_text(
-                    &mut self.fmt_buf,
-                    format_args!(
-                        "{:>2.0}% · {:>4.1}G",
-                        Fixed::new(s.total_cpu_percent),
-                        Fixed::new(s.memory_used_bytes as f64 / (1024.0 * 1024.0 * 1024.0))
-                    ),
-                )
+                if let Some(cpu) = s.cpu_rate() {
+                    format_text(
+                        &mut self.fmt_buf,
+                        format_args!(
+                            "{:>2.0}% · {:>4.1}G",
+                            Fixed::new(cpu),
+                            Fixed::new(s.memory_used_bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+                        ),
+                    )
+                } else {
+                    format_text(
+                        &mut self.fmt_buf,
+                        format_args!(
+                            "— · {:>4.1}G",
+                            Fixed::new(s.memory_used_bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+                        ),
+                    )
+                }
             } else {
                 "—% · —.-G"
             };
@@ -5572,7 +5704,7 @@ impl VeltUi {
 
         let left_edge = left_content_end + 12.0;
         let avail = (right_edge - left_edge).max(0.0);
-        if avail >= 120.0 {
+        if avail >= 78. {
             let search_focused = self.is_input_focused(FocusedInput::Search);
             let max_w = if search_focused { 400.0 } else { 360.0 };
             let search_w = avail.min(max_w);
@@ -5595,35 +5727,51 @@ impl VeltUi {
                 search_r,
                 8.0,
                 1.0,
-                &if search_focused { t.accent } else { t.border },
+                &if search_focused { t.focus } else { t.border },
             );
 
             let has_query = !state.search_query.is_empty();
-            let pal_btn_r = Rect::new(search_r.x + search_r.w - 36.0, search_r.y + 5.0, 28.0, 18.0);
-            let pal_hov = !self.any_overlay_open()
-                && !self.col_menu_open
-                && pal_btn_r.contains(self.hover_pos.0, self.hover_pos.1);
-            self.painter.fill_rounded_rect(
-                pal_btn_r,
-                5.0,
-                &if pal_hov { t.hover } else { t.surface },
+            let palette_label = "Ctrl+K";
+            let pal_w = (self
+                .painter
+                .measure_text_width(palette_label, FontStyle::SmallMono)
+                .ceil()
+                + 12.)
+                .max(50.);
+            let show_palette = search_r.w >= 136.;
+            let pal_btn_r = Rect::new(
+                search_r.x + search_r.w - 8. - if show_palette { pal_w } else { 0. },
+                search_r.y + 5.,
+                pal_w,
+                18.,
             );
-            self.painter
-                .stroke_rounded_rect(pal_btn_r, 5.0, 1.0, &t.border);
-            self.painter.draw_text(
-                "⌘K",
-                pal_btn_r,
-                FontStyle::SmallMono,
-                TextAlign::Center,
-                &if pal_hov { t.text_1 } else { t.text_3 },
-            );
-
-            let text_right_pad = if has_query { 64.0 } else { 42.0 };
+            if show_palette {
+                let pal_hov = !self.any_overlay_open()
+                    && !self.col_menu_open
+                    && pal_btn_r.contains(self.hover_pos.0, self.hover_pos.1);
+                self.painter.fill_rounded_rect(
+                    pal_btn_r,
+                    5.0,
+                    &if pal_hov { t.hover } else { t.surface },
+                );
+                self.painter
+                    .stroke_rounded_rect(pal_btn_r, 5.0, 1.0, &t.border);
+                self.painter.draw_text(
+                    palette_label,
+                    pal_btn_r,
+                    FontStyle::SmallMono,
+                    TextAlign::Center,
+                    &if pal_hov { t.text_1 } else { t.text_3 },
+                );
+                self.push_hit(pal_btn_r, UiAction::OpenPalette);
+            }
+            let text_right_pad =
+                search_r.x + search_r.w - pal_btn_r.x + if has_query { 26. } else { 6. };
             let placeholder = match self.active_tab {
                 ActiveTab::Processes => "搜索进程名、PID 或描述...",
                 ActiveTab::Hunter => "搜索路径、:端口 或协议关键字...",
                 ActiveTab::Services => "搜索服务名或显示名称...",
-                _ => "搜索进程、端口或 ⌘K 执行指令...",
+                _ => "搜索进程、端口或 Ctrl+K 执行指令…",
             };
             let search_inner = Rect::new(
                 search_r.x + 12.0,
@@ -5666,7 +5814,6 @@ impl VeltUi {
                     UiAction::ClearSearch,
                 );
             }
-            self.push_hit(pal_btn_r, UiAction::OpenPalette);
             #[cfg(test)]
             self.header_control_rects.push(search_r);
         } else {
@@ -5796,15 +5943,16 @@ impl VeltUi {
 
     pub fn palette_suggestions(&self, state: &AppState) -> Arc<[(String, String, String)]> {
         let mut cache = self.palette_cache.borrow_mut();
-        if cache.0 == state.view_rev && cache.1 == self.palette_input {
+        if cache.0 == state.view_rev && cache.1 == self.palette_input && cache.3 == self.is_elevated
+        {
             return cache.2.clone();
         }
         let q = self.palette_input.trim().to_ascii_lowercase();
         let mut items = vec![
             (
-                "kill :8080".to_owned(),
-                "结束监听指定端口的进程".to_owned(),
-                "kill :8080".to_owned(),
+                "kill :<端口>".to_owned(),
+                "查看匹配的进程，核对目标后再操作".to_owned(),
+                "kill :".to_owned(),
             ),
             (
                 "lock <path>".to_owned(),
@@ -5863,7 +6011,7 @@ impl VeltUi {
             ),
             (
                 "elevate".to_owned(),
-                "以管理员身份重启 Velt".to_owned(),
+                tabs::settings::ELEVATE_LABEL.to_owned(),
                 "elevate".to_owned(),
             ),
             (
@@ -5905,6 +6053,7 @@ impl VeltUi {
         }
         let suggestions = items
             .into_iter()
+            .filter(|(_, _, cmd)| !self.is_elevated || cmd != "elevate")
             .filter(|(lbl, desc, cmd)| {
                 q.is_empty()
                     || lbl.to_ascii_lowercase().contains(&q)
@@ -5916,6 +6065,7 @@ impl VeltUi {
         cache.0 = state.view_rev;
         cache.1.clone_from(&self.palette_input);
         cache.2 = suggestions.into();
+        cache.3 = self.is_elevated;
         cache.2.clone()
     }
 
@@ -5963,7 +6113,7 @@ impl VeltUi {
         self.draw_text_input(TextInputSpec {
             rect: inp,
             text: &palette_txt,
-            placeholder: "输入指令 (kill :8080 / eco / trim / svc / theme) 或搜索进程...",
+            placeholder: "输入完整指令或搜索进程，点击建议可填入示例…",
             font: FontStyle::SmallMono,
             radius: 8.0,
             bg: t.subtle,
@@ -6038,7 +6188,7 @@ impl VeltUi {
             &t.border,
         );
         self.painter.draw_text(
-            "↑↓ 选择  ·  Enter 执行  ·  Esc 关闭",
+            "↑↓ 选择  ·  Tab 或点击填入  ·  Enter 提交输入  ·  Esc 关闭",
             Rect::new(card.x + 14.0, hint_y, card.w - 28.0, hint_h),
             FontStyle::Small,
             TextAlign::Left,
@@ -6111,7 +6261,7 @@ impl VeltUi {
             radius: 8.0,
             bg: t.subtle,
             border: if run_input_focused {
-                t.ink
+                t.focus
             } else {
                 t.border_strong
             },
@@ -6285,12 +6435,32 @@ impl VeltUi {
         };
         let mut body_buf = std::mem::take(&mut self.fmt_buf);
         let (title, confirm_lbl, confirm_action) = match target {
+            DeleteConfirmTarget::Process(preview) => {
+                let warning = if preview.tree {
+                    "该树内的程序会退出，未保存的工作将丢失。"
+                } else {
+                    "进程及其全部连接将关闭，未保存的工作会丢失。"
+                };
+                format_text(
+                    &mut body_buf,
+                    format_args!("{warning}\n{}", preview.description()),
+                );
+                (
+                    if preview.tree {
+                        "确认结束进程树"
+                    } else {
+                        "确认结束进程"
+                    },
+                    "确认结束",
+                    UiAction::ConfirmEndProcess(preview.clone()),
+                )
+            }
             DeleteConfirmTarget::Logoff { session } => {
                 format_text(
                     &mut body_buf,
                     format_args!(
-                        "注销「{}」将关闭该用户的所有应用，未保存的内容会丢失。",
-                        session.username
+                        "将关闭所有应用，未保存的工作会丢失。\n{} · 会话 {}",
+                        session.username, session.session_id
                     ),
                 );
                 (
@@ -6302,7 +6472,7 @@ impl VeltUi {
             DeleteConfirmTarget::Service { name } => {
                 format_text(
                     &mut body_buf,
-                    format_args!("将尝试停止并从系统中永久删除服务「{name}」，此操作不可撤销。"),
+                    format_args!("将停止并永久删除服务，操作不可撤销。\n{name}"),
                 );
                 (
                     "确认删除服务",
@@ -6318,12 +6488,12 @@ impl VeltUi {
                 if *is_folder {
                     format_text(
                         &mut body_buf,
-                        format_args!("将把启动目录条目「{name}」移至回收站。"),
+                        format_args!("将把启动目录条目移至回收站。\n{name}"),
                     );
                 } else {
                     format_text(
                         &mut body_buf,
-                        format_args!("将从注册表启动项中移除「{name}」的对应键值。"),
+                        format_args!("将移除对应的注册表启动项。\n{name}"),
                     );
                 }
                 (
@@ -6334,7 +6504,7 @@ impl VeltUi {
             }
         };
         self.draw_confirm_modal(
-            (410.0, 160.0),
+            (440.0, 246.0),
             title,
             &body_buf,
             44.0,
@@ -6376,17 +6546,60 @@ impl VeltUi {
             TextAlign::Left,
             &t.text_1,
         );
-        self.painter.draw_text(
-            body,
-            Rect::new(px, card.y + 44.0, pw, body_h),
-            FontStyle::Small,
-            TextAlign::Left,
-            &t.text_2,
-        );
+        if self.delete_confirm.is_some() && matches!(cancel_action, UiAction::CancelDeleteConfirm) {
+            let (warning, object) = body.split_once('\n').unwrap_or((body, ""));
+            self.painter.draw_text(
+                warning,
+                Rect::new(px, card.y + 46., pw, 22.),
+                FontStyle::BodyMedium,
+                TextAlign::Left,
+                &t.text_1,
+            );
+            self.overlay.pages = overlay_navigation::draw_pages(
+                &self.painter,
+                object,
+                Rect::new(px, card.y + 74., pw, 80.),
+                self.overlay.page,
+                4,
+                &t.text_2,
+            );
+            if self.overlay.pages > 1 {
+                self.painter.draw_text(
+                    format_text(
+                        &mut self.fmt_buf,
+                        format_args!(
+                            "对象 {}/{} · PgUp/PgDn 查看全名",
+                            self.overlay.page + 1,
+                            self.overlay.pages
+                        ),
+                    ),
+                    Rect::new(px, card.y + 158., pw, 22.),
+                    FontStyle::Small,
+                    TextAlign::Left,
+                    &t.text_2,
+                );
+            }
+            self.overlay.confirm_action = Some(confirm_action.clone());
+        } else {
+            self.painter.draw_text(
+                body,
+                Rect::new(px, card.y + 44., pw, body_h),
+                FontStyle::Small,
+                TextAlign::Left,
+                &t.text_2,
+            );
+        }
         let cancel_r = Rect::new(card.x + card.w - 178.0, card.y + card.h - 46.0, 74.0, 30.0);
         self.draw_outline_btn(cancel_r, "取消", false, false, cancel_action);
         let ok_r = Rect::new(card.x + card.w - 96.0, card.y + card.h - 46.0, 78.0, 30.0);
         self.draw_primary_btn_inner(ok_r, confirm_label, confirm_action, true, 1.0);
+        if self.delete_confirm.is_some() {
+            self.focus_ring(if self.overlay.confirm == Some(1) {
+                ok_r
+            } else {
+                cancel_r
+            });
+        }
     }
 
     #[inline(never)]
@@ -6583,6 +6796,7 @@ impl VeltUi {
             1.0,
             FontStyle::Small,
         );
+        self.focus_ring([cancel_r, chk_row, min_r, exit_r][self.overlay.close.unwrap_or(0)]);
     }
 
     #[inline(never)]
@@ -6692,6 +6906,9 @@ impl VeltUi {
                 };
                 self.painter.fill_rounded_rect(ir, 6.0, &bg);
             }
+            if self.overlay.menu == Some(idx) {
+                self.painter.stroke_rounded_rect(ir, 5., 1.5, &t.focus);
+            }
             let fg = if !item.enabled {
                 t.text_3
             } else if item.danger {
@@ -6770,7 +6987,7 @@ impl VeltUi {
                 .submenu_scroll_y
                 .clamp(0.0, (full_h - sub_r.h).max(0.0));
             let mut sy = sub_r.y + MENU_PAD - self.context_menu.submenu_scroll_y;
-            for sub_item in &parent_item.submenu {
+            for (subindex, sub_item) in parent_item.submenu.iter().enumerate() {
                 if sub_item.separator_before {
                     let sep_y = (sy + 3.0).round() + 0.5;
                     self.painter.draw_line(
@@ -6822,6 +7039,9 @@ impl VeltUi {
                             fade_color(t.hover, alpha)
                         };
                         self.painter.fill_rounded_rect(sr, 6.0, &bg);
+                    }
+                    if self.overlay.submenu == Some(subindex) {
+                        self.painter.stroke_rounded_rect(sr, 5., 1.5, &t.focus);
                     }
                     let fg = if !sub_item.enabled {
                         t.text_3
@@ -7387,7 +7607,7 @@ mod tests {
                 cpu_percent: 0.0,
                 memory_percent: 0.0,
                 disk_kbps: 0,
-                net_kbps: 0,
+                net_kbps: Some(0),
                 top_processes: Default::default(),
             })
             .collect::<Vec<_>>()
@@ -7419,7 +7639,7 @@ mod tests {
             cpu_percent: cpu,
             memory_percent: 42.0,
             disk_kbps: 2048,
-            net_kbps: 1024,
+            net_kbps: Some(1024),
             top_processes: Default::default(),
         };
         ui.set_history(vec![point(10.0), point(20.0)].into());
@@ -7441,6 +7661,17 @@ mod tests {
         ui.history_metric = HistoryMetric::Network;
         ui.draw_history_panel(rect, 426.0, 748.0, &state);
         assert_eq!(ui.history_cpu, [1.0, 1.0]);
+        let mut absent = point(21.0);
+        absent.net_kbps = None;
+        let mut idle = point(20.0);
+        idle.net_kbps = Some(0);
+        ui.set_history(vec![idle, absent, point(22.0)].into());
+        ui.history_pinned_idx = Some(1);
+        ui.draw_history_panel(rect, 426.0, 748.0, &state);
+        assert_eq!(ui.history_cpu[0], 0.0);
+        assert!(ui.history_cpu[1].is_nan());
+        assert_eq!(ui.history_cpu[2], 1.0);
+        assert!(ui.history_max.is_finite());
 
         for metric in [
             HistoryMetric::Cpu,
@@ -7619,7 +7850,7 @@ mod tests {
             cpu_percent: cpu,
             memory_percent: mem,
             disk_kbps: 1024,
-            net_kbps: 512,
+            net_kbps: Some(512),
             top_processes: Default::default(),
         };
         ui.set_history(
@@ -7693,9 +7924,11 @@ mod tests {
                 .process_watch
                 .toggle_watch("", &name, None, 1000)
                 .unwrap();
+        }
+        for i in 0..velt_state::MAX_WATCHED_PROGRAMS {
             state
                 .process_watch
-                .stop_watch_by_key(&format!("name:{name}"));
+                .stop_watch_by_key(&format!("name:p{i}.exe"));
         }
         ui.history_view_mode = HistoryViewMode::ProcessWatch;
         let rect = Rect::new(400.0, 44.0, 800.0, 700.0);
@@ -7790,6 +8023,8 @@ mod tests {
         assert!(ui.needs_ports(&state));
         state.mode = ViewMode::Normal;
         state.search_query = ":8080".to_owned();
+        assert!(ui.needs_ports(&state));
+        ui.set_active_tab(ActiveTab::Performance);
         assert!(ui.needs_ports(&state));
         ui.set_active_tab(ActiveTab::Services);
         assert!(!ui.needs_ports(&state));
@@ -8144,7 +8379,7 @@ mod tests {
             assert_eq!(ui.nav_indicator_y, Some(proc_btn.rect.y + 7.5));
             assert_eq!(ui.nav_indicator_y, Some(ui.target_nav_indicator_y()));
 
-            // Header embeds ⌘K palette trigger inside search bar while spy & search remain spaced cleanly
+            // Header embeds the Ctrl+K palette trigger inside the search bar.
             assert!(
                 ui.hit_regions
                     .iter()
@@ -8392,17 +8627,50 @@ mod tests {
             let mut ui = VeltUi::new(96)?;
             ui.set_render_preference(RenderPreference::Software);
 
-            for (w, h) in [(480, 480), (600, 480), (720, 480), (826, 520), (1240, 780)] {
+            for (w, h) in [
+                (480, 480),
+                (600, 480),
+                (720, 480),
+                (800, 480),
+                (826, 520),
+                (872, 520),
+                (960, 540),
+                (1240, 780),
+            ] {
                 // SAFETY: hwnd is valid and owned by this test.
                 unsafe {
                     SetWindowPos(hwnd, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER)?;
                 }
                 ui.resize(w as u32, h as u32, 96);
-                for tab in [ActiveTab::Settings, ActiveTab::Processes] {
+                for tab in [
+                    ActiveTab::Settings,
+                    ActiveTab::Processes,
+                    ActiveTab::Performance,
+                    ActiveTab::Hunter,
+                ] {
                     ui.set_active_tab(tab);
-                    ui.paint(hwnd, &state);
-                    if w >= 1000 {
-                        assert!(ui.search_rect.w > 0.0);
+                    ui.set_focused_input(FocusedInput::Search);
+                    for scale in [95, 100, 110] {
+                        ui.set_font_scale_pct(scale);
+                        ui.paint(hwnd, &state);
+                        if w >= 600 {
+                            assert!(
+                                ui.search_text_rect.w >= 36.,
+                                "hidden editor: {w} {tab:?} {scale}"
+                            );
+                            let pal = ui
+                                .hit_regions
+                                .iter()
+                                .find(|h| h.action == UiAction::OpenPalette)
+                                .expect("Ctrl+K palette trigger");
+                            assert!(
+                                pal.rect.w
+                                    >= ui
+                                        .painter
+                                        .measure_text_width("Ctrl+K", FontStyle::SmallMono)
+                            );
+                            assert!(ui.search_text_rect.x + ui.search_text_rect.w <= pal.rect.x);
+                        }
                     }
                     for i in 0..ui.header_control_rects.len() {
                         for j in (i + 1)..ui.header_control_rects.len() {
@@ -9136,7 +9404,14 @@ mod tests {
                 .find(|r| r.action == UiAction::ClearSearch)
                 .map(|r| r.rect)
                 .expect("ClearSearch hit region missing when search_query is non-empty");
-            assert!(clear_region.x >= ui.search_rect.x + ui.search_rect.w - 64.0);
+            let palette = ui
+                .hit_regions
+                .iter()
+                .find(|r| r.action == UiAction::OpenPalette)
+                .unwrap()
+                .rect;
+            assert!(clear_region.x + clear_region.w <= palette.x);
+            assert!(clear_region.x >= ui.search_text_rect.x + ui.search_text_rect.w);
             assert_eq!(
                 ui.hit_test(
                     clear_region.x + clear_region.w * 0.5,
@@ -9202,6 +9477,7 @@ mod tests {
             state.apply_snapshot(Arc::new(SystemSnapshot {
                 timestamp_ms: 1_000,
                 summary: SystemSummary {
+                    network_status: velt_core::SampleStatus::Ready,
                     net_adapter_name: "全部网卡 (2)".to_owned(),
                     net_rx_bytes_per_sec: 1_500_000,
                     net_tx_bytes_per_sec: 300_000,
@@ -9293,8 +9569,50 @@ mod tests {
             ui.paint(hwnd, &state);
             let (title, value, scale, _) = ui.perf_text.as_ref().unwrap();
             assert_eq!(title, "网络 · 所选网卡已断开");
-            assert_eq!(value, "0.0 MB/s");
+            assert_eq!(value, "已断开");
             assert_eq!(*scale, 0.5);
+
+            // The selected NIC disappears, returns without a baseline, then
+            // records a genuine idle interval. The other NIC remains live.
+            state.paused = false;
+            state.select_net_adapter(Some(202));
+            let baseline = state.latest.as_ref().unwrap().as_ref().clone();
+            for (i, status) in ["已断开", "待采样", "实时"].into_iter().enumerate() {
+                let mut snap = baseline.clone();
+                snap.timestamp_ms = (i as u64 + 2) * 1000;
+                let s = &mut snap.summary;
+                s.cpu_pending = i != 2;
+                s.active_net_adapter_luid = Some(202);
+                s.net_rx_bytes_per_sec = 0;
+                s.net_tx_bytes_per_sec = 0;
+                if i == 0 {
+                    s.net_adapters.pop();
+                } else {
+                    s.net_adapters[1].rx_bytes_per_sec = 0;
+                    s.net_adapters[1].tx_bytes_per_sec = 0;
+                    if i == 1 {
+                        s.net_pending_luids = vec![202];
+                    }
+                }
+                assert_eq!(s.history_network_kbps(), (i == 2).then_some(0));
+                state.apply_snapshot(Arc::new(snap));
+                let cpu = if i == 2 { "0.0%" } else { "待采样" };
+                ui.set_active_tab(ActiveTab::Processes);
+                ui.paint(hwnd, &state);
+                assert_eq!(ui.kpi_text[0].0, cpu);
+                assert_eq!(ui.kpi_text[3].1, status);
+                assert_eq!(ui.kpi_text[3].0 == "—", i != 2);
+                ui.set_active_tab(ActiveTab::Performance);
+                ui.active_metric = PerfMetric::Cpu;
+                ui.paint(hwnd, &state);
+                assert_eq!(ui.perf_text.as_ref().unwrap().1, cpu);
+                ui.active_metric = PerfMetric::Network;
+                ui.paint(hwnd, &state);
+                assert_eq!(
+                    ui.perf_text.as_ref().unwrap().1,
+                    if i == 2 { "0.0 MB/s" } else { status }
+                );
+            }
             Ok(())
         })();
         // SAFETY: all rendering has finished; this test owns hwnd.
@@ -9645,7 +9963,7 @@ mod tests {
             assert!(
                 ui.hit_regions
                     .iter()
-                    .any(|h| matches!(h.action, UiAction::ToggleWatchProcessPid(_)))
+                    .any(|h| matches!(h.action, UiAction::ToggleWatchProcessPid(..)))
             );
             assert!(
                 ui.hit_regions
@@ -10558,7 +10876,7 @@ mod tests {
                     cpu_percent: 30.0,
                     memory_percent: 40.0,
                     disk_kbps: 0,
-                    net_kbps: 0,
+                    net_kbps: Some(0),
                     top_processes: Default::default(),
                 })
                 .collect::<Vec<_>>()
@@ -10658,7 +10976,7 @@ mod tests {
             cpu_percent: 25.0,
             memory_percent: 50.0,
             disk_kbps: 0,
-            net_kbps: 0,
+            net_kbps: Some(0),
             top_processes: Default::default(),
         }]));
         ui.history_cpu.extend_from_slice(&[10.0, 20.0, 30.0]);

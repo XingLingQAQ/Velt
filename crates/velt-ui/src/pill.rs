@@ -38,9 +38,18 @@ const TASKBAR_LABEL_W: f32 = 30.0;
 const TASKBAR_PCT_W: f32 = 38.0;
 
 #[inline(never)]
-fn fmt_pill_pct<'a>(buf: &'a mut String, prefix: &str, val: u8, pad2: bool) -> &'a str {
+fn fmt_pill_pct<'a>(
+    buf: &'a mut String,
+    prefix: &str,
+    val: impl Into<Option<u8>>,
+    pad2: bool,
+) -> &'a str {
     buf.clear();
     buf.push_str(prefix);
+    let Some(val) = val.into() else {
+        buf.push('—');
+        return buf;
+    };
     if val >= 100 {
         buf.push((b'0' + val / 100) as char);
         buf.push((b'0' + (val / 10) % 10) as char);
@@ -56,6 +65,20 @@ fn fmt_pill_pct<'a>(buf: &'a mut String, prefix: &str, val: u8, pad2: bool) -> &
     }
     buf.push('%');
     buf
+}
+
+fn npu_label(buf: &mut String, sample: Option<f32>, compact: bool) -> &str {
+    // Missing telemetry is not an idle device. Keep this slot stable while
+    // the sampler is starting, and when a previously sampled device vanishes.
+    let Some(pct) = sample.filter(|v| v.is_finite() && *v >= 0.0) else {
+        return if compact { "N —" } else { "—" };
+    };
+    fmt_pill_pct(
+        buf,
+        if compact { "N " } else { "" },
+        pct.round().min(100.0) as u8,
+        compact,
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -419,11 +442,11 @@ pub fn status_dot_color(theme: &Theme, cpu_pct: f32, mem_pct: f32) -> D2D1_COLOR
 
 #[derive(Clone, Copy)]
 pub struct PillMetrics {
-    pub cpu_pct: f32,
+    pub cpu_pct: Option<f32>,
     pub mem_pct: f32,
     pub mem_used_bytes: u64,
-    pub rx_bps: u64,
-    pub tx_bps: u64,
+    pub rx_bps: Option<u64>,
+    pub tx_bps: Option<u64>,
     pub gpu_pct: Option<f32>,
     pub npu_pct: Option<f32>,
     pub disk_pct: Option<f32>,
@@ -587,7 +610,7 @@ pub fn draw_floating_pill_widget(
                     TextAlign::Left,
                     &t.text_3,
                 );
-                let pct = fmt_pill_pct(text_buf, "", cpu, false);
+                let pct = fmt_pill_pct(text_buf, "", metrics.cpu_pct.map(|_| cpu), false);
                 painter.draw_text(
                     pct,
                     Rect::new(x + 26.0, oy + 6.0, 40.0, 17.0),
@@ -711,8 +734,7 @@ pub fn draw_floating_pill_widget(
                     TextAlign::Left,
                     &t.text_3,
                 );
-                let val = metrics.npu_pct.unwrap_or(0.0).round().clamp(0.0, 100.0) as u8;
-                let pct = fmt_pill_pct(text_buf, "", val, false);
+                let pct = npu_label(text_buf, metrics.npu_pct, false);
                 painter.draw_text(
                     pct,
                     Rect::new(x, oy + 19.0, 44.0, 16.0),
@@ -833,7 +855,7 @@ pub fn draw_floating_pill_widget(
                 TextAlign::Left,
                 &t.text_3,
             );
-            let cpu_txt = fmt_pill_pct(text_buf, "", cpu, false);
+            let cpu_txt = fmt_pill_pct(text_buf, "", metrics.cpu_pct.map(|_| cpu), false);
             painter.draw_text(
                 cpu_txt,
                 Rect::new(cpu_pod.x + cpu_pod.w - 58.0, cpu_pod.y + 5.0, 48.0, 22.0),
@@ -921,7 +943,7 @@ pub fn draw_floating_pill_widget(
                 painter.draw_line(sx + 4.5, oy + 7.0, sx + 4.5, oy + h - 7.0, 1.0, &t.border);
             };
             if cfg.metrics.has(METRIC_CPU) {
-                let lbl = fmt_pill_pct(text_buf, "C ", cpu, true);
+                let lbl = fmt_pill_pct(text_buf, "C ", metrics.cpu_pct.map(|_| cpu), true);
                 painter.draw_text(
                     lbl,
                     Rect::new(x, oy, 46.0, h - 2.0),
@@ -994,8 +1016,7 @@ pub fn draw_floating_pill_widget(
                     draw_sep(x);
                     x += 10.0;
                 }
-                let val = metrics.npu_pct.unwrap_or(0.0).round().clamp(0.0, 100.0) as u8;
-                let lbl = fmt_pill_pct(text_buf, "N ", val, true);
+                let lbl = npu_label(text_buf, metrics.npu_pct, true);
                 painter.draw_text(
                     lbl,
                     Rect::new(x, oy, 46.0, h - 2.0),
@@ -1041,7 +1062,9 @@ pub fn draw_floating_pill_widget(
             }
             if cfg.show_bars {
                 let bar_w = (w - 12.0).max(4.0);
-                let cpu_w = (bar_w * (disp_cpu / 100.0)).max(2.0);
+                let cpu_w = metrics
+                    .cpu_pct
+                    .map_or(0.0, |_| (bar_w * (disp_cpu / 100.0)).max(2.0));
                 let mem_w = (bar_w * (disp_mem / 100.0)).min(bar_w - cpu_w).max(0.0);
                 painter.fill_rounded_rect(
                     Rect::new(ox + 6.0, oy + h - 3.0, bar_w, 2.0),
@@ -1098,7 +1121,7 @@ pub fn draw_floating_pill_widget(
             let right_cx = ox + w * 0.72;
             let cy = oy + 66.0;
             painter.draw_arc_gauge(left_cx, cy, 24.0, 3.2, disp_cpu, t.track, cpu_col);
-            let cpu_txt = fmt_pill_pct(text_buf, "", cpu, false);
+            let cpu_txt = fmt_pill_pct(text_buf, "", metrics.cpu_pct.map(|_| cpu), false);
             painter.draw_text(
                 cpu_txt,
                 Rect::new(left_cx - 24.0, cy - 12.0, 48.0, 18.0),
@@ -1230,11 +1253,12 @@ impl FloatingPillView {
         self.clean_btn_rect.is_some_and(|r| r.contains(lx, ly))
     }
 
-    fn smooth_metrics(&mut self, cpu_pct: f32, mem_pct: f32) -> (f32, f32, u8, u8) {
-        if !self.anim_init {
+    fn smooth_metrics(&mut self, current_cpu: Option<f32>, mem_pct: f32) -> (f32, f32, u8, u8) {
+        let cpu_pct = current_cpu.unwrap_or_default();
+        if !self.anim_init || current_cpu.is_none() {
             self.anim_cpu = cpu_pct;
             self.anim_mem = mem_pct;
-            self.anim_init = true;
+            self.anim_init = current_cpu.is_some();
         } else {
             self.anim_cpu += (cpu_pct - self.anim_cpu) * 0.35;
             self.anim_mem += (mem_pct - self.anim_mem) * 0.35;
@@ -1297,7 +1321,7 @@ fn draw_taskbar_bar_metric(
     oy: f32,
     h: f32,
     label: &str,
-    val: u8,
+    val: Option<u8>,
     disp_val: f32,
     metric_kind: MetricKind,
     text_buf: &mut String,
@@ -1373,8 +1397,8 @@ fn draw_taskbar_net_block(
     x: f32,
     oy: f32,
     h: f32,
-    rx_bps: u64,
-    tx_bps: u64,
+    rx_bps: Option<u64>,
+    tx_bps: Option<u64>,
     byte_unit: velt_core::ByteUnit,
     text_buf: &mut String,
 ) {
@@ -1422,7 +1446,12 @@ fn draw_taskbar_dual_scalar(
         TextAlign::Left,
         &t.text_3,
     );
-    let txt = fmt_pill_pct(text_buf, "", val, false);
+    let txt = fmt_pill_pct(
+        text_buf,
+        "",
+        (bit != METRIC_CPU || metrics.cpu_pct.is_some()).then_some(val),
+        false,
+    );
     painter.draw_text(
         txt,
         Rect::new(rect.x + TASKBAR_LABEL_W, rect.y, TASKBAR_PCT_W, rect.h),
@@ -1556,7 +1585,12 @@ pub fn draw_taskbar_capsule_widget(
                     TextAlign::Center,
                     &t.text_3,
                 );
-                let txt = fmt_pill_pct(text_buf, "", val, false);
+                let txt = fmt_pill_pct(
+                    text_buf,
+                    "",
+                    (bit != METRIC_CPU || metrics.cpu_pct.is_some()).then_some(val),
+                    false,
+                );
                 painter.draw_text(
                     txt,
                     Rect::new(ox + 3.0, y + 12.0, w - 6.0, 14.0),
@@ -1640,7 +1674,7 @@ pub fn draw_taskbar_capsule_widget(
                         oy,
                         h,
                         "CPU",
-                        cpu,
+                        metrics.cpu_pct.map(|_| cpu),
                         disp_cpu,
                         MetricKind::Cpu,
                         text_buf,
@@ -1652,7 +1686,7 @@ pub fn draw_taskbar_capsule_widget(
                         oy,
                         h,
                         "MEM",
-                        mem,
+                        Some(mem),
                         disp_mem,
                         MetricKind::Memory,
                         text_buf,
@@ -1862,7 +1896,7 @@ pub fn draw_taskbar_capsule_widget(
                         oy,
                         h,
                         "CPU",
-                        cpu,
+                        metrics.cpu_pct.map(|_| cpu),
                         disp_cpu,
                         MetricKind::Cpu,
                         text_buf,
@@ -1874,7 +1908,7 @@ pub fn draw_taskbar_capsule_widget(
                         oy,
                         h,
                         "MEM",
-                        mem,
+                        Some(mem),
                         disp_mem,
                         MetricKind::Memory,
                         text_buf,
@@ -2065,7 +2099,12 @@ impl FloatingPillView {
                 continue;
             }
             let text = match metric {
-                0 => fmt_pill_pct(&mut self.text_buf, "C ", cpu, false),
+                0 => fmt_pill_pct(
+                    &mut self.text_buf,
+                    "C ",
+                    metrics.cpu_pct.map(|_| cpu),
+                    false,
+                ),
                 1 => fmt_pill_pct(&mut self.text_buf, "M ", mem, false),
                 2 => crate::format_text(
                     &mut self.text_buf,
@@ -2124,16 +2163,19 @@ fn scalar_metric_value(
     }
 }
 
-struct PillRate(u64, velt_core::ByteUnit);
+struct PillRate(Option<u64>, velt_core::ByteUnit);
 
 impl fmt::Display for PillRate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        velt_core::write_compact_rate(f, self.0, self.1)
+        match self.0 {
+            Some(rate) => velt_core::write_compact_rate(f, rate, self.1),
+            None => f.write_str("—"),
+        }
     }
 }
 
 pub fn format_pill_rate(bps: u64) -> String {
-    PillRate(bps, velt_core::ByteUnit::Legacy).to_string()
+    PillRate(Some(bps), velt_core::ByteUnit::Legacy).to_string()
 }
 
 #[cfg(test)]
@@ -2142,16 +2184,46 @@ mod tests {
     use velt_core::METRIC_ALL_MASK;
 
     #[test]
+    fn npu_missing_and_idle_have_distinct_labels_in_both_layouts() {
+        let mut buf = String::with_capacity(16);
+        for compact in [true, false] {
+            for (sample, expected) in [
+                (None, "—"),
+                (Some(0.0), "0%"),
+                (Some(63.8), "64%"),
+                (None, "—"),
+                (Some(f32::NAN), "—"),
+                (Some(-1.0), "—"),
+            ] {
+                let label = npu_label(&mut buf, sample, compact);
+                assert_eq!(label.trim_start_matches('N').trim(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn isolated_network_pill_distinguishes_idle_and_missing_in_all_units() {
+        use velt_core::ByteUnit;
+        for unit in [ByteUnit::BinaryIec, ByteUnit::DecimalSi, ByteUnit::Legacy] {
+            assert_eq!(PillRate(None, unit).to_string(), "—");
+            assert_eq!(PillRate(Some(0), unit).to_string(), "0B");
+        }
+    }
+
+    #[test]
     fn pill_rates_follow_byte_unit_setting() {
         use velt_core::ByteUnit;
         assert_eq!(
-            PillRate(1_048_576, ByteUnit::BinaryIec).to_string(),
+            PillRate(Some(1_048_576), ByteUnit::BinaryIec).to_string(),
             "1.0Mi"
         );
-        assert_eq!(PillRate(1_000_000, ByteUnit::DecimalSi).to_string(), "1.0M");
-        assert_eq!(PillRate(1024, ByteUnit::BinaryIec).to_string(), "1Ki");
-        assert_eq!(PillRate(1000, ByteUnit::DecimalSi).to_string(), "1K");
-        assert_eq!(PillRate(512, ByteUnit::Legacy).to_string(), "512B");
+        assert_eq!(
+            PillRate(Some(1_000_000), ByteUnit::DecimalSi).to_string(),
+            "1.0M"
+        );
+        assert_eq!(PillRate(Some(1024), ByteUnit::BinaryIec).to_string(), "1Ki");
+        assert_eq!(PillRate(Some(1000), ByteUnit::DecimalSi).to_string(), "1K");
+        assert_eq!(PillRate(Some(512), ByteUnit::Legacy).to_string(), "512B");
     }
 
     #[test]
@@ -2419,4 +2491,12 @@ mod tests {
             }
         }
     }
+}
+
+#[test]
+fn meter_fix_pill_unknown_not_zero() {
+    let mut out = String::new();
+    assert_eq!(fmt_pill_pct(&mut out, "C ", None, false), "C —");
+    assert_eq!(fmt_pill_pct(&mut out, "", Some(0), false), "0%");
+    assert_eq!(fmt_pill_pct(&mut out, "", Some(100), false), "100%");
 }

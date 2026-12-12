@@ -9,6 +9,35 @@ use crate::*;
 use velt_core::PortProtocol;
 use velt_state::{AppState, PortDisplayItem, PortProtoFilter, PortStateFilter};
 
+fn empty_ports_message(status: velt_core::SampleStatus, unfiltered: bool) -> &'static str {
+    match status {
+        velt_core::SampleStatus::Unavailable => "端口采集失败，请稍后刷新",
+        velt_core::SampleStatus::NotRequested => "正在等待端口数据",
+        velt_core::SampleStatus::Ready if unfiltered => "当前没有监听中的 TCP/UDP 端口",
+        velt_core::SampleStatus::Ready => "未找到匹配的监听端口",
+    }
+}
+
+#[test]
+fn telemetry_review_port_failure_is_not_an_empty_machine() {
+    use velt_core::SampleStatus::*;
+    assert_eq!(
+        empty_ports_message(Ready, true),
+        "当前没有监听中的 TCP/UDP 端口"
+    );
+    assert_eq!(empty_ports_message(Ready, false), "未找到匹配的监听端口");
+    for unfiltered in [true, false] {
+        assert_eq!(
+            empty_ports_message(Unavailable, unfiltered),
+            "端口采集失败，请稍后刷新"
+        );
+        assert_eq!(
+            empty_ports_message(NotRequested, unfiltered),
+            "正在等待端口数据"
+        );
+    }
+}
+
 impl VeltUi {
     pub fn hunter_filtered_ports<'a>(&self, state: &'a AppState) -> Vec<&'a ListeningPort> {
         let Some(snap) = &state.latest else {
@@ -65,10 +94,23 @@ impl VeltUi {
             (Vec::new(), 0)
         };
         self.port_group_keys.clear();
+        self.cached_port_keys.clear();
+        self.cached_port_keys.reserve(items.len());
         for item in &items {
-            if let PortDisplayItem::GroupHeader { process_name, .. } = item {
-                self.port_group_keys
-                    .push(Arc::from(process_name.to_ascii_lowercase().as_str()));
+            match item {
+                PortDisplayItem::GroupHeader { process_name, .. } => {
+                    self.port_group_keys
+                        .push(Arc::from(process_name.to_ascii_lowercase().as_str()));
+                    self.cached_port_keys.push(None);
+                }
+                PortDisplayItem::Port(index) => {
+                    let key = state
+                        .latest
+                        .as_ref()
+                        .and_then(|s| s.ports.get(*index))
+                        .map(|port| Arc::new(PortKey::from_port(port)));
+                    self.cached_port_keys.push(key);
+                }
             }
         }
         self.cached_port_items = items;
@@ -418,9 +460,14 @@ impl VeltUi {
 
         match self.hunter_mode {
             HunterMode::File => {
-                let (pid_w, type_w, act_w) = (70.0, 120.0, 132.0);
-                let proc_w = ((hdr.w - pid_w - type_w - act_w) * 0.36).clamp(130.0, 240.0);
-                let path_w = (hdr.w - proc_w - pid_w - type_w - act_w).max(100.0);
+                let act_w = 132.0;
+                let [proc_w, pid_w, type_w, path_w] = crate::shell_layout::table_columns(
+                    hdr.w,
+                    [178.0, 70.0, 120.0, 100.0],
+                    [92.0, 52.0, 64.0, 80.0],
+                    3,
+                    act_w,
+                );
 
                 table::draw_static_headers(
                     &self.painter,
@@ -638,7 +685,11 @@ impl VeltUi {
                                         .and_then(|&i| s.processes.get(i))
                                 })
                                 .is_some_and(|p| !p.window_title.is_empty()),
-                            is_watched: state.is_process_watched(&row.exe_path, &row.process_name),
+                            is_watched: state.process_watch.is_watching_instance(
+                                &row.exe_path,
+                                row.pid,
+                                row.create_time,
+                            ),
                             is_explorer: row.process_name.eq_ignore_ascii_case("explorer.exe"),
                         },
                     });
@@ -653,11 +704,20 @@ impl VeltUi {
                 self.hunter_lockers = lockers;
             }
             HunterMode::Port => {
-                let proto_w = 56.0;
-                let addr_w = self.col_w(4, 0, 178.0);
-                let state_w = self.col_w(4, 1, 86.0);
-                let (pid_w, act_w) = (68.0, 132.0);
-                let proc_w = (hdr.w - proto_w - addr_w - state_w - pid_w - act_w).max(80.0);
+                let act_w = 160.0;
+                let [proto_w, addr_w, state_w, proc_w, pid_w] = crate::shell_layout::table_columns(
+                    hdr.w,
+                    [
+                        56.0,
+                        self.col_w(4, 0, 178.0),
+                        self.col_w(4, 1, 86.0),
+                        80.0,
+                        68.0,
+                    ],
+                    [44.0, 80.0, 70.0, 68.0, 48.0],
+                    3,
+                    act_w,
+                );
 
                 self.painter.draw_text(
                     "协议",
@@ -725,16 +785,19 @@ impl VeltUi {
                 );
 
                 let port_items = std::mem::take(&mut self.cached_port_items);
+                let port_keys = std::mem::take(&mut self.cached_port_keys);
                 let port_group_keys = std::mem::take(&mut self.port_group_keys);
                 if port_items.is_empty() {
-                    let msg = if self.hunter_port_input.trim().is_empty()
-                        && self.port_proto_filter == PortProtoFilter::All
-                        && self.port_state_filter == PortStateFilter::All
-                    {
-                        "当前没有监听中的 TCP/UDP 端口"
-                    } else {
-                        "未找到匹配的监听端口"
-                    };
+                    let msg = empty_ports_message(
+                        state
+                            .latest
+                            .as_ref()
+                            .map(|snapshot| snapshot.summary.port_status)
+                            .unwrap_or_default(),
+                        self.hunter_port_input.trim().is_empty()
+                            && self.port_proto_filter == PortProtoFilter::All
+                            && self.port_state_filter == PortStateFilter::All,
+                    );
                     widgets::draw_empty_state(
                         &self.painter,
                         &t,
@@ -744,6 +807,7 @@ impl VeltUi {
                         None,
                     );
                     self.cached_port_items = port_items;
+                    self.cached_port_keys = port_keys;
                     self.port_group_keys = port_group_keys;
                     self.cached_ports = filtered_ports;
                     self.label_buf = label_buf;
@@ -887,7 +951,10 @@ impl VeltUi {
                             .get(&p.pid)
                             .and_then(|&i| s.processes.get(i))
                     });
-                    let create_time = process.map(|p| p.create_time);
+                    let create_time = process
+                        .filter(|sample| sample.pid == p.pid && sample.create_time > 0)
+                        .map(|sample| sample.create_time);
+                    let can_end = p.pid > 4 && create_time.is_some();
                     let exe_path = process.map(|p| p.exe_path.as_ref()).unwrap_or("");
                     self.draw_process_icon(
                         exe_path,
@@ -921,13 +988,19 @@ impl VeltUi {
                             label: "查看详情",
                             width: 56.0,
                             danger: false,
-                            enabled: true,
+                            enabled: create_time.is_some(),
                         },
                         InlineAction {
-                            label: "释放端口",
-                            width: 56.0,
+                            label: if can_end {
+                                "结束占用进程…"
+                            } else if p.pid <= 4 {
+                                "受保护"
+                            } else {
+                                "实例未确认"
+                            },
+                            width: 90.0,
                             danger: true,
-                            enabled: p.pid > 4,
+                            enabled: can_end,
                         },
                     ];
                     let pid = p.pid;
@@ -942,19 +1015,24 @@ impl VeltUi {
                         &actions,
                         &mut |i| {
                             if i == 0 {
-                                Some(UiAction::OpenProInspectorPid(pid))
+                                create_time.map(|created| UiAction::LocatePortPid(pid, created))
                             } else {
-                                (pid > 4)
-                                    .then_some(create_time)
-                                    .flatten()
-                                    .map(|created| UiAction::KillPortPid(pid, created))
+                                create_time.filter(|_| can_end).and_then(|created| {
+                                    port_keys
+                                        .get(idx)
+                                        .and_then(|k| k.as_ref())
+                                        .cloned()
+                                        .map(|key| UiAction::KillPortPid(key, created))
+                                })
                             }
                         },
                     );
-                    self.dbl_regions.push(DoubleClickRegion {
-                        rect: rr,
-                        action: DoubleClickAction::OpenProInspector(p.pid),
-                    });
+                    if let Some(created) = create_time {
+                        self.dbl_regions.push(DoubleClickRegion {
+                            rect: rr,
+                            action: DoubleClickAction::OpenProInspectorInstance(pid, created),
+                        });
+                    }
                     let title_start = self.context_titles.len();
                     let _ = write!(
                         self.context_titles,
@@ -1006,6 +1084,7 @@ impl VeltUi {
                     self.list_scroll.viewport,
                 );
                 self.cached_port_items = port_items;
+                self.cached_port_keys = port_keys;
                 self.port_group_keys = port_group_keys;
                 self.cached_ports = filtered_ports;
             }

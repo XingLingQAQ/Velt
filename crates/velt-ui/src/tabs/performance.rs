@@ -5,6 +5,41 @@ use crate::theme::{MetricKind, ThemeMode};
 use crate::*;
 use velt_state::AppState;
 
+const GPU_HISTORY_LABEL: &str = "60 秒内 GPU 最忙引擎利用率";
+
+fn port_metric(status: velt_core::SampleStatus, count: usize) -> String {
+    match status {
+        velt_core::SampleStatus::Ready => fmt_count(count, " 个"),
+        velt_core::SampleStatus::NotRequested => "未采集".to_owned(),
+        velt_core::SampleStatus::Unavailable => "采集失败".to_owned(),
+    }
+}
+
+fn missing_network(state: &AppState) -> Option<&'static str> {
+    use velt_core::NetworkAvailability::*;
+    let Some(snapshot) = &state.latest else {
+        return Some("待采样");
+    };
+    match snapshot
+        .summary
+        .network_availability_for(state.selected_net_adapter)
+    {
+        Unavailable => Some("采集失败"),
+        WarmingUp => Some("待采样"),
+        Disconnected => Some("已断开"),
+        Ready => None,
+    }
+}
+
+#[test]
+fn telemetry_review_distinguishes_port_zero_and_missing() {
+    use velt_core::SampleStatus::*;
+    assert_eq!(port_metric(Ready, 0), "0 个");
+    assert_eq!(port_metric(NotRequested, 0), "未采集");
+    assert_eq!(port_metric(Unavailable, 0), "采集失败");
+    assert!(GPU_HISTORY_LABEL.contains("最忙引擎"));
+}
+
 fn write_compressed_memory_value(
     out: &mut String,
     telemetry_pending: bool,
@@ -303,13 +338,17 @@ impl VeltUi {
         } else {
             self.selected_cpu_core.min(cores.len() - 1)
         };
-        let hdr_left = format_text(
-            &mut self.fmt_buf,
-            format_args!(
-                "{} 逻辑处理器实时负载矩阵（点击任意核心查看详情）",
-                cores.len()
-            ),
-        );
+        let hdr_left = if cores.is_empty() {
+            "逻辑处理器 · 待采样"
+        } else {
+            format_text(
+                &mut self.fmt_buf,
+                format_args!(
+                    "{} 逻辑处理器实时负载矩阵（点击任意核心查看详情）",
+                    cores.len()
+                ),
+            )
+        };
         self.painter.draw_text(
             hdr_left,
             Rect::new(
@@ -494,7 +533,8 @@ impl VeltUi {
                         s.gpu_name.clone()
                     };
                     (
-                        fmt_pct0(s.total_cpu_percent as f64),
+                        s.cpu_rate()
+                            .map_or_else(|| "待采样".to_owned(), |cpu| fmt_pct0(cpu as f64)),
                         format!(
                             "{:.2} GHz · {} 核",
                             Fixed::new(s.cpu_mhz as f64 / 1000.0),
@@ -507,12 +547,17 @@ impl VeltUi {
                         } else {
                             "—".to_owned()
                         },
-                        format_rate_mbps(
-                            state
-                                .active_net_history()
-                                .map_or(0.0, |h| (h.rx.latest() + h.tx.latest()) as f64),
-                            self.byte_unit,
-                            1,
+                        missing_network(state).map_or_else(
+                            || {
+                                format_rate_mbps(
+                                    state
+                                        .active_net_history()
+                                        .map_or(0.0, |h| (h.rx.latest() + h.tx.latest()) as f64),
+                                    self.byte_unit,
+                                    1,
+                                )
+                            },
+                            str::to_owned,
                         ),
                         if let Some(adapter) = state.active_net_adapter() {
                             adapter.name.clone()
@@ -783,8 +828,9 @@ impl VeltUi {
                         })
                         .unwrap_or_else(|| "正在采集处理器信息...".to_owned());
                     let big = s
-                        .map(|x| fmt_pct1(x.total_cpu_percent as f64))
-                        .unwrap_or_else(|| "—".to_owned());
+                        .and_then(|x| x.cpu_rate())
+                        .map(|cpu| fmt_pct1(cpu as f64))
+                        .unwrap_or_else(|| "待采样".to_owned());
                     let stats = if let Some(x) = s {
                         [
                             (
@@ -960,7 +1006,11 @@ impl VeltUi {
                     };
                     let rx_latest = history.map_or(0.0, |h| h.rx.latest());
                     let tx_latest = history.map_or(0.0, |h| h.tx.latest());
-                    let big = format_rate_mbps((rx_latest + tx_latest) as f64, self.byte_unit, 1);
+                    let missing = missing_network(state);
+                    let big = missing.map_or_else(
+                        || format_rate_mbps((rx_latest + tx_latest) as f64, self.byte_unit, 1),
+                        str::to_owned,
+                    );
                     let port_cnt = state.latest.as_ref().map_or(0, |snap| snap.ports.len());
                     let stats = if let Some(x) = s {
                         let link_bps = adapter
@@ -969,14 +1019,23 @@ impl VeltUi {
                         [
                             (
                                 "下载速率 (↓)",
-                                format_rate_mbps(rx_latest as f64, self.byte_unit, 2),
+                                missing.map_or_else(
+                                    || format_rate_mbps(rx_latest as f64, self.byte_unit, 2),
+                                    str::to_owned,
+                                ),
                             ),
                             (
                                 "上传速率 (↑)",
-                                format_rate_mbps(tx_latest as f64, self.byte_unit, 2),
+                                missing.map_or_else(
+                                    || format_rate_mbps(tx_latest as f64, self.byte_unit, 2),
+                                    str::to_owned,
+                                ),
                             ),
-                            ("链接速度", format_link_speed(link_bps)),
-                            ("本机监听端点", fmt_count(port_cnt, " 个")),
+                            (
+                                "链接速度",
+                                missing.map_or_else(|| format_link_speed(link_bps), str::to_owned),
+                            ),
+                            ("本机监听端点", port_metric(x.port_status, port_cnt)),
                         ]
                     } else {
                         empty_stats(["下载速率 (↓)", "上传速率 (↑)", "链接速度", "本机监听端点"])
@@ -1301,10 +1360,14 @@ impl VeltUi {
                         .unwrap_or(0);
                     let cnt = s.map_or(0, |x| x.net_adapters.len());
                     self.label_buf.clear();
-                    self.label_buf.push_str("链接速度 ");
-                    let ltxt = format_link_speed_into(&mut self.fmt_buf, link_bps);
-                    self.label_buf.push_str(ltxt);
-                    let _ = write!(self.label_buf, " · {cnt} 个活动适配器");
+                    if let Some(reason) = missing_network(state) {
+                        self.label_buf.push_str(reason);
+                    } else {
+                        self.label_buf.push_str("链接速度 ");
+                        let ltxt = format_link_speed_into(&mut self.fmt_buf, link_bps);
+                        self.label_buf.push_str(ltxt);
+                        let _ = write!(self.label_buf, " · {cnt} 个活动适配器");
+                    }
                     self.draw_perf_heading(
                         Rect::new(px, right_r.y, pw, 64.0),
                         &title,
@@ -1478,23 +1541,27 @@ impl VeltUi {
                         let rx_l = history.map_or(0.0, |h| h.rx.latest());
                         let tx_l = history.map_or(0.0, |h| h.tx.latest());
                         rbuf.clear();
-                        rbuf.push_str("↓ ");
-                        rbuf.push_str(format_rate_mbps_into(
-                            &mut self.label_buf,
-                            rx_l as f64,
-                            self.byte_unit,
-                            1,
-                        ));
-                        rbuf.push_str(" · ↑ ");
-                        rbuf.push_str(format_rate_mbps_into(
-                            &mut self.label_buf,
-                            tx_l as f64,
-                            self.byte_unit,
-                            1,
-                        ));
+                        if let Some(reason) = missing_network(state) {
+                            rbuf.push_str(reason);
+                        } else {
+                            rbuf.push_str("↓ ");
+                            rbuf.push_str(format_rate_mbps_into(
+                                &mut self.label_buf,
+                                rx_l as f64,
+                                self.byte_unit,
+                                1,
+                            ));
+                            rbuf.push_str(" · ↑ ");
+                            rbuf.push_str(format_rate_mbps_into(
+                                &mut self.label_buf,
+                                tx_l as f64,
+                                self.byte_unit,
+                                1,
+                            ));
+                        }
                         ("60 秒内实时吞吐（实线下载↓ · 虚线上传↑）", rbuf.as_str())
                     }
-                    PerfMetric::Gpu => ("60 秒内 GPU 3D 引擎利用率", "100%"),
+                    PerfMetric::Gpu => (GPU_HISTORY_LABEL, "100%"),
                     _ => ("最近 60 秒利用率", "100%"),
                 };
                 self.painter.draw_text(
@@ -1598,21 +1665,24 @@ impl VeltUi {
                 let norm = ((self.hover_pos.0 - plot_r.x) / plot_r.w.max(1.0)).clamp(0.0, 1.0);
                 let idx =
                     ((norm * (series.len() - 1) as f32).round() as usize).min(series.len() - 1);
-                let hx = plot_r.x + (idx as f32 / (series.len() - 1).max(1) as f32) * plot_r.w;
-                let pad_y = (plot_r.h * 0.1).min(10.0);
-                let usable_h = (plot_r.h - pad_y * 2.0).max(1.0);
-                let hy =
-                    plot_r.y + plot_r.h - pad_y - (series[idx] / 100.0).clamp(0.0, 1.0) * usable_h;
-                self.painter.draw_line(
-                    hx,
-                    plot_r.y,
-                    hx,
-                    plot_r.y + plot_r.h,
-                    1.0,
-                    &t.border_strong,
-                );
-                self.painter.fill_circle(hx, hy, 4.5, &t.surface);
-                self.painter.fill_circle(hx, hy, 2.5, &stroke_col);
+                if series[idx].is_finite() {
+                    let hx = plot_r.x + (idx as f32 / (series.len() - 1).max(1) as f32) * plot_r.w;
+                    let pad_y = (plot_r.h * 0.1).min(10.0);
+                    let usable_h = (plot_r.h - pad_y * 2.0).max(1.0);
+                    let hy = plot_r.y + plot_r.h
+                        - pad_y
+                        - (series[idx] / 100.0).clamp(0.0, 1.0) * usable_h;
+                    self.painter.draw_line(
+                        hx,
+                        plot_r.y,
+                        hx,
+                        plot_r.y + plot_r.h,
+                        1.0,
+                        &t.border_strong,
+                    );
+                    self.painter.fill_circle(hx, hy, 4.5, &t.surface);
+                    self.painter.fill_circle(hx, hy, 2.5, &stroke_col);
+                }
             }
         }
 
@@ -1789,10 +1859,14 @@ impl VeltUi {
             let tot_pct = state.cpu_history.latest();
             let u_pct = (tot_pct - k_pct).max(0.0);
             let logical = s.map_or(0, |x| (x.logical_cpus as usize).max(x.per_core_cpu.len()));
-            let ku_txt = format_text(
-                &mut self.fmt_buf,
-                format_args!("{:.1}% / {:.1}%", Fixed::new(k_pct), Fixed::new(u_pct)),
-            );
+            let ku_txt = if s.and_then(|x| x.cpu_rate()).is_some() {
+                format_text(
+                    &mut self.fmt_buf,
+                    format_args!("{:.1}% / {:.1}%", Fixed::new(k_pct), Fixed::new(u_pct)),
+                )
+            } else {
+                "待采样"
+            };
             let core_txt = format_text(&mut self.label_buf, format_args!("{logical} 逻辑处理器"));
             for (i, (k, v)) in [
                 ("内核态 / 用户态", ku_txt),

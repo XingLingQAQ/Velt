@@ -100,8 +100,14 @@ pub(crate) fn draw_row_shell(
     if selected {
         painter.fill_rounded_rect(rr, 8.0, &theme.selected);
         painter.fill_rounded_rect(rr, 6.0, &theme.accent_soft);
+        if theme.high_contrast {
+            painter.stroke_rounded_rect(rr, 6.0, 2.0, &theme.focus);
+        }
     } else if hovered {
         painter.fill_rounded_rect(rr, 8.0, &theme.hover);
+        if theme.high_contrast {
+            painter.stroke_rounded_rect(rr, 6.0, 1.0, &theme.text_1);
+        }
     }
 }
 
@@ -146,7 +152,9 @@ pub(crate) fn draw_inline_actions(
             &theme.text_2
         };
         painter.draw_text(act.label, ar, FontStyle::Small, TextAlign::Center, color);
-        if let Some(ui_action) = make_action(i) {
+        if act.enabled
+            && let Some(ui_action) = make_action(i)
+        {
             super::widgets::push_hit(hit_regions, ar, ui_action);
         }
         x += act.width + gap;

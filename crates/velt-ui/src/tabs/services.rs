@@ -68,10 +68,20 @@ impl VeltUi {
             (body.w - 40.0).max(40.0),
             COLHDR_H - 4.0,
         );
-        let name_w = self.col_w(2, 0, 170.0);
-        let pid_w = self.col_w(2, 1, 66.0);
-        let (st_w, type_w, act_w) = (84.0, 90.0, 128.0);
-        let desc_w = (hdr.w - name_w - pid_w - st_w - type_w - act_w).max(80.0);
+        let act_w = 128.0;
+        let [name_w, pid_w, desc_w, st_w, type_w] = crate::shell_layout::table_columns(
+            hdr.w,
+            [
+                self.col_w(2, 0, 170.0),
+                self.col_w(2, 1, 66.0),
+                80.,
+                84.,
+                90.,
+            ],
+            [106., 48., 42., 58., 64.],
+            2,
+            act_w,
+        );
 
         self.painter.draw_text(
             "名称",

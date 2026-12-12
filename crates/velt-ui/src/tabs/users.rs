@@ -98,8 +98,14 @@ impl VeltUi {
         );
 
         let hdr = Rect::new(body.x + 20.0, body.y + 4.0, body.w - 40.0, COLHDR_H - 4.0);
-        let (sess_w, st_w, cpu_w, mem_w, act_w) = (108.0, 94.0, 82.0, 102.0, 104.0);
-        let user_w = (hdr.w - sess_w - st_w - cpu_w - mem_w - act_w).max(140.0);
+        let act_w = 96.0;
+        let [user_w, sess_w, st_w, cpu_w, mem_w] = crate::shell_layout::table_columns(
+            hdr.w,
+            [140., 108., 94., 82., 102.],
+            [110., 50., 56., 58., 76.],
+            0,
+            act_w,
+        );
 
         table::draw_static_headers(
             &self.painter,

@@ -270,9 +270,9 @@ impl VeltUi {
         let key = (state.view_rev, state.selected_process);
         if self.selected_row_key != Some(key) {
             self.selected_row_index = state.selected_process.and_then(|identity| {
-                items.iter().position(|i| {
-                    i.category_header.is_none() && (i.row.pid, i.row.create_time) == identity
-                })
+                items
+                    .iter()
+                    .position(|i| i.focus_key(state.mode) == Some(identity))
             });
             self.selected_row_key = Some(key);
         }
@@ -481,7 +481,10 @@ impl VeltUi {
                 if let Some(snap) = &state.latest {
                     let s = &snap.summary;
                     (
-                        format!("{:.1}%", Fixed::new(s.total_cpu_percent)),
+                        s.cpu_rate().map_or_else(
+                            || "待采样".to_owned(),
+                            |cpu| format!("{:.1}%", Fixed::new(cpu)),
+                        ),
                         format!("{:.2} GHz", Fixed::new(s.cpu_mhz as f64 / 1000.0)),
                         format_mem_unit(s.memory_used_bytes, self.byte_unit),
                         format!(
@@ -498,15 +501,10 @@ impl VeltUi {
                         } else {
                             "—".to_owned()
                         },
-                        if s.telemetry_pending {
-                            "—".to_owned()
-                        } else {
-                            format_rate_unit(
-                                s.net_rx_bytes_per_sec
-                                    .saturating_add(s.net_tx_bytes_per_sec),
-                                self.byte_unit,
-                            )
-                        },
+                        s.network_rates().map_or_else(
+                            || "—".to_owned(),
+                            |(rx, tx)| format_rate_unit(rx.saturating_add(tx), self.byte_unit),
+                        ),
                     )
                 } else {
                     (
@@ -526,14 +524,25 @@ impl VeltUi {
                 (dsk_v, dsk_s),
                 (
                     net_v,
-                    if state
+                    match state
                         .latest
                         .as_ref()
-                        .is_some_and(|s| s.summary.process_net_access_denied)
+                        .map(|s| s.summary.network_availability())
                     {
-                        "进程网速需管理员权限"
-                    } else {
-                        "实时"
+                        Some(velt_core::NetworkAvailability::Unavailable) => "采集失败",
+                        Some(velt_core::NetworkAvailability::Disconnected) => "已断开",
+                        Some(velt_core::NetworkAvailability::Ready) => {
+                            if state
+                                .latest
+                                .as_ref()
+                                .is_some_and(|s| s.summary.process_net_access_denied)
+                            {
+                                "进程网速需管理员权限"
+                            } else {
+                                "实时"
+                            }
+                        }
+                        _ => "待采样",
                     }
                     .to_owned(),
                 ),
@@ -553,14 +562,19 @@ impl VeltUi {
             } else {
                 s.disk_active_percent.clamp(0.0, 100.0)
             };
-            let np = if s.net_link_speed_bps > 0 {
-                (s.net_rx_bytes_per_sec.max(s.net_tx_bytes_per_sec) as f64 * 800.0
-                    / s.net_link_speed_bps as f64)
-                    .clamp(0.0, 100.0) as f32
+            let np = if let Some((rx, tx)) = s.network_rates()
+                && s.net_link_speed_bps > 0
+            {
+                (rx.max(tx) as f64 * 800.0 / s.net_link_speed_bps as f64).clamp(0.0, 100.0) as f32
             } else {
                 0.0
             };
-            (s.total_cpu_percent.clamp(0.0, 100.0), mp, dp, np)
+            (
+                s.cpu_rate().unwrap_or_default().clamp(0.0, 100.0),
+                mp,
+                dp,
+                np,
+            )
         } else {
             (0.0, 0.0, 0.0, 0.0)
         };
@@ -1117,7 +1131,9 @@ impl VeltUi {
         let port = if is_pro { 58.0 } else { 0.0 };
         let extra = extra_cols_total_width(self.proc_extra_cols);
         let fixed = pid + status + cpu + gpu + mem + disk + net + thr + port + extra;
-        let name = (hdr_w - fixed).max(90.0);
+        // The horizontal scroller already handles persisted and optional columns.
+        // Preserve enough room for the expand affordance, icon and a useful name.
+        let name = (hdr_w - fixed).max(154.0);
         ProcessColumnWidths {
             name,
             pid,
@@ -1195,16 +1211,28 @@ impl VeltUi {
             cols.port,
         );
 
+        let mut label_buf = std::mem::take(&mut self.label_buf);
+        let name_label = if state.search_query.trim().is_empty() {
+            "名称"
+        } else {
+            let shown = items
+                .iter()
+                .filter(|i| i.category_header.is_none() && !i.is_group_child)
+                .count();
+            let unit = if is_pro { "项" } else { "项（含组）" };
+            format_text(&mut label_buf, format_args!("名称 · 匹配 {shown} {unit}"))
+        };
         self.draw_sortable_col_header(
             state,
             SortColumn::Name,
-            "名称",
+            name_label,
             Rect::new(hdr_r.x, hdr_r.y, name_w, hdr_r.h),
             FontStyle::Small,
             TextAlign::Left,
             false,
             true,
         );
+        self.label_buf = label_buf;
         let mut cx = hdr_r.x + name_w;
         let mut prev_col: Option<ColSide> = None;
         if is_pro {
@@ -1474,10 +1502,15 @@ impl VeltUi {
             }
             let row = &item.row;
             let rr = Rect::new(r.x + 10.0, ry, r.w - 22.0, self.row_height());
-            self.push_hit(rr, UiAction::SelectProcess(row.pid, row.create_time));
-            let ctx_selected = self.is_context_pid(row.pid);
+            let identity = item.focus_key(state.mode);
+            if let Some((pid, created)) = identity {
+                self.push_hit(rr, UiAction::SelectProcess(pid, created));
+            } else if item.has_children {
+                self.push_hit(rr, UiAction::ToggleExpandPid(row.pid));
+            }
+            let ctx_selected = identity.is_some() && self.context_process_instance() == identity;
             let selected =
-                state.selected_process == Some((row.pid, row.create_time)) || ctx_selected;
+                identity.is_some() && (state.selected_process == identity || ctx_selected);
             let hovered = !self.any_overlay_open()
                 && !self.col_menu_open
                 && rr.contains(self.hover_pos.0, self.hover_pos.1);
@@ -1552,7 +1585,10 @@ impl VeltUi {
             self.draw_process_icon(&row.exe_path, icon_r);
             let aggregate = !is_pro && !item.is_group_child && row.child_count > 1;
             let anomaly_count = state.anomaly_count_for_row(row, aggregate);
-            let is_watched = state.is_process_watched(&row.exe_path, &row.name);
+            let is_watched =
+                state
+                    .process_watch
+                    .is_watching_instance(&row.exe_path, row.pid, row.create_time);
             let inline_icons_w =
                 if is_watched { 18.0 } else { 0.0 } + if anomaly_count > 0 { 18.0 } else { 0.0 };
 
@@ -1840,7 +1876,14 @@ impl VeltUi {
                 vx += disk_w;
             }
             if self.show_col_net {
-                let net_txt = if row.net_bps > 0 {
+                let net_txt = if state.latest.as_ref().is_some_and(|s| {
+                    s.summary.telemetry_pending
+                        || s.summary
+                            .pid_rates_pending
+                            .contains(&velt_core::ProcessKey::new(row.pid, row.create_time))
+                }) {
+                    "待采样"
+                } else if row.net_bps > 0 {
                     format_rate_unit_into(&mut self.fmt_buf, row.net_bps, self.byte_unit)
                 } else if state
                     .latest
@@ -1893,19 +1936,25 @@ impl VeltUi {
                 self.draw_extra_proc_cells(row, vx, rr);
             }
 
+            if item.lifecycle == LifecycleState::Exited {
+                continue;
+            }
             let dbl_action = if item.has_children {
-                if state.tree_view {
+                if is_pro && state.tree_view {
                     DoubleClickAction::ToggleTreeNode(row.pid)
                 } else {
                     DoubleClickAction::ToggleExpandGroup(row.pid)
                 }
             } else {
-                DoubleClickAction::OpenProInspector(row.pid)
+                DoubleClickAction::OpenProInspectorInstance(row.pid, row.create_time)
             };
             self.dbl_regions.push(DoubleClickRegion {
                 rect: rr,
                 action: dbl_action,
             });
+            if identity.is_none() {
+                continue;
+            }
             let title_start = self.context_titles.len();
             let _ = write!(self.context_titles, "{} · PID {}", row.name, row.pid);
             self.rclick_regions.push(RClickRegion {
@@ -1919,7 +1968,11 @@ impl VeltUi {
                     is_suspended: row.is_suspended,
                     has_exe: !row.exe_path.is_empty(),
                     has_window: !row.window_title.is_empty(),
-                    is_watched: state.is_process_watched(&row.exe_path, &row.name),
+                    is_watched: state.process_watch.is_watching_instance(
+                        &row.exe_path,
+                        row.pid,
+                        row.create_time,
+                    ),
                     is_explorer: row.name.eq_ignore_ascii_case("explorer.exe"),
                 },
             });
@@ -2258,9 +2311,9 @@ impl VeltUi {
         let key = (state.view_rev, state.selected_process);
         if self.selected_row_key != Some(key) {
             self.selected_row_index = state.selected_process.and_then(|identity| {
-                items.iter().position(|i| {
-                    i.category_header.is_none() && (i.row.pid, i.row.create_time) == identity
-                })
+                items
+                    .iter()
+                    .position(|i| i.focus_key(state.mode) == Some(identity))
             });
             self.selected_row_key = Some(key);
         }
@@ -2373,7 +2426,10 @@ impl VeltUi {
             &trust_col,
         );
 
-        let is_watched = state.is_process_watched(&row.exe_path, &row.name);
+        let is_watched =
+            state
+                .process_watch
+                .is_watching_instance(&row.exe_path, row.pid, row.create_time);
         let act_y = r.y + 78.0;
         let q1 = Rect::new(px, act_y, 68.0, 28.0);
         let q2 = Rect::new(px + 74.0, act_y, 78.0, 28.0);
@@ -2398,7 +2454,7 @@ impl VeltUi {
             if is_watched { "追踪中" } else { "追踪" },
             is_watched,
             false,
-            UiAction::ToggleWatchProcessPid(row.pid),
+            UiAction::ToggleWatchProcessPid(row.pid, row.create_time),
         );
         widgets::draw_card_frame(&self.painter, q_dir, 6.0, t.surface, t.border_strong);
         self.painter.draw_ui_glyph(
@@ -2499,6 +2555,18 @@ impl VeltUi {
             );
             return;
         }
+        let mut body_r = body_r;
+        if let Some(message) = self.detail_notice {
+            self.painter.draw_text(
+                message,
+                Rect::new(body_r.x, body_r.y, body_r.w, 22.0),
+                FontStyle::Small,
+                TextAlign::Left,
+                &t.amber,
+            );
+            body_r.y += 24.0;
+            body_r.h = (body_r.h - 24.0).max(1.0);
+        }
         match state.drawer_tab {
             DrawerTab::Overview => self.draw_drawer_overview(body_r, state, row),
             DrawerTab::Modules => self.draw_drawer_modules(body_r),
@@ -2533,7 +2601,24 @@ impl VeltUi {
             .unwrap_or(8);
         let core_rows = cores.div_ceil(4);
         let key = velt_core::ProcessKey::new(row.pid, row.create_time);
-        let leak_card_h = state.leak_detector.alerts_for(key).count() as f32 * 180.0;
+        let rule_count = state.leak_detector.memory_rule_matches(key).count();
+        let extra_rule_height = |kind| {
+            if kind == velt_state::AnomalyKind::RuleMemory {
+                rule_count as f32 * 20.0
+            } else {
+                0.0
+            }
+        };
+        let pending_rates = state
+            .latest
+            .as_ref()
+            .is_some_and(|s| s.summary.pid_rates_pending.contains(&key));
+        let leak_card_h = state
+            .leak_detector
+            .alerts_for(key)
+            .map(|alert| 180.0 + extra_rule_height(alert.kind))
+            .sum::<f32>()
+            + if pending_rates { 24.0 } else { 0.0 };
         let cw = (r.w - 16.0).max(80.0);
         let content_h = 520.0 + 210.0 + leak_card_h + core_rows as f32 * 30.0 + 16.0;
         self.drawer_scroll.viewport = r;
@@ -2548,8 +2633,18 @@ impl VeltUi {
         let mut y = r.y - self.drawer_scroll.offset;
         let mut buf = std::mem::take(&mut self.fmt_buf);
 
+        if pending_rates {
+            self.painter.draw_text(
+                "此实例的网络 / GPU 速率尚未就绪",
+                Rect::new(r.x, y, cw, 20.0),
+                FontStyle::Small,
+                TextAlign::Left,
+                &t.amber,
+            );
+            y += 24.0;
+        }
         for alert in state.leak_detector.alerts_for(key) {
-            let card_r = Rect::new(r.x, y, cw, 170.0);
+            let card_r = Rect::new(r.x, y, cw, 170.0 + extra_rule_height(alert.kind));
             let color = if alert.kind.severity() >= 2 {
                 t.danger
             } else {
@@ -2606,6 +2701,21 @@ impl VeltUi {
                 TextAlign::Left,
                 &t.text_3,
             );
+            if alert.kind == velt_state::AnomalyKind::RuleMemory {
+                for (id, threshold) in state.leak_detector.memory_rule_matches(key) {
+                    label_buf.clear();
+                    let _ = write!(label_buf, "规则 #{id} · ≥ ");
+                    write_anomaly_value(&mut label_buf, alert.kind, threshold);
+                    self.painter.draw_text(
+                        &label_buf,
+                        Rect::new(r.x + 10.0, y + 92.0, cw - 20.0, 18.0),
+                        FontStyle::Small,
+                        TextAlign::Left,
+                        &t.text_2,
+                    );
+                    y += 20.0;
+                }
+            }
             let action = anomaly_suggestion(alert, row);
             self.draw_outline_btn(
                 Rect::new(r.x + 10.0, y + 99.0, cw - 20.0, 26.0),
@@ -3252,7 +3362,7 @@ impl VeltUi {
         if threads_len == 0 {
             if y + 24.0 >= r.y && y <= r.y + r.h {
                 self.painter.draw_text(
-                    "无可用线程信息或无权限访问",
+                    self.detail_notice.unwrap_or("未返回线程"),
                     Rect::new(r.x, y, cw, 24.0),
                     FontStyle::Small,
                     TextAlign::Center,
@@ -3317,7 +3427,15 @@ impl VeltUi {
             self.painter.draw_text(
                 format_text(
                     &mut self.fmt_buf,
-                    format_args!("文件句柄 & 端口 ({})", handles_len),
+                    format_args!(
+                        "文件句柄 & 端口 ({}) {}",
+                        handles_len,
+                        if handles_len > 0 {
+                            self.handles_notice.unwrap_or("")
+                        } else {
+                            ""
+                        }
+                    ),
                 ),
                 Rect::new(r.x, y + 4.0, cw, 16.0),
                 FontStyle::Small,
@@ -3330,7 +3448,7 @@ impl VeltUi {
         if handles_len == 0 {
             if y + 24.0 >= r.y && y <= r.y + r.h {
                 self.painter.draw_text(
-                    "无可用文件句柄或无权限访问",
+                    self.handles_notice.unwrap_or("未返回文件句柄或端口"),
                     Rect::new(r.x, y, cw, 24.0),
                     FontStyle::Small,
                     TextAlign::Center,
@@ -3386,7 +3504,7 @@ impl VeltUi {
         let list_r = Rect::new(r.x, r.y + 24.0, r.w, (r.h - 24.0).max(1.0));
         if self.selected_modules.is_empty() {
             self.painter.draw_text(
-                "无权限读取模块列表或进程已退出",
+                self.detail_notice.unwrap_or("当前没有已加载模块"),
                 Rect::new(list_r.x, list_r.y + 16.0, cw, 24.0),
                 FontStyle::Small,
                 TextAlign::Center,

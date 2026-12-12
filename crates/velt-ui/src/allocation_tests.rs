@@ -586,7 +586,7 @@ fn heatmap_empty_cell_hover_and_anomalies_repaint_without_allocating()
                     cpu_percent: 95.0,
                     memory_percent: 96.0,
                     disk_kbps: 0,
-                    net_kbps: 0,
+                    net_kbps: Some(0),
                     top_processes: Default::default(),
                 })
                 .collect::<Vec<_>>()
@@ -735,7 +735,7 @@ fn minimum_history_window_wraps_controls_and_top_five_and_clips_hits()
                     cpu_percent: 25.0,
                     memory_percent: 40.0,
                     disk_kbps: 0,
-                    net_kbps: 0,
+                    net_kbps: Some(0),
                     top_processes: Default::default(),
                 }]
                 .into(),
@@ -1021,7 +1021,7 @@ fn zoomed_and_empty_history_frames_reuse_labels_and_geometry()
                     cpu_percent: 25.0,
                     memory_percent: 40.0,
                     disk_kbps: 0,
-                    net_kbps: 0,
+                    net_kbps: Some(0),
                     top_processes: Default::default(),
                 })
                 .collect::<Vec<_>>()
@@ -1046,11 +1046,11 @@ fn pill_styles_and_constrained_dpi_viewports_have_zero_allocation_steady_frames(
         pill_dimensions, taskbar_dimensions,
     };
     let metrics = PillMetrics {
-        cpu_pct: 25.0,
+        cpu_pct: Some(25.0),
         mem_pct: 42.0,
         mem_used_bytes: 14_170_000_000,
-        rx_bps: 123456,
-        tx_bps: 9876543,
+        rx_bps: Some(123456),
+        tx_bps: Some(9876543),
         gpu_pct: Some(70.0),
         npu_pct: Some(8.0),
         disk_pct: Some(14.0),
@@ -1488,6 +1488,7 @@ fn telemetry_units_permissions_and_disk_availability_preserve_allocation_free_fr
                 memory_total_bytes: 2_097_152,
                 net_rx_bytes_per_sec: 4096,
                 process_net_access_denied: true,
+                network_status: velt_core::SampleStatus::Ready,
                 ..Default::default()
             },
             processes: vec![process],
@@ -1660,7 +1661,7 @@ fn warmed_frames_do_not_allocate_rust_heap_storage() -> Result<(), Box<dyn std::
                     cpu_percent: i as f32 / 2.0,
                     memory_percent: 42.0,
                     disk_kbps: 2048,
-                    net_kbps: 1024,
+                    net_kbps: Some(1024),
                     top_processes: Default::default(),
                 })
                 .collect::<Vec<_>>()
