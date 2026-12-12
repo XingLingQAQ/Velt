@@ -146,19 +146,39 @@ pub struct WatchedProgram {
 impl WatchedProgram {
     fn matches(&self, exe_path: &str, name: &str) -> bool {
         if self.exe_path.is_empty() {
-            self.name.eq_ignore_ascii_case(name.trim())
+            exe_path.trim().is_empty()
+                && velt_core::to_lowercase_unicode(&self.name)
+                    == velt_core::to_lowercase_unicode(name.trim())
         } else {
-            self.exe_path.eq_ignore_ascii_case(exe_path.trim())
+            velt_core::to_lowercase_unicode(&self.exe_path)
+                == velt_core::to_lowercase_unicode(exe_path.trim())
         }
     }
 
+    fn matches_instance(&self, exe_path: &str, pid: u32, created: i64) -> bool {
+        let active = |r: &&Arc<ProcessWatchRun>| !r.ended;
+        if self.exe_path.is_empty() {
+            // Name-only legacy records may contain several active processes.
+            // Never pick the first one, or let a recycled PID claim the watch.
+            let mut pending = self.runs.iter().filter(active);
+            return pending
+                .next()
+                .is_some_and(|r| created > 0 && (r.pid, r.create_time) == (pid, created))
+                && pending.next().is_none();
+        }
+        if !exe_path.trim().is_empty() {
+            return self.matches(exe_path, "");
+        }
+        created > 0
+            && self
+                .runs
+                .iter()
+                .filter(active)
+                .any(|r| (r.pid, r.create_time) == (pid, created))
+    }
+
     fn matches_process(&self, p: &ProcessSample) -> bool {
-        self.matches(&p.exe_path, &p.name)
-            || (p.exe_path.is_empty()
-                && self
-                    .runs
-                    .iter()
-                    .any(|r| !r.ended && r.pid == p.pid && r.create_time == p.create_time))
+        self.matches_instance(&p.exe_path, p.pid, p.create_time)
     }
 
     fn prune(&mut self, cutoff_secs: u64) -> bool {
@@ -184,6 +204,8 @@ pub struct ProcessWatchStore {
     pub programs: Vec<WatchedProgram>,
     pub dirty: bool,
     sample_revision: u64,
+    load_issue: Option<&'static str>,
+    pub omitted_instances: usize,
 }
 
 impl ProcessWatchStore {
@@ -199,9 +221,9 @@ impl ProcessWatchStore {
     pub fn normalize_key(exe_path: &str, name: &str) -> String {
         let trimmed_exe = exe_path.trim();
         if !trimmed_exe.is_empty() {
-            trimmed_exe.to_ascii_lowercase()
+            velt_core::to_lowercase_unicode(trimmed_exe)
         } else {
-            format!("name:{}", name.trim().to_ascii_lowercase())
+            format!("name:{}", velt_core::to_lowercase_unicode(name.trim()))
         }
     }
 
@@ -214,6 +236,32 @@ impl ProcessWatchStore {
             .any(|p| p.watching && p.matches(exe_path, name))
     }
 
+    pub fn is_watching_instance(&self, exe_path: &str, pid: u32, created: i64) -> bool {
+        self.programs
+            .iter()
+            .any(|p| p.watching && p.matches_instance(exe_path, pid, created))
+    }
+
+    pub fn load_issue(&self) -> Option<&'static str> {
+        self.load_issue
+    }
+
+    fn read_only(message: &'static str) -> Self {
+        Self {
+            load_issue: Some(message),
+            ..Self::default()
+        }
+    }
+
+    fn prune_stopped(&mut self, now_secs: u64) -> bool {
+        let cutoff = now_secs.saturating_sub(WATCH_RETENTION_SECS);
+        let before = self.programs.len();
+        self.programs.retain(|prog| {
+            prog.watching || prog.runs.iter().any(|run| run.last_seen_secs >= cutoff)
+        });
+        self.programs.len() != before
+    }
+
     pub fn toggle_watch(
         &mut self,
         exe_path: &str,
@@ -223,9 +271,15 @@ impl ProcessWatchStore {
     ) -> Result<bool, WatchLimitReached> {
         let trimmed_exe = exe_path.trim();
         let trimmed_name = name.trim();
+        if self.prune_stopped(now_secs) {
+            self.dirty = true;
+            self.sample_revision = self.sample_revision.wrapping_add(1);
+        }
         if let Some(prog) = self.programs.iter_mut().find(|p| {
-            p.matches(trimmed_exe, trimmed_name)
-                || initial_proc.is_some_and(|sample| p.matches_process(sample))
+            initial_proc.map_or_else(
+                || p.matches(trimmed_exe, trimmed_name),
+                |sample| p.matches_process(sample),
+            )
         }) {
             prog.prune(now_secs.saturating_sub(WATCH_RETENTION_SECS));
             prog.watching = !prog.watching;
@@ -247,7 +301,15 @@ impl ProcessWatchStore {
             return Err(WatchLimitReached);
         }
         let mut prog = WatchedProgram {
-            key: Self::normalize_key(trimmed_exe, trimmed_name),
+            key: match initial_proc {
+                Some(p) if trimmed_exe.is_empty() => format!(
+                    "pending:{}:{}:{}",
+                    p.pid,
+                    p.create_time,
+                    velt_core::to_lowercase_unicode(trimmed_name)
+                ),
+                _ => Self::normalize_key(trimmed_exe, trimmed_name),
+            },
             name: trimmed_name.to_owned(),
             exe_path: trimmed_exe.to_owned(),
             watching: true,
@@ -295,10 +357,13 @@ impl ProcessWatchStore {
         let cutoff = now_secs.saturating_sub(WATCH_RETENTION_SECS);
         let mut changed = false;
         for run in &mut prog.runs {
+            // Do not mix wall-clock eras in one run. Repeated timestamps
+            // remain legitimate when the configured interval is 500 ms.
             if !run.ended
-                && !matching
-                    .iter()
-                    .any(|p| p.pid == run.pid && p.create_time == run.create_time)
+                && (now_secs < run.last_seen_secs
+                    || !matching
+                        .iter()
+                        .any(|p| p.pid == run.pid && p.create_time == run.create_time))
             {
                 Arc::make_mut(run).ended = true;
                 changed = true;
@@ -351,18 +416,15 @@ impl ProcessWatchStore {
     }
 
     pub fn record_snapshot(&mut self, processes: &[ProcessSample], now_secs: u64) -> bool {
-        let mut changed = false;
+        let mut changed = self.prune_stopped(now_secs);
+        self.omitted_instances = 0;
         let mut matched = Vec::new();
         for prog in &mut self.programs {
             if prog.watching
                 && prog.exe_path.is_empty()
-                && let Some(p) = processes.iter().find(|p| {
-                    !p.exe_path.is_empty()
-                        && prog
-                            .runs
-                            .iter()
-                            .any(|r| !r.ended && r.pid == p.pid && r.create_time == p.create_time)
-                })
+                && let Some(p) = processes
+                    .iter()
+                    .find(|p| !p.exe_path.trim().is_empty() && prog.matches_process(p))
             {
                 prog.exe_path = p.exe_path.trim().to_owned();
                 prog.key = Self::normalize_key(&prog.exe_path, &prog.name);
@@ -381,6 +443,7 @@ impl ProcessWatchStore {
                     .iter()
                     .filter(|p| p.pid != 0 && prog.matches_process(p)),
             );
+            self.omitted_instances += matched.len().saturating_sub(MAX_RUNS_PER_PROGRAM);
             changed |= Self::record_program_sample(prog, &matched, now_secs);
         }
         self.dirty |= changed;
@@ -435,28 +498,33 @@ impl ProcessWatchStore {
     }
 
     pub fn load_from_path(path: &Path) -> Self {
-        let Ok(file) = std::fs::File::open(path) else {
-            return Self::new();
+        let file = match std::fs::File::open(path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Self::new(),
+            Err(_) => return Self::read_only("观察文件无法打开"),
         };
-        if file
-            .metadata()
-            .map_or(true, |m| m.len() > MAX_WATCH_FILE_BYTES)
-        {
-            return Self::new();
+        let Ok(meta) = file.metadata() else {
+            return Self::read_only("无法读取观察文件信息");
+        };
+        if !meta.is_file() || meta.len() > MAX_WATCH_FILE_BYTES {
+            return Self::read_only("观察文件类型或大小异常");
         }
         let mut bytes = Vec::new();
         if file
             .take(MAX_WATCH_FILE_BYTES + 1)
             .read_to_end(&mut bytes)
             .is_err()
-            || bytes.len() as u64 > MAX_WATCH_FILE_BYTES
+            || bytes.len() as u64 != meta.len()
         {
-            return Self::new();
+            return Self::read_only("观察文件未能完整读取");
         }
-        Self::decode(&bytes).unwrap_or_default()
+        Self::decode(&bytes).unwrap_or_else(|_| Self::read_only("观察文件损坏或版本不支持"))
     }
 
     pub fn save_to_path(&self, path: &Path) -> io::Result<()> {
+        if let Some(reason) = self.load_issue {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, reason));
+        }
         velt_core::atomic_write_file(path, &self.encode())
     }
 
@@ -657,6 +725,11 @@ impl ProcessWatchWriter {
         let (lock, ready) = &*self.pending;
         let replaced = {
             let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if state.stopping {
+                store.dirty = true;
+                state.error = Some(io::Error::other("watch writer is closing"));
+                return;
+            }
             state.latest.replace(snapshot)
         };
         store.dirty = false;
@@ -673,12 +746,31 @@ impl ProcessWatchWriter {
             .take()
     }
 
-    pub fn finish(&mut self) -> io::Result<()> {
+    fn request_finish(&self) {
+        let (lock, ready) = &*self.pending;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).stopping = true;
+        ready.notify_one();
+    }
+
+    /// A timeout is not an acknowledgement: the writer still owns the latest
+    /// pending snapshot. Call finish off the UI thread to drain it exactly once.
+    pub fn finish_timeout(&mut self, timeout: std::time::Duration) -> io::Result<()> {
+        self.request_finish();
+        if self
+            .thread
+            .as_ref()
+            .is_some_and(|h| !crate::wait_for_worker(h, timeout))
         {
-            let (lock, ready) = &*self.pending;
-            lock.lock().unwrap_or_else(|e| e.into_inner()).stopping = true;
-            ready.notify_one();
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "watch save still pending",
+            ));
         }
+        self.finish()
+    }
+
+    pub fn finish(&mut self) -> io::Result<()> {
+        self.request_finish();
         if let Some(thread) = self.thread.take() {
             thread
                 .join()
@@ -969,7 +1061,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn legacy_aggregate_runs_are_sealed_before_instance_sampling() {
+    fn legacy_aggregate_runs_require_reselection_when_identity_is_missing() {
         let mut store = ProcessWatchStore::new();
         let process = make_proc(10, 100, "worker.exe", "", 10.0, 100);
         store
@@ -981,9 +1073,9 @@ mod tests {
         assert!(migrated.dirty);
         assert!(migrated.programs[0].runs[0].ended);
         migrated.record_snapshot(&[process], 1060);
-        assert_eq!(migrated.programs[0].runs.len(), 2);
+        assert_eq!(migrated.programs[0].runs.len(), 1);
         assert_eq!(migrated.programs[0].runs[0].samples.len(), 1);
-        assert!(!migrated.programs[0].runs[1].ended);
+        assert!(migrated.programs[0].runs[0].ended);
         assert_eq!(&migrated.encode()[4..8], &WATCH_VERSION.to_le_bytes());
     }
 
@@ -1034,9 +1126,11 @@ mod tests {
     #[test]
     fn save_snapshot_shares_sealed_runs_and_isolates_live_samples() {
         let mut store = ProcessWatchStore::new();
-        let old = make_proc(9, 90, "worker.exe", "", 10.0, 100);
-        store.toggle_watch("", &old.name, Some(&old), 900).unwrap();
-        let live = make_proc(10, 100, "worker.exe", "", 10.0, 100);
+        let old = make_proc(9, 90, "worker.exe", r"C:\Apps\worker.exe", 10.0, 100);
+        store
+            .toggle_watch(&old.exe_path, &old.name, Some(&old), 900)
+            .unwrap();
+        let live = make_proc(10, 100, "worker.exe", r"C:\Apps\worker.exe", 10.0, 100);
         store.record_snapshot(std::slice::from_ref(&live), 1000);
         let saved = store.clone();
         assert!(Arc::ptr_eq(
@@ -1111,6 +1205,30 @@ mod tests {
     }
 
     #[test]
+    fn telemetry_review_wall_clock_rollback_starts_a_new_run() {
+        let mut store = ProcessWatchStore::new();
+        let p = make_proc(10, 100, "worker.exe", "worker.exe", 10.0, 100);
+        store
+            .toggle_watch("worker.exe", "worker.exe", Some(&p), 900)
+            .unwrap();
+        store.record_snapshot(std::slice::from_ref(&p), 100);
+        store.record_snapshot(std::slice::from_ref(&p), 101);
+        let runs = &store.programs[0].runs;
+        assert_eq!(runs.len(), 2);
+        assert!(runs[0].ended);
+        assert_eq!(runs[0].last_seen_secs, 900);
+        assert_eq!(
+            (runs[1].started_at_secs, runs[1].last_seen_secs),
+            (100, 101)
+        );
+        assert_ne!(runs[0].run_id, runs[1].run_id);
+        assert_eq!(
+            ProcessWatchStore::decode(&store.encode()).unwrap().programs,
+            store.programs
+        );
+    }
+
+    #[test]
     fn instances_are_recorded_independently_and_end_independently() {
         let mut store = ProcessWatchStore::new();
         let a = make_proc(10, 100, "worker.exe", "worker.exe", 10.0, 100);
@@ -1158,10 +1276,11 @@ mod tests {
         assert!(store.record_snapshot(&[], 1001));
         assert!(!store.record_snapshot(&[], 1002));
         assert!(store.dirty);
-        store.stop_watch_by_key("name:worker.exe");
+        let key = store.programs[0].key.clone();
+        assert!(store.stop_watch_by_key(&key));
         store.dirty = false;
         assert!(store.record_snapshot(&[], 1001 + WATCH_RETENTION_SECS));
-        assert!(store.programs[0].runs.is_empty());
+        assert!(store.programs.is_empty());
         assert!(store.dirty);
     }
 
@@ -1206,6 +1325,73 @@ mod tests {
         for end in 0..encoded.len() {
             assert!(ProcessWatchStore::decode(&encoded[..end]).is_err());
         }
+    }
+
+    #[test]
+    fn isolated_watch_pending_identity_cannot_be_claimed_by_a_sibling() {
+        let a = make_proc(71, 100, "worker.exe", "", 1., 1);
+        let b = make_proc(72, 200, "worker.exe", "", 1., 1);
+        let mut store = ProcessWatchStore::new();
+        store.toggle_watch("", &a.name, Some(&a), 1000).unwrap();
+        store.record_snapshot(&[b.clone(), a.clone()], 1060);
+        assert_eq!(store.programs[0].runs.len(), 1);
+        assert!(store.is_watching_instance("", 71, 100));
+        assert!(!store.is_watching_instance("", 72, 200));
+        let mut a2 = a.clone();
+        let mut b2 = b.clone();
+        a2.exe_path = Arc::from(r"C:\A\worker.exe");
+        b2.exe_path = Arc::from(r"C:\B\worker.exe");
+        for frame in [vec![a2.clone(), b2.clone()], vec![b2.clone(), a2.clone()]] {
+            let mut copy = ProcessWatchStore::decode(&store.encode()).unwrap();
+            copy.record_snapshot(&frame, 1120);
+            assert_eq!(copy.programs[0].exe_path.as_str(), a2.exe_path.as_ref());
+            assert_eq!(copy.programs[0].runs.len(), 1);
+        }
+        b2.pid = 71;
+        store.record_snapshot(&[b2], 1120);
+        assert!(store.programs[0].exe_path.is_empty());
+        assert!(store.programs[0].runs[0].ended);
+    }
+
+    #[test]
+    fn isolated_watch_overflow_is_reported_and_expired_slots_reopen() {
+        let mut store = ProcessWatchStore::new();
+        let frame: Vec<_> = (10..30)
+            .map(|pid| make_proc(pid, 100, "worker", "worker", 1., 1))
+            .collect();
+        store
+            .toggle_watch("worker", "worker", Some(&frame[0]), 1000)
+            .unwrap();
+        store.record_snapshot(&frame, 1060);
+        assert_eq!(store.omitted_instances, 4);
+        assert_eq!(store.programs[0].runs.len(), 16);
+        store.stop_watch_by_key("worker");
+        store.record_snapshot(&[], 1061 + WATCH_RETENTION_SECS);
+        assert!(store.programs.is_empty());
+        assert_eq!(store.omitted_instances, 0);
+    }
+
+    #[test]
+    fn isolated_watch_guard_survives_async_flush() -> io::Result<()> {
+        let path =
+            std::env::temp_dir().join(format!("velt-watch-guard-{}.bin", std::process::id()));
+        let bytes = b"VLWT\x03\0\0\0";
+        std::fs::write(&path, bytes)?;
+        let mut store = ProcessWatchStore::load_from_path(&path);
+        assert!(store.load_issue().is_some());
+        store.toggle_watch("worker", "worker", None, 1000).unwrap();
+        assert!(store.save_to_path(&path).is_err());
+        let mut writer = ProcessWatchWriter::new(path.clone())?;
+        writer.save_async(&mut store);
+        assert!(writer.finish().is_err());
+        assert_eq!(std::fs::read(&path)?, bytes);
+        std::fs::remove_file(&path)?;
+        assert!(
+            ProcessWatchStore::load_from_path(&path)
+                .load_issue()
+                .is_none()
+        );
+        Ok(())
     }
 
     #[test]
@@ -1260,6 +1446,45 @@ mod tests {
         assert!(saved.programs[0].runs[0].ended);
         assert_eq!(saved.programs, store.programs);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn telemetry_review_writer_timeout_retains_the_last_unflushed_snapshot() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let (entered, started) = mpsc::channel();
+        let (resume, blocked) = mpsc::channel();
+        let (written, saves) = mpsc::channel();
+        let mut first = true;
+        let mut worker = ProcessWatchWriter::start(move |snapshot| {
+            if first {
+                first = false;
+                entered.send(()).unwrap();
+                blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            written.send(snapshot.programs.len()).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        let mut state = ProcessWatchStore::new();
+        worker.save_async(&mut state);
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        let p = make_proc(10, 100, "demo.exe", "demo.exe", 1.0, 10);
+        state
+            .toggle_watch("demo.exe", "demo.exe", Some(&p), 100)
+            .unwrap();
+        worker.save_async(&mut state);
+        assert_eq!(
+            worker.finish_timeout(Duration::ZERO).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert!(worker.thread.is_some());
+        resume.send(()).unwrap();
+        worker.finish().unwrap();
+        assert_eq!(saves.into_iter().collect::<Vec<_>>(), [0, 1]);
+        worker.save_async(&mut state);
+        assert!(state.dirty);
+        assert!(worker.take_error().is_some());
     }
 
     #[test]
@@ -1373,7 +1598,7 @@ mod tests {
             cpu_percent: cpu,
             memory_percent: mem,
             disk_kbps: 100,
-            net_kbps: 50,
+            net_kbps: Some(50),
             top_processes: [
                 TopProcessStat::default(),
                 TopProcessStat::default(),
@@ -1434,7 +1659,7 @@ mod tests {
             Ok(true)
         );
         assert!(store.is_watching("", "systemservice.exe"));
-        assert_eq!(store.programs[0].key, "name:systemservice.exe");
+        assert_eq!(store.programs[0].key, "pending:303:700:systemservice.exe");
     }
 
     #[test]

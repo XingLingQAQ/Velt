@@ -48,11 +48,14 @@ fn per_core_history_uses_seconds_not_sample_count() {
     state.apply_snapshot(sample(1500, vec![30.0, 40.0]));
     assert_eq!(state.per_core_cpu_history[0].to_vec(), [30.0]);
     state.apply_snapshot(sample(3500, vec![50.0, 60.0]));
-    assert_eq!(state.per_core_cpu_history[1].to_vec(), [40.0, 60.0, 60.0]);
+    assert_eq!(state.per_core_cpu_history[1].to_vec(), [40.0, 50.0, 60.0]);
     state.apply_snapshot(sample(100_000, vec![70.0, 80.0]));
-    assert_eq!(state.per_core_cpu_history[0].to_vec(), [70.0; 60]);
+    let readings = state.per_core_cpu_history[0].to_vec();
+    assert_eq!(readings.len(), 60);
+    assert!(readings[..59].iter().all(|n| n.is_nan()));
+    assert_eq!(readings[59], 70.0);
     state.apply_snapshot(sample(99_000, vec![90.0, 95.0]));
-    assert_eq!(state.per_core_cpu_history[0].len(), 60);
+    assert_eq!(state.per_core_cpu_history[0].len(), 1);
     assert_eq!(state.per_core_cpu_history[0].latest(), 90.0);
 }
 

@@ -3,6 +3,162 @@ use std::time::Instant;
 
 use velt_core::SystemSummary;
 
+#[test]
+fn telemetry_review_collector_stop_is_bounded_and_signals_immediately() {
+    let (command_sender, commands) = mpsc::channel();
+    let (release, blocked) = mpsc::channel();
+    let stopping = Arc::new(AtomicBool::new(false));
+    let stop = stopping.clone();
+    let thread = thread::spawn(move || {
+        blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(stop.load(Ordering::Acquire));
+        assert!(matches!(commands.try_recv(), Ok(CollectorCommand::Stop)));
+    });
+    let mut collector = CollectorLoop {
+        command_sender,
+        stopping,
+        collect_ports: false,
+        thread: Some(thread),
+    };
+    assert!(!collector.stop_with_timeout(Duration::ZERO));
+    assert!(collector.stopping.load(Ordering::Acquire));
+    release.send(()).unwrap();
+    assert!(collector.stop_with_timeout(Duration::from_secs(5)));
+    assert!(collector.thread.is_none());
+}
+
+#[test]
+fn telemetry_review_pending_never_moves_watch_or_alarms() {
+    let p = process(40, "watched.exe", 128, 95.0);
+    let mut app = AppState::new();
+    app.process_watch
+        .toggle_watch(&p.exe_path, &p.name, Some(&p), 100)
+        .unwrap();
+    let before = app.process_watch.sample_revision();
+    for second in [1, 2, 3] {
+        let mut frame = snapshot(vec![p.clone()]);
+        frame.timestamp_ms = second * 1_000;
+        frame.summary.telemetry_pending = true;
+        app.apply_snapshot(Arc::new(frame));
+        assert!(!app.record_process_watch(second + 100));
+    }
+    assert_eq!(app.process_watch.sample_revision(), before);
+    assert_eq!(app.leak_detector.timestamp_ms(), 0);
+    assert!(app.cpu_history.is_empty());
+    let mut frame = snapshot(vec![p]);
+    frame.timestamp_ms = 4_000;
+    app.apply_snapshot(Arc::new(frame));
+    assert!(app.record_process_watch(104));
+    assert_eq!(app.process_watch.programs[0].runs[0].samples.len(), 2);
+    assert_eq!(app.leak_detector.timestamp_ms(), 4_000);
+}
+
+#[test]
+fn telemetry_review_cadence_switch_stall_and_optional_failure() {
+    for interval in [500, 1000, 2000] {
+        let mut app = AppState::new();
+        for now in (0..=60_000).step_by(interval) {
+            let mut frame = snapshot(vec![]);
+            frame.timestamp_ms = now;
+            frame.summary.total_cpu_percent = now as f32 / 1000.0;
+            frame.summary.per_core_cpu = vec![frame.summary.total_cpu_percent];
+            frame.summary.gpus = vec![velt_core::GpuAdapterSample {
+                luid: 9,
+                utilization_percent: 80.0,
+                engine_copy: 80.0,
+                engine_3d: 10.0,
+                ..Default::default()
+            }];
+            app.apply_snapshot(Arc::new(frame));
+        }
+        assert_eq!(app.cpu_history.len(), 60);
+        assert_eq!(
+            app.cpu_history.to_vec(),
+            app.per_core_cpu_history[0].to_vec()
+        );
+        assert_eq!(app.mem_history.len(), 60);
+        assert_eq!(app.disk_history.len(), 60);
+        assert_eq!(app.net_history.len(), 60);
+        app.select_gpu(Some(9));
+        assert_eq!(app.active_gpu_history().latest(), 80.0);
+        let mut missed = snapshot(vec![]);
+        missed.timestamp_ms = 121_000;
+        missed.summary.network_status = velt_core::SampleStatus::Unavailable;
+        missed.summary.total_cpu_percent = 13.0;
+        app.apply_snapshot(Arc::new(missed));
+        assert!(app.net_history.is_empty());
+        assert!(app.cpu_history.to_vec()[..59].iter().all(|v| v.is_nan()));
+        assert_eq!(app.cpu_history.latest(), 13.0);
+    }
+}
+
+#[test]
+fn telemetry_review_unicode_rules_keep_all_matching_limits() {
+    use velt_core::{ProcessKey, RuleAction, WatchdogRule};
+    let mut d = AnomalyDetector::new();
+    let p = process(44, "Éditeur.exe", 3 << 20, 1.0);
+    let key = ProcessKey::from(&p);
+    let mut rules = [1, 2].map(|mb| WatchdogRule {
+        id: mb + 100,
+        process_pattern: "ÉDITEUR".into(),
+        action: RuleAction::MemoryAlertMb(mb),
+        enabled: true,
+    });
+    let mut evaluator = velt_core::RuleEvaluator::new();
+    assert_eq!(
+        evaluator.evaluate(&rules, std::slice::from_ref(&p)).len(),
+        2
+    );
+    assert!(velt_core::process_name_matches("程序.EXE", "程序.exe"));
+    assert!(velt_core::process_name_matches("TOOL.exe", "tool.EXE"));
+    d.set_rules(&rules);
+    for now in [0, 1000, 2000, 3000] {
+        d.update(std::slice::from_ref(&p), now);
+    }
+    assert_eq!(d.alert_for(key).unwrap().threshold, 1 << 20);
+    rules.reverse();
+    d.set_rules(&rules);
+    assert_eq!(
+        d.memory_rule_matches(key).collect::<Vec<_>>(),
+        [(101, 1 << 20), (102, 2 << 20)]
+    );
+    d.set_rules(&rules[1..]);
+    assert_eq!(
+        d.memory_rule_matches(key).collect::<Vec<_>>(),
+        [(101, 1 << 20)]
+    );
+    assert!(d.alert_for(key).is_some());
+    d.set_rules(&rules);
+    d.set_rules(&rules[..1]);
+    assert_eq!(d.alert_for(key).unwrap().threshold, 2 << 20);
+    assert_eq!(
+        d.memory_rule_matches(key).collect::<Vec<_>>(),
+        [(102, 2 << 20)]
+    );
+    d.set_rules(&[]);
+    assert!(d.alert_for(key).is_none());
+}
+
+#[test]
+fn telemetry_review_growth_baseline_is_clock_aligned() {
+    for interval in [500, 1000, 2000] {
+        let mut d = AnomalyDetector::new();
+        let mut first = None;
+        for now in (0..=90_000u64).step_by(interval) {
+            let p = process(40, "ramp.exe", (100 << 20) + ((now * 2) << 20) / 1000, 1.0);
+            d.update(&[p], now + 4_900);
+            if d.alerts().iter().any(|a| a.kind == AnomalyKind::Memory) {
+                first = Some(now);
+                break;
+            }
+        }
+        assert!(
+            (75_000..=76_000).contains(&first.unwrap()),
+            "{interval} => {first:?}"
+        );
+    }
+}
+
 use super::*;
 
 #[test]
@@ -258,6 +414,7 @@ fn network_snapshot(adapters: Vec<NetworkAdapterSample>) -> Arc<SystemSnapshot> 
         timestamp_ms: 1_000,
         summary: SystemSummary {
             net_adapters: adapters,
+            network_status: velt_core::SampleStatus::Ready,
             ..Default::default()
         },
         processes: Vec::new(),
@@ -397,8 +554,12 @@ fn nic_history_updates_current_second_and_bounds_long_gaps() {
     assert_eq!(history.rx.to_vec(), vec![1.0 / 1024.0]);
     assert_eq!(history.tx.to_vec(), vec![2.0 / 1024.0]);
     history.push(3_600_000, 4096, 8192);
-    assert_eq!(history.rx.to_vec(), vec![4.0 / 1024.0; 60]);
-    assert_eq!(history.tx.to_vec(), vec![8.0 / 1024.0; 60]);
+    for (ring, last) in [(&history.rx, 4.0 / 1024.0), (&history.tx, 8.0 / 1024.0)] {
+        let values = ring.to_vec();
+        assert_eq!(values.len(), 60);
+        assert!(values[..59].iter().all(|v| v.is_nan()));
+        assert_eq!(values[59], last);
+    }
 }
 
 #[test]
@@ -574,6 +735,7 @@ fn snapshot(processes: Vec<ProcessSample>) -> SystemSnapshot {
             disk_active_available: true,
             disk_throughput_available: true,
             net_rx_bytes_per_sec: 262_144,
+            network_status: velt_core::SampleStatus::Ready,
             net_tx_bytes_per_sec: 524_288,
             ..Default::default()
         },
@@ -911,6 +1073,7 @@ fn paused_state_preserves_snapshot_and_histories_then_resumes() {
     assert_eq!(state.disk_history.latest(), 1.5);
     assert_eq!(state.net_history.latest(), 0.75);
     let mut next = snapshot(vec![]);
+    next.timestamp_ms = 2_000;
     next.summary.total_cpu_percent = 50.0;
     next.summary.memory_used_bytes = 512;
     next.summary.disk_total_bytes_per_sec = 2 * 1024 * 1024;
@@ -938,6 +1101,7 @@ fn history_is_capped_at_sixty_and_handles_zero_total_memory() {
     let mut state = AppState::new();
     for value in 0..65 {
         let mut next = snapshot(vec![]);
+        next.timestamp_ms = value * 1_000;
         next.summary.total_cpu_percent = value as f32;
         next.summary.memory_total_bytes = 0;
         next.summary.disk_total_bytes_per_sec = value * 1024 * 1024;
@@ -968,6 +1132,7 @@ fn disk_and_network_histories_start_empty_and_record_zero_rates() {
     let mut next = snapshot(vec![]);
     next.summary = SystemSummary {
         disk_throughput_available: true,
+        network_status: velt_core::SampleStatus::Ready,
         ..Default::default()
     };
     state.apply_snapshot(Arc::new(next));
@@ -1154,7 +1319,7 @@ fn dropping_collector_joins_the_worker_and_stops_callbacks() {
     let count = Arc::new(AtomicUsize::new(0));
     let observed = count.clone();
     let (sender, receiver) = mpsc::channel();
-    let collector = CollectorLoop::start(
+    let mut collector = CollectorLoop::start(
         SharedSnapshot::new(),
         1,
         Box::new(move || {
@@ -1164,6 +1329,7 @@ fn dropping_collector_joins_the_worker_and_stops_callbacks() {
     )
     .unwrap();
     receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(collector.stop_with_timeout(Duration::from_secs(10)));
     drop(collector);
     let final_count = count.load(Ordering::SeqCst);
     assert!(final_count > 0);
@@ -1271,19 +1437,61 @@ fn user_session_aggregation_and_service_filtering_work() {
 }
 
 #[test]
-fn colon_port_search_filters_processes_by_primary_port() {
+fn colon_port_search_matches_all_ports_exactly_and_not_the_group_representative() {
     let mut snap = snapshot(vec![
         process(10, "web.exe", 500, 1.0),
-        process(20, "db.exe", 600, 1.0),
+        process(20, "web.exe", 600, 1.0),
     ]);
-    snap.ports = vec![port(10, "web.exe", 8080), port(20, "db.exe", 5432)];
+    snap.ports = vec![
+        port(10, "web.exe", 8080),
+        port(10, "web.exe", 3000),
+        port(20, "web.exe", 80),
+    ];
     let mut app = AppState::new();
     app.apply_snapshot(Arc::new(snap));
+    for (query, pid) in [(":8080", 10), (":3000", 10), (":80", 20), ("20", 20)] {
+        app.search_query = query.to_owned();
+        assert_eq!(pids(&app), [pid]);
+    }
     app.search_query = ":808".to_owned();
-    let rows = app.visible_rows();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].pid, 10);
-    assert_eq!(app.visible_rows().len(), 1);
+    assert!(app.visible_rows().is_empty());
+}
+
+#[test]
+fn isolated_projection_unicode_group_tracks_one_identity_and_reveals_hidden_member() {
+    let mut a = process(22, "Éditeur.exe", 1, 0.0);
+    a.category = ProcessCategory::App;
+    a.command_line = Arc::from("first");
+    a.integrity = "low".into();
+    a.window_title = "first title".into();
+    let mut b = process(23, "ÉDITEUR.EXE", 100, 0.0);
+    b.category = ProcessCategory::Background;
+    b.command_line = Arc::from("second");
+    b.integrity = "high".into();
+    b.file_version = Arc::from("two");
+    for processes in [vec![a.clone(), b.clone()], vec![b.clone(), a.clone()]] {
+        let mut app = state(processes);
+        app.mode = ViewMode::Normal;
+        let row = app.visible_rows().pop().unwrap();
+        assert_eq!(row.pid, 23);
+        assert_eq!(row.command_line, b.command_line);
+        assert_eq!(row.integrity, b.integrity);
+        assert_eq!(row.file_version, b.file_version);
+        assert!(row.window_title.is_empty());
+        app.collapsed_categories[ProcessCategory::App.index()] = true;
+        app.leak_filter_only = true;
+        assert!(app.reveal_process(23));
+        assert!(!app.leak_filter_only);
+        let items = app.visible_process_items();
+        assert_eq!(items.iter().filter(|i| i.is_group_child).count(), 2);
+        assert!(
+            items
+                .iter()
+                .any(|i| i.focus_key(app.mode) == Some((23, b.create_time)))
+        );
+        app.search_query = "22".into();
+        assert_eq!(pids(&app), [22]);
+    }
 }
 
 #[test]
@@ -2187,4 +2395,58 @@ fn npu_history_tracks_sixty_seconds_and_switches_adapters() {
     }));
     assert!(app.gpu_histories.is_empty());
     assert!(app.npu_histories.is_empty());
+}
+
+#[test]
+fn meter_fix_cold_cpu_and_nic() {
+    use velt_core::NetworkAvailability::*;
+    let mut state = AppState::new();
+    state.select_net_adapter(Some(2));
+    let frame = |t, active: bool, cold: bool| {
+        let mut rows = vec![nic(1, 1024, 2048, true)];
+        if active {
+            rows.push(nic(2, 0, 0, true));
+        }
+        let mut packet = network_snapshot(rows);
+        let snap = Arc::get_mut(&mut packet).unwrap();
+        snap.timestamp_ms = t;
+        snap.summary.active_net_adapter_luid = Some(2);
+        snap.summary.cpu_pending = cold;
+        snap.summary.memory_total_bytes = 100;
+        snap.summary.memory_used_bytes = 35;
+        if cold {
+            snap.summary.net_pending_luids.push(2);
+        }
+        packet
+    };
+    state.apply_snapshot(frame(1000, true, true));
+    assert!(state.cpu_history.is_empty());
+    assert!(state.kernel_cpu_history.is_empty());
+    assert_eq!(state.mem_history.to_vec(), [35.0]);
+    assert!(state.net_history.is_empty());
+    assert!(state.active_net_history().is_none());
+    state.apply_snapshot(frame(2000, true, false));
+    assert_eq!(state.cpu_history.to_vec(), [0.0]);
+    assert_eq!(state.net_history.to_vec(), [0.0]);
+    assert_eq!(state.active_net_history().unwrap().rx.to_vec(), [0.0]);
+    state.apply_snapshot(frame(3000, false, false));
+    assert_eq!(
+        state
+            .latest
+            .as_ref()
+            .unwrap()
+            .summary
+            .network_availability(),
+        Disconnected
+    );
+    assert!(state.net_history.is_empty());
+    assert!(state.active_net_history().is_none());
+    state.apply_snapshot(frame(4000, true, true));
+    assert!(state.active_net_history().is_none());
+    assert!(state.cpu_history.is_empty());
+    assert_eq!(state.net_histories[&1].rx.len(), 4);
+    state.apply_snapshot(frame(5000, true, false));
+    assert_eq!(state.cpu_history.to_vec(), [0.0]);
+    assert_eq!(state.active_net_history().unwrap().rx.to_vec(), [0.0]);
+    assert_eq!(state.net_histories[&1].rx.len(), 5);
 }

@@ -194,6 +194,7 @@ struct Bucket {
 struct Tracker {
     name: String,
     seen: u64,
+    epoch: u64,
     buckets: [Bucket; BUCKETS],
     len: usize,
     next: usize,
@@ -206,6 +207,7 @@ impl Tracker {
         Self {
             name: name.to_owned(),
             seen: now,
+            epoch: now,
             buckets: [Bucket::default(); BUCKETS],
             len: 0,
             next: 0,
@@ -216,7 +218,21 @@ impl Tracker {
 
     fn push(&mut self, now: u64, values: [u64; 3]) {
         let last = (self.next + BUCKETS - 1) % BUCKETS;
-        if self.len == 0 || now.saturating_sub(self.buckets[last].at) >= BUCKET_MS {
+        // Quantize against a stable boundary, not against the previous
+        // actual observation (which would round every 5 s bucket to 6 s).
+        let bucket = |at: u64| at.saturating_sub(self.epoch) / BUCKET_MS;
+        let elapsed = bucket(now).saturating_sub(bucket(self.buckets[last].at));
+        if self.len != 0 && elapsed > 1 {
+            self.next = 0;
+            self.len = 0;
+            self.epoch = now;
+            for signal in &mut self.signals[..3] {
+                if signal.phase == AnomalyPhase::Pending {
+                    *signal = Signal::default();
+                }
+            }
+        }
+        if self.len == 0 || elapsed > 0 {
             self.buckets[self.next] = Bucket { at: now, values };
             self.next = (self.next + 1) % BUCKETS;
             self.len = (self.len + 1).min(BUCKETS);
@@ -233,10 +249,14 @@ impl Tracker {
             _ => (12, 6, 50, 0),
         };
         let baseline = first.values[index];
-        let required = delta.max((u128::from(baseline) * u128::from(percent) / 100) as u64);
+        let per_minute = delta.max((u128::from(baseline) * u128::from(percent) / 100) as u64);
+        let span_ms = now.saturating_sub(first.at);
+        let required = (u128::from(per_minute) * u128::from(span_ms))
+            .div_ceil(60_000)
+            .min(u128::from(u64::MAX)) as u64;
         let threshold = floor.max(baseline.saturating_add(required));
         let mut growing = self.len == BUCKETS
-            && now.saturating_sub(first.at) >= 60_000
+            && span_ms >= 60_000 - BUCKET_MS
             && value >= threshold
             && value > baseline;
         let mut increases = 0;
@@ -265,7 +285,7 @@ pub struct AnomalyDetector {
     alerts: Vec<Anomaly>,
     events: VecDeque<AnomalyEvent>,
     rules: Vec<WatchdogRule>,
-    memory_rules: Vec<(String, u64)>,
+    memory_rules: Vec<(String, u64, u64)>,
     last_timestamp: Option<u64>,
 }
 
@@ -314,21 +334,53 @@ impl AnomalyDetector {
         }
         self.rules.clear();
         self.rules.extend_from_slice(rules);
-        self.memory_rules.clear();
+        let previous = std::mem::take(&mut self.memory_rules);
         for rule in rules {
             if rule.enabled
                 && let RuleAction::MemoryAlertMb(mb) = rule.action
                 && mb > 0
             {
                 self.memory_rules.push((
-                    rule.process_pattern.trim().to_ascii_lowercase(),
+                    velt_core::to_lowercase_unicode(rule.process_pattern.trim()),
                     mb.saturating_mul(MIB),
+                    rule.id,
                 ));
             }
         }
+        self.memory_rules
+            .sort_by_key(|(_, bytes, id)| (*bytes, *id));
         for t in self.trackers.values_mut() {
-            if t.signals[5].threshold != memory_threshold(&self.memory_rules, &t.name) {
-                t.signals[5] = Signal::default();
+            let threshold = memory_threshold(&self.memory_rules, &t.name);
+            let signal = &mut t.signals[5];
+            if signal.threshold == threshold {
+                continue;
+            }
+            let surviving = threshold > 0
+                && signal.phase.is_active()
+                && signal.current >= threshold
+                && self.memory_rules.iter().any(|r| {
+                    r.1 == threshold
+                        && previous.contains(r)
+                        && velt_core::process_name_matches(&t.name, &r.0)
+                });
+            if surviving {
+                // An existing, exceeded limit now heads the same aggregate.
+                signal.threshold = threshold;
+                signal.recovery = (u128::from(threshold) * 4 / 5) as u64;
+            } else {
+                *signal = Signal::default();
+            }
+        }
+        for a in self
+            .alerts
+            .iter_mut()
+            .filter(|a| a.kind == AnomalyKind::RuleMemory)
+        {
+            if let Some(t) = self.trackers.get(&a.key)
+                && t.signals[5].phase.is_active()
+            {
+                a.threshold = t.signals[5].threshold;
+                a.recovery_threshold = t.signals[5].recovery;
             }
         }
         let unchanged = |a: &Anomaly| {
@@ -344,21 +396,15 @@ impl AnomalyDetector {
 
     pub fn set_ignored_names(&mut self, names: Vec<String>) {
         self.ignored_names = names;
-        self.trackers.retain(|_, t| {
-            !self
-                .ignored_names
-                .iter()
-                .any(|n| n.eq_ignore_ascii_case(&t.name))
-        });
+        self.trackers
+            .retain(|_, t| !self.ignored_names.iter().any(|n| same_program(n, &t.name)));
         self.alerts.retain(|a| self.trackers.contains_key(&a.key));
         self.events
             .retain(|e| self.trackers.contains_key(&e.anomaly.key));
     }
 
     pub fn is_ignored_name(&self, name: &str) -> bool {
-        self.ignored_names
-            .iter()
-            .any(|n| n.eq_ignore_ascii_case(name))
+        self.ignored_names.iter().any(|n| same_program(n, name))
     }
 
     pub fn ignore_process(&mut self, name: &str) -> bool {
@@ -367,8 +413,7 @@ impl AnomalyDetector {
             return false;
         }
         self.ignored_names.push(name.to_owned());
-        self.trackers
-            .retain(|_, t| !t.name.eq_ignore_ascii_case(name));
+        self.trackers.retain(|_, t| !same_program(&t.name, name));
         self.alerts.retain(|a| self.trackers.contains_key(&a.key));
         self.events
             .retain(|e| self.trackers.contains_key(&e.anomaly.key));
@@ -377,8 +422,7 @@ impl AnomalyDetector {
 
     pub fn unignore_process(&mut self, name: &str) -> bool {
         let before = self.ignored_names.len();
-        self.ignored_names
-            .retain(|n| !n.eq_ignore_ascii_case(name.trim()));
+        self.ignored_names.retain(|n| !same_program(n, name.trim()));
         self.ignored_names.len() != before
     }
 
@@ -411,6 +455,21 @@ impl AnomalyDetector {
                 signal.since = timestamp;
             }
         }
+    }
+
+    /// One signal per instance, entered at the lowest configured limit.
+    /// Retain the identities of *all* currently exceeded rules in stable
+    /// (threshold, id) order, independent of their editor order.
+    pub fn memory_rule_matches(&self, key: ProcessKey) -> impl Iterator<Item = (u64, u64)> + '_ {
+        let tracker = self.trackers.get(&key);
+        self.memory_rules
+            .iter()
+            .filter_map(move |(pattern, threshold, id)| {
+                let tracker = tracker?;
+                (tracker.signals[5].current >= *threshold
+                    && velt_core::process_name_matches(&tracker.name, pattern))
+                .then_some((*id, *threshold))
+            })
     }
 
     pub fn alerts(&self) -> &[Anomaly] {
@@ -593,11 +652,17 @@ impl AnomalyDetector {
     }
 }
 
-fn memory_threshold(rules: &[(String, u64)], name: &str) -> u64 {
+fn same_program(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+        || ((!a.is_ascii() || !b.is_ascii())
+            && velt_core::to_lowercase_unicode(a) == velt_core::to_lowercase_unicode(b))
+}
+
+fn memory_threshold(rules: &[(String, u64, u64)], name: &str) -> u64 {
     rules
         .iter()
-        .filter(|(pattern, _)| velt_core::process_name_matches(name, pattern))
-        .map(|(_, threshold)| *threshold)
+        .filter(|(pattern, _, _)| velt_core::process_name_matches(name, pattern))
+        .map(|(_, threshold, _)| *threshold)
         .min()
         .unwrap_or(0)
 }

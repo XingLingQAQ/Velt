@@ -163,7 +163,28 @@ fn port_protocol_label(port: &ListeningPort) -> &'static str {
     }
 }
 
+impl crate::AppState {
+    /// Export one row per matching live instance, never presentation rows.
+    pub fn process_csv(&self, cols: ProcessCsvColumns) -> String {
+        export_rows(self.matching_process_instances().iter(), cols)
+    }
+}
+
 pub fn export_processes_csv(items: &[ProcessListItem], cols: ProcessCsvColumns) -> String {
+    let mut seen = std::collections::HashSet::new();
+    let rows = items
+        .iter()
+        .filter(|item| {
+            item.category_header.is_none()
+                && item.lifecycle != crate::LifecycleState::Exited
+                && !(item.is_expanded && item.row.child_count > 1)
+                && seen.insert((item.row.pid, item.row.create_time))
+        })
+        .map(|item| &item.row);
+    export_rows(rows, cols)
+}
+
+fn export_rows<'a>(rows: impl Iterator<Item = &'a ProcessRow>, cols: ProcessCsvColumns) -> String {
     let mut out = String::from(UTF8_BOM);
     let mut headers = vec!["名称"];
     if cols.show_pid {
@@ -189,11 +210,7 @@ pub fn export_processes_csv(items: &[ProcessListItem], cols: ProcessCsvColumns) 
     push_csv_row(&mut out, &headers);
 
     let mut buf = String::with_capacity(64);
-    for item in items {
-        if item.category_header.is_some() {
-            continue;
-        }
-        let r = &item.row;
+    for r in rows {
         let mut fields: Vec<String> = Vec::with_capacity(headers.len());
         fields.push(r.name.clone());
         if cols.show_pid {

@@ -3,6 +3,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -258,6 +259,20 @@ pub struct ProcessListItem {
     pub lifecycle: LifecycleState,
 }
 
+impl ProcessListItem {
+    /// Expanded normal groups are summaries. Their representative already has
+    /// a child row; selecting both with one key would trap arrow navigation.
+    pub fn focus_key(&self, mode: ViewMode) -> Option<(u32, i64)> {
+        if self.category_header.is_some()
+            || self.lifecycle == LifecycleState::Exited
+            || (mode == ViewMode::Normal && self.has_children && self.is_expanded)
+        {
+            return None;
+        }
+        Some((self.row.pid, self.row.create_time))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct UserSessionRow {
     pub session_id: u32,
@@ -324,6 +339,7 @@ pub struct RingBuffer<const N: usize> {
     values: [f32; N],
     next: usize,
     len: usize,
+    last_ms: Option<u64>,
 }
 
 impl<const N: usize> Default for RingBuffer<N> {
@@ -336,6 +352,7 @@ impl<const N: usize> RingBuffer<N> {
     pub fn new() -> Self {
         Self {
             values: [0.0; N],
+            last_ms: None,
             next: 0,
             len: 0,
         }
@@ -351,15 +368,37 @@ impl<const N: usize> RingBuffer<N> {
         self.len = (self.len + 1).min(N);
     }
 
-    #[inline(never)]
-    fn push_seconds(&mut self, value: f32, steps: u64) {
+    /// One slot per elapsed second. Same-second readings replace, normal
+    /// two-second cadence uses an interpolated segment (or the measured
+    /// interval average for rate counters). Real gaps have no measured value.
+    fn push_at(&mut self, now_ms: u64, value: f32, interval_rate: bool) {
+        let last = self.last_ms.replace(now_ms);
+        if N == 0 {
+            return;
+        }
+        let Some(last) = last.filter(|last| *last <= now_ms) else {
+            self.len = 0;
+            self.next = 0;
+            self.push(value);
+            return;
+        };
+        let steps = (now_ms / 1000 - last / 1000).min(N as u64);
         if steps == 0 && !self.is_empty() {
             self.values[(self.next + N - 1) % N] = value;
-        } else {
-            for _ in 0..steps.max(1) {
-                self.push(value);
-            }
+            return;
         }
+        let previous = self.latest();
+        for i in 1..steps {
+            let slot = if now_ms - last > 2500 {
+                f32::NAN
+            } else if interval_rate {
+                value
+            } else {
+                previous + (value - previous) * (i as f32 / steps as f32)
+            };
+            self.push(slot);
+        }
+        self.push(value);
     }
 
     pub fn len(&self) -> usize {
@@ -407,20 +446,14 @@ impl<const N: usize> RingBuffer<N> {
 pub struct NetworkHistory {
     pub rx: RingBuffer<60>,
     pub tx: RingBuffer<60>,
-    last_second: Option<u64>,
 }
 
 impl NetworkHistory {
     fn push(&mut self, timestamp_ms: u64, rx: u64, tx: u64) {
-        let second = timestamp_ms / 1000;
-        let steps = self
-            .last_second
-            .map_or(1, |last| second.saturating_sub(last).min(60));
         let rx = rx as f32 / (1024.0 * 1024.0);
         let tx = tx as f32 / (1024.0 * 1024.0);
-        self.rx.push_seconds(rx, steps);
-        self.tx.push_seconds(tx, steps);
-        self.last_second = Some(second);
+        self.rx.push_at(timestamp_ms, rx, true);
+        self.tx.push_at(timestamp_ms, tx, true);
     }
 }
 
@@ -472,6 +505,7 @@ enum CollectorCommand {
 /// Background telemetry sampling thread with on-demand wakeups and port-collection gating.
 pub struct CollectorLoop {
     command_sender: mpsc::Sender<CollectorCommand>,
+    stopping: Arc<AtomicBool>,
     collect_ports: bool,
     thread: Option<JoinHandle<()>>,
 }
@@ -492,14 +526,23 @@ impl CollectorLoop {
         on_update: Box<dyn Fn() + Send + 'static>,
     ) -> Result<Self, CoreError> {
         let (command_sender, command_receiver) = mpsc::channel();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stopping);
         let mut interval = Duration::from_millis(interval_ms.max(100));
         let thread = thread::Builder::new()
             .name("velt-collector".to_owned())
             .spawn(Box::new(move || {
+                if stop_flag.load(AtomicOrdering::Acquire) {
+                    return;
+                }
                 let Ok(mut collector) = SystemCollector::new_fast() else {
                     return;
                 };
+                collector.set_stop_flag(Arc::clone(&stop_flag));
                 if let Ok(snapshot) = collector.collect_fast_initial() {
+                    if stop_flag.load(AtomicOrdering::Acquire) {
+                        return;
+                    }
                     shared.publish(snapshot);
                     on_update();
                 }
@@ -552,6 +595,9 @@ impl CollectorLoop {
                     if let Ok(snapshot) =
                         collector.collect_with_ports_batched(collect_ports, Some(64))
                     {
+                        if stop_flag.load(AtomicOrdering::Acquire) {
+                            return;
+                        }
                         shared.publish(snapshot);
                         on_update();
                     }
@@ -579,6 +625,7 @@ impl CollectorLoop {
             .map_err(|e| CoreError::Win32(e.raw_os_error().unwrap_or(8) as u32))?;
         Ok(Self {
             command_sender,
+            stopping,
             collect_ports,
             thread: Some(thread),
         })
@@ -621,14 +668,45 @@ impl CollectorLoop {
         let _ = self.command_sender.send(CollectorCommand::Refresh);
     }
 
-    pub fn stop(&mut self) {
-        if let Some(handle) = self.thread.take() {
+    pub fn request_stop(&self) {
+        if !self.stopping.swap(true, AtomicOrdering::AcqRel) {
             let _ = self.command_sender.send(CollectorCommand::Stop);
-            if handle.thread().id() != thread::current().id() {
-                let _ = handle.join();
-            }
         }
     }
+
+    /// False means there is still a native call outstanding, or the thread panicked.
+    /// A timeout does not lose ownership: teardown can wait again off the UI thread.
+    pub fn stop_with_timeout(&mut self, timeout: Duration) -> bool {
+        self.request_stop();
+        let Some(handle) = self.thread.as_ref() else {
+            return true;
+        };
+        if !wait_for_worker(handle, timeout) {
+            return false;
+        }
+        self.thread.take().is_none_or(|h| h.join().is_ok())
+    }
+
+    pub fn stop(&mut self) {
+        if !self.stop_with_timeout(Duration::from_millis(150)) {
+            eprintln!("Velt: telemetry shutdown still pending or worker failed");
+        }
+    }
+}
+
+fn wait_for_worker(handle: &JoinHandle<()>, timeout: Duration) -> bool {
+    if handle.thread().id() == thread::current().id() {
+        return false;
+    }
+    let start = std::time::Instant::now();
+    while !handle.is_finished() {
+        let remaining = timeout.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return false;
+        }
+        thread::sleep(remaining.min(Duration::from_millis(2)));
+    }
+    true
 }
 
 impl Drop for CollectorLoop {
@@ -660,7 +738,6 @@ pub struct AppState {
     pub kernel_cpu_history: RingBuffer<60>,
     /// One-second buckets in processor-group order; storage changes only with core count.
     pub per_core_cpu_history: Vec<RingBuffer<60>>,
-    per_core_last_second: Option<u64>,
     pub mem_history: RingBuffer<60>,
     pub disk_history: RingBuffer<60>,
     pub net_history: RingBuffer<60>,
@@ -711,7 +788,6 @@ impl AppState {
             cpu_history: RingBuffer::new(),
             kernel_cpu_history: RingBuffer::new(),
             per_core_cpu_history: Vec::new(),
-            per_core_last_second: None,
             mem_history: RingBuffer::new(),
             disk_history: RingBuffer::new(),
             net_history: RingBuffer::new(),
@@ -740,11 +816,7 @@ impl AppState {
 
     /// Rejects selections captured from an older snapshot after PID reuse.
     pub fn select_process_instance(&mut self, pid: u32, create_time: i64) {
-        if self.latest.as_ref().is_some_and(|s| {
-            s.processes
-                .iter()
-                .any(|p| p.pid == pid && p.create_time == create_time)
-        }) {
+        if self.is_process_live((pid, create_time)) {
             self.selected_process = Some((pid, create_time));
         }
     }
@@ -784,7 +856,10 @@ impl AppState {
             s.processes
                 .iter()
                 .filter(|p| {
-                    p.name.eq_ignore_ascii_case(&row.name)
+                    p.name
+                        .chars()
+                        .flat_map(char::to_lowercase)
+                        .eq(row.name.chars().flat_map(char::to_lowercase))
                         && self.leak_detector.alert_for((*p).into()).is_some()
                 })
                 .count()
@@ -830,6 +905,9 @@ impl AppState {
         let Some(snap) = &self.latest else {
             return false;
         };
+        if snap.summary.telemetry_pending {
+            return false;
+        }
         self.process_watch
             .record_snapshot(&snap.processes, now_secs)
     }
@@ -859,7 +937,7 @@ impl AppState {
 
     /// Ensures `pid` is visible in `visible_process_items()` by clearing occluding
     /// filters/search and expanding any collapsed category, Normal-mode group, or Pro-mode
-    /// tree ancestors, then selects `pid`. Returns `true` if `pid` exists in `latest`.
+    /// tree ancestors. Returns true only if the precise instance is selectable.
     pub fn reveal_process(&mut self, pid: u32) -> bool {
         let Some(snapshot) = self.latest.as_ref() else {
             return false;
@@ -867,20 +945,30 @@ impl AppState {
         let Some(target) = snapshot.processes.iter().find(|p| p.pid == pid) else {
             return false;
         };
-        let target_name = target.name.clone();
-        let target_category = target.category;
-
-        self.selected_process = Some((pid, target.create_time));
-
-        self.collapsed_categories[target_category.index()] = false;
+        let target_key = (pid, target.create_time);
+        if !self.is_process_live(target_key) {
+            return false;
+        }
+        let target_name = velt_core::to_lowercase_unicode(&target.name);
+        self.selected_process = Some(target_key);
+        self.collapsed_categories[target.category.index()] = false;
         if self.mode == ViewMode::Normal {
-            self.expanded_groups
-                .insert(velt_core::to_lowercase_unicode(&target_name));
+            // A group can span categories and is drawn under the first one.
+            if let Some(group_category) = snapshot
+                .processes
+                .iter()
+                .filter(|p| velt_core::to_lowercase_unicode(&p.name) == target_name)
+                .map(|p| p.category.index())
+                .min()
+            {
+                self.collapsed_categories[group_category] = false;
+            }
+            self.expanded_groups.insert(target_name);
         } else if self.tree_view {
             let mut cur_ppid = target.ppid;
             let mut child_time = target.create_time;
-            let mut hops = 0usize;
-            while cur_ppid != 0 && hops < 64 {
+            let mut visited = HashSet::new();
+            while cur_ppid != 0 && visited.insert(cur_ppid) {
                 let Some(parent) = snapshot
                     .processes
                     .iter()
@@ -895,19 +983,25 @@ impl AppState {
                     break;
                 }
                 cur_ppid = parent.ppid;
-                hops += 1;
             }
         }
 
-        if !self
-            .visible_process_items()
-            .iter()
-            .any(|item| Some((item.row.pid, item.row.create_time)) == self.selected_process)
-        {
+        let is_visible = |state: &Self| {
+            state
+                .visible_process_items()
+                .iter()
+                .any(|item| item.focus_key(state.mode) == Some(target_key))
+        };
+        if !is_visible(self) {
             self.search_query.clear();
             self.filter = ProcessFilter::All;
+            self.leak_filter_only = false;
         }
         self.view_rev = self.view_rev.wrapping_add(1);
+        if !is_visible(self) {
+            self.selected_process = None;
+            return false;
+        }
         true
     }
 
@@ -1077,8 +1171,10 @@ impl AppState {
     }
 
     pub fn apply_snapshot(&mut self, snapshot: Arc<SystemSnapshot>) {
-        self.leak_detector
-            .update(&snapshot.processes, snapshot.timestamp_ms);
+        if !snapshot.summary.telemetry_pending {
+            self.leak_detector
+                .update(&snapshot.processes, snapshot.timestamp_ms);
+        }
         if self.paused || self.ctrl_frozen {
             self.deferred_snapshot = Some(snapshot);
             return;
@@ -1093,30 +1189,37 @@ impl AppState {
                 (summary.memory_used_bytes as f64 / summary.memory_total_bytes as f64 * 100.0)
                     as f32
             };
-            self.cpu_history.push(summary.total_cpu_percent);
-            let kernel_sum: f32 = snapshot.processes.iter().map(|p| p.kernel_percent).sum();
-            self.kernel_cpu_history
-                .push(kernel_sum.clamp(0.0, summary.total_cpu_percent));
-            if !summary.per_core_cpu.is_empty() {
-                let second = snapshot.timestamp_ms / 1000;
-                let steps = self
-                    .per_core_last_second
-                    .map_or(1, |last| second.saturating_sub(last).min(60));
-                self.per_core_cpu_history
-                    .resize_with(summary.per_core_cpu.len(), RingBuffer::new);
-                for (history, &value) in self
-                    .per_core_cpu_history
-                    .iter_mut()
-                    .zip(&summary.per_core_cpu)
-                {
-                    history.push_seconds(value, steps);
+            let now = snapshot.timestamp_ms;
+            if let Some(cpu) = summary.cpu_rate() {
+                self.cpu_history.push_at(now, cpu, false);
+                let kernel_sum: f32 = snapshot.processes.iter().map(|p| p.kernel_percent).sum();
+                self.kernel_cpu_history
+                    .push_at(now, kernel_sum.clamp(0.0, cpu), false);
+                if !summary.per_core_cpu.is_empty() {
+                    self.per_core_cpu_history
+                        .resize_with(summary.per_core_cpu.len(), RingBuffer::new);
+                    for (history, &value) in self
+                        .per_core_cpu_history
+                        .iter_mut()
+                        .zip(&summary.per_core_cpu)
+                    {
+                        history.push_at(now, value, false);
+                    }
                 }
-                self.per_core_last_second = Some(second);
+            } else {
+                // The next comparable interval starts a new series. Never interpolate
+                // through a missing counter, even across a single dropped second.
+                self.cpu_history = RingBuffer::new();
+                self.kernel_cpu_history = RingBuffer::new();
+                self.per_core_cpu_history.clear();
             }
-            self.mem_history.push(memory_percent);
+            self.mem_history.push_at(now, memory_percent, false);
             if summary.disk_throughput_available {
-                self.disk_history
-                    .push(summary.disk_total_bytes_per_sec as f32 / (1024.0 * 1024.0));
+                self.disk_history.push_at(
+                    now,
+                    summary.disk_total_bytes_per_sec as f32 / (1024.0 * 1024.0),
+                    true,
+                );
             }
             self.disk_histories
                 .retain(|instance, _| summary.disks.iter().any(|d| &d.instance == instance));
@@ -1127,46 +1230,70 @@ impl AppState {
             {
                 self.selected_disk_instance = None;
             }
-            self.net_history.push(
-                summary
-                    .net_rx_bytes_per_sec
-                    .saturating_add(summary.net_tx_bytes_per_sec) as f32
-                    / (1024.0 * 1024.0),
-            );
-            self.gpu_history.push(summary.gpu_utilization_percent);
-            self.net_histories
-                .retain(|luid, _| summary.net_adapters.iter().any(|a| a.luid == *luid));
-            let has_hardware = summary.net_adapters.iter().any(|a| a.is_hardware);
-            let (mut rx, mut tx) = (0_u64, 0_u64);
-            for adapter in &summary.net_adapters {
-                self.net_histories.entry(adapter.luid).or_default().push(
-                    snapshot.timestamp_ms,
-                    adapter.rx_bytes_per_sec,
-                    adapter.tx_bytes_per_sec,
-                );
-                if adapter.is_hardware || !has_hardware {
-                    rx = rx.saturating_add(adapter.rx_bytes_per_sec);
-                    tx = tx.saturating_add(adapter.tx_bytes_per_sec);
+            self.gpu_history
+                .push_at(now, summary.gpu_utilization_percent, false);
+            if let Some((rx, tx)) = summary.network_rates() {
+                if self.latest.as_ref().is_some_and(|old| {
+                    old.summary.active_net_adapter_luid != summary.active_net_adapter_luid
+                }) {
+                    self.net_history = RingBuffer::new();
                 }
+                self.net_history.push_at(
+                    now,
+                    rx.saturating_add(tx) as f32 / (1024.0 * 1024.0),
+                    true,
+                );
+            } else {
+                self.net_history = RingBuffer::new();
             }
-            self.net_all_history.push(snapshot.timestamp_ms, rx, tx);
+            if summary.network_status == velt_core::SampleStatus::Ready {
+                self.net_histories
+                    .retain(|luid, _| summary.net_adapters.iter().any(|a| a.luid == *luid));
+                let has_hardware = summary.net_adapters.iter().any(|a| a.is_hardware);
+                let (mut rx, mut tx) = (0_u64, 0_u64);
+                for adapter in &summary.net_adapters {
+                    if summary.net_pending_luids.contains(&adapter.luid) {
+                        self.net_histories.remove(&adapter.luid);
+                        continue;
+                    }
+                    self.net_histories.entry(adapter.luid).or_default().push(
+                        now,
+                        adapter.rx_bytes_per_sec,
+                        adapter.tx_bytes_per_sec,
+                    );
+                    if adapter.is_hardware || !has_hardware {
+                        rx = rx.saturating_add(adapter.rx_bytes_per_sec);
+                        tx = tx.saturating_add(adapter.tx_bytes_per_sec);
+                    }
+                }
+                if summary.network_availability_for(None) == velt_core::NetworkAvailability::Ready {
+                    self.net_all_history.push(now, rx, tx);
+                } else {
+                    self.net_all_history = NetworkHistory::default();
+                }
+            } else {
+                self.net_all_history = NetworkHistory::default();
+                self.net_histories.clear();
+            }
             self.gpu_histories
                 .retain(|luid, _| summary.gpus.iter().any(|g| g.luid == *luid));
             for gpu in &summary.gpus {
-                self.gpu_histories
-                    .entry(gpu.luid)
-                    .or_default()
-                    .push(gpu.utilization_percent);
+                self.gpu_histories.entry(gpu.luid).or_default().push_at(
+                    now,
+                    gpu.utilization_percent,
+                    false,
+                );
             }
             let primary_npu_util = summary.npus.first().map_or(0.0, |n| n.utilization_percent);
-            self.npu_history.push(primary_npu_util);
+            self.npu_history.push_at(now, primary_npu_util, false);
             self.npu_histories
                 .retain(|luid, _| summary.npus.iter().any(|n| n.luid == *luid));
             for npu in &summary.npus {
-                self.npu_histories
-                    .entry(npu.luid)
-                    .or_default()
-                    .push(npu.utilization_percent);
+                self.npu_histories.entry(npu.luid).or_default().push_at(
+                    now,
+                    npu.utilization_percent,
+                    false,
+                );
             }
             for disk in &summary.disks {
                 if !disk.throughput_available {
@@ -1179,7 +1306,7 @@ impl AppState {
                 self.disk_histories
                     .entry(disk.instance.clone())
                     .or_default()
-                    .push(mb_per_sec);
+                    .push_at(now, mb_per_sec, true);
             }
         }
 
@@ -1231,24 +1358,87 @@ impl AppState {
         self.latest = Some(snapshot);
     }
 
+    pub fn is_process_live(&self, identity: (u32, i64)) -> bool {
+        self.latest.as_ref().is_some_and(|s| {
+            s.processes
+                .iter()
+                .any(|p| (p.pid, p.create_time) == identity)
+        }) && (self.deferred_snapshot.is_none()
+            || self.contains_process_instance(velt_core::ProcessKey::new(identity.0, identity.1)))
+    }
+
+    fn row_matches_filter(&self, row: &ProcessRow, query: &str) -> bool {
+        let port_query = query.strip_prefix(':');
+        let matches_filter = match self.filter {
+            ProcessFilter::All => true,
+            ProcessFilter::App => row.group == ProcessGroup::App,
+            ProcessFilter::Background => row.group == ProcessGroup::Background,
+            ProcessFilter::System => {
+                row.category == ProcessCategory::Windows || row.group == ProcessGroup::System
+            }
+            ProcessFilter::HighUsage => {
+                row.cpu_percent >= 3.0 || row.memory_bytes >= 512 * 1024 * 1024
+            }
+        };
+        let matches_query = if let Some(pq) = port_query {
+            row.primary_port
+                .is_some_and(|port| pq.is_empty() || pq.parse::<u16>() == Ok(port))
+        } else {
+            query.is_empty()
+                || velt_core::to_lowercase_unicode(&row.name).contains(query)
+                || row.pid.to_string().contains(query)
+                || row
+                    .primary_port
+                    .is_some_and(|p| p.to_string().contains(query))
+        };
+        matches_filter && matches_query
+    }
+
     pub fn visible_rows(&self) -> Vec<ProcessRow> {
+        // Query results represent the actual matching instances, not the
+        // largest sibling of a same-name group.
+        let rows = self.project_process_rows(
+            self.mode == ViewMode::Normal && self.search_query.trim().is_empty(),
+        );
+        if self.mode == ViewMode::Pro && self.tree_view {
+            tree_rows(rows)
+        } else {
+            rows
+        }
+    }
+
+    /// Snapshot-only projection, independent of category, tree and group folds.
+    pub fn matching_process_instances(&self) -> Vec<ProcessRow> {
+        let mut rows = self.project_process_rows(false);
+        let mut seen = HashSet::with_capacity(rows.len());
+        rows.retain(|row| seen.insert((row.pid, row.create_time)));
+        rows
+    }
+
+    fn project_process_rows(&self, grouped: bool) -> Vec<ProcessRow> {
         let Some(snapshot) = &self.latest else {
             return Vec::new();
         };
+        let query = velt_core::to_lowercase_unicode(self.search_query.trim());
+        let exact_port = query.strip_prefix(':').filter(|p| !p.is_empty());
         let mut primary_ports: HashMap<u32, u16> = HashMap::new();
         for port in &snapshot.ports {
+            if exact_port.is_some_and(|q| q.parse::<u16>() != Ok(port.local_port)) {
+                continue;
+            }
             primary_ports
                 .entry(port.pid)
                 .and_modify(|current| *current = (*current).min(port.local_port))
                 .or_insert(port.local_port);
         }
-        let mut rows = match self.mode {
-            ViewMode::Normal => aggregate(
+        let mut rows = if grouped {
+            aggregate(
                 &snapshot.processes,
                 &primary_ports,
                 &snapshot.summary.gpu_process_engines,
-            ),
-            ViewMode::Pro => snapshot
+            )
+        } else {
+            snapshot
                 .processes
                 .iter()
                 .map(|process| {
@@ -1256,45 +1446,14 @@ impl AppState {
                     row.primary_port = primary_ports.get(&process.pid).copied();
                     row
                 })
-                .collect(),
+                .collect()
         };
-        let query = velt_core::to_lowercase_unicode(self.search_query.trim());
-        let port_query = query.strip_prefix(':');
         rows.retain(|row| {
-            let matches_filter = match self.filter {
-                ProcessFilter::All => true,
-                ProcessFilter::App => row.group == ProcessGroup::App,
-                ProcessFilter::Background => row.group == ProcessGroup::Background,
-                ProcessFilter::System => {
-                    row.category == ProcessCategory::Windows || row.group == ProcessGroup::System
-                }
-                ProcessFilter::HighUsage => {
-                    row.cpu_percent >= 3.0 || row.memory_bytes >= 512 * 1024 * 1024
-                }
-            };
-            let matches_query = if let Some(pq) = port_query {
-                !pq.is_empty()
-                    && row
-                        .primary_port
-                        .is_some_and(|p| p.to_string().starts_with(pq))
-            } else {
-                query.is_empty()
-                    || velt_core::to_lowercase_unicode(&row.name).contains(&query)
-                    || row.pid.to_string().contains(&query)
-                    || row
-                        .primary_port
-                        .is_some_and(|p| p.to_string().contains(&query))
-            };
-            let matches_leak = !self.leak_filter_only
-                || self.anomaly_count_for_row(row, self.mode == ViewMode::Normal) > 0;
-            matches_filter && matches_query && matches_leak
+            self.row_matches_filter(row, &query)
+                && (!self.leak_filter_only || self.anomaly_count_for_row(row, grouped) > 0)
         });
         sort_rows(&mut rows, self.sort, self.sort_asc);
-        if self.mode == ViewMode::Pro && self.tree_view {
-            tree_rows(rows)
-        } else {
-            rows
-        }
+        rows
     }
 
     pub fn visible_process_items(&self) -> Vec<ProcessListItem> {
@@ -1340,7 +1499,10 @@ impl AppState {
         let rows = self.visible_rows();
         let mut primary_ports: HashMap<u32, u16> = HashMap::new();
         let mut expanded_children: HashMap<&str, Vec<&ProcessSample>> = HashMap::new();
-        if self.mode == ViewMode::Normal && !self.expanded_groups.is_empty() {
+        if self.mode == ViewMode::Normal
+            && self.search_query.trim().is_empty()
+            && !self.expanded_groups.is_empty()
+        {
             for port in &snapshot.ports {
                 primary_ports
                     .entry(port.pid)
@@ -1350,8 +1512,7 @@ impl AppState {
             for process in &snapshot.processes {
                 if let Some(group_key) = self
                     .expanded_groups
-                    .iter()
-                    .find(|g| g.eq_ignore_ascii_case(&process.name))
+                    .get(&velt_core::to_lowercase_unicode(&process.name))
                 {
                     expanded_children
                         .entry(group_key.as_str())
@@ -1368,8 +1529,7 @@ impl AppState {
                 let has_children = self.mode == ViewMode::Normal && row.child_count > 1;
                 let expanded_key = if has_children && !self.expanded_groups.is_empty() {
                     self.expanded_groups
-                        .iter()
-                        .find(|g| g.eq_ignore_ascii_case(&row.name))
+                        .get(&velt_core::to_lowercase_unicode(&row.name))
                         .map(String::as_str)
                 } else {
                     None
@@ -1447,7 +1607,12 @@ impl AppState {
                 }
             }
         }
-        for (exited, _) in self.exited_rows.iter().filter(|_| !self.leak_filter_only) {
+        let query = velt_core::to_lowercase_unicode(self.search_query.trim());
+        for (exited, _) in self.exited_rows.iter().filter(|(row, _)| {
+            !self.leak_filter_only
+                && !self.is_category_collapsed(row.category)
+                && self.row_matches_filter(row, &query)
+        }) {
             items.push(ProcessListItem {
                 row: exited.clone(),
                 category_header: None,
@@ -1662,10 +1827,13 @@ fn aggregate(
                     row.name.clone_from(&process.name);
                     row.desc.clone_from(&process.file_description);
                     row.group = process.group;
-                    *largest_memory = process.private_working_set;
-                }
-                if row.window_title.is_empty() && !process.window_title.is_empty() {
+                    row.integrity.clone_from(&process.integrity);
                     row.window_title.clone_from(&process.window_title);
+                    row.subprocess_role.clone_from(&process.subprocess_role);
+                    row.semantic_tag.clone_from(&process.semantic_tag);
+                    row.command_line.clone_from(&process.command_line);
+                    row.file_version.clone_from(&process.file_version);
+                    *largest_memory = process.private_working_set;
                 }
                 row.child_count += 1;
                 row.cpu_percent += process.cpu_percent;
@@ -1696,12 +1864,7 @@ fn aggregate(
                 row.gpu_shared_bytes = row
                     .gpu_shared_bytes
                     .saturating_add(process.gpu_shared_bytes);
-                if row.command_line.is_empty() && !process.command_line.is_empty() {
-                    row.command_line.clone_from(&process.command_line);
-                }
-                if row.file_version.is_empty() && !process.file_version.is_empty() {
-                    row.file_version.clone_from(&process.file_version);
-                }
+
                 row.read_total_bytes = row
                     .read_total_bytes
                     .saturating_add(process.read_total_bytes);
