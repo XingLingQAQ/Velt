@@ -12,6 +12,14 @@ pub const TOGGLE_PILL_HOTKEY_ID: i32 = 0x564C;
 pub const MEMORY_CLEAN_HOTKEY_ID: i32 = 0x564D;
 pub const HUNTER_HOTKEY_ID: i32 = 0x564E;
 
+/// A known registration must be released successfully before rebinding.
+pub fn release_registered_hotkey(hwnd: HWND, id: i32) -> Result<(), &'static str> {
+    // SAFETY: called by the owning window thread for a tracked registration.
+    unsafe {
+        UnregisterHotKey(Some(hwnd), id).map_err(|_| "未能取消原快捷键，保持原配置")
+    }
+}
+
 /// Replaces or disables a registered global shortcut on this window.
 #[inline(never)]
 pub fn set_global_hotkey(
@@ -22,6 +30,17 @@ pub fn set_global_hotkey(
     // SAFETY: hwnd belongs to the calling UI thread; id is one of our reserved hotkey slots.
     unsafe {
         let _ = UnregisterHotKey(Some(hwnd), id);
+    }
+    register_free_hotkey(hwnd, id, hotkey)
+}
+
+pub fn register_free_hotkey(
+    hwnd: HWND,
+    id: i32,
+    hotkey: Option<HotkeyConfig>,
+) -> Result<(), &'static str> {
+    // SAFETY: the caller has released the tracked binding on its own window.
+    unsafe {
         if let Some(hotkey) = hotkey {
             RegisterHotKey(
                 Some(hwnd),

@@ -723,6 +723,51 @@ fn taskbar_control_intervals(
     (!intervals.is_empty()).then_some(intervals)
 }
 
+/// A blocked external provider cannot be cancelled safely. Quarantine its
+/// result and allow one replacement, never an unlimited chain of workers.
+#[derive(Default)]
+struct UiaRequests {
+    revision: u64,
+    active: Option<(u64, Instant)>,
+    running: u8,
+}
+impl UiaRequests {
+    fn invalidate(&mut self) {
+        self.active = None;
+    }
+    fn begin(&mut self, now: Instant) -> Option<u64> {
+        if self.active.is_some() || self.running >= 2 {
+            return None;
+        }
+        self.revision = self.revision.wrapping_add(1);
+        self.active = Some((self.revision, now));
+        self.running += 1;
+        Some(self.revision)
+    }
+    fn expire(&mut self, now: Instant) -> bool {
+        if self
+            .active
+            .is_some_and(|(_, start)| now.saturating_duration_since(start).as_secs() >= 4)
+        {
+            self.invalidate();
+            true
+        } else {
+            false
+        }
+    }
+    fn finish(&mut self, id: u64, now: Instant) -> bool {
+        self.running = self.running.saturating_sub(1);
+        if self.active.is_some_and(|(active, start)| {
+            active == id && now.saturating_duration_since(start).as_secs() < 4
+        }) {
+            self.active = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 #[derive(Default)]
 struct TaskbarUiaCache {
     tray_hwnd: isize,
@@ -730,7 +775,7 @@ struct TaskbarUiaCache {
     notify_seed: RECT,
     legacy_task_list: Option<RECT>,
     last_query: Option<Instant>,
-    in_flight: bool,
+    requests: UiaRequests,
     result: Option<(Arc<[Range<i32>]>, RECT)>,
 }
 
@@ -750,7 +795,11 @@ static TASKBAR_UIA_CACHE: Mutex<TaskbarUiaCache> = Mutex::new(TaskbarUiaCache {
     },
     legacy_task_list: None,
     last_query: None,
-    in_flight: false,
+    requests: UiaRequests {
+        revision: 0,
+        active: None,
+        running: 0,
+    },
     result: None,
 });
 
@@ -763,13 +812,14 @@ fn cached_taskbar_uia_intervals(
     let tray_raw = tray_hwnd.0 as isize;
     let notify_seed = *notify_rc;
     let now = Instant::now();
-    let (cached, should_spawn) = {
+    let (cached, request) = {
         let mut cache = TASKBAR_UIA_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if cache.tray_hwnd != tray_raw
             || cache.tray_rect != tray_rect
             || cache.notify_seed != notify_seed
             || cache.legacy_task_list != legacy_task_list
         {
+            cache.requests.invalidate();
             cache.tray_hwnd = tray_raw;
             cache.tray_rect = tray_rect;
             cache.notify_seed = notify_seed;
@@ -778,16 +828,22 @@ fn cached_taskbar_uia_intervals(
             cache.result = occupied_taskbar_intervals(tray_rect, None, legacy_task_list)
                 .map(|occupied| (occupied, notify_seed));
         }
+        if cache.requests.expire(now) {
+            cache.last_query = Some(now);
+            cache.result = occupied_taskbar_intervals(tray_rect, None, legacy_task_list)
+                .map(|occupied| (occupied, notify_seed));
+        }
         let stale = cache
             .last_query
-            .is_none_or(|t| now.duration_since(t).as_millis() >= 2000);
-        let should_spawn = !cache.in_flight && stale;
-        if should_spawn {
-            cache.in_flight = true;
-        }
-        (cache.result.clone(), should_spawn)
+            .is_none_or(|at| now.saturating_duration_since(at).as_secs() >= 2);
+        let request = if stale {
+            cache.requests.begin(now)
+        } else {
+            None
+        };
+        (cache.result.clone(), request)
     };
-    if should_spawn {
+    if let Some(id) = request {
         let spawned = std::thread::Builder::new()
             .name("velt-taskbar-uia".to_string())
             .spawn(Box::new(move || {
@@ -796,7 +852,8 @@ fn cached_taskbar_uia_intervals(
                 let detected = query_taskbar_uia_intervals(tray, tray_rect, &mut notify_copy);
                 let occupied = occupied_taskbar_intervals(tray_rect, detected, legacy_task_list);
                 let mut cache = TASKBAR_UIA_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-                if cache.tray_hwnd == tray_raw
+                if cache.requests.finish(id, Instant::now())
+                    && cache.tray_hwnd == tray_raw
                     && cache.tray_rect == tray_rect
                     && cache.notify_seed == notify_seed
                     && cache.legacy_task_list == legacy_task_list
@@ -804,13 +861,13 @@ fn cached_taskbar_uia_intervals(
                     cache.result = occupied.map(|intervals| (intervals, notify_copy));
                     cache.last_query = Some(Instant::now());
                 }
-                cache.in_flight = false;
             }) as Box<dyn FnOnce() + Send>);
         if spawned.is_err() {
-            TASKBAR_UIA_CACHE
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .in_flight = false;
+            let mut cache = TASKBAR_UIA_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            if cache.requests.finish(id, now) {
+                cache.last_query = Some(now);
+            }
         }
     }
     if let Some((occupied, cached_notify)) = cached {
@@ -994,7 +1051,7 @@ pub fn toggle_main_window_visibility(hwnd: HWND) {
     // SAFETY: hwnd is the main window handle on the UI thread.
     unsafe {
         if IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_HIDE);
+            super::hide_to_tray(hwnd);
         } else {
             restore_from_tray(hwnd);
         }
@@ -1338,6 +1395,25 @@ unsafe extern "system" fn pill_wnd_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn isolated_window_uia_timeout_quarantines_old_workers_and_caps_retries() {
+        let mut q = UiaRequests::default();
+        let now = Instant::now();
+        let first = q.begin(now).unwrap();
+        assert!(q.begin(now).is_none());
+        q.invalidate(); // changed shell
+        let second = q.begin(now).unwrap();
+        let late = now + std::time::Duration::from_secs(5);
+        assert!(q.expire(late));
+        assert!(q.begin(late).is_none());
+        assert!(!q.finish(first, late));
+        let third = q.begin(late).unwrap();
+        assert!(!q.finish(second, late));
+        assert!(q.finish(third, late));
+        assert_eq!(q.running, 0);
+        assert!(q.begin(late).is_some());
+    }
 
     fn horizontal_geometry(
         width: i32,
