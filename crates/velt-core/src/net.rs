@@ -66,6 +66,20 @@ pub(super) struct CollectedAdapter {
 }
 
 impl NetworkCounters {
+    /// A total is meaningful only when both counters cover the same interval.
+    pub(super) fn comparable_rates(
+        &self,
+        previous: Option<&Self>,
+        elapsed_secs: f64,
+    ) -> Option<(u64, u64)> {
+        let p = previous?;
+        (elapsed_secs.is_finite()
+            && elapsed_secs > 0.0
+            && self.rx_bytes >= p.rx_bytes
+            && self.tx_bytes >= p.tx_bytes)
+            .then(|| self.rates(previous, elapsed_secs))
+    }
+
     pub(super) fn rates(&self, previous: Option<&Self>, elapsed_secs: f64) -> (u64, u64) {
         let Some(previous) = previous else {
             return (0, 0);

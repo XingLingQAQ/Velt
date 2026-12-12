@@ -103,8 +103,8 @@ pub use settings::{
     EXTRA_COL_POWER_USAGE, EXTRA_COL_RUNTIME, METRIC_ALL_MASK, METRIC_CPU, METRIC_DISK, METRIC_GPU,
     METRIC_MEM, METRIC_NET, METRIC_NPU, METRIC_TEMP, MonitorMetrics, PillDoubleClickAction,
     PillSurface, SettingsLoadOutcome, TaskbarDockSide, TaskbarLayoutMode, TrayIconStyle,
-    UpdatePolicy, VeltSettings, app_data_dir, is_run_at_startup, load_settings,
-    load_settings_checked_from, load_settings_from, parse_apps_use_light_theme,
+    UpdatePolicy, VeltSettings, app_data_dir, has_unmarked_login_command, is_run_at_startup,
+    load_settings, load_settings_checked_from, load_settings_from, parse_apps_use_light_theme,
     parse_settings_json, query_system_dark_mode, query_system_taskbar_dark_mode, save_settings,
     save_settings_to, serialize_settings_json, set_run_at_startup, sync_run_at_startup_if_needed,
 };
@@ -134,6 +134,7 @@ pub use window_ops::{
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_NOT_FOUND};
@@ -361,8 +362,49 @@ pub struct NetworkAdapterSample {
     pub link_speed_bps: u64,
 }
 
+/// Availability of an optional subsystem. No request or a missing rate
+/// baseline must not be reported as a successful measurement of zero.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SampleStatus {
+    #[default]
+    NotRequested,
+    Ready,
+    Unavailable,
+}
+
+/// Availability of the requested network series, independent of other NICs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkAvailability {
+    Ready,
+    WarmingUp,
+    Disconnected,
+    Unavailable,
+}
+
+fn collect_optional<T, E>(
+    requested: bool,
+    fetch: impl FnOnce() -> Result<Vec<T>, E>,
+) -> (Vec<T>, SampleStatus) {
+    if !requested {
+        return (Vec::new(), SampleStatus::NotRequested);
+    }
+    match fetch() {
+        Ok(items) => (items, SampleStatus::Ready),
+        Err(_) => (Vec::new(), SampleStatus::Unavailable),
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SystemSummary {
+    /// Enumeration status only. Use network_rates() for the selected series.
+    pub network_status: SampleStatus,
+    /// Interfaces seen this frame, without two adjacent comparable observations.
+    pub net_pending_luids: Vec<u64>,
+    /// A CPU time delta could not be measured, independently of other metrics.
+    pub cpu_pending: bool,
+    pub port_status: SampleStatus,
+    /// PID-only deltas have no safe baseline for these process instances.
+    pub pid_rates_pending: Vec<ProcessKey>,
     pub total_cpu_percent: f32,
     pub memory_used_bytes: u64,
     pub memory_total_bytes: u64,
@@ -399,6 +441,57 @@ pub struct SystemSummary {
     pub self_private_bytes: u64,
     pub uptime_secs: u64,
     pub telemetry_pending: bool,
+}
+
+impl SystemSummary {
+    pub fn cpu_rate(&self) -> Option<f32> {
+        (!self.telemetry_pending && !self.cpu_pending && self.total_cpu_percent.is_finite())
+            .then_some(self.total_cpu_percent)
+    }
+
+    pub fn network_availability_for(&self, luid: Option<u64>) -> NetworkAvailability {
+        use NetworkAvailability::*;
+        if self.telemetry_pending || self.network_status == SampleStatus::NotRequested {
+            return WarmingUp;
+        }
+        if self.network_status == SampleStatus::Unavailable {
+            return Unavailable;
+        }
+        if let Some(id) = luid {
+            if !self.net_adapters.iter().any(|a| a.luid == id) {
+                return Disconnected;
+            }
+            if self.net_pending_luids.contains(&id) {
+                return WarmingUp;
+            }
+        } else if !self.net_pending_luids.is_empty() {
+            // Mirror the hardware-first eligibility in select_network_summary.
+            let hardware = self.net_adapters.iter().any(|a| a.is_hardware);
+            if self
+                .net_adapters
+                .iter()
+                .any(|a| (!hardware || a.is_hardware) && self.net_pending_luids.contains(&a.luid))
+            {
+                return WarmingUp;
+            }
+        }
+        Ready
+    }
+
+    pub fn network_availability(&self) -> NetworkAvailability {
+        self.network_availability_for(self.active_net_adapter_luid)
+    }
+
+    /// The network source is independent of both CPU availability and an idle NIC.
+    pub fn network_rates(&self) -> Option<(u64, u64)> {
+        (self.network_availability() == NetworkAvailability::Ready)
+            .then_some((self.net_rx_bytes_per_sec, self.net_tx_bytes_per_sec))
+    }
+
+    pub fn history_network_kbps(&self) -> Option<u32> {
+        self.network_rates()
+            .map(|(rx, tx)| (rx.saturating_add(tx) / 1024).min(u64::from(u32::MAX)) as u32)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -450,7 +543,15 @@ struct ProcessCounters {
     write_bytes: u64,
 }
 
+fn retry_due(deadline: Option<&u64>, now: u64) -> bool {
+    deadline.is_none_or(|until| *until <= now)
+}
+
 impl ProcessCounters {
+    fn continuous_with(&self, previous: Option<&Self>) -> bool {
+        previous.is_some_and(|prev| prev.create_time == self.create_time)
+    }
+
     fn rates(
         &self,
         previous: Option<&Self>,
@@ -492,6 +593,8 @@ pub struct SystemCollector {
     sid_cache: HashMap<Vec<u8>, Arc<str>>,
     user_cache: HashSet<Arc<str>>,
     cmd_cache: HashMap<(u32, i64), Arc<str>>,
+    retry_meta: HashMap<(u32, i64), u64>,
+    retry_cmd: HashMap<(u32, i64), u64>,
     ver_cache: HashMap<Arc<str>, Arc<str>>,
     empty_str: Arc<str>,
     extra_cols_mask: u32,
@@ -509,6 +612,7 @@ pub struct SystemCollector {
     net_tracker: net::ProcessNetTracker,
     etw: Option<etw::EtwCollector>,
     telemetry_ready: bool,
+    stop_flag: Arc<AtomicBool>,
 }
 
 impl SystemCollector {
@@ -537,6 +641,8 @@ impl SystemCollector {
             sid_cache: HashMap::new(),
             user_cache: HashSet::new(),
             cmd_cache: HashMap::new(),
+            retry_meta: HashMap::new(),
+            retry_cmd: HashMap::new(),
             ver_cache: HashMap::new(),
             empty_str: Arc::from(""),
             extra_cols_mask: 0,
@@ -554,18 +660,46 @@ impl SystemCollector {
             net_tracker: net::ProcessNetTracker::default(),
             etw: None,
             telemetry_ready: false,
+            stop_flag: Arc::new(AtomicBool::new(false)),
         })
     }
 
+    /// Requests cooperative shutdown only; no native call is force-cancelled.
+    pub fn set_stop_flag(&mut self, flag: Arc<AtomicBool>) {
+        self.stop_flag = flag;
+    }
+
+    fn checkpoint(&self) -> Result<(), CoreError> {
+        Self::check_stop(&self.stop_flag)
+    }
+
+    fn check_stop(flag: &AtomicBool) -> Result<(), CoreError> {
+        if flag.load(Ordering::Acquire) {
+            return Err(CoreError::Win32(
+                windows::Win32::Foundation::ERROR_CANCELLED.0,
+            ));
+        }
+        Ok(())
+    }
+
     pub fn init_telemetry(&mut self) {
-        if self.telemetry_ready {
+        if self.telemetry_ready || self.checkpoint().is_err() {
             return;
         }
         let mut cpu = cpu::CpuCollector::new();
         cpu.set_use_utility(self.cpu_use_utility);
         self.cpu = Some(cpu);
+        if self.checkpoint().is_err() {
+            return;
+        }
         self.disk = Some(disk::DiskCollector::new());
+        if self.checkpoint().is_err() {
+            return;
+        }
         self.gpu = Some(gpu::GpuCollector::new());
+        if self.checkpoint().is_err() {
+            return;
+        }
         self.etw = etw::EtwCollector::try_start();
         self.telemetry_ready = true;
     }
@@ -583,8 +717,9 @@ impl SystemCollector {
 
     pub fn set_extra_cols_mask(&mut self, mask: u32) {
         let masked = mask & EXTRA_COL_ALL_MASK;
-        if (masked & EXTRA_COL_COMMAND_LINE) == 0 && !self.cmd_cache.is_empty() {
+        if (masked & EXTRA_COL_COMMAND_LINE) == 0 {
             self.cmd_cache.clear();
+            self.retry_cmd.clear();
         }
         if (masked & EXTRA_COL_FILE_VERSION) == 0 && !self.ver_cache.is_empty() {
             self.ver_cache.clear();
@@ -594,6 +729,7 @@ impl SystemCollector {
     }
 
     pub fn collect_fast_initial(&mut self) -> Result<SystemSnapshot, CoreError> {
+        self.checkpoint()?;
         let length = nt::query_processes(&mut self.buffer)?;
         let sampled_at = Instant::now();
         // SAFETY: GetTickCount64 has no pointer arguments or preconditions.
@@ -622,9 +758,11 @@ impl SystemCollector {
             ..Default::default()
         };
         self.current.clear();
+        self.checkpoint()?;
         let mut window_info = process::collect_window_info();
         let mut processes = Vec::with_capacity(records.len());
         for (mut process, counters) in records {
+            self.checkpoint()?;
             if process.pid > 4 {
                 process.has_visible_window = window_info.visible_pids.contains(&process.pid);
                 if let Some((title, hung)) = window_info.titles.remove(&process.pid) {
@@ -693,6 +831,7 @@ impl SystemCollector {
         ) -> Result<Vec<ListeningPort>, CoreError>,
     ) -> Result<SystemSnapshot, CoreError> {
         self.init_telemetry();
+        self.checkpoint()?;
         if !include_ports {
             self.port_buffer = Vec::new();
         }
@@ -713,30 +852,21 @@ impl SystemCollector {
         let elapsed_secs = self
             .last_sample
             .map_or(0.0, |last| sampled_at.duration_since(last).as_secs_f64());
-        let raw_adapters = net::collect_adapters()?;
-        let mut next_net_adapters = HashMap::with_capacity(raw_adapters.len());
-        let mut net_adapters = Vec::with_capacity(raw_adapters.len());
-        for adapter in raw_adapters {
-            let (rx_bytes_per_sec, tx_bytes_per_sec) = adapter
-                .counters
-                .rates(self.previous_net_adapters.get(&adapter.luid), elapsed_secs);
-            next_net_adapters.insert(adapter.luid, adapter.counters);
-            net_adapters.push(NetworkAdapterSample {
-                luid: adapter.luid,
-                name: adapter.name,
-                description: adapter.description,
-                is_hardware: adapter.is_hardware,
-                is_default_egress: adapter.is_default_egress,
-                rx_bytes_per_sec,
-                tx_bytes_per_sec,
-                link_speed_bps: adapter.link_speed_bps,
-            });
-        }
+        self.checkpoint()?;
+        let (raw_adapters, network_status) = collect_optional(true, net::collect_adapters);
+        let AdapterFrame {
+            net_adapters,
+            next_net_adapters,
+            net_pending_luids,
+        } = sample_network(raw_adapters, &self.previous_net_adapters, elapsed_secs);
         let (net_rx_bytes_per_sec, net_tx_bytes_per_sec, net_adapter_name, net_link_speed_bps) =
             select_network_summary(&net_adapters, self.selected_net_adapter);
+        self.checkpoint()?;
         let curr_cores = nt::query_core_counters(self.logical_cpus);
-        let per_core_cpu = nt::compute_per_core_cpu(&self.previous_cores, &curr_cores);
         let fallback_cpu = nt::compute_total_cpu(&self.previous_cores, &curr_cores);
+        let per_core_cpu = fallback_cpu
+            .map(|_| nt::compute_per_core_cpu(&self.previous_cores, &curr_cores))
+            .unwrap_or_default();
         self.previous_cores = curr_cores;
         let (total_cpu_percent, live_cpu_mhz) =
             self.cpu.as_mut().map_or((fallback_cpu, self.cpu_mhz), |c| {
@@ -751,9 +881,11 @@ impl SystemCollector {
         });
         let need_dedicated = self.extra_cols_mask & EXTRA_COL_GPU_DEDICATED != 0;
         let need_shared = self.extra_cols_mask & EXTRA_COL_GPU_SHARED != 0;
+        self.checkpoint()?;
         let gpu_sample = self.gpu.as_mut().map_or_else(Default::default, |g| {
             g.sample_with_pid_vram(need_dedicated, need_shared)
         });
+        self.checkpoint()?;
         let etw_rates = self
             .etw
             .as_ref()
@@ -767,7 +899,10 @@ impl SystemCollector {
         let overview = memory::query_memory_overview();
         let process_net_access_denied = net_per_pid.as_ref().is_some_and(|(_, denied)| *denied);
         let mut summary = SystemSummary {
-            total_cpu_percent,
+            cpu_pending: total_cpu_percent.is_none(),
+            total_cpu_percent: total_cpu_percent.unwrap_or_default(),
+            network_status,
+            net_pending_luids,
             process_net_access_denied,
             disk_active_available: !disks.is_empty() && disks.iter().all(|d| d.active_available),
             disk_throughput_available: !disks.is_empty()
@@ -806,10 +941,12 @@ impl SystemCollector {
             ..Default::default()
         };
         self.current.clear();
+        Self::check_stop(&self.stop_flag)?;
         let mut window_info = process::collect_window_info();
         let mut meta_enriched = 0usize;
         let mut processes = Vec::with_capacity(records.len());
         for (mut process, counters) in records {
+            Self::check_stop(&self.stop_flag)?;
             let (cpu, kernel_pct, user_pct, disk) = counters.rates(
                 self.previous.get(&process.pid),
                 elapsed_secs,
@@ -825,51 +962,68 @@ impl SystemCollector {
                 process.kernel_percent = kernel_pct;
                 process.user_percent = user_pct;
             }
-            let (_, etw_net) = etw_rates
-                .as_ref()
-                .and_then(|rates| rates.by_pid.get(&process.pid))
-                .copied()
-                .unwrap_or((0, 0));
-            process.disk_bytes_per_sec = etw_rates
-                .as_ref()
-                .map_or(disk, |r| r.disk_rate(process.pid, disk));
-            process.net_bps = if etw_rates.is_some() {
-                etw_net
-            } else {
-                net_per_pid
+            let continuous = counters.continuous_with(self.previous.get(&process.pid));
+            if continuous {
+                let (_, etw_net) = etw_rates
                     .as_ref()
-                    .and_then(|(m, _)| m.get(&process.pid).copied())
-                    .unwrap_or(0)
-            };
-            process.gpu_percent = gpu_sample.per_pid.get(&process.pid).copied().unwrap_or(0.0);
-            if need_dedicated || need_shared {
-                process.gpu_dedicated_bytes = gpu_sample
-                    .per_pid_dedicated
-                    .get(&process.pid)
+                    .and_then(|rates| rates.by_pid.get(&process.pid))
                     .copied()
-                    .unwrap_or(0);
-                process.gpu_shared_bytes = gpu_sample
-                    .per_pid_shared
-                    .get(&process.pid)
-                    .copied()
-                    .unwrap_or(0);
+                    .unwrap_or((0, 0));
+                process.disk_bytes_per_sec = etw_rates
+                    .as_ref()
+                    .map_or(disk, |r| r.disk_rate(process.pid, disk));
+                process.net_bps = if etw_rates.is_some() {
+                    etw_net
+                } else {
+                    net_per_pid
+                        .as_ref()
+                        .and_then(|(m, _)| m.get(&process.pid).copied())
+                        .unwrap_or(0)
+                };
+                process.gpu_percent = gpu_sample.per_pid.get(&process.pid).copied().unwrap_or(0.0);
+                if need_dedicated || need_shared {
+                    process.gpu_dedicated_bytes = gpu_sample
+                        .per_pid_dedicated
+                        .get(&process.pid)
+                        .copied()
+                        .unwrap_or(0);
+                    process.gpu_shared_bytes = gpu_sample
+                        .per_pid_shared
+                        .get(&process.pid)
+                        .copied()
+                        .unwrap_or(0);
+                }
+            } else {
+                summary.pid_rates_pending.push(ProcessKey::from(&process));
+                process.net_bps = 0;
+                process.disk_bytes_per_sec = 0;
+                process.gpu_percent = 0.0;
+                process.gpu_dedicated_bytes = 0;
+                process.gpu_shared_bytes = 0;
             }
 
             if process.pid > 4 {
                 let key = (process.pid, process.create_time);
                 if !self.meta_cache.contains_key(&key)
+                    && retry_due(self.retry_meta.get(&key), timestamp_ms)
                     && meta_batch_limit.is_none_or(|limit| meta_enriched < limit)
                 {
                     let meta = process::query_process_meta(
                         process.pid,
+                        Some(process.create_time),
                         &mut self.desc_cache,
                         &mut self.sid_cache,
                         &mut self.user_cache,
                     );
-                    if !meta.exe_path.is_empty() || !meta.user.is_empty() {
-                        meta_enriched += 1;
+                    meta_enriched += 1;
+                    if !meta.exe_path.is_empty() {
+                        self.meta_cache.insert(key, meta);
+                        self.retry_meta.remove(&key);
+                    } else {
+                        self.retry_meta
+                            .insert(key, timestamp_ms.saturating_add(5_000));
+                        process.user = meta.user;
                     }
-                    self.meta_cache.insert(key, meta);
                 }
                 if let Some(meta) = self.meta_cache.get(&key) {
                     process.exe_path = meta.exe_path.clone();
@@ -879,22 +1033,30 @@ impl SystemCollector {
                     process.user = meta.user.clone();
                     process.arch = meta.arch.clone();
                     process.integrity = meta.integrity.clone();
-                    process.is_efficiency_mode = process::query_efficiency_mode(process.pid);
+                    process.is_efficiency_mode =
+                        process::query_efficiency_mode(process.pid, Some(process.create_time));
                 } else {
                     process.arch = "x64".to_owned();
                     process.integrity = "中".to_owned();
                 }
                 if (self.extra_cols_mask & EXTRA_COL_COMMAND_LINE) != 0 {
-                    let cmd = self
-                        .cmd_cache
-                        .entry(key)
-                        .or_insert_with(|| {
-                            process::query_process_command_line(process.pid)
-                                .map(Arc::<str>::from)
-                                .unwrap_or_else(|_| Arc::clone(&self.empty_str))
-                        })
-                        .clone();
-                    process.command_line = cmd;
+                    if !self.cmd_cache.contains_key(&key)
+                        && retry_due(self.retry_cmd.get(&key), timestamp_ms)
+                    {
+                        match process::query_process_command_line(process.pid, process.create_time)
+                        {
+                            Ok(command) => {
+                                self.cmd_cache.insert(key, Arc::from(command));
+                                self.retry_cmd.remove(&key);
+                            }
+                            Err(_) => {
+                                self.retry_cmd
+                                    .insert(key, timestamp_ms.saturating_add(5_000));
+                            }
+                        }
+                    }
+                    process.command_line =
+                        Arc::clone(self.cmd_cache.get(&key).unwrap_or(&self.empty_str));
                 } else {
                     process.command_line = Arc::clone(&self.empty_str);
                 }
@@ -916,10 +1078,12 @@ impl SystemCollector {
                 } else {
                     process.file_version = Arc::clone(&self.empty_str);
                 }
-                process.has_visible_window = window_info.visible_pids.contains(&process.pid);
-                if let Some((title, hung)) = window_info.titles.remove(&process.pid) {
-                    process.window_title = title;
-                    process.is_hung = hung;
+                if continuous {
+                    process.has_visible_window = window_info.visible_pids.contains(&process.pid);
+                    if let Some((title, hung)) = window_info.titles.remove(&process.pid) {
+                        process.window_title = title;
+                        process.is_hung = hung;
+                    }
                 }
             } else {
                 process.semantic_tag =
@@ -946,6 +1110,18 @@ impl SystemCollector {
             processes.push(process);
         }
         summary.memory_compressed_bytes = collect_memory_compressed_bytes(&processes);
+        summary.gpu_process_engines.retain(|engine| {
+            self.current
+                .get(&engine.pid)
+                .is_some_and(|curr| curr.continuous_with(self.previous.get(&engine.pid)))
+        });
+        let live = |&(pid, created): &(u32, i64), _: &mut u64| {
+            self.current
+                .get(&pid)
+                .is_some_and(|p| p.create_time == created)
+        };
+        self.retry_meta.retain(live);
+        self.retry_cmd.retain(live);
         self.meta_cache.retain(|&(pid, created), _| {
             self.current
                 .get(&pid)
@@ -965,11 +1141,11 @@ impl SystemCollector {
         }
         self.sid_cache.retain(|_, user| Arc::strong_count(user) > 1);
         self.user_cache.retain(|user| Arc::strong_count(user) > 1);
-        let ports = if include_ports {
-            collect_ports(&mut self.port_buffer, &processes).unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        self.checkpoint()?;
+        let (ports, status) = collect_optional(include_ports, || {
+            collect_ports(&mut self.port_buffer, &processes)
+        });
+        summary.port_status = status;
         std::mem::swap(&mut self.previous, &mut self.current);
         self.last_sample = Some(sampled_at);
         self.previous_net_adapters = next_net_adapters;
@@ -986,6 +1162,48 @@ fn collect_memory_compressed_bytes(processes: &[ProcessSample]) -> Option<u64> {
     let store_bytes = nt::query_memory_compression_store_bytes().ok();
     let process_bytes = memory::compressed_from_processes(processes);
     memory::choose_compressed_bytes(store_bytes, process_bytes)
+}
+
+struct AdapterFrame {
+    net_adapters: Vec<NetworkAdapterSample>,
+    next_net_adapters: HashMap<u64, net::NetworkCounters>,
+    net_pending_luids: Vec<u64>,
+}
+
+fn sample_network(
+    raw_adapters: Vec<net::CollectedAdapter>,
+    previous: &HashMap<u64, net::NetworkCounters>,
+    elapsed_secs: f64,
+) -> AdapterFrame {
+    let mut net_pending_luids = Vec::new();
+    let mut next_net_adapters = HashMap::with_capacity(raw_adapters.len());
+    let mut net_adapters = Vec::with_capacity(raw_adapters.len());
+    for adapter in raw_adapters {
+        let (rx_bytes_per_sec, tx_bytes_per_sec) = adapter
+            .counters
+            .comparable_rates(previous.get(&adapter.luid), elapsed_secs)
+            .unwrap_or_else(|| {
+                net_pending_luids.push(adapter.luid);
+                (0, 0)
+            });
+        next_net_adapters.insert(adapter.luid, adapter.counters);
+        net_adapters.push(NetworkAdapterSample {
+            luid: adapter.luid,
+            name: adapter.name,
+            description: adapter.description,
+            is_hardware: adapter.is_hardware,
+            is_default_egress: adapter.is_default_egress,
+            rx_bytes_per_sec,
+            tx_bytes_per_sec,
+            link_speed_bps: adapter.link_speed_bps,
+        });
+    }
+    // Replacing (rather than extending) the baseline drops disappeared interfaces.
+    AdapterFrame {
+        net_adapters,
+        next_net_adapters,
+        net_pending_luids,
+    }
 }
 
 fn select_network_summary(

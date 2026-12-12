@@ -105,8 +105,11 @@ fn read_wide_in_buffer(buffer: &[u8], ptr: *const u16) -> String {
         return String::new();
     };
     let wide: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|pair| u16::from_ne_bytes([pair[0], pair[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(u16::from_ne_bytes)
         .take_while(|&ch| ch != 0)
         .collect();
     decode_utf16_nul(&wide)
@@ -633,6 +636,8 @@ mod tests {
     fn service_strings_stay_inside_the_current_buffer() {
         let bytes = [b'A', 0, 0, 0, b'B', 0];
         assert_eq!(read_wide_in_buffer(&bytes, bytes.as_ptr().cast()), "A");
+        let tail = [b'X', 0, b'Y'];
+        assert_eq!(read_wide_in_buffer(&tail, tail.as_ptr().cast()), "X");
         assert!(read_wide_in_buffer(&bytes, std::ptr::null()).is_empty());
         assert!(read_wide_in_buffer(&bytes, std::ptr::dangling()).is_empty());
         assert!(

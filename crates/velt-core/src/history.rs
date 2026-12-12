@@ -16,12 +16,16 @@ use crate::ProcessSample;
 const MAGIC: &[u8; 4] = b"PLSH";
 const VERSION_V1: u32 = 1;
 const VERSION_V2: u32 = 2;
+// V3 appends one validity byte after each otherwise identical V2 record.
+// Use V2 when all values are present, preserving legacy data byte for byte.
+const VERSION_V3: u32 = 3;
 const RECORD_BYTES_V1: usize = 110;
 const RECORD_BYTES_V2: usize = 170;
+const RECORD_BYTES_V3: usize = RECORD_BYTES_V2 + 1;
 pub const HISTORY_SAMPLE_SECS: u64 = 60;
 pub const HISTORY_RETENTION_SECS: u64 = 30 * 24 * 3600;
 pub const MAX_HISTORY_ENTRIES: usize = (HISTORY_RETENTION_SECS / HISTORY_SAMPLE_SECS) as usize;
-const MAX_HISTORY_FILE_BYTES: u64 = 8 + MAX_HISTORY_ENTRIES as u64 * RECORD_BYTES_V2 as u64;
+const MAX_HISTORY_FILE_BYTES: u64 = 8 + MAX_HISTORY_ENTRIES as u64 * RECORD_BYTES_V3 as u64;
 
 /// Matches the one-decimal precision stored in history.bin.
 pub fn round_history_percent(value: f32) -> f32 {
@@ -43,7 +47,8 @@ pub struct HistoryPoint {
     pub cpu_percent: f32,
     pub memory_percent: f32,
     pub disk_kbps: u32,
-    pub net_kbps: u32,
+    /// None marks a missing reading. Measured zero and the full u32 range remain valid.
+    pub net_kbps: Option<u32>,
     pub top_processes: [TopProcessStat; 5],
 }
 
@@ -89,6 +94,7 @@ pub fn summarize_history(pts: &[&HistoryPoint]) -> HistorySummary {
 #[derive(Debug, Default)]
 pub struct HistoryStore {
     entries: VecDeque<HistoryPoint>,
+    load_issue: Option<&'static str>,
 }
 
 pub fn history_file_path() -> Option<PathBuf> {
@@ -252,6 +258,28 @@ impl HistoryStore {
         Self::default()
     }
 
+    pub fn load_issue(&self) -> Option<&'static str> {
+        self.load_issue
+    }
+
+    fn read_only(message: &'static str) -> Self {
+        Self {
+            load_issue: Some(message),
+            ..Self::default()
+        }
+    }
+
+    fn prune_before(&mut self, now: u64) {
+        let first = now.saturating_sub(HISTORY_RETENTION_SECS);
+        while self
+            .entries
+            .front()
+            .is_some_and(|point| point.timestamp_secs < first)
+        {
+            self.entries.pop_front();
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -301,14 +329,19 @@ impl HistoryStore {
         let cutoff = now_secs.saturating_sub(window_secs);
         self.entries
             .iter()
-            .filter(|e| e.timestamp_secs >= cutoff)
+            .filter(|e| (cutoff..=now_secs).contains(&e.timestamp_secs))
             .collect()
     }
 
     pub(crate) fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(8 + self.entries.len() * RECORD_BYTES_V2);
+        let (version, size) = if self.entries.iter().any(|e| e.net_kbps.is_none()) {
+            (VERSION_V3, RECORD_BYTES_V3)
+        } else {
+            (VERSION_V2, RECORD_BYTES_V2)
+        };
+        let mut out = Vec::with_capacity(8 + self.entries.len() * size);
         out.extend_from_slice(MAGIC);
-        out.extend_from_slice(&VERSION_V2.to_le_bytes());
+        out.extend_from_slice(&version.to_le_bytes());
         for e in &self.entries {
             out.extend_from_slice(&e.timestamp_secs.to_le_bytes());
             let cpu_x10 = (e.cpu_percent.clamp(0.0, 100.0) * 10.0).round() as u16;
@@ -316,7 +349,7 @@ impl HistoryStore {
             out.extend_from_slice(&cpu_x10.to_le_bytes());
             out.extend_from_slice(&mem_x10.to_le_bytes());
             out.extend_from_slice(&e.disk_kbps.to_le_bytes());
-            out.extend_from_slice(&e.net_kbps.to_le_bytes());
+            out.extend_from_slice(&e.net_kbps.unwrap_or_default().to_le_bytes());
             for tp in &e.top_processes {
                 let (nlen, nbuf) = truncate_utf8_23(&tp.name);
                 out.push(nlen);
@@ -324,6 +357,9 @@ impl HistoryStore {
                 let p_cpu = (tp.cpu_percent.clamp(0.0, 100.0) * 10.0).round() as u16;
                 out.extend_from_slice(&p_cpu.to_le_bytes());
                 out.extend_from_slice(&tp.memory_mb.to_le_bytes());
+            }
+            if version == VERSION_V3 {
+                out.push(u8::from(e.net_kbps.is_some()));
             }
         }
         out
@@ -337,14 +373,19 @@ impl HistoryStore {
     pub(crate) fn decode_reader(mut reader: impl Read, file_len: Option<u64>) -> Self {
         let mut header = [0u8; 8];
         if reader.read_exact(&mut header).is_err() || &header[0..4] != MAGIC {
-            return Self::new();
+            return Self::read_only("历史文件头无效或无法读取");
         }
         let ver = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
         let (record_bytes, top_count) = match ver {
             VERSION_V1 => (RECORD_BYTES_V1, 3usize),
             VERSION_V2 => (RECORD_BYTES_V2, 5usize),
-            _ => return Self::new(),
+            VERSION_V3 => (RECORD_BYTES_V3, 5usize),
+            _ => return Self::read_only("不支持的历史文件版本"),
         };
+        let max_bytes = 8 + MAX_HISTORY_ENTRIES as u64 * record_bytes as u64;
+        if file_len.is_some_and(|len| len > max_bytes) {
+            return Self::read_only("历史记录超过当前版本容量");
+        }
         let expected = file_len
             .and_then(|len| len.checked_sub(8))
             .map_or(0, |body| {
@@ -352,14 +393,41 @@ impl HistoryStore {
             });
         let mut store = Self {
             entries: VecDeque::with_capacity(expected),
+            load_issue: None,
         };
-        let mut chunk = [0u8; RECORD_BYTES_V2];
-        while reader.read_exact(&mut chunk[..record_bytes]).is_ok() {
+        let mut chunk = [0u8; RECORD_BYTES_V3];
+        let mut consumed = 8u64;
+        'records: loop {
+            match reader.read(&mut chunk[..1]) {
+                Ok(0) if file_len.is_none_or(|len| len == consumed) => break,
+                Ok(1) => (),
+                _ => {
+                    store.load_issue = Some("历史文件未能完整读取");
+                    break;
+                }
+            }
+            if reader.read_exact(&mut chunk[1..record_bytes]).is_err() {
+                store.load_issue = Some("历史记录被截断，仅显示完整部分");
+                break;
+            }
+            consumed += record_bytes as u64;
             let timestamp_secs = u64::from_le_bytes(chunk[0..8].try_into().unwrap_or([0; 8]));
             let cpu_x10 = u16::from_le_bytes([chunk[8], chunk[9]]);
             let mem_x10 = u16::from_le_bytes([chunk[10], chunk[11]]);
             let disk_kbps = u32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]);
             let net_kbps = u32::from_le_bytes([chunk[16], chunk[17], chunk[18], chunk[19]]);
+            let net_kbps = if ver == VERSION_V3 {
+                match chunk[RECORD_BYTES_V2] {
+                    0 if net_kbps == 0 => None,
+                    1 => Some(net_kbps),
+                    _ => {
+                        store.load_issue = Some("历史记录网络采样标记无效");
+                        break;
+                    }
+                }
+            } else {
+                Some(net_kbps)
+            };
             let mut top_processes = [
                 TopProcessStat::default(),
                 TopProcessStat::default(),
@@ -369,12 +437,16 @@ impl HistoryStore {
             ];
             let mut off = 20;
             for tp in top_processes.iter_mut().take(top_count) {
-                let nlen = (chunk[off] as usize).min(23);
-                let name = if nlen == 0 {
-                    String::new()
-                } else {
-                    String::from_utf8_lossy(&chunk[off + 1..off + 1 + nlen]).into_owned()
+                let nlen = chunk[off] as usize;
+                if nlen > 23 {
+                    store.load_issue = Some("历史记录名称长度无效");
+                    break 'records;
+                }
+                let Ok(name) = std::str::from_utf8(&chunk[off + 1..off + 1 + nlen]) else {
+                    store.load_issue = Some("历史记录名称编码无效");
+                    break 'records;
                 };
+                let name = name.to_owned();
                 let p_cpu = u16::from_le_bytes([chunk[off + 24], chunk[off + 25]]) as f32 / 10.0;
                 let mem_mb = u32::from_le_bytes([
                     chunk[off + 26],
@@ -406,27 +478,48 @@ impl HistoryStore {
 
     pub fn load() -> Self {
         let Some(path) = history_file_path() else {
-            return Self::new();
+            return Self::read_only("无法确定历史文件位置");
         };
         Self::load_from_path(&path)
     }
 
     pub fn load_from_path(path: &Path) -> Self {
-        let Ok(file) = std::fs::File::open(path) else {
-            return Self::new();
+        let file = match std::fs::File::open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::new(),
+            Err(_) => return Self::read_only("历史文件无法打开"),
         };
         let Ok(meta) = file.metadata() else {
-            return Self::new();
+            return Self::read_only("无法读取历史文件信息");
         };
         let file_len = meta.len();
-        if file_len > MAX_HISTORY_FILE_BYTES {
-            return Self::new();
+        if file_len > MAX_HISTORY_FILE_BYTES || !meta.is_file() {
+            return Self::read_only("历史文件类型或大小异常");
         }
-        let reader = BufReader::new(file.take(file_len));
-        Self::decode_reader(reader, Some(file_len))
+        let mut store = Self::decode_reader(BufReader::new(file.take(file_len)), Some(file_len));
+        store.prune_before(now_unix_secs());
+        store
+    }
+
+    pub fn save_to_path(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(issue) = self.load_issue {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, issue));
+        }
+        crate::atomic_write_file(path, &self.encode())
+    }
+
+    /// Never replace an original, even when recovery is requested.
+    pub fn save_recovered_copy(&self, path: &Path) -> std::io::Result<()> {
+        use std::io::Write;
+        let mut out = std::fs::File::create_new(path)?;
+        out.write_all(&self.encode())?;
+        out.sync_all()
     }
 
     pub fn save_async(&self) {
+        if self.load_issue.is_some() {
+            return;
+        }
         let Some(path) = history_file_path() else {
             return;
         };
@@ -436,11 +529,10 @@ impl HistoryStore {
         }) as Box<dyn FnOnce() + Send>);
     }
 
-    pub fn save(&self) {
-        let Some(path) = history_file_path() else {
-            return;
-        };
-        let _ = crate::atomic_write_file(&path, &self.encode());
+    pub fn save(&self) -> std::io::Result<()> {
+        let path =
+            history_file_path().ok_or_else(|| std::io::Error::other("无法确定历史文件位置"))?;
+        self.save_to_path(&path)
     }
 }
 
@@ -454,7 +546,7 @@ mod tests {
             cpu_percent: cpu,
             memory_percent: mem,
             disk_kbps: 1024,
-            net_kbps: 512,
+            net_kbps: Some(512),
             top_processes: [
                 TopProcessStat {
                     name: "chrome.exe".to_owned(),
@@ -483,7 +575,9 @@ mod tests {
         assert_eq!(times, [60, 100, 200, 200, 300]);
         let mut old = store.encode();
         old[8..]
-            .chunks_exact_mut(RECORD_BYTES_V2)
+            .as_chunks_mut::<RECORD_BYTES_V2>()
+            .0
+            .iter_mut()
             .zip([300_u64, 100, 200, 200, 60])
             .for_each(|(record, ts)| record[..8].copy_from_slice(&ts.to_le_bytes()));
         assert_eq!(HistoryStore::decode(&old).entries(), store.entries());
@@ -562,6 +656,72 @@ mod tests {
     }
 
     #[test]
+    fn isolated_history_guard_preserves_unreadable_and_partial_sources() -> std::io::Result<()> {
+        let path = std::env::temp_dir().join(format!("velt-hist-guard-{}.bin", std::process::id()));
+        let copy = path.with_extension("recovered");
+        let mut source = HistoryStore::new();
+        let now = now_unix_secs();
+        source.push(sample_point(now, 10., 20.));
+        source.push(sample_point(now + 60, 30., 40.));
+        let original = source.encode();
+        let mut unsupported = original.clone();
+        unsupported[4..8].copy_from_slice(&99u32.to_le_bytes());
+        for (bytes, expected) in [
+            (unsupported, 0),
+            (original[..original.len() - 1].to_vec(), 1),
+            (vec![], 0),
+        ] {
+            std::fs::write(&path, &bytes)?;
+            let mut store = HistoryStore::load_from_path(&path);
+            assert!(store.load_issue().is_some());
+            assert_eq!(store.len(), expected);
+            store.push(sample_point(now + 90, 10., 20.));
+            assert!(store.save_to_path(&path).is_err());
+            assert!(store.save_recovered_copy(&path).is_err());
+            assert_eq!(std::fs::read(&path)?, bytes);
+            store.save_recovered_copy(&copy)?;
+            assert!(HistoryStore::load_from_path(&copy).load_issue().is_none());
+            std::fs::remove_file(&copy)?;
+        }
+        std::fs::remove_file(&path)?;
+        assert!(HistoryStore::load_from_path(&path).load_issue().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn isolated_history_window_bounds_and_five_process_limit() {
+        let mut history = HistoryStore::new();
+        let now = 100 * ONE_DAY_SECS;
+        for age in [31, 30, 8, 7, 1] {
+            let mut point = sample_point(now - age * ONE_DAY_SECS, 1., 2.);
+            for (i, top) in point.top_processes.iter_mut().enumerate() {
+                top.name = format!("app-{i}.exe");
+            }
+            history.push(point);
+        }
+        let mut history = HistoryStore::decode(&history.encode());
+        history.prune_before(now);
+        assert_eq!(history.len(), 4);
+        assert_eq!(
+            history.entries()[0]
+                .top_processes
+                .iter()
+                .filter(|p| !p.name.is_empty())
+                .count(),
+            5
+        );
+        assert_eq!(history.query_window(now, SEVEN_DAYS_SECS).len(), 2);
+        assert_eq!(
+            history
+                .query_window(now - 2 * ONE_DAY_SECS, HISTORY_RETENTION_SECS)
+                .len(),
+            3
+        );
+        history.prune_before(now + 31 * ONE_DAY_SECS);
+        assert!(history.is_empty());
+    }
+
+    #[test]
     fn oversized_history_file_is_rejected() -> std::io::Result<()> {
         let path =
             std::env::temp_dir().join(format!("velt-history-limit-{}.bin", std::process::id()));
@@ -584,6 +744,76 @@ mod tests {
             );
             assert!(format_unix_local(timestamp).ends_with(&time));
         }
+    }
+
+    #[test]
+    fn isolated_network_history_file_preserves_missing_and_legacy_limit() -> std::io::Result<()> {
+        let path = std::env::temp_dir().join(format!("velt-net-{}.bin", std::process::id()));
+        let mut source = HistoryStore::new();
+        let mut point = sample_point(now_unix_secs(), 13.4, 45.6);
+        point.net_kbps = None;
+        source.push(point);
+        source.save_to_path(&path)?;
+        let loaded = HistoryStore::load_from_path(&path);
+        assert_eq!(loaded.entries(), source.entries());
+        assert_eq!(loaded.load_issue(), None);
+        std::fs::remove_file(&path)?;
+        let mut header = *b"PLSH0000";
+        header[4..].copy_from_slice(&VERSION_V2.to_le_bytes());
+        let too_big = 8 + (MAX_HISTORY_ENTRIES as u64 + 1) * RECORD_BYTES_V2 as u64;
+        let old = HistoryStore::decode_reader(header.as_slice(), Some(too_big));
+        assert_eq!(old.load_issue(), Some("历史记录超过当前版本容量"));
+        Ok(())
+    }
+
+    #[test]
+    fn isolated_network_history_separates_gaps_from_zero_and_full_range() {
+        let mut source = HistoryStore::new();
+        for (i, value) in [Some(0), Some(u32::MAX), None, Some(1024)]
+            .into_iter()
+            .enumerate()
+        {
+            let mut point = sample_point(100 + i as u64, 34.5, 67.8);
+            point.net_kbps = value;
+            source.push(point);
+            if i == 1 {
+                let v2 = source.encode();
+                assert_eq!(v2[4..8], VERSION_V2.to_le_bytes());
+                assert_eq!(HistoryStore::decode(&v2).entries(), source.entries());
+            }
+        }
+        let mut bytes = source.encode();
+        assert_eq!(bytes[4..8], VERSION_V3.to_le_bytes());
+        let decoded = HistoryStore::decode(&bytes);
+        assert_eq!(decoded.load_issue(), None);
+        assert_eq!(decoded.entries(), source.entries());
+        assert_eq!(decoded.encode(), bytes);
+        let short = HistoryStore::decode(&bytes[..bytes.len() - 1]);
+        assert_eq!(short.len(), 3);
+        assert!(short.load_issue().is_some());
+        bytes[8 + 2 * RECORD_BYTES_V3 + RECORD_BYTES_V2] = 2;
+        let invalid = HistoryStore::decode(&bytes);
+        assert_eq!(invalid.len(), 2);
+        assert!(invalid.load_issue().is_some());
+    }
+
+    #[test]
+    fn isolated_network_history_requires_ready_samples() {
+        use crate::{SampleStatus, SystemSummary};
+        let mut summary = SystemSummary::default();
+        assert_eq!(summary.history_network_kbps(), None);
+        summary.network_status = SampleStatus::Ready;
+        assert_eq!(summary.history_network_kbps(), Some(0));
+        summary.net_rx_bytes_per_sec = 1536;
+        summary.net_tx_bytes_per_sec = 512;
+        assert_eq!(summary.history_network_kbps(), Some(2));
+        summary.net_tx_bytes_per_sec = u64::MAX;
+        assert_eq!(summary.history_network_kbps(), Some(u32::MAX));
+        summary.telemetry_pending = true;
+        assert_eq!(summary.network_rates(), None);
+        summary.telemetry_pending = false;
+        summary.network_status = SampleStatus::Unavailable;
+        assert_eq!(summary.history_network_kbps(), None);
     }
 
     #[test]
@@ -666,6 +896,7 @@ mod tests {
         let base = 2_000_000_000_u64;
         let mut full = HistoryStore {
             entries: VecDeque::with_capacity(MAX_HISTORY_ENTRIES),
+            load_issue: None,
         };
         for i in 0..MAX_HISTORY_ENTRIES as u64 {
             full.push(sample_point(base + i * 10, 20.0, 40.0));

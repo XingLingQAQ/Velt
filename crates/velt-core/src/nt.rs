@@ -922,12 +922,18 @@ pub(super) fn query_core_counters(logical_cpus: u32) -> Vec<CorePerfCounters> {
     counters
 }
 
-pub(super) fn compute_total_cpu(prev: &[CorePerfCounters], curr: &[CorePerfCounters]) -> f32 {
+pub(super) fn compute_total_cpu(
+    prev: &[CorePerfCounters],
+    curr: &[CorePerfCounters],
+) -> Option<f32> {
     if prev.len() != curr.len() || curr.is_empty() {
-        return 0.0;
+        return None;
     }
     let mut delta = (0_u64, 0_u64, 0_u64);
     for (p, c) in prev.iter().zip(curr) {
+        if c.idle_time < p.idle_time || c.kernel_time < p.kernel_time || c.user_time < p.user_time {
+            return None;
+        }
         delta.0 = delta
             .0
             .saturating_add(c.idle_time.saturating_sub(p.idle_time).max(0) as u64);
@@ -938,7 +944,9 @@ pub(super) fn compute_total_cpu(prev: &[CorePerfCounters], curr: &[CorePerfCount
             .2
             .saturating_add(c.user_time.saturating_sub(p.user_time).max(0) as u64);
     }
-    crate::cpu::cpu_percent_from_system_times((0, 0, 0), delta)
+    let elapsed = delta.1.saturating_add(delta.2);
+    (elapsed > 0 && delta.0 <= elapsed)
+        .then(|| crate::cpu::cpu_percent_from_system_times((0, 0, 0), delta))
 }
 
 pub(super) fn compute_per_core_cpu(

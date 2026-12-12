@@ -1329,6 +1329,7 @@ pub fn classify_subprocess_role(cmd_line: &str) -> Option<&'static str> {
 
 pub(crate) fn query_process_meta(
     pid: u32,
+    created: Option<i64>,
     desc_cache: &mut HashMap<Arc<str>, Arc<str>>,
     sid_cache: &mut HashMap<Vec<u8>, Arc<str>>,
     user_cache: &mut HashSet<Arc<str>>,
@@ -1337,6 +1338,9 @@ pub(crate) fn query_process_meta(
         return ProcessMeta::default();
     };
     let handle = HANDLE(process.as_raw_handle());
+    if verify_process_create_time(handle, created).is_err() {
+        return ProcessMeta::default();
+    }
 
     let mut path_buf = vec![0u16; 1024];
     let mut path_len = path_buf.len() as u32;
@@ -1593,9 +1597,11 @@ fn query_file_description(exe_path: &str) -> String {
     String::new()
 }
 
-pub(crate) fn query_process_command_line(pid: u32) -> Result<String, CoreError> {
+pub(crate) fn query_process_command_line(pid: u32, created: i64) -> Result<String, CoreError> {
     let process = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
-    nt::command_line(HANDLE(process.as_raw_handle()))
+    let handle = HANDLE(process.as_raw_handle());
+    verify_process_create_time(handle, Some(created))?;
+    nt::command_line(handle)
 }
 
 pub(crate) fn query_file_version(exe_path: &str) -> String {
@@ -1651,10 +1657,13 @@ pub(crate) fn query_file_version(exe_path: &str) -> String {
     String::new()
 }
 
-pub(crate) fn query_efficiency_mode(pid: u32) -> bool {
+pub(crate) fn query_efficiency_mode(pid: u32, created: Option<i64>) -> bool {
     let Ok(process) = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION) else {
         return false;
     };
+    if verify_process_create_time(HANDLE(process.as_raw_handle()), created).is_err() {
+        return false;
+    }
     let mut state = PROCESS_POWER_THROTTLING_STATE {
         Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
         ..Default::default()

@@ -297,3 +297,68 @@ fn virtual_adapter_keywords_override_hardware_flag() {
     assert_eq!(adapters.len(), cases.len());
     assert!(adapters.iter().all(|a| !a.is_hardware));
 }
+
+#[test]
+fn meter_fix_real_network_path() {
+    use crate::{NetworkAvailability::*, SampleStatus, SystemSummary};
+    let adapter = |luid, rx, tx| CollectedAdapter {
+        luid,
+        name: "test".into(),
+        description: String::new(),
+        is_hardware: true,
+        is_default_egress: false,
+        counters: NetworkCounters {
+            rx_bytes: rx,
+            tx_bytes: tx,
+        },
+        link_speed_bps: 1_000_000,
+    };
+    let mut last = std::collections::HashMap::new();
+    let mut sample = |rows, dt| {
+        let frame = crate::sample_network(rows, &last, dt);
+        last = frame.next_net_adapters;
+        let (rx, tx, _, _) = crate::select_network_summary(&frame.net_adapters, Some(2));
+        SystemSummary {
+            network_status: SampleStatus::Ready,
+            net_pending_luids: frame.net_pending_luids,
+            active_net_adapter_luid: Some(2),
+            net_adapters: frame.net_adapters,
+            net_rx_bytes_per_sec: rx,
+            net_tx_bytes_per_sec: tx,
+            ..Default::default()
+        }
+    };
+    assert_eq!(
+        sample(vec![adapter(1, 0, 0), adapter(2, 7, 9)], 1.0).network_availability(),
+        WarmingUp
+    );
+    let idle = sample(vec![adapter(1, 1024, 0), adapter(2, 7, 9)], 1.0);
+    assert_eq!(idle.network_rates(), Some((0, 0)));
+    assert_eq!(idle.history_network_kbps(), Some(0));
+    let lost = sample(vec![adapter(1, 2048, 0)], 1.0);
+    assert_eq!(lost.network_availability(), Disconnected);
+    assert_eq!(lost.network_availability_for(Some(1)), Ready);
+    assert_eq!(lost.network_rates(), None);
+    assert_eq!(lost.history_network_kbps(), None);
+    let back = sample(vec![adapter(1, 3072, 0), adapter(2, 999_000, 0)], 1.0);
+    assert_eq!(back.network_availability(), WarmingUp);
+    assert_eq!(back.network_availability_for(None), WarmingUp);
+    assert_eq!(back.network_availability_for(Some(1)), Ready);
+    assert_eq!(back.history_network_kbps(), None);
+    let live = sample(vec![adapter(2, 1_000_024, 2048)], 1.0);
+    assert_eq!(live.network_rates(), Some((1024, 2048)));
+    assert_eq!(live.history_network_kbps(), Some(3));
+    assert_eq!(sample(vec![adapter(2, 1, 4096)], 1.0).network_rates(), None);
+    assert_eq!(sample(vec![adapter(2, 1, 4096)], 0.0).network_rates(), None);
+    assert_eq!(
+        sample(vec![adapter(2, 1, 4096)], 1.0).network_rates(),
+        Some((0, 0))
+    );
+    let mut bad = sample(vec![], 1.0);
+    bad.network_status = SampleStatus::Unavailable;
+    assert_eq!(bad.network_availability(), Unavailable);
+    assert_eq!(
+        sample(vec![adapter(2, 3_000_000, 0)], 1.0).network_rates(),
+        None
+    );
+}

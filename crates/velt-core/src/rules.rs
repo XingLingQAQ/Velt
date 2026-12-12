@@ -110,13 +110,19 @@ pub struct RuleAlert {
     pub active: bool,
 }
 
-/// Matches a pre-normalized substring without allocating a lowercase process name.
+/// ASCII matching stays allocation-free; localized names and patterns must
+/// use exactly the same folding as grouping and search.
 pub fn process_name_matches(name: &str, normalized_pattern: &str) -> bool {
-    !normalized_pattern.is_empty()
-        && name.char_indices().any(|(start, _)| {
-            let mut chars = name[start..].chars().flat_map(char::to_lowercase);
-            normalized_pattern.chars().all(|c| chars.next() == Some(c))
-        })
+    if normalized_pattern.is_empty() {
+        return false;
+    }
+    if name.is_ascii() && normalized_pattern.is_ascii() {
+        return name
+            .as_bytes()
+            .windows(normalized_pattern.len())
+            .any(|w| w.eq_ignore_ascii_case(normalized_pattern.as_bytes()));
+    }
+    crate::to_lowercase_unicode(name).contains(&crate::to_lowercase_unicode(normalized_pattern))
 }
 
 pub fn rules_file_path() -> Option<PathBuf> {
@@ -258,8 +264,10 @@ impl RuleEvaluator {
         self.patterns.clear();
         for rule in rules {
             self.rules.insert(rule.id, rule.clone());
-            self.patterns
-                .insert(rule.id, rule.process_pattern.trim().to_ascii_lowercase());
+            self.patterns.insert(
+                rule.id,
+                crate::to_lowercase_unicode(rule.process_pattern.trim()),
+            );
         }
     }
 

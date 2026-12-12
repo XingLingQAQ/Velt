@@ -442,15 +442,21 @@ fn merges_multi_disk_active_and_throughput_samples() {
 #[test]
 fn cpu_select_switches_between_processor_time_and_utility() {
     assert_eq!(
-        cpu::select_cpu_percent(false, Some(24.5), Some(38.0), 10.0),
-        24.5
+        cpu::select_cpu_percent(false, Some(24.5), Some(38.0), Some(10.0)),
+        Some(24.5)
     );
     assert_eq!(
-        cpu::select_cpu_percent(true, Some(24.5), Some(38.0), 10.0),
-        38.0
+        cpu::select_cpu_percent(true, Some(24.5), Some(38.0), Some(10.0)),
+        Some(38.0)
     );
-    assert_eq!(cpu::select_cpu_percent(false, None, Some(38.0), 10.0), 10.0);
-    assert_eq!(cpu::select_cpu_percent(true, Some(24.5), None, 10.0), 10.0);
+    assert_eq!(
+        cpu::select_cpu_percent(false, None, Some(38.0), Some(10.0)),
+        Some(10.0)
+    );
+    assert_eq!(
+        cpu::select_cpu_percent(true, Some(24.5), None, Some(10.0)),
+        Some(10.0)
+    );
 }
 
 #[test]
@@ -591,14 +597,14 @@ fn fast_initial_snapshot_skips_heavy_telemetry_and_sid_cache_dedups() -> Result<
     assert!(fast.ports.is_empty());
     assert!(!collector.telemetry_ready);
 
-    // Phase 2 initializes telemetry and caches raw SID bytes -> Arc<str>.
+    // Phase 2 initializes telemetry and enriches the first batch of processes.
     let first_full = collector.collect_with_ports_batched(false, Some(32))?;
     assert!(!first_full.summary.telemetry_pending);
     assert!(collector.telemetry_ready);
-    assert!(!collector.sid_cache.is_empty());
 
     // Subsequent collect completes remaining metadata and shares SID Arc<str> instances.
     let second_full = collector.collect_with_ports(false)?;
+    assert!(!collector.sid_cache.is_empty());
     let self_pid = std::process::id();
     let self_proc = second_full
         .processes
@@ -669,4 +675,37 @@ fn explorer_pids_matches_case_insensitively_and_skips_system_pids() {
         sample(4096, "notepad.exe"),
     ];
     assert_eq!(explorer_pids(&list), vec![1024, 2048]);
+}
+
+#[test]
+fn meter_fix_cpu_unknown_and_measured_idle() {
+    use crate::nt::{CorePerfCounters, compute_total_cpu};
+    let baseline = CorePerfCounters::default();
+    let mut idle = baseline;
+    idle.kernel_time = 100;
+    idle.idle_time = 100;
+    let mut load = idle;
+    load.user_time = 50;
+    load.kernel_time += 50;
+    load.idle_time += 50;
+    assert_eq!(compute_total_cpu(&[], &[baseline]), None);
+    assert_eq!(compute_total_cpu(&[idle], &[idle]), None);
+    assert_eq!(compute_total_cpu(&[idle], &[baseline]), None);
+    assert_eq!(compute_total_cpu(&[baseline], &[idle]), Some(0.0));
+    assert_eq!(compute_total_cpu(&[idle], &[load]), Some(50.0));
+    assert_eq!(cpu::select_cpu_percent(true, Some(0.0), None, None), None);
+    assert_eq!(
+        cpu::select_cpu_percent(false, Some(0.0), None, None),
+        Some(0.0)
+    );
+    let mut summary = SystemSummary {
+        telemetry_pending: true,
+        ..Default::default()
+    };
+    assert_eq!(summary.cpu_rate(), None);
+    summary.telemetry_pending = false;
+    summary.cpu_pending = true;
+    assert_eq!(summary.cpu_rate(), None);
+    summary.cpu_pending = false;
+    assert_eq!(summary.cpu_rate(), Some(0.0));
 }

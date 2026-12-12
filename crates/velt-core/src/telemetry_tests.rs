@@ -3,6 +3,48 @@
 use super::*;
 
 #[test]
+fn telemetry_review_optional_source_preserves_missing_empty_and_failed() {
+    let (skipped, status) =
+        collect_optional::<u32, ()>(false, || panic!("disabled collector invoked"));
+    assert!(skipped.is_empty());
+    assert_eq!(status, SampleStatus::NotRequested);
+    assert_eq!(
+        collect_optional(true, || Ok::<Vec<u32>, ()>(vec![])),
+        (vec![], SampleStatus::Ready)
+    );
+    assert_eq!(
+        collect_optional(true, || Err::<Vec<u32>, _>(CoreError::AccessDenied)),
+        (vec![], SampleStatus::Unavailable)
+    );
+    assert_eq!(
+        collect_optional(true, || Ok::<Vec<u32>, ()>(vec![7])),
+        (vec![7], SampleStatus::Ready)
+    );
+}
+
+#[test]
+fn telemetry_review_pid_rate_boundary_and_retry_deadline() {
+    let old = ProcessCounters {
+        create_time: 10,
+        kernel_time: 500,
+        user_time: 30,
+        read_bytes: 12,
+        write_bytes: 4,
+    };
+    let new = ProcessCounters {
+        create_time: 12,
+        ..old
+    };
+    assert!(!new.continuous_with(None));
+    assert!(!new.continuous_with(Some(&old)));
+    assert!(new.continuous_with(Some(&new)));
+    assert_eq!(new.rates(Some(&old), 1.0, 1), (0.0, 0.0, 0.0, 0));
+    assert!(!retry_due(Some(&5000), 4999));
+    assert!(retry_due(Some(&5000), 5000));
+    assert!(retry_due(None, 0));
+}
+
+#[test]
 fn process_cpu_normalizes_across_more_than_one_processor_group() {
     let prev = ProcessCounters {
         create_time: 1,
@@ -31,12 +73,12 @@ fn all_core_fallback_matches_per_core_coverage() {
         c.kernel_time = 100;
         c.idle_time = if i < 64 { 100 } else { 0 };
     }
-    assert_eq!(nt::compute_total_cpu(&prev, &curr), 50.0);
+    assert_eq!(nt::compute_total_cpu(&prev, &curr), Some(50.0));
     let cores = nt::compute_per_core_cpu(&prev, &curr);
     assert_eq!(cores.len(), 128);
     assert!(cores[..64].iter().all(|v| *v == 0.0));
     assert!(cores[64..].iter().all(|v| *v == 100.0));
-    assert_eq!(nt::compute_total_cpu(&prev[..64], &curr), 0.0);
+    assert_eq!(nt::compute_total_cpu(&prev[..64], &curr), None);
 }
 
 #[test]

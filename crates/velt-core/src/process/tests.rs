@@ -273,7 +273,7 @@ fn destructive_actions_reject_a_reused_pid_on_the_target_handle()
     let mut sample = process(child.pid(), 0);
     sample.create_time = created + 1;
     let priority = inspect_process(child.pid())?.priority_class;
-    let efficiency = query_efficiency_mode(child.pid());
+    let efficiency = query_efficiency_mode(child.pid(), None);
     let changed = if priority == PriorityClass::Idle {
         PriorityClass::Normal
     } else {
@@ -295,7 +295,7 @@ fn destructive_actions_reject_a_reused_pid_on_the_target_handle()
     ];
     crate::RuleEvaluator::new().evaluate(&rules, std::slice::from_ref(&sample));
     assert_eq!(inspect_process(child.pid())?.priority_class, priority);
-    assert_eq!(query_efficiency_mode(child.pid()), efficiency);
+    assert_eq!(query_efficiency_mode(child.pid(), None), efficiency);
     assert!(matches!(
         terminate_process_tree(child.pid(), &[sample]),
         Err(CoreError::NotFound)
@@ -392,8 +392,14 @@ fn sibling_metadata_shares_paths_descriptions_and_users() -> Result<(), Box<dyn 
     let mut descriptions = HashMap::new();
     let mut sids = HashMap::new();
     let mut users = HashSet::new();
-    let parent = query_process_meta(std::process::id(), &mut descriptions, &mut sids, &mut users);
-    let sibling = query_process_meta(child.pid(), &mut descriptions, &mut sids, &mut users);
+    let parent = query_process_meta(
+        std::process::id(),
+        None,
+        &mut descriptions,
+        &mut sids,
+        &mut users,
+    );
+    let sibling = query_process_meta(child.pid(), None, &mut descriptions, &mut sids, &mut users);
     assert!(!parent.exe_path.is_empty());
     assert!(!parent.user.is_empty());
     assert!(Arc::ptr_eq(&parent.exe_path, &sibling.exe_path));

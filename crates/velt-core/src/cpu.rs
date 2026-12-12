@@ -153,7 +153,7 @@ impl CpuCollector {
         }
     }
 
-    pub fn sample(&mut self, base_mhz: u32, fallback_pct: f32) -> (f32, u32) {
+    pub fn sample(&mut self, base_mhz: u32, fallback_pct: Option<f32>) -> (Option<f32>, u32) {
         let (Some(collect), Some(get_val)) = (self.collect_fn, self.get_val_fn) else {
             return (fallback_pct, base_mhz);
         };
@@ -162,6 +162,7 @@ impl CpuCollector {
         }
         // SAFETY: query and counters are open PDH handles owned by CpuCollector.
         if unsafe { collect(self.query) } != 0 {
+            self.primed = false;
             return (fallback_pct, base_mhz);
         }
         if !self.primed {
@@ -239,13 +240,9 @@ pub(crate) fn select_cpu_percent(
     use_utility: bool,
     time_pct: Option<f32>,
     utility_pct: Option<f32>,
-    fallback_pct: f32,
-) -> f32 {
-    if use_utility {
-        utility_pct.unwrap_or(fallback_pct)
-    } else {
-        time_pct.unwrap_or(fallback_pct)
-    }
+    fallback_pct: Option<f32>,
+) -> Option<f32> {
+    (if use_utility { utility_pct } else { time_pct }).or(fallback_pct)
 }
 
 pub(crate) fn clamp_cpu_utility(utility_percent: f64) -> Option<f32> {
@@ -382,7 +379,19 @@ mod tests {
             close_fn: None,
             primed: true,
         };
-        assert_eq!(cpu.sample(3000, 12.0), (100.0, 4500));
+        assert_eq!(cpu.sample(3000, Some(12.0)), (Some(100.0), 4500));
+        cpu.primed = false;
+        assert_eq!(cpu.sample(3000, None), (None, 3000));
+        assert_eq!(cpu.sample(3000, None), (Some(100.0), 4500));
+        unsafe extern "system" fn unavailable(_: *mut c_void) -> u32 {
+            1
+        }
+        cpu.collect_fn = Some(unavailable);
+        assert_eq!(cpu.sample(3000, Some(0.0)), (Some(0.0), 3000));
+        assert!(!cpu.primed);
+        cpu.collect_fn = Some(collect);
+        assert_eq!(cpu.sample(3000, None), (None, 3000));
+        assert_eq!(cpu.sample(3000, None), (Some(100.0), 4500));
     }
 
     #[test]

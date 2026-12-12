@@ -375,6 +375,8 @@ pub struct VeltSettings {
     pub memory_clean_hotkey: Option<HotkeyConfig>,
     pub hunter_hotkey: Option<HotkeyConfig>,
     pub always_on_top: bool,
+    /// Only a normal interactive cold start may request the Windows elevation prompt.
+    pub default_run_as_admin: bool,
     pub default_tab: u8,
     pub tray_icon_style: TrayIconStyle,
     pub theme_dark: bool,
@@ -440,6 +442,7 @@ impl Default for VeltSettings {
             memory_clean_hotkey: None,
             hunter_hotkey: None,
             always_on_top: false,
+            default_run_as_admin: false,
             default_tab: 0,
             tray_icon_style: TrayIconStyle::Sparkline,
             theme_dark: false,
@@ -619,6 +622,33 @@ pub fn sync_run_at_startup_if_needed() {
     }
 }
 
+fn unmarked_login_command(command: &str, exe: &std::path::Path) -> bool {
+    let command = command.trim();
+    let path = command
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(command);
+    path.eq_ignore_ascii_case(&exe.to_string_lossy())
+}
+
+/// Old unmarked login commands are indistinguishable from a manual launch.
+/// Fail closed until the normal startup migration has stamped the Run entry.
+pub fn has_unmarked_login_command() -> Result<bool, CoreError> {
+    let exe = std::env::current_exe().map_err(io_error)?;
+    let Some(key) = RegistryKey::open(HKEY_CURRENT_USER, RUN_KEY, KEY_QUERY_VALUE)? else {
+        return Ok(false);
+    };
+    for value_name in ["Velt", "Pulse"] {
+        if let Some((REG_SZ, data)) = key.value(value_name)? {
+            let command = decode_string(&data);
+            if unmarked_login_command(&command, &exe) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Missing entries are off; registry and executable-path failures remain errors.
 pub fn is_run_at_startup() -> Result<bool, CoreError> {
     let exe = std::env::current_exe().map_err(io_error)?;
@@ -708,7 +738,7 @@ pub(crate) fn serialize_settings(s: &VeltSettings) -> String {
         OptStr(Option<&'a str>),
     }
     let t = s.mem_clean_targets;
-    let fields: [(&str, Val<'_>); 65] = [
+    let fields: [(&str, Val<'_>); 66] = [
         (
             "auto_clean_mem_threshold",
             Val::OptU64(s.auto_clean_mem_threshold.map(u64::from)),
@@ -810,6 +840,7 @@ pub(crate) fn serialize_settings(s: &VeltSettings) -> String {
             Val::OptU64(s.hunter_hotkey.map(|h| u64::from(h.encode()))),
         ),
         ("always_on_top", Val::Bool(s.always_on_top)),
+        ("default_run_as_admin", Val::Bool(s.default_run_as_admin)),
         ("default_tab", Val::U64(s.default_tab as u64)),
         ("tray_icon_style", Val::Str(s.tray_icon_style.as_str())),
         ("theme_dark", Val::Bool(s.theme_dark)),
@@ -1055,8 +1086,97 @@ fn extract_json_string(content: &str, key: &str) -> Option<String> {
     None
 }
 
+/// Older settings fields intentionally accept partial JSON. A consent-bearing
+/// field must not inherit that leniency. Recognize only the flat file format
+/// written above (scalars and arrays of strings), with one literal true at
+/// the top level. Invalid input still leaves the legacy fields recoverable.
+fn explicit_admin_default(content: &str) -> Option<bool> {
+    const KEY: &str = "default_run_as_admin";
+    if !content.contains(KEY) {
+        return Some(false);
+    }
+    fn ws(s: &str) -> &str {
+        s.trim_start_matches([' ', '\r', '\n', '\t'])
+    }
+    fn string(s: &str) -> Option<(&str, &str)> {
+        let s = s.strip_prefix('"')?;
+        let mut chars = s.char_indices();
+        while let Some((end, c)) = chars.next() {
+            match c {
+                '"' => return Some((&s[..end], ws(&s[end + 1..]))),
+                '\\' => match chars.next()?.1 {
+                    '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' => {}
+                    'u' => {
+                        let mut code = 0;
+                        for _ in 0..4 {
+                            code = code * 16 + chars.next()?.1.to_digit(16)?;
+                        }
+                        char::from_u32(code)?;
+                    }
+                    _ => return None,
+                },
+                '\0'..='\u{1f}' => return None,
+                _ => {}
+            }
+        }
+        None
+    }
+    fn value(s: &str) -> Option<&str> {
+        if s.starts_with('"') {
+            return Some(string(s)?.1);
+        }
+        if let Some(array) = s.strip_prefix('[') {
+            let mut rest = ws(array);
+            if !rest.starts_with(']') {
+                loop {
+                    rest = string(rest)?.1;
+                    let Some(next) = rest.strip_prefix(',') else {
+                        break;
+                    };
+                    rest = ws(next);
+                }
+            }
+            return Some(ws(rest.strip_prefix(']')?));
+        }
+        let end = s.find([',', '}', ' ', '\r', '\n', '\t'])?;
+        let token = &s[..end];
+        if !matches!(token, "true" | "false" | "null") {
+            let digits = token.strip_prefix('-').unwrap_or(token);
+            if digits.is_empty()
+                || (digits.len() > 1 && digits.starts_with('0'))
+                || !digits.bytes().all(|c| c.is_ascii_digit())
+            {
+                return None;
+            }
+        }
+        Some(ws(&s[end..]))
+    }
+
+    let mut rest = ws(ws(content).strip_prefix('{')?);
+    let mut seen = std::collections::HashSet::new();
+    let mut admin = false;
+    loop {
+        let (key, next) = string(rest)?;
+        if key.contains('\\') || !seen.insert(key) {
+            return None;
+        }
+        rest = ws(next.strip_prefix(':')?);
+        if key == KEY {
+            admin = rest.starts_with("true");
+        }
+        rest = value(rest)?;
+        if let Some(end) = rest.strip_prefix('}') {
+            return ws(end).is_empty().then_some(admin);
+        }
+        rest = ws(rest.strip_prefix(',')?);
+    }
+}
+
 pub(crate) fn parse_settings(content: &str) -> VeltSettings {
-    let mut s = VeltSettings::default();
+    let mut s = VeltSettings {
+        default_run_as_admin: explicit_admin_default(content).unwrap_or(false),
+        ..VeltSettings::default()
+    };
     let bool_fields: [(&str, &mut bool); 32] = [
         (
             "mem_target_working_sets",
@@ -1397,6 +1517,7 @@ mod tests {
         assert!(s.floating_pill_snap_edge && s.floating_pill_auto_hide_fullscreen);
         assert!(s.taskbar_display_auto_hide_fullscreen);
         assert!(!s.launch_at_startup && !s.auto_update);
+        assert!(!s.default_run_as_admin);
         assert!(!s.floating_pill_enabled && !s.taskbar_display_enabled && !s.always_on_top);
         assert!(!s.floating_pill_locked && !s.pill_click_through);
         assert!(
@@ -1515,6 +1636,49 @@ mod tests {
     }
 
     #[test]
+    fn default_run_permission_requires_unambiguous_explicit_consent() {
+        for input in [
+            "{}",
+            r#"{"launch_at_startup":true}"#,
+            r#"{"default_run_as_admin":"true"}"#,
+            r#"{"default_run_as_admin":1}"#,
+            r#"{"default_run_as_admin":true,}"#,
+            r#"{"default_run_as_admin":true,"broken":}"#,
+            r#"{"default_run_as_admin":true,"default_run_as_admin":false}"#,
+            r#"{"default_run_as_admin":true,"default_run_as_admi\u006e":true}"#,
+            r#"{"default_run_as_admin":trueX}"#,
+            r#"{"nested":{"default_run_as_admin":true}}"#,
+            r#"{"other":"\"default_run_as_admin\":true"}"#,
+            r#"{"default_run_as_admin":true}{}"#,
+        ] {
+            assert!(
+                !parse_settings_json(input).unwrap().default_run_as_admin,
+                "{input}"
+            );
+        }
+        let enabled = parse_settings_json(r#"{ "default_run_as_admin" : true }"#).unwrap();
+        assert!(enabled.default_run_as_admin);
+        let mut settings = enabled;
+        // The legacy name-list parser trims the ends; keep escapes inside the item.
+        settings.leak_ignored_processes = vec!["转义，\"\\\nexample.exe".into()];
+        let saved = serialize_settings_json(&settings);
+        assert_eq!(parse_settings_json(&saved), Some(settings));
+        assert!(!VeltSettings::default().default_run_as_admin);
+    }
+
+    #[test]
+    fn default_run_permission_excludes_unmarked_legacy_login() {
+        let exe = std::path::Path::new(r"C:\Apps\Velt\velt.exe");
+        assert!(unmarked_login_command(r#""C:\Apps\Velt\velt.exe""#, exe));
+        assert!(unmarked_login_command(r"c:\apps\velt\velt.exe", exe));
+        assert!(!unmarked_login_command(
+            r#""C:\Apps\Velt\velt.exe" --no-elevate --minimized"#,
+            exe
+        ));
+        assert!(!unmarked_login_command(r"C:\Other\velt.exe", exe));
+    }
+
+    #[test]
     fn settings_round_trip_serialization_and_parsing() {
         let s = VeltSettings {
             auto_clean_mem_threshold: Some(75),
@@ -1548,6 +1712,7 @@ mod tests {
             memory_clean_hotkey: HotkeyConfig::new(3, 0x4D),
             hunter_hotkey: HotkeyConfig::new(6, 0x48),
             always_on_top: true,
+            default_run_as_admin: true,
             default_tab: 7,
             tray_icon_style: TrayIconStyle::Number,
             theme_dark: true,
@@ -1693,6 +1858,7 @@ mod tests {
             memory_clean_hotkey: HotkeyConfig::new(6, 0x76),
             hunter_hotkey: None,
             always_on_top: true,
+            default_run_as_admin: true,
             default_tab: 7,
             tray_icon_style: TrayIconStyle::Sparkline,
             theme_dark: true,

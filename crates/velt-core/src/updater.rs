@@ -64,9 +64,34 @@ pub fn parse_semver(version: &str) -> Option<SemVer> {
     })
 }
 
+// This channel offers stable builds only. A stable release supersedes its RC;
+// build metadata never changes precedence and the API flag is checked separately.
+fn channel_version(raw: &str) -> Option<(SemVer, bool)> {
+    let version = raw.trim();
+    let version = version.strip_prefix(['v', 'V']).unwrap_or(version);
+    let (without_build, build) = version.split_once('+').unwrap_or((version, ""));
+    let (core, pre) = without_build.split_once('-').unwrap_or((without_build, ""));
+    let identifiers = |text: &str| {
+        text.split('.')
+            .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+    };
+    if (version.contains('+') && !identifiers(build))
+        || (without_build.contains('-') && !identifiers(pre))
+        || core.split('.').count() != 3
+        || core.split('.').any(|p| {
+            p.is_empty()
+                || (p.len() > 1 && p.starts_with('0'))
+                || !p.bytes().all(|b| b.is_ascii_digit())
+        })
+    {
+        return None;
+    }
+    Some((parse_semver(core)?, !pre.is_empty()))
+}
+
 pub fn is_newer_version(current: &str, candidate: &str) -> bool {
-    match (parse_semver(current), parse_semver(candidate)) {
-        (Some(cur), Some(cand)) => cand > cur,
+    match (channel_version(current), channel_version(candidate)) {
+        (Some((cur, preview)), Some((cand, false))) => cand > cur || (preview && cand == cur),
         _ => false,
     }
 }
@@ -592,7 +617,7 @@ pub(crate) fn parse_latest_release_json(
     let published_at = extract_top_level_string(json, "published_at");
     let prerelease = extract_top_level_bool(json, "prerelease");
     let (download_url, asset_size_bytes) = extract_matching_asset(json, arch_suffix);
-    let is_newer = is_newer_version(current_version, &tag_name);
+    let is_newer = prerelease != Some(true) && is_newer_version(current_version, &tag_name);
     Some(ReleaseInfo {
         tag_name,
         html_url,
@@ -686,7 +711,16 @@ pub fn check_latest_release(current_version: &str) -> Result<ReleaseInfo, String
     parse_tags_json(&text, current_version).ok_or_else(|| "未解析到可用版本信息".to_owned())
 }
 
+// Keep the update check and manual release page available, but fail closed at
+// both entry points. A checksum from the same release is not a publisher key.
+// Do not enable staging until authenticated metadata and an acknowledged,
+// reversible handoff have been implemented together.
+fn require_authenticated_update() -> Result<(), String> {
+    Err("尚未配置可信发布者签名，已保留当前版本。请从官方发布页核验后手动更新。".into())
+}
+
 pub fn download_and_apply_update(download_url: &str) -> Result<PathBuf, String> {
+    require_authenticated_update()?;
     let (status, bytes) = winhttp_get_bytes(download_url, None)?;
     if status != 200 {
         return Err(format!("下载更新失败（HTTP {status}）"));
@@ -805,6 +839,7 @@ fn replace_and_start(
 
 /// Runs in the staged copy of Velt; paths never pass through a command interpreter.
 pub fn run_update_helper(current: &Path, old_pid: u32) -> Result<(), String> {
+    require_authenticated_update()?;
     let helper = std::env::current_exe().map_err(|e| e.to_string())?;
     let parent = helper.parent().ok_or("无法确定更新目录")?;
     let _dir = StagingDir::open(parent).map_err(|e| e.to_string())?;
@@ -851,6 +886,35 @@ mod tests {
     use super::*;
     use std::os::windows::process::CommandExt;
     use std::process::Command;
+
+    #[test]
+    fn stable_channel_filters_previews_and_promotes_release_candidates() {
+        assert!(!is_newer_version("0.2.9", "v0.3.0-rc.1"));
+        assert!(is_newer_version("0.3.0-rc.1", "v0.3.0"));
+        assert!(!is_newer_version("0.3.0+old", "v0.3.0+new"));
+        assert!(!is_newer_version("0.2.0", "v01.0.0"));
+        assert!(!is_newer_version("0.2.0", "v0.3.0-"));
+        assert!(
+            !parse_latest_release_json(
+                r#"{"tag_name":"v0.4.0","prerelease":true}"#,
+                "0.2.9",
+                "-x64.exe"
+            )
+            .unwrap()
+            .is_newer
+        );
+    }
+
+    #[test]
+    fn unsigned_updates_stop_before_network_or_staging() {
+        assert!(require_authenticated_update().unwrap_err().contains("签名"));
+        assert!(download_and_apply_update("").unwrap_err().contains("签名"));
+        assert!(
+            run_update_helper(Path::new(""), 0)
+                .unwrap_err()
+                .contains("签名")
+        );
+    }
 
     #[test]
     fn semver_parses_and_compares_versions() {
