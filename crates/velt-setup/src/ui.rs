@@ -3,13 +3,16 @@ use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP, WM_CLOSE};
 
-use crate::config::{APP_VERSION, DEFAULT_INSTALL_DIR, normalize_install_dir};
+use crate::config::{
+    APP_VERSION, DEFAULT_INSTALL_DIR, normalize_install_dir, validate_install_dir,
+};
 use crate::ops::{
     InstallOptions, UninstallOptions, detect_installed_dir, is_installed_at, launch_velt,
-    run_install, run_uninstall, schedule_self_delete,
+    run_install, run_uninstall,
 };
 use crate::painter::{DrawCtx, PALETTE, Rect, TextStyle, rgba};
 
+pub const WORK_TIMER: usize = 0x401;
 pub const WIN_W: f32 = 560.0;
 pub const WIN_H: f32 = 420.0;
 pub const TITLEBAR_H: f32 = 36.0;
@@ -48,6 +51,7 @@ pub struct SharedProgress {
     pub fraction: f32,
     pub status: String,
     pub error: Option<String>,
+    finished: bool,
 }
 
 pub struct SetupUi {
@@ -67,12 +71,16 @@ pub struct SetupUi {
     pub pressed: Option<HitId>,
     pub installed_detected: bool,
     pub shared_progress: Arc<Mutex<SharedProgress>>,
-    pub pending_self_delete: bool,
+    account: String,
 }
 
 impl SetupUi {
     pub fn new(uninstall_mode: bool, cli_dir: Option<String>) -> Self {
-        let detected = detect_installed_dir();
+        let detected = if cli_dir.is_none() {
+            detect_installed_dir()
+        } else {
+            None
+        };
         let install_dir = cli_dir
             .or_else(|| detected.clone())
             .unwrap_or_else(|| DEFAULT_INSTALL_DIR.to_string());
@@ -89,7 +97,7 @@ impl SetupUi {
             start_menu_shortcut: true,
             autostart: false,
             replace_taskmgr: false,
-            launch_after: true,
+            launch_after: false,
             delete_user_data: false,
             progress: 0.0,
             status_text: String::new(),
@@ -98,7 +106,11 @@ impl SetupUi {
             pressed: None,
             installed_detected,
             shared_progress: Arc::new(Mutex::new(SharedProgress::default())),
-            pending_self_delete: false,
+            account: format!(
+                "{}\\{}",
+                std::env::var("USERDOMAIN").unwrap_or_default(),
+                std::env::var("USERNAME").unwrap_or_else(|_| "当前用户".into())
+            ),
         }
     }
 
@@ -150,7 +162,9 @@ impl SetupUi {
                 if self.installed_detected && rect_footer_left().contains(x, y) {
                     return Some(HitId::SecondaryBtn);
                 }
-                if rect_footer_primary().contains(x, y) {
+                if validate_install_dir(&self.install_dir).is_ok()
+                    && rect_footer_primary().contains(x, y)
+                {
                     return Some(HitId::PrimaryBtn);
                 }
                 None
@@ -254,8 +268,12 @@ impl SetupUi {
             HitId::PrimaryBtn => match self.screen {
                 Screen::InstallConfig => self.start_install(hwnd),
                 Screen::InstallDone => {
-                    if self.error_text.is_none() && self.launch_after {
-                        launch_velt(&self.install_dir);
+                    if self.error_text.is_none()
+                        && self.launch_after
+                        && let Err(e) = launch_velt(&self.install_dir)
+                    {
+                        self.error_text = Some(e);
+                        return false;
                     }
                     // SAFETY: Closes window upon completion.
                     unsafe {
@@ -276,12 +294,10 @@ impl SetupUi {
     }
 
     fn start_install(&mut self, hwnd: HWND) {
+        if validate_install_dir(&self.install_dir).is_err() {
+            return;
+        }
         self.install_dir = normalize_install_dir(&self.install_dir);
-        self.screen = Screen::InstallProgress;
-        self.progress = 0.05;
-        self.status_text = "正在准备安装...".to_string();
-        self.error_text = None;
-
         let opts = InstallOptions {
             install_dir: self.install_dir.clone(),
             desktop_shortcut: self.desktop_shortcut,
@@ -289,95 +305,116 @@ impl SetupUi {
             autostart: self.autostart,
             replace_taskmgr: self.replace_taskmgr,
         };
-        let shared = Arc::clone(&self.shared_progress);
-        let hwnd_raw = hwnd.0 as usize;
-
-        std::thread::spawn(move || {
-            let post = |msg: u32| {
-                // SAFETY: Posts progress/completion notification to the UI window handle.
-                unsafe {
-                    let _ = PostMessageW(Some(HWND(hwnd_raw as *mut _)), msg, WPARAM(0), LPARAM(0));
-                }
-            };
-            let result = run_install(&opts, |frac, text| {
-                if let Ok(mut guard) = shared.lock() {
-                    guard.fraction = frac;
-                    guard.status = text.to_string();
-                }
-                post(WM_APP_PROGRESS);
-            });
-            if let Ok(mut guard) = shared.lock() {
-                guard.error = result.err();
-            }
-            post(WM_APP_WORK_DONE);
-        });
+        self.screen = Screen::InstallProgress;
+        self.begin_worker(hwnd, move |progress| run_install(&opts, progress));
     }
 
     fn start_uninstall(&mut self, hwnd: HWND) {
-        self.install_dir = normalize_install_dir(&self.install_dir);
-        self.screen = Screen::UninstallProgress;
-        self.progress = 0.05;
-        self.status_text = "正在准备卸载...".to_string();
-        self.error_text = None;
-
         let opts = UninstallOptions {
             install_dir: self.install_dir.clone(),
             delete_user_data: self.delete_user_data,
         };
+        self.screen = Screen::UninstallProgress;
+        self.begin_worker(hwnd, move |progress| run_uninstall(&opts, progress));
+    }
+
+    fn begin_worker(
+        &mut self,
+        hwnd: HWND,
+        work: impl FnOnce(&mut dyn FnMut(f32, &str)) -> Result<(), String> + Send + 'static,
+    ) {
+        use windows::Win32::UI::WindowsAndMessaging::SetTimer;
+        self.progress = 0.05;
+        self.status_text = "正在检查安装位置与账户…".into();
+        self.error_text = None;
+        self.shared_progress = Arc::new(Mutex::new(SharedProgress::default()));
+        // SAFETY: the timer belongs to this live UI window and is cancelled
+        // by the UI on completion; a lost final PostMessage is not fatal.
+        if unsafe { SetTimer(Some(hwnd), WORK_TIMER, 250, None) } == 0 {
+            self.worker_failed("无法启动进度监控，尚未开始操作。".into());
+            return;
+        }
         let shared = Arc::clone(&self.shared_progress);
         let hwnd_raw = hwnd.0 as usize;
-
-        std::thread::spawn(move || {
-            let post = |msg: u32| {
-                // SAFETY: Posts progress/completion notification to the UI window handle.
-                unsafe {
-                    let _ = PostMessageW(Some(HWND(hwnd_raw as *mut _)), msg, WPARAM(0), LPARAM(0));
-                }
-            };
-            let result = run_uninstall(&opts, |frac, text| {
-                if let Ok(mut guard) = shared.lock() {
-                    guard.fraction = frac;
-                    guard.status = text.to_string();
-                }
-                post(WM_APP_PROGRESS);
-            });
-            if let Ok(mut guard) = shared.lock() {
+        let spawned = std::thread::Builder::new()
+            .name("velt-maintenance".into())
+            .spawn(move || {
+                let post = |msg| {
+                    // SAFETY: asynchronous notification only; no pointer is sent.
+                    unsafe {
+                        let _ =
+                            PostMessageW(Some(HWND(hwnd_raw as *mut _)), msg, WPARAM(0), LPARAM(0));
+                    }
+                };
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    work(&mut |frac, text| {
+                        let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.fraction = frac;
+                        guard.status = text.into();
+                        drop(guard);
+                        post(WM_APP_PROGRESS);
+                    })
+                }))
+                .unwrap_or_else(|_| Err("维护线程异常退出，请检查安装状态。".into()));
+                let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
                 guard.error = result.err();
-            }
-            post(WM_APP_WORK_DONE);
-        });
+                guard.finished = true;
+                drop(guard);
+                post(WM_APP_WORK_DONE);
+            });
+        if let Err(e) = spawned {
+            self.worker_failed(format!("无法启动维护线程：{e}"));
+        }
+    }
+
+    fn worker_failed(&mut self, message: String) {
+        let mut guard = self
+            .shared_progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.finished = true;
+        guard.error = Some(message);
+        drop(guard);
+        self.finish_work();
     }
 
     pub fn sync_progress(&mut self) {
-        if let Ok(guard) = self.shared_progress.lock() {
+        if self.can_close() {
+            return;
+        }
+        {
+            let guard = self
+                .shared_progress
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             self.progress = guard.fraction;
             if !guard.status.is_empty() {
                 self.status_text = guard.status.clone();
             }
         }
+        self.finish_work();
     }
 
     pub fn finish_work(&mut self) {
-        if let Ok(mut guard) = self.shared_progress.lock() {
+        if self.can_close() {
+            return;
+        }
+        let mut guard = self
+            .shared_progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !guard.finished && guard.error.is_none() {
+            return;
+        }
+        self.error_text = guard.error.take();
+        if self.error_text.is_none() {
             self.progress = 1.0;
-            self.error_text = guard.error.take();
         }
-        match self.screen {
-            Screen::InstallProgress => self.screen = Screen::InstallDone,
-            Screen::UninstallProgress => {
-                if self.error_text.is_none() {
-                    self.pending_self_delete = true;
-                }
-                self.screen = Screen::UninstallDone;
-            }
-            _ => {}
-        }
-    }
-
-    pub fn on_destroy(&self) {
-        if self.pending_self_delete {
-            schedule_self_delete(&self.install_dir);
-        }
+        self.screen = if self.screen == Screen::InstallProgress {
+            Screen::InstallDone
+        } else {
+            Screen::UninstallDone
+        };
     }
 
     pub fn render(&self, ctx: &DrawCtx<'_>) {
@@ -483,7 +520,7 @@ impl SetupUi {
         self.draw_brand_header(
             ctx,
             &format!("Velt v{APP_VERSION}"),
-            "轻量级 Windows 任务管理器",
+            &format!("全机安装 · 账户 {} · 请先退出 Velt", self.account),
         );
 
         ctx.draw_text(
@@ -546,16 +583,29 @@ impl SetupUi {
             rect_check(2),
             HitId::CheckAutostart,
             self.autostart,
-            "开机自动启动",
+            if self.installed_detected {
+                "启用自启（不选保留原设置）"
+            } else {
+                "开机自动启动"
+            },
         );
         self.draw_checkbox(
             ctx,
             rect_check(3),
             HitId::CheckTaskmgr,
             self.replace_taskmgr,
-            "设为默认任务管理器",
+            "全机默认任务管理器（不选保留）",
         );
 
+        if validate_install_dir(&self.install_dir).is_err() {
+            ctx.draw_text(
+                "请填写有效的绝对目录。不会自动改用默认位置。",
+                Rect::new(28.0, 354.0, 504.0, 38.0),
+                TextStyle::Small,
+                PALETTE.danger,
+            );
+            return;
+        }
         if self.installed_detected {
             self.draw_secondary_button(ctx, rect_footer_left(), HitId::SecondaryBtn, "卸载");
             self.draw_primary_button(
@@ -646,7 +696,7 @@ impl SetupUi {
                 PALETTE.danger,
             );
             ctx.draw_text(
-                "安装未能完成",
+                "安装结果需要确认",
                 Rect::new(102.0, 104.0, 404.0, 26.0),
                 TextStyle::Heading,
                 PALETTE.text_1,
@@ -697,7 +747,10 @@ impl SetupUi {
         ctx.fill_round_rect(card_r, 10.0, PALETTE.card);
         ctx.stroke_round_rect(card_r, 10.0, 1.0, PALETTE.border);
         ctx.draw_text(
-            "卸载将自动恢复默认任务管理器、清理开机自启与快捷方式，并移除安装目录下的程序文件。",
+            &format!(
+                "全机程序及本安装绑定；仅处理 {} 的自启及快捷方式。请先退出 Velt。",
+                self.account
+            ),
             Rect::new(48.0, 150.0, 464.0, 42.0),
             TextStyle::Small,
             PALETTE.text_2,
@@ -707,7 +760,7 @@ impl SetupUi {
             rect_delete_data_check(),
             HitId::CheckDeleteData,
             self.delete_user_data,
-            "同时删除 %APPDATA%\\Velt 用户配置与历史记录",
+            "清理 %APPDATA%\\Velt 的设置、历史、规则和关注（保留 Pulse）",
         );
 
         self.draw_secondary_button(ctx, rect_footer_cancel(), HitId::SecondaryBtn, "取消");
@@ -727,7 +780,7 @@ impl SetupUi {
 
         if let Some(err) = &self.error_text {
             ctx.draw_text(
-                "卸载未能完成",
+                "卸载结果需要确认",
                 Rect::new(52.0, 104.0, 456.0, 26.0),
                 TextStyle::Heading,
                 PALETTE.text_1,
@@ -749,7 +802,7 @@ impl SetupUi {
                 PALETTE.text_1,
             );
             ctx.draw_text(
-                "Velt 已从您的设备中安全移除。",
+                "已移除主程序。运行中的卸载器重启后清理，其他文件保留。",
                 Rect::new(102.0, 138.0, 404.0, 24.0),
                 TextStyle::Small,
                 PALETTE.text_2,
@@ -891,6 +944,28 @@ mod tests {
             assert!(ui.can_close());
             assert!(ui.error_text.is_some());
         }
+    }
+
+    #[test]
+    fn late_or_lost_completion_never_reopens_work_or_clears_errors() {
+        let mut ui = SetupUi::new(false, Some(String::new()));
+        assert!(ui.hit_test(450.0, 370.0).is_none());
+        ui.screen = Screen::InstallProgress;
+        ui.finish_work();
+        assert!(!ui.can_close());
+        {
+            let mut guard = ui.shared_progress.lock().unwrap();
+            guard.finished = true;
+            guard.error = Some("injected".into());
+        }
+        ui.sync_progress();
+        assert!(ui.can_close());
+        ui.finish_work();
+        assert_eq!(ui.error_text.as_deref(), Some("injected"));
+        ui.screen = Screen::UninstallProgress;
+        ui.worker_failed("spawn".into());
+        assert!(ui.can_close());
+        assert_eq!(ui.error_text.as_deref(), Some("spawn"));
     }
 
     #[test]

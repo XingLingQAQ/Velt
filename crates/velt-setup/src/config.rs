@@ -25,26 +25,41 @@ where
         install_dir: None,
     };
     let mut iter = args.into_iter();
+    let mut first = true;
     while let Some(arg) = iter.next() {
         let s = arg.as_ref();
+        if std::mem::take(&mut first) && s.eq_ignore_ascii_case("velt-setup.exe") {
+            continue;
+        }
         if s.eq_ignore_ascii_case("--uninstall") || s.eq_ignore_ascii_case("/uninstall") {
+            if opts.uninstall {
+                return Err("请勿重复指定卸载参数");
+            }
             opts.uninstall = true;
         } else if let Some(val) = s
             .strip_prefix("--install-dir=")
             .or_else(|| s.strip_prefix("--dir="))
         {
+            if opts.install_dir.is_some() {
+                return Err("请勿重复指定目录");
+            }
             validate_install_dir(val)?;
             let norm = normalize_install_dir(val);
             if !norm.is_empty() {
                 opts.install_dir = Some(norm);
             }
         } else if s.eq_ignore_ascii_case("--install-dir") || s.eq_ignore_ascii_case("--dir") {
+            if opts.install_dir.is_some() {
+                return Err("请勿重复指定目录");
+            }
             let next = iter.next().ok_or("请提供安装目录的完整路径")?;
             validate_install_dir(next.as_ref())?;
             let norm = normalize_install_dir(next.as_ref());
             if !norm.is_empty() {
                 opts.install_dir = Some(norm);
             }
+        } else {
+            return Err("未知参数。使用 --uninstall 或 --install-dir <绝对目录>。");
         }
     }
     Ok(opts)
@@ -72,7 +87,7 @@ pub fn normalize_install_dir(raw: &str) -> String {
     }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return DEFAULT_INSTALL_DIR.to_string();
+        return String::new();
     }
     let replaced = trimmed.replace('/', "\\");
     // Preserve drive root like "C:\"
@@ -81,7 +96,7 @@ pub fn normalize_install_dir(raw: &str) -> String {
     }
     let stripped = replaced.trim_end_matches('\\');
     if stripped.is_empty() {
-        DEFAULT_INSTALL_DIR.to_string()
+        String::new()
     } else {
         stripped.to_string()
     }
@@ -108,8 +123,12 @@ pub fn build_uninstall_entry(install_dir: &str, total_bytes: u64) -> UninstallEn
         display_version: APP_VERSION.to_string(),
         publisher: APP_PUBLISHER.to_string(),
         display_icon: format!("{},0", exe_path.display()),
-        install_location: dir,
-        uninstall_string: format!("\"{}\" --uninstall", uninstall_exe.display()),
+        install_location: dir.clone(),
+        uninstall_string: format!(
+            "\"{}\" --uninstall --install-dir \"{}\"",
+            uninstall_exe.display(),
+            dir
+        ),
         estimated_size_kb,
     }
 }
@@ -174,8 +193,11 @@ mod tests {
 
     #[test]
     fn normalize_install_dir_trims_and_preserves_drive_root() {
-        assert_eq!(normalize_install_dir(""), DEFAULT_INSTALL_DIR);
-        assert_eq!(normalize_install_dir("   "), DEFAULT_INSTALL_DIR);
+        assert!(normalize_install_dir("").is_empty());
+        assert!(normalize_install_dir("   ").is_empty());
+        assert!(parse_args(["--unknown"]).is_err());
+        assert!(parse_args(["--uninstall", "--uninstall"]).is_err());
+        assert!(parse_args(["--dir", r"C:\One", "--dir", r"D:\Two"]).is_err());
         assert_eq!(
             normalize_install_dir("  C:/Program Files/Velt/  "),
             r"C:\Program Files\Velt"
@@ -194,7 +216,7 @@ mod tests {
         assert_eq!(entry.display_icon, r"C:\Program Files\Velt\velt.exe,0");
         assert_eq!(
             entry.uninstall_string,
-            r#""C:\Program Files\Velt\uninstall.exe" --uninstall"#
+            r#""C:\Program Files\Velt\uninstall.exe" --uninstall --install-dir "C:\Program Files\Velt""#
         );
         assert_eq!(entry.estimated_size_kb, 2048);
     }

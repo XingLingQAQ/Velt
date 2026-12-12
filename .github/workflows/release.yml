@@ -12,17 +12,53 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  source:
+    name: Resolve one stable version and commit
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+      tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: resolve
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          [[ "$INPUT_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          sha=$(git rev-parse --verify "refs/tags/$INPUT_TAG^{commit}")
+          git checkout --detach "$sha"
+          python3 - <<'PY'
+          import os, tomllib
+          from xml.etree import ElementTree as ET
+          version = tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"]
+          if os.environ["INPUT_TAG"] != "v" + version:
+              raise SystemExit("tag / Cargo version mismatch")
+          for path in ["crates/velt-app/velt.manifest","crates/velt-setup/velt-setup.manifest"]:
+              if ET.parse(path).find("{*}assemblyIdentity").get("version") != version + ".0":
+                  raise SystemExit("manifest version mismatch")
+          PY
+          printf 'sha=%s\ntag=%s\n' "$sha" "$INPUT_TAG" >> "$GITHUB_OUTPUT"
+
   ci:
-    name: CI Gate
+    needs: source
     uses: ./.github/workflows/ci.yml
+    with:
+      commit: ${{ needs.source.outputs.sha }}
 
   build:
     name: Build (${{ matrix.arch }})
-    needs: ci
+    needs: [source, ci]
     runs-on: windows-latest
+    env:
+      RELEASE_TAG: ${{ needs.source.outputs.tag }}
     strategy:
       fail-fast: false
       matrix:
@@ -31,90 +67,58 @@ jobs:
             arch: x64
           - target: aarch64-pc-windows-msvc
             arch: arm64
-
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Resolve release tag
-        shell: bash
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.tag }}" ]; then
-            echo "RELEASE_TAG=${{ inputs.tag }}" >> "$GITHUB_ENV"
-          else
-            echo "RELEASE_TAG=${{ github.ref_name }}" >> "$GITHUB_ENV"
-          fi
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@nightly
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.source.outputs.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.99.1
         with:
           targets: ${{ matrix.target }}
-          components: rust-src
-
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: nightly-${{ matrix.target }}
-
-      - name: Build portable velt.exe (${{ matrix.arch }})
-        shell: bash
-        env:
-          RUSTFLAGS: "-Zunstable-options -Cpanic=immediate-abort -Zlocation-detail=none -Zfmt-debug=none -Cllvm-args=-enable-ipra --cfg windows_slim_errors -Clink-arg=/OPT:REF -Clink-arg=/OPT:ICF -Clink-arg=/DEBUG:NONE -Clink-arg=/NOCOFFGRPINFO"
-        run: |
-          cargo build --release --target ${{ matrix.target }} -Z build-std=std,panic_abort -Z build-std-features=optimize_for_size -p velt-app
-
-      - name: Verify embedded RT_MANIFEST (${{ matrix.arch }})
+      - name: Build locked pair and inspect both PE resources and actual embedded data
         shell: pwsh
         run: |
-          $exe = "target/${{ matrix.target }}/release/velt.exe"
-          $bytes = [System.IO.File]::ReadAllBytes($exe)
-          $text = [System.Text.Encoding]::ASCII.GetString($bytes)
-          if ($text -notmatch 'requestedExecutionLevel\s+level="asInvoker"') {
-            Write-Error "Missing embedded asInvoker RT_MANIFEST in $exe"
-            exit 1
-          }
-          Write-Host "Verified embedded asInvoker RT_MANIFEST in $exe ($($bytes.Length) bytes)"
-
-      - name: Build custom installer (${{ matrix.arch }})
-        shell: bash
-        env:
-          VELT_PAYLOAD_PATH: ${{ github.workspace }}/target/${{ matrix.target }}/release/velt.exe
-          RUSTFLAGS: "-Zunstable-options -Cpanic=immediate-abort -Zlocation-detail=none -Zfmt-debug=none -Cllvm-args=-enable-ipra --cfg windows_slim_errors -Clink-arg=/OPT:REF -Clink-arg=/OPT:ICF -Clink-arg=/DEBUG:NONE -Clink-arg=/NOCOFFGRPINFO"
-        run: |
-          cargo build --release --target ${{ matrix.target }} -Z build-std=std,panic_abort -Z build-std-features=optimize_for_size -p velt-setup
-
-      - name: Stage release binaries
-        shell: bash
-        run: |
-          mkdir -p dist
-          cp "target/${{ matrix.target }}/release/velt.exe" "dist/velt-${RELEASE_TAG}-${{ matrix.arch }}.exe"
-          cp "target/${{ matrix.target }}/release/velt-setup.exe" "dist/velt-${RELEASE_TAG}-${{ matrix.arch }}-setup.exe"
-
-      - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+          $target = "${{ matrix.target }}"
+          $dir = Join-Path $env:RUNNER_TEMP "velt-build-$target"
+          $release = Join-Path $dir "$target/release"
+          cargo build --locked --release --target $target --target-dir $dir -p velt-app
+          if ($LASTEXITCODE) {exit $LASTEXITCODE}
+          $env:VELT_PAYLOAD_PATH = Join-Path $release "velt.exe"
+          $before = (Get-FileHash -LiteralPath $env:VELT_PAYLOAD_PATH).Hash
+          cargo build --locked --release --target $target --target-dir $dir -p velt-setup
+          if ($LASTEXITCODE) {exit $LASTEXITCODE}
+          python scripts/verify-pair.py $release "${{ matrix.arch }}" $env:RELEASE_TAG
+          if ($LASTEXITCODE) {exit $LASTEXITCODE}
+          if ((Get-FileHash -LiteralPath $env:VELT_PAYLOAD_PATH).Hash -ne $before) {throw 'portable changed'}
+          $out = Join-Path $env:RUNNER_TEMP 'velt-verified'
+          New-Item -ItemType Directory -Path $out -ErrorAction Stop
+          $stem = "velt-$env:RELEASE_TAG-${{ matrix.arch }}"
+          Copy-Item -LiteralPath $env:VELT_PAYLOAD_PATH -Destination (Join-Path $out "$stem.exe")
+          Copy-Item -LiteralPath (Join-Path $release 'velt-setup.exe') -Destination (Join-Path $out "$stem-setup.exe")
+      - uses: actions/upload-artifact@v4
         with:
           name: velt-${{ matrix.arch }}
-          path: dist/*.exe
+          path: ${{ runner.temp }}/velt-verified/*.exe
+          if-no-files-found: error
 
   publish:
     name: Publish GitHub Release
-    needs: [ci, build]
+    needs: [source, ci, build]
     runs-on: ubuntu-latest
-
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ needs.source.outputs.tag }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
+          ref: ${{ needs.source.outputs.sha }}
           fetch-depth: 0
-
-      - name: Resolve release tag
+          persist-credentials: false
+      - name: Recheck tag assignment
         shell: bash
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.tag }}" ]; then
-            echo "RELEASE_TAG=${{ inputs.tag }}" >> "$GITHUB_ENV"
-          else
-            echo "RELEASE_TAG=${{ github.ref_name }}" >> "$GITHUB_ENV"
-          fi
+          test "$(git rev-parse --verify "refs/tags/$RELEASE_TAG^{commit}")" = "$(git rev-parse HEAD)"
 
       - name: Download all artifacts
         uses: actions/download-artifact@v4
@@ -126,7 +130,14 @@ jobs:
         shell: bash
         working-directory: release-assets
         run: |
+          set -euo pipefail
+          for arch in x64 arm64; do
+            test -s "velt-$RELEASE_TAG-$arch.exe"
+            test -s "velt-$RELEASE_TAG-$arch-setup.exe"
+          done
+          test "$(find . -type f | wc -l)" = "4"
           sha256sum *.exe > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Generate Release Notes
@@ -148,16 +159,6 @@ jobs:
               prev_tag = run_git("describe", "--tags", "--abbrev=0", "--match", "v*", f"{tag}^")
           except subprocess.CalledProcessError:
               pass
-
-          if not prev_tag:
-              try:
-                  all_tags = run_git("tag", "--list", "v*", "--sort=-v:refname").splitlines()
-                  for t in all_tags:
-                      if t and t != tag:
-                          prev_tag = t
-                          break
-              except subprocess.CalledProcessError:
-                  prev_tag = ""
 
           rev_range = f"{prev_tag}..{tag}" if prev_tag else tag
           log_output = run_git("log", "--no-merges", "--pretty=format:%h%x09%s", rev_range)
@@ -223,7 +224,7 @@ jobs:
           lines.append("### 安装包与校验文件")
           for fname, desc in expected_files:
               fpath = assets_dir / fname
-              size_str = fmt_size(fpath.stat().st_size) if fpath.exists() else "未知大小"
+              size_str = fmt_size(fpath.stat().st_size)
               lines.append(f"- `{fname}` ({size_str}) — {desc}")
           sums_path = assets_dir / "SHA256SUMS.txt"
           sums_size = fmt_size(sums_path.stat().st_size) if sums_path.exists() else "未知大小"
@@ -239,7 +240,7 @@ jobs:
 
           lines.append("### 提示")
           lines.append(
-              "如果此前开启了「替换系统任务管理器（IFEO）」，应用内更新、覆盖安装和卸载都会自动同步或恢复原生任务管理器；若遇到极端异常需要手动恢复，请以管理员身份运行 `velt.exe --recover-taskmgr`。"
+              "请先正常退出 Velt，再核对安装目录与版本。应用内只检查更新，不自动安装；同源 SHA-256 不能代替发布者签名。"
           )
           lines.append("")
 
@@ -255,9 +256,6 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           TAG="${RELEASE_TAG}"
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release edit "${TAG}" --notes-file release_notes.md
-            gh release upload "${TAG}" release-assets/*.exe release-assets/SHA256SUMS.txt --clobber
-          else
-            gh release create "${TAG}" release-assets/*.exe release-assets/SHA256SUMS.txt --title "Velt ${TAG}" --notes-file release_notes.md
-          fi
+          set -euo pipefail
+          test "$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)" = "$(git rev-parse HEAD)"
+          gh release create "$TAG" release-assets/*.exe release-assets/SHA256SUMS.txt --verify-tag --title "Velt $TAG" --notes-file release_notes.md

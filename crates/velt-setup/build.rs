@@ -101,23 +101,27 @@ fn escape_path(p: &Path) -> String {
         .replace('\\', "/")
 }
 
-fn resolve_velt_exe(manifest_dir: &Path) -> Option<PathBuf> {
-    if let Ok(custom) = env::var("VELT_PAYLOAD_PATH") {
-        let p = PathBuf::from(custom);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    let default_path = manifest_dir
-        .join("..")
-        .join("..")
-        .join("target")
-        .join("release")
-        .join("velt.exe");
-    if default_path.is_file() {
-        return Some(default_path);
-    }
-    None
+#[path = "payload_codec.rs"]
+mod payload_codec;
+
+fn payload_matches(raw: &[u8], target_arch: &str, version: &str) -> bool {
+    let machine = match target_arch {
+        "x86_64" => 0x8664u16,
+        "aarch64" => 0xaa64u16,
+        _ => return false,
+    };
+    let Some(offset) = raw.get(60..64) else {
+        return false;
+    };
+    let pe = u32::from_le_bytes(offset.try_into().unwrap()) as usize;
+    let marker = |value: &str| raw.windows(value.len()).any(|x| x == value.as_bytes());
+    raw.starts_with(b"MZ")
+        && raw.get(pe..).is_some_and(|h| {
+            h.starts_with(b"PE\0\0") && h.get(4..6) == Some(&machine.to_le_bytes())
+        })
+        && marker("name=\"Velt.TaskManager\"")
+        && marker(&format!("version=\"{version}.0\""))
+        && marker("level=\"asInvoker\"")
 }
 
 fn main() {
@@ -125,19 +129,36 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
 
     println!("cargo:rerun-if-env-changed=VELT_PAYLOAD_PATH");
-    let default_velt_exe = manifest_dir
-        .join("..")
-        .join("..")
-        .join("target")
-        .join("release")
-        .join("velt.exe");
-    println!("cargo:rerun-if-changed={}", default_velt_exe.display());
-
+    let input = env::var_os("VELT_PAYLOAD_PATH").map(PathBuf::from);
+    let is_release = env::var("PROFILE").as_deref() == Ok("release");
+    assert!(
+        !is_release || input.is_some(),
+        "Release setup requires VELT_PAYLOAD_PATH pointing to the freshly built velt.exe; no target-directory fallback"
+    );
+    println!("cargo:rerun-if-changed=payload_codec.rs");
     let embedded_rs = out_dir.join("embedded_payload.rs");
-    if let Some(velt_exe) = resolve_velt_exe(&manifest_dir) {
+    if let Some(velt_exe) = input {
+        assert!(
+            velt_exe.is_absolute() && velt_exe.is_file(),
+            "VELT_PAYLOAD_PATH must identify an existing absolute file"
+        );
         println!("cargo:rerun-if-changed={}", velt_exe.display());
         let raw_bytes = std::fs::read(&velt_exe).expect("failed to read velt.exe");
+        assert!(
+            payload_matches(
+                &raw_bytes,
+                &env::var("CARGO_CFG_TARGET_ARCH").unwrap(),
+                env!("CARGO_PKG_VERSION")
+            ),
+            "Payload must match Velt product, target architecture, version and asInvoker manifest"
+        );
         let compressed = compress_lzms(&raw_bytes);
+        let decoded = payload_codec::decompress_lzms(&compressed, raw_bytes.len())
+            .expect("LZMS verification failed");
+        assert!(
+            decoded == raw_bytes,
+            "Payload differs after LZMS round trip"
+        );
         let compressed_path = out_dir.join("velt.exe.lzms");
         std::fs::write(&compressed_path, &compressed).expect("failed to write velt.exe.lzms");
         let escaped = escape_path(&compressed_path);
@@ -160,14 +181,18 @@ fn main() {
     println!("cargo:rerun-if-changed={}", ico_path.display());
     println!("cargo:rerun-if-changed={}", manifest_path.display());
 
-    let is_release = env::var("PROFILE").as_deref() == Ok("release");
     let has_ico = ico_path.is_file();
+    assert!(
+        !is_release || (has_ico && manifest_path.is_file()),
+        "Release setup resources missing"
+    );
     let has_manifest = manifest_path.is_file() && is_release;
     if !has_ico && !has_manifest {
         return;
     }
 
     let Some(rc_exe) = find_rc_exe() else {
+        assert!(!is_release, "Release setup needs Windows SDK rc.exe");
         println!("cargo:warning=rc.exe not found; skipping Windows resource embedding");
         return;
     };

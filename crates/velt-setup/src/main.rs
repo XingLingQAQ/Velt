@@ -8,6 +8,8 @@ mod config;
 mod ops;
 mod painter;
 mod payload;
+#[path = "../payload_codec.rs"]
+mod payload_codec;
 mod ui;
 
 use std::cell::RefCell;
@@ -69,7 +71,7 @@ fn invalidate(hwnd: HWND) {
     }
 }
 
-fn main() {
+fn main() -> std::process::ExitCode {
     let cli = match parse_args(std::env::args().skip(1)) {
         Ok(cli) => cli,
         Err(message) => {
@@ -83,7 +85,7 @@ fn main() {
                     windows::Win32::UI::WindowsAndMessaging::MB_ICONERROR,
                 );
             }
-            return;
+            return std::process::ExitCode::from(2);
         }
     };
 
@@ -176,11 +178,27 @@ fn main() {
         let _ = ShowWindow(hwnd, SW_SHOW);
 
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+        loop {
+            match GetMessageW(&mut msg, None, 0, 0).0 {
+                -1 => return std::process::ExitCode::FAILURE,
+                0 => break,
+                _ => {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
         }
-        state.borrow_mut().ui.on_destroy();
+        let ui = &state.borrow().ui;
+        if ui.error_text.is_some() {
+            std::process::ExitCode::FAILURE
+        } else if matches!(
+            ui.screen,
+            ui::Screen::InstallDone | ui::Screen::UninstallDone
+        ) {
+            std::process::ExitCode::SUCCESS
+        } else {
+            std::process::ExitCode::from(3)
+        }
     }
 }
 
@@ -361,6 +379,20 @@ unsafe extern "system" fn wnd_proc(
                     rc.bottom - rc.top,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
+            }
+            invalidate(hwnd);
+            LRESULT(0)
+        }
+        windows::Win32::UI::WindowsAndMessaging::WM_TIMER if wparam.0 == ui::WORK_TIMER => {
+            state.ui.sync_progress();
+            if state.ui.can_close() {
+                // SAFETY: timer is owned by this window; no worker remains.
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(
+                        Some(hwnd),
+                        ui::WORK_TIMER,
+                    );
+                }
             }
             invalidate(hwnd);
             LRESULT(0)
