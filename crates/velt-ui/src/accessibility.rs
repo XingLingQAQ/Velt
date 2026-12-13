@@ -529,6 +529,7 @@ impl VeltUi {
             a11y.palette_name.into()
         } else if let Some(layer) = layer {
             match layer {
+                Layer::Onboarding => i18n.onboarding.dialog_name.into(),
                 Layer::Restart => a11y.restart_confirm_name.into(),
                 Layer::Run => ms.run_title.into(),
                 Layer::Wait => format!(
@@ -684,6 +685,84 @@ impl VeltUi {
                     A::DismissUpdatePopup => a11y.dismiss_update,
                     A::OpenReleasePage if i == 1 => i18n.ui_nav.update_btn_changelog,
                     A::OpenReleasePage => i18n.ui_nav.update_btn_release_page,
+                    A::SetLanguage(lang) => {
+                        check = Some(self.language == lang);
+                        if lang == velt_core::i18n::Language::Auto {
+                            i18n.ui_settings.lang_follow_system
+                        } else {
+                            lang.resolve().meta().native_name
+                        }
+                    }
+                    A::SetThemeFollowSystem => {
+                        check = Some(self.theme_follow_system);
+                        i18n.onboarding.theme_system
+                    }
+                    A::SetThemeDark(dark) => {
+                        check = Some(
+                            !self.theme_follow_system
+                                && (self.theme.mode == crate::ThemeMode::Dark) == dark,
+                        );
+                        if dark {
+                            i18n.onboarding.theme_dark
+                        } else {
+                            i18n.onboarding.theme_light
+                        }
+                    }
+                    A::SetDefaultRunAsAdmin(admin) => {
+                        check = Some(self.default_run_as_admin == admin);
+                        if admin {
+                            i18n.ui_settings.perm_admin
+                        } else {
+                            i18n.ui_settings.perm_standard
+                        }
+                    }
+                    A::SetAutostartStrategy(strat) => {
+                        let cur =
+                            if matches!(self.elevated_autostart, crate::AutostartState::Enabled) {
+                                2u8
+                            } else if matches!(
+                                self.launch_at_startup,
+                                crate::AutostartState::Enabled
+                            ) {
+                                1u8
+                            } else {
+                                0u8
+                            };
+                        check = Some(cur == strat);
+                        match strat {
+                            1 => i18n.ui_settings.autostart_standard,
+                            2 => i18n.ui_settings.autostart_admin,
+                            _ => i18n.ui_settings.autostart_off,
+                        }
+                    }
+                    A::ToggleIfeo => {
+                        check = Some(self.ifeo_enabled);
+                        i18n.onboarding.row_ifeo_title
+                    }
+                    A::ToggleFloatingPill => {
+                        check = Some(self.floating_pill_enabled);
+                        i18n.onboarding.row_floating_pill_title
+                    }
+                    A::ToggleTaskbarDisplay => {
+                        check = Some(self.taskbar_display_enabled);
+                        i18n.onboarding.row_taskbar_capsule_title
+                    }
+                    A::SetSampleInterval(ms) => {
+                        check = Some(match ms {
+                            500 => self.sample_interval_ms <= 500,
+                            2000 => self.sample_interval_ms >= 2000,
+                            _ => self.sample_interval_ms > 500 && self.sample_interval_ms < 2000,
+                        });
+                        match ms {
+                            500 => i18n.ui_settings.interval_05s,
+                            2000 => i18n.ui_settings.interval_20s,
+                            _ => i18n.ui_settings.interval_10s,
+                        }
+                    }
+                    A::SkipOnboarding => i18n.onboarding.btn_skip,
+                    A::OnboardingPrevStep => i18n.onboarding.btn_back,
+                    A::OnboardingNextStep => i18n.onboarding.btn_next,
+                    A::CompleteOnboarding => i18n.onboarding.btn_get_started,
                     _ => continue,
                 };
                 let kind = if act == A::FocusRunInput {

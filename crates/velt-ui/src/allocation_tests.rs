@@ -1959,3 +1959,32 @@ fn extra_process_columns_warmed_frames_do_not_allocate() -> Result<(), Box<dyn s
     }
     result
 }
+
+#[test]
+fn onboarding_wizard_steps_have_zero_allocation_steady_frames()
+-> Result<(), Box<dyn std::error::Error>> {
+    with_render_window(1280, 800, |hwnd| {
+        let mut ui = VeltUi::new(96)?;
+        ui.set_render_preference(RenderPreference::Software);
+        ui.resize(1280, 800, 96);
+        let state = AppState::default();
+
+        for dark in [false, true] {
+            ui.theme = if dark {
+                theme::Theme::dark()
+            } else {
+                theme::Theme::light()
+            };
+            ui.open_onboarding();
+            for step in 0..onboarding::ONBOARDING_STEP_COUNT {
+                ui.onboarding_step = step;
+                assert_warmed_no_alloc(|| {
+                    let _ = ui.tick_animations(&state);
+                    ui.paint(hwnd, &state);
+                });
+            }
+        }
+        ui.close_onboarding();
+        Ok(())
+    })
+}

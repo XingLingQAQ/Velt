@@ -799,7 +799,7 @@ impl VeltUi {
             self.draw_hotkeys_interaction_page(page);
             any = true;
         }
-        if self.search_matches("系统与配置 运行权限 默认运行权限 普通用户 管理员 以管理员身份重启 Velt 提权 elevate uac 开机自启动策略 ifeo 默认任务管理器 硬件加速 direct2d 导出 导入 json 恢复默认 更新 版本 关于 autostart update") {
+        if self.search_matches("系统与配置 运行权限 默认运行权限 普通用户 管理员 以管理员身份重启 Velt 提权 elevate uac 开机自启动策略 ifeo 默认任务管理器 硬件加速 direct2d 导出 导入 json 恢复默认 更新 版本 关于 autostart update 初始化引导 引导 向导 onboarding setup guide wizard") {
             self.draw_system_config_page(page, state);
             any = true;
         }
@@ -1179,36 +1179,71 @@ impl VeltUi {
         }
 
         let pill_specs: [(&str, AccentColor, D2D1_COLOR_F, f32); 7] = [
-            (st.accent_mono, AccentColor::Mono, t.ink, 74.0),
+            (
+                st.accent_mono,
+                AccentColor::Mono,
+                t.ink,
+                (self
+                    .painter
+                    .measure_text_width(st.accent_mono, FontStyle::Small)
+                    .ceil()
+                    + 36.0)
+                    .max(74.0),
+            ),
             (
                 ss.accent_multi_label,
                 AccentColor::Multi,
                 rgb(0x25, 0x63, 0xEB),
-                96.0,
+                (self
+                    .painter
+                    .measure_text_width(ss.accent_multi_label, FontStyle::Small)
+                    .ceil()
+                    + 38.0)
+                    .max(96.0),
             ),
             (
                 st.accent_cobalt,
                 AccentColor::Cobalt,
                 rgb(0x25, 0x63, 0xEB),
-                78.0,
+                (self
+                    .painter
+                    .measure_text_width(st.accent_cobalt, FontStyle::Small)
+                    .ceil()
+                    + 36.0)
+                    .max(78.0),
             ),
             (
                 st.accent_emerald,
                 AccentColor::Emerald,
                 rgb(0x05, 0x96, 0x69),
-                82.0,
+                (self
+                    .painter
+                    .measure_text_width(st.accent_emerald, FontStyle::Small)
+                    .ceil()
+                    + 36.0)
+                    .max(82.0),
             ),
             (
                 st.accent_orange,
                 AccentColor::Orange,
                 rgb(0xEA, 0x58, 0x0C),
-                92.0,
+                (self
+                    .painter
+                    .measure_text_width(st.accent_orange, FontStyle::Small)
+                    .ceil()
+                    + 36.0)
+                    .max(92.0),
             ),
             (
                 st.accent_violet,
                 AccentColor::Violet,
                 rgb(0x7C, 0x3A, 0xED),
-                78.0,
+                (self
+                    .painter
+                    .measure_text_width(st.accent_violet, FontStyle::Small)
+                    .ceil()
+                    + 36.0)
+                    .max(78.0),
             ),
             (
                 custom_buf.as_str(),
@@ -1222,7 +1257,12 @@ impl VeltUi {
                         )
                     })
                     .unwrap_or_else(|| rgb(0x0F, 0x76, 0x6E)),
-                122.0,
+                (self
+                    .painter
+                    .measure_text_width(custom_buf.as_str(), FontStyle::Small)
+                    .ceil()
+                    + 36.0)
+                    .max(122.0),
             ),
         ];
 
@@ -3474,7 +3514,7 @@ impl VeltUi {
         let action_width = if self.is_elevated { 0.0 } else { 196.0 };
         let permission_h = Self::grouped_row_height(page.w, action_width);
         let default_h = Self::grouped_row_height(page.w, 196.0);
-        let h1 = Self::grouped_row_height(page.w, 258.0);
+        let h1 = Self::grouped_row_height(page.w, 292.0);
         let h2 = Self::grouped_row_height(page.w, 34.0);
         let h3 = Self::grouped_row_height(page.w, 34.0);
         let card1 = self.draw_grouped_card_shell(
@@ -3580,7 +3620,7 @@ impl VeltUi {
             true,
             ss.row_autostart_title,
             auto_desc,
-            (258.0, 30.0),
+            (292.0, 30.0),
         );
         self.draw_segmented_control(
             c1,
@@ -3637,8 +3677,10 @@ impl VeltUi {
         // Group 2: Backup, migration & reset
         self.draw_group_header(page, ss.group_backup, None);
         let b1 = Self::grouped_row_height(page.w, 212.0);
+        let b_ob_w = 164.0;
+        let b_ob = Self::grouped_row_height(page.w, b_ob_w);
         let b2 = Self::grouped_row_height(page.w, 112.0);
-        let card2 = self.draw_grouped_card_shell(page.x, page.y, page.w, b1 + b2);
+        let card2 = self.draw_grouped_card_shell(page.x, page.y, page.w, b1 + b_ob + b2);
 
         let mut ry2 = card2.y;
         let bc1 = self.draw_grouped_row(
@@ -3667,6 +3709,25 @@ impl VeltUi {
         );
         ry2 += b1;
 
+        let bc_ob = self.draw_grouped_row(
+            card2.x,
+            ry2,
+            card2.w,
+            b_ob,
+            true,
+            i18n.onboarding.settings_rerun_title,
+            i18n.onboarding.settings_rerun_desc,
+            (b_ob_w, 30.0),
+        );
+        self.draw_outline_btn(
+            bc_ob,
+            i18n.onboarding.settings_rerun_btn,
+            false,
+            false,
+            UiAction::OpenOnboarding,
+        );
+        ry2 += b_ob;
+
         let bc2 = self.draw_grouped_row(
             card2.x,
             ry2,
@@ -3684,7 +3745,7 @@ impl VeltUi {
             true,
             UiAction::ResetSettingsDefault,
         );
-        page.y += b1 + b2 + GROUP_GAP;
+        page.y += b1 + b_ob + b2 + GROUP_GAP;
 
         // Group 3: Version & Update Center
         let mut fmt_buf = std::mem::take(&mut self.fmt_buf);

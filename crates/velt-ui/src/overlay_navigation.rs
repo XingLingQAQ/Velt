@@ -7,7 +7,7 @@ pub(crate) struct OverlayNavigation {
     pub(super) close_return: Option<(ActiveTab, FocusedInput)>,
     pub(super) confirm_return: Option<(ActiveTab, FocusedInput)>,
     layer: Option<Layer>,
-    stop: usize,
+    pub(super) stop: usize,
     update_focused: bool,
     consume_space: bool,
     pub confirm: Option<usize>,
@@ -61,6 +61,7 @@ impl VeltUi {
             return true;
         }
         self.close_modal_open
+            || self.onboarding_open
             || (self.update_card_available() && self.overlay.update_focused)
             || self.overlay.details.is_some()
             || self.context_menu.open
@@ -74,7 +75,7 @@ impl VeltUi {
     }
 
     pub fn visible_message(&self) -> Option<&str> {
-        if self.close_modal_open || self.overlay.update_focused {
+        if self.close_modal_open || self.onboarding_open || self.overlay.update_focused {
             return None;
         }
         self.overlay
@@ -529,6 +530,7 @@ pub(super) fn draw_pages(
 /// F6 (or Tab on an idle page) visits it, not the first key the user types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Layer {
+    Onboarding,
     Update,
     Wait,
     Picker,
@@ -551,6 +553,9 @@ impl VeltUi {
     pub(super) fn extra_layer(&self) -> Option<Layer> {
         if self.close_modal_open {
             return None;
+        }
+        if self.onboarding_open {
+            return Some(Layer::Onboarding);
         }
         if self.update_card_available() && self.overlay.update_focused {
             return Some(Layer::Update);
@@ -578,6 +583,7 @@ impl VeltUi {
 
     pub(super) fn stop_count(&self, layer: Layer) -> usize {
         match layer {
+            Layer::Onboarding => self.onboarding_stop_count(),
             Layer::Update => match self.update_status {
                 UpdateStatus::Available { skipped: false, .. } => 4,
                 UpdateStatus::Available { .. } => 3,
@@ -597,6 +603,7 @@ impl VeltUi {
             return A::None;
         }
         match layer {
+            Layer::Onboarding => self.onboarding_stop_action(i),
             Layer::Update => match i {
                 0 => A::DismissUpdatePopup,
                 2 if self.stop_count(layer) == 4 => A::SkipUpdateVersion,
@@ -691,6 +698,7 @@ impl VeltUi {
         if vk == 27 {
             self.overlay.stop = 0;
             return Some(match layer {
+                Layer::Onboarding => A::SkipOnboarding,
                 Layer::Update => {
                     self.overlay.update_focused = false;
                     A::DismissUpdatePopup
@@ -740,6 +748,10 @@ impl VeltUi {
                     | A::CloseColPicker
                     | A::DismissUpdatePopup
                     | A::SkipUpdateVersion
+                    | A::SkipOnboarding
+                    | A::CompleteOnboarding
+                    | A::OnboardingNextStep
+                    | A::OnboardingPrevStep
             ) {
                 self.overlay.stop = 0;
             }

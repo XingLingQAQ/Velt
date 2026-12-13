@@ -1187,3 +1187,335 @@ fn render_synthetic_showcase() -> Result<(), Box<dyn std::error::Error>> {
     assert!(ui.overlay.pages > 1);
     Ok(())
 }
+
+fn render_frame_to_png_sized(
+    wic: &IWICImagingFactory,
+    ui: &mut VeltUi,
+    state: &AppState,
+    width: u32,
+    height: u32,
+    path: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let props = D2D1_RENDER_TARGET_PROPERTIES {
+        r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+        ..Default::default()
+    };
+    // SAFETY: WIC factory and D2D factory are initialized on this STA thread and live for this call.
+    let (wic_bmp, rt) = unsafe {
+        let wic_bmp = wic.CreateBitmap(
+            width,
+            height,
+            &GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapCacheOnLoad,
+        )?;
+        let rt = ui
+            .painter
+            .d2d_factory()
+            .CreateWicBitmapRenderTarget(&wic_bmp, &props)?;
+        (wic_bmp, rt)
+    };
+
+    ui.paint_offscreen(rt, width, height, state)?;
+
+    let mut wide_path: Vec<u16> = path
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: WIC stream, encoder, frame, and bitmap are created on this STA thread and committed in order.
+    unsafe {
+        let stream = wic.CreateStream()?;
+        stream.InitializeFromFilename(PCWSTR(wide_path.as_mut_ptr()), GENERIC_WRITE_ACCESS)?;
+        let encoder = wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
+        encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
+        let mut frame = None;
+        encoder.CreateNewFrame(&mut frame, std::ptr::null_mut())?;
+        let frame = frame.expect("WIC PNG encoder frame");
+        frame.Initialize(None)?;
+        frame.SetSize(width, height)?;
+        let mut fmt = GUID_WICPixelFormat32bppPBGRA;
+        frame.SetPixelFormat(&mut fmt)?;
+        frame.WriteSource(&wic_bmp, std::ptr::null())?;
+        frame.Commit()?;
+        encoder.Commit()?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "Manual offscreen Direct2D+WIC Wave 3 English & Onboarding visual audit"]
+fn render_wave3_onboarding_audit_screenshots() -> Result<(), Box<dyn std::error::Error>> {
+    use velt_core::i18n::{Language, ResolvedLang, current_lang, set_current_lang};
+
+    let prev_lang = current_lang();
+    // SAFETY: STA COM initialization paired with ComGuard drop on this test thread.
+    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let _com = ComGuard(hr.is_ok());
+    // SAFETY: COM is initialized on this thread; CLSID_WICImagingFactory is a standard system class.
+    let wic: IWICImagingFactory =
+        unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? };
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let out_dir = manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or(&manifest_dir)
+        .join("target")
+        .join("wave3_audit");
+    std::fs::create_dir_all(&out_dir)?;
+
+    let mb: u64 = 1024 * 1024;
+    let make_proc = |pid: u32,
+                     name: &str,
+                     desc: &str,
+                     cat: velt_core::ProcessCategory,
+                     grp: velt_core::ProcessGroup,
+                     cpu: f32,
+                     gpu: f32,
+                     mem_mb: u64,
+                     disk: u64,
+                     net: u64,
+                     threads: u32,
+                     eco: bool| velt_core::ProcessSample {
+        pid,
+        ppid: 1000,
+        name: name.into(),
+        group: grp,
+        cpu_percent: cpu,
+        private_working_set: mem_mb * mb,
+        working_set_size: mem_mb * mb,
+        disk_bytes_per_sec: disk,
+        net_bps: net,
+        threads,
+        handles: threads * 18,
+        priority_base: 8,
+        is_suspended: false,
+        session_id: 1,
+        commit_bytes: (mem_mb + 120) * mb,
+        kernel_percent: cpu * 0.25,
+        user_percent: cpu * 0.75,
+        read_total_bytes: 200 * mb,
+        write_total_bytes: 60 * mb,
+        create_time: 133_800_000_000_000_000 + i64::from(pid),
+        exe_path: Arc::from(format!("C:\\Apps\\{name}")),
+        file_description: Arc::from(desc),
+        window_title: String::new(),
+        subprocess_role: String::new(),
+        semantic_tag: String::new(),
+        user: Arc::from("User"),
+        arch: "x64".into(),
+        integrity: "Medium".into(),
+        is_efficiency_mode: eco,
+        is_hung: false,
+        has_visible_window: cat == velt_core::ProcessCategory::App,
+        category: cat,
+        gpu_percent: gpu,
+        context_switches: 900,
+        hard_faults: 0,
+        paged_pool_bytes: 0,
+        non_paged_pool_bytes: 0,
+        gpu_dedicated_bytes: 0,
+        gpu_shared_bytes: 0,
+        command_line: Arc::from(""),
+        file_version: Arc::from("1.0.0"),
+    };
+
+    let mut state = build_realistic_state();
+    let base_summary = state
+        .latest
+        .as_ref()
+        .expect("realistic state")
+        .summary
+        .clone();
+    state.apply_snapshot(Arc::new(SystemSnapshot {
+        timestamp_ms: 1_765_000_030_000,
+        summary: base_summary,
+        processes: vec![
+            make_proc(
+                4210,
+                "Code.exe",
+                "Visual Studio Code",
+                velt_core::ProcessCategory::App,
+                velt_core::ProcessGroup::App,
+                8.4,
+                2.1,
+                1480,
+                2_400_000,
+                128_000,
+                42,
+                false,
+            ),
+            make_proc(
+                8120,
+                "chrome.exe",
+                "Google Chrome",
+                velt_core::ProcessCategory::App,
+                velt_core::ProcessGroup::App,
+                5.2,
+                4.5,
+                2140,
+                940_000,
+                1_420_000,
+                56,
+                false,
+            ),
+            make_proc(
+                10412,
+                "rust-analyzer.exe",
+                "Rust Language Server",
+                velt_core::ProcessCategory::Background,
+                velt_core::ProcessGroup::Background,
+                12.6,
+                0.0,
+                1920,
+                4_100_000,
+                0,
+                24,
+                false,
+            ),
+            make_proc(
+                2884,
+                "explorer.exe",
+                "Windows Explorer",
+                velt_core::ProcessCategory::Background,
+                velt_core::ProcessGroup::System,
+                1.1,
+                0.8,
+                196,
+                120_000,
+                0,
+                74,
+                false,
+            ),
+            make_proc(
+                6320,
+                "Spotify.exe",
+                "Spotify",
+                velt_core::ProcessCategory::App,
+                velt_core::ProcessGroup::App,
+                0.9,
+                0.3,
+                312,
+                0,
+                48_000,
+                18,
+                true,
+            ),
+        ],
+        ports: Vec::new(),
+    }));
+
+    const W: u32 = 1280;
+    const H: u32 = 800;
+
+    // 1. English main UI - Processes (Light)
+    set_current_lang(ResolvedLang::EnUs);
+    let mut ui = VeltUi::new(96)?;
+    ui.tab_fade = 1.0;
+    ui.theme = crate::theme::Theme::light();
+    ui.set_language(Language::EnUs, ResolvedLang::EnUs);
+    ui.active_tab = ActiveTab::Processes;
+    render_frame_to_png_sized(
+        &wic,
+        &mut ui,
+        &state,
+        W,
+        H,
+        &out_dir.join("01_en_processes_light.png"),
+    )?;
+
+    // 2a. English main UI - Settings Appearance (Language picker, Light)
+    ui.active_tab = ActiveTab::Settings;
+    ui.set_settings_category(0);
+    render_frame_to_png_sized(
+        &wic,
+        &mut ui,
+        &state,
+        W,
+        H,
+        &out_dir.join("02a_en_settings_appearance_light.png"),
+    )?;
+
+    // 2b. English main UI - Settings System & Config (Re-run Setup Guide, Light)
+    ui.set_settings_category(5);
+    ui.list_scroll.offset = 240.0;
+    render_frame_to_png_sized(
+        &wic,
+        &mut ui,
+        &state,
+        W,
+        H,
+        &out_dir.join("02b_en_settings_system_light.png"),
+    )?;
+    ui.list_scroll.offset = 0.0;
+
+    // 3. Onboarding Step 1 (Simplified Chinese, Light)
+    set_current_lang(ResolvedLang::ZhCn);
+    ui.active_tab = ActiveTab::Processes;
+    ui.theme = crate::theme::Theme::light();
+    ui.theme_follow_system = true;
+    ui.set_language(Language::Auto, ResolvedLang::ZhCn);
+    ui.open_onboarding();
+    render_frame_to_png_sized(
+        &wic,
+        &mut ui,
+        &state,
+        W,
+        H,
+        &out_dir.join("03_onboarding_step1_zh_light.png"),
+    )?;
+
+    // 4. Onboarding Step 1 (English, Light)
+    set_current_lang(ResolvedLang::EnUs);
+    ui.set_language(Language::EnUs, ResolvedLang::EnUs);
+    ui.theme_follow_system = false;
+    ui.theme = crate::theme::Theme::light();
+    render_frame_to_png_sized(
+        &wic,
+        &mut ui,
+        &state,
+        W,
+        H,
+        &out_dir.join("04_onboarding_step1_en_light.png"),
+    )?;
+
+    // 5. Onboarding Step 2 (English, Light)
+    ui.onboarding_next_step();
+    ui.is_elevated = false;
+    ui.default_run_as_admin = false;
+    ui.ifeo_enabled = false;
+    render_frame_to_png_sized(
+        &wic,
+        &mut ui,
+        &state,
+        W,
+        H,
+        &out_dir.join("05_onboarding_step2_en_light.png"),
+    )?;
+
+    // 6. Onboarding Step 3 (English, Dark)
+    ui.onboarding_next_step();
+    ui.theme = crate::theme::Theme::dark();
+    ui.floating_pill_enabled = true;
+    ui.taskbar_display_enabled = false;
+    ui.sample_interval_ms = 1000;
+    render_frame_to_png_sized(
+        &wic,
+        &mut ui,
+        &state,
+        W,
+        H,
+        &out_dir.join("06_onboarding_step3_en_dark.png"),
+    )?;
+
+    set_current_lang(prev_lang);
+    println!("Rendered Wave 3 audit screenshots to {}", out_dir.display());
+    Ok(())
+}

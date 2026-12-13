@@ -5,7 +5,7 @@ use velt_core::{
     serialize_settings_json, set_run_at_startup, set_taskmgr_replacement,
 };
 use velt_ui::theme::AccentColor;
-use velt_ui::{AutostartState, UiAction, UpdateStatus};
+use velt_ui::{AutostartState, UiAction, UpdateStatus, VeltUi};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{SW_MINIMIZE, ShowWindow};
 
@@ -16,6 +16,14 @@ use crate::{
     sync_floating_pill_layout, sync_taskbar_display_layout, to_win32_tray_style,
     toggle_maximize_window, update_tray_icon_metrics,
 };
+
+fn complete_onboarding(app: &mut VeltApp) {
+    let mut st = app.pill_shared.borrow_mut();
+    if !st.settings.onboarding_completed {
+        st.settings.onboarding_completed = true;
+        st.save_settings();
+    }
+}
 
 fn apply_autostart_toggle<E>(
     enable: bool,
@@ -551,6 +559,28 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             }
             force_close_window(hwnd);
             return Some(DispatchFlow::ReturnEarly);
+        }
+        UiAction::OpenOnboarding => {
+            if let Some(ui) = &mut app.ui {
+                ui.open_onboarding();
+            }
+        }
+        UiAction::OnboardingNextStep => {
+            let completed = app.ui.as_mut().is_some_and(VeltUi::onboarding_next_step);
+            if completed {
+                complete_onboarding(app);
+            }
+        }
+        UiAction::OnboardingPrevStep => {
+            if let Some(ui) = &mut app.ui {
+                ui.onboarding_prev_step();
+            }
+        }
+        UiAction::SkipOnboarding | UiAction::CompleteOnboarding => {
+            if let Some(ui) = &mut app.ui {
+                ui.close_onboarding();
+            }
+            complete_onboarding(app);
         }
         UiAction::ToggleAlwaysOnTop => {
             let next = {

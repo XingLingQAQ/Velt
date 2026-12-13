@@ -264,6 +264,7 @@ pub struct Strings {
     pub ui_processes: UiProcessesStrings,
     pub ui_accessibility: UiAccessibilityStrings,
     pub ui_settings: UiSettingsStrings,
+    pub onboarding: OnboardingStrings,
 }
 
 #[cfg(test)]
@@ -290,6 +291,7 @@ impl Strings {
         self.ui_processes.assert_non_empty("ui_processes");
         self.ui_accessibility.assert_non_empty("ui_accessibility");
         self.ui_settings.assert_non_empty("ui_settings");
+        self.onboarding.assert_non_empty("onboarding");
     }
 
     pub(crate) fn assert_all_no_cjk(&self) {
@@ -314,6 +316,7 @@ impl Strings {
         self.ui_processes.assert_no_cjk("ui_processes");
         self.ui_accessibility.assert_no_cjk("ui_accessibility");
         self.ui_settings.assert_no_cjk("ui_settings");
+        self.onboarding.assert_no_cjk("onboarding");
     }
 }
 
@@ -2103,6 +2106,50 @@ string_group! {
         pub row_update_strategy_desc: &'static str,
         pub update_strat_startup: &'static str,
         pub update_strat_manual: &'static str,
+    }
+}
+
+string_group! {
+    /// UI strings for the 3-step first-run onboarding wizard.
+    pub struct OnboardingStrings {
+        pub dialog_name: &'static str,
+        pub welcome_badge: &'static str,
+        pub step1_title: &'static str,
+        pub step1_subtitle: &'static str,
+        pub step2_title: &'static str,
+        pub step2_subtitle: &'static str,
+        pub step3_title: &'static str,
+        pub step3_subtitle: &'static str,
+        pub row_language_title: &'static str,
+        pub row_language_desc: &'static str,
+        pub row_theme_title: &'static str,
+        pub row_theme_desc: &'static str,
+        pub theme_system: &'static str,
+        pub theme_light: &'static str,
+        pub theme_dark: &'static str,
+        pub row_default_perm_title: &'static str,
+        pub row_default_perm_desc: &'static str,
+        pub row_autostart_title: &'static str,
+        pub row_autostart_desc: &'static str,
+        pub row_ifeo_title: &'static str,
+        pub row_ifeo_desc: &'static str,
+        pub row_ifeo_admin_hint: &'static str,
+        pub row_floating_pill_title: &'static str,
+        pub row_floating_pill_desc: &'static str,
+        pub row_taskbar_capsule_title: &'static str,
+        pub row_taskbar_capsule_desc: &'static str,
+        pub row_refresh_interval_title: &'static str,
+        pub row_refresh_interval_desc: &'static str,
+        pub btn_skip: &'static str,
+        pub btn_back: &'static str,
+        pub btn_next: &'static str,
+        pub btn_get_started: &'static str,
+        pub step_indicator_1: &'static str,
+        pub step_indicator_2: &'static str,
+        pub step_indicator_3: &'static str,
+        pub settings_rerun_title: &'static str,
+        pub settings_rerun_desc: &'static str,
+        pub settings_rerun_btn: &'static str,
     }
 }
 

@@ -10,6 +10,7 @@ pub mod pill;
 pub mod theme;
 
 mod accessibility;
+mod onboarding;
 mod overlay_navigation;
 mod shell_layout;
 mod tabs;
@@ -439,6 +440,11 @@ pub enum UiAction {
     CloseModalToggleRemember,
     CloseModalMinimizeToTray,
     CloseModalExit,
+    OpenOnboarding,
+    OnboardingNextStep,
+    OnboardingPrevStep,
+    SkipOnboarding,
+    CompleteOnboarding,
     ToggleFloatingPill,
     SetFloatingPillStyle(u8),
     SetFloatingPillOpacity(u8),
@@ -931,6 +937,8 @@ pub struct VeltUi {
     pub wait_chain_modal: Option<WaitChainReport>,
     pub close_modal_open: bool,
     pub close_modal_remember: bool,
+    pub onboarding_open: bool,
+    pub onboarding_step: u8,
     pub selected_threads: Vec<ThreadInfo>,
     pub selected_handles: Vec<ProcessHandleItem>,
     pub selected_modules: Vec<ModuleInfo>,
@@ -1340,6 +1348,8 @@ impl VeltUi {
             wait_chain_modal: None,
             close_modal_open: false,
             close_modal_remember: false,
+            onboarding_open: false,
+            onboarding_step: 0,
             selected_threads: Vec::new(),
             selected_handles: Vec::new(),
             selected_modules: Vec::new(),
@@ -2842,6 +2852,7 @@ impl VeltUi {
             || self.palette_open
             || self.context_menu.open
             || self.wait_chain_modal.is_some()
+            || self.onboarding_open
             || self.close_modal_open
     }
 
@@ -4960,6 +4971,9 @@ impl VeltUi {
         }
         if self.update_popup_visible {
             self.draw_update_popup();
+        }
+        if self.onboarding_open {
+            self.draw_onboarding_modal();
         }
 
         if self.close_modal_open {

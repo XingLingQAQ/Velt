@@ -230,6 +230,10 @@ impl PillShared {
         self.settings_save_failed = false;
     }
 
+    fn should_open_onboarding(&self) -> bool {
+        !self.settings_load_failed && !self.settings.onboarding_completed
+    }
+
     fn settings_warning(&self) -> Option<&'static str> {
         let s = velt_core::i18n::strings();
         if self.settings_load_failed {
@@ -3580,6 +3584,9 @@ impl WindowHandler for VeltApp {
                 };
                 ui.ifeo_enabled = is_taskmgr_replaced();
                 ui.is_elevated = is_elevated();
+                if self.pill_shared.borrow().should_open_onboarding() {
+                    ui.open_onboarding();
+                }
                 if settings_copy.auto_clean_interval_mins.is_some() {
                     self.last_interval_clean = Some(std::time::Instant::now());
                 }
@@ -9079,6 +9086,72 @@ mod tests {
             &app.ui.as_ref().unwrap().update_status,
             UpdateStatus::Available { skipped: true, .. }
         ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn onboarding_startup_trigger_and_completion_persistence() -> windows::core::Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "velt_onboarding_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings_path = dir.join("settings.json");
+
+        // 1. Fresh install (Missing settings.json) -> should open onboarding.
+        let mut app = VeltApp::new(None, None, None);
+        app.data_dir = Some(dir.clone());
+        app.pill_shared.borrow_mut().data_dir = Some(dir.clone());
+        let missing = velt_core::load_settings_checked_from(&settings_path);
+        assert!(matches!(
+            missing,
+            velt_core::SettingsLoadOutcome::Missing(_)
+        ));
+        app.pill_shared.borrow_mut().apply_loaded_settings(missing);
+        assert!(app.pill_shared.borrow().should_open_onboarding());
+
+        // 2. Legacy upgrade (existing settings.json without onboarding_completed) -> must NOT open.
+        std::fs::write(&settings_path, r#"{"sample_interval_ms": 1000}"#).unwrap();
+        let legacy = velt_core::load_settings_checked_from(&settings_path);
+        assert!(matches!(legacy, velt_core::SettingsLoadOutcome::Loaded(_)));
+        app.pill_shared.borrow_mut().apply_loaded_settings(legacy);
+        assert!(!app.pill_shared.borrow().should_open_onboarding());
+
+        // 3. Explicit onboarding_completed: false -> opens, and CompleteOnboarding / SkipOnboarding persists true.
+        std::fs::write(&settings_path, r#"{"onboarding_completed": false}"#).unwrap();
+        let explicit = velt_core::load_settings_checked_from(&settings_path);
+        app.pill_shared.borrow_mut().apply_loaded_settings(explicit);
+        assert!(app.pill_shared.borrow().should_open_onboarding());
+
+        let mut ui = VeltUi::new(96)?;
+        ui.open_onboarding();
+        app.ui = Some(ui);
+        let hwnd = HWND::default();
+
+        actions::dispatch(&mut app, hwnd, &UiAction::OnboardingNextStep);
+        assert_eq!(app.ui.as_ref().unwrap().onboarding_step, 1);
+        assert!(app.ui.as_ref().unwrap().onboarding_open);
+
+        actions::dispatch(&mut app, hwnd, &UiAction::OnboardingPrevStep);
+        assert_eq!(app.ui.as_ref().unwrap().onboarding_step, 0);
+
+        actions::dispatch(&mut app, hwnd, &UiAction::SkipOnboarding);
+        assert!(!app.ui.as_ref().unwrap().onboarding_open);
+        assert!(app.pill_shared.borrow().settings.onboarding_completed);
+        let reloaded = velt_core::load_settings_checked_from(&settings_path);
+        assert!(reloaded.into_settings().onboarding_completed);
+
+        // 4. Re-running from Settings re-opens onboarding, and CompleteOnboarding closes cleanly.
+        actions::dispatch(&mut app, hwnd, &UiAction::OpenOnboarding);
+        assert!(app.ui.as_ref().unwrap().onboarding_open);
+        assert_eq!(app.ui.as_ref().unwrap().onboarding_step, 0);
+        actions::dispatch(&mut app, hwnd, &UiAction::CompleteOnboarding);
+        assert!(!app.ui.as_ref().unwrap().onboarding_open);
 
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())

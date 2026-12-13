@@ -192,6 +192,11 @@ pub(crate) fn dispatch(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Disp
         | UiAction::CloseModalToggleRemember
         | UiAction::CloseModalMinimizeToTray
         | UiAction::CloseModalExit
+        | UiAction::OpenOnboarding
+        | UiAction::OnboardingNextStep
+        | UiAction::OnboardingPrevStep
+        | UiAction::SkipOnboarding
+        | UiAction::CompleteOnboarding
         | UiAction::ToggleFloatingPill
         | UiAction::SetFloatingPillStyle(..)
         | UiAction::SetFloatingPillOpacity(..)
