@@ -278,6 +278,67 @@ impl WidgetMetricOrder {
         };
         ((idx + 1)..WIDGET_METRIC_COUNT).any(|i| (self.0[i].bit() & supported_mask) != 0)
     }
+
+    /// Moves `metric` to `target_visible_idx` among the metrics in `supported`,
+    /// preserving the array positions and relative order of unsupported metrics.
+    pub fn move_to_visible_slot(
+        &mut self,
+        metric: WidgetMetric,
+        target_visible_idx: usize,
+        supported: &[WidgetMetric],
+    ) -> bool {
+        let mut mask = 0u8;
+        for &m in supported {
+            mask |= m.bit();
+        }
+        self.move_to_visible_slot_mask(metric, target_visible_idx, mask)
+    }
+
+    /// Moves `metric` to `target_visible_idx` among the metrics matching `supported_mask`,
+    /// preserving the array positions and relative order of unsupported metrics.
+    pub fn move_to_visible_slot_mask(
+        &mut self,
+        metric: WidgetMetric,
+        target_visible_idx: usize,
+        supported_mask: u8,
+    ) -> bool {
+        if (metric.bit() & supported_mask) == 0 {
+            return false;
+        }
+        let mut slots = [0usize; WIDGET_METRIC_COUNT];
+        let mut count = 0usize;
+        let mut from_vis = None;
+        for (i, &m) in self.0.iter().enumerate() {
+            if (m.bit() & supported_mask) != 0 {
+                if m == metric {
+                    from_vis = Some(count);
+                }
+                slots[count] = i;
+                count += 1;
+            }
+        }
+        let Some(from_vis) = from_vis else {
+            return false;
+        };
+        if count <= 1 {
+            return false;
+        }
+        let to_vis = target_visible_idx.min(count - 1);
+        if from_vis == to_vis {
+            return false;
+        }
+        if from_vis < to_vis {
+            for i in from_vis..to_vis {
+                self.0[slots[i]] = self.0[slots[i + 1]];
+            }
+        } else {
+            for i in (to_vis..from_vis).rev() {
+                self.0[slots[i + 1]] = self.0[slots[i]];
+            }
+        }
+        self.0[slots[to_vis]] = metric;
+        true
+    }
 }
 
 /// Compact bitmask selecting which performance metrics are shown in a monitor surface.
@@ -2682,5 +2743,97 @@ mod tests {
         assert_eq!(metrics.bits(), METRIC_CPU);
         assert!(metrics.toggle_non_empty(METRIC_NET, FLOATING_SUPPORTED_METRICS));
         assert_eq!(metrics.bits(), METRIC_CPU | METRIC_NET);
+    }
+
+    #[test]
+    fn widget_metric_move_to_visible_slot_preserves_unsupported_metrics() {
+        let taskbar_supported = [
+            WidgetMetric::Cpu,
+            WidgetMetric::Memory,
+            WidgetMetric::Network,
+            WidgetMetric::Gpu,
+            WidgetMetric::Disk,
+        ];
+        let floating_supported = [
+            WidgetMetric::Cpu,
+            WidgetMetric::Memory,
+            WidgetMetric::Network,
+            WidgetMetric::Gpu,
+            WidgetMetric::Npu,
+            WidgetMetric::Temperature,
+        ];
+
+        // 5-item taskbar subset: default order is [Cpu, Memory, Network, Gpu, Disk, Npu, Temperature].
+        let mut order = WidgetMetricOrder::default();
+        // Same slot is a no-op.
+        assert!(!order.move_to_visible_slot(WidgetMetric::Cpu, 0, &taskbar_supported));
+        assert!(!order.move_to_visible_slot(WidgetMetric::Disk, 4, &taskbar_supported));
+        // Unsupported metric is a no-op.
+        assert!(!order.move_to_visible_slot(WidgetMetric::Npu, 0, &taskbar_supported));
+
+        // Move Disk (slot 4) to first slot (0). Npu and Temperature stay at indices 5 and 6.
+        assert!(order.move_to_visible_slot(WidgetMetric::Disk, 0, &taskbar_supported));
+        assert_eq!(
+            order.as_slice(),
+            &[
+                WidgetMetric::Disk,
+                WidgetMetric::Cpu,
+                WidgetMetric::Memory,
+                WidgetMetric::Network,
+                WidgetMetric::Gpu,
+                WidgetMetric::Npu,
+                WidgetMetric::Temperature,
+            ]
+        );
+
+        // Move Cpu (slot 1) to last slot (out-of-bounds clamped to 4).
+        assert!(order.move_to_visible_slot(WidgetMetric::Cpu, 99, &taskbar_supported));
+        assert_eq!(
+            order.as_slice(),
+            &[
+                WidgetMetric::Disk,
+                WidgetMetric::Memory,
+                WidgetMetric::Network,
+                WidgetMetric::Gpu,
+                WidgetMetric::Cpu,
+                WidgetMetric::Npu,
+                WidgetMetric::Temperature,
+            ]
+        );
+
+        // 6-item floating subset: Disk is unsupported and sits at index 0.
+        // Visible floating order is [Memory(0), Network(1), Gpu(2), Cpu(3), Npu(4), Temperature(5)].
+        assert!(!order.move_to_visible_slot(WidgetMetric::Disk, 2, &floating_supported));
+        assert!(!order.move_to_visible_slot(WidgetMetric::Gpu, 2, &floating_supported));
+
+        // Move Temperature (slot 5) to slot 0; Disk must remain untouched at index 0.
+        assert!(order.move_to_visible_slot(WidgetMetric::Temperature, 0, &floating_supported));
+        assert_eq!(
+            order.as_slice(),
+            &[
+                WidgetMetric::Disk,
+                WidgetMetric::Temperature,
+                WidgetMetric::Memory,
+                WidgetMetric::Network,
+                WidgetMetric::Gpu,
+                WidgetMetric::Cpu,
+                WidgetMetric::Npu,
+            ]
+        );
+
+        // Move Memory (slot 1) down to slot 4; Disk stays at index 0.
+        assert!(order.move_to_visible_slot(WidgetMetric::Memory, 4, &floating_supported));
+        assert_eq!(
+            order.as_slice(),
+            &[
+                WidgetMetric::Disk,
+                WidgetMetric::Temperature,
+                WidgetMetric::Network,
+                WidgetMetric::Gpu,
+                WidgetMetric::Cpu,
+                WidgetMetric::Memory,
+                WidgetMetric::Npu,
+            ]
+        );
     }
 }

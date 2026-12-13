@@ -3784,6 +3784,14 @@ impl WindowHandler for VeltApp {
             invalidate(hwnd);
             return;
         }
+        if self
+            .ui
+            .as_mut()
+            .is_some_and(|ui| ui.update_metric_order_drag(y))
+        {
+            invalidate(hwnd);
+            return;
+        }
         let dirty = self.ui.as_mut().is_some_and(|ui| ui.update_hover(x, y));
         if dirty {
             invalidate(hwnd);
@@ -3806,14 +3814,22 @@ impl WindowHandler for VeltApp {
             invalidate(hwnd);
             return;
         }
+        let mut reorder_action = UiAction::None;
         if let Some(ui) = &mut self.ui {
             ui.mouse_down = false;
             ui.stop_search_drag();
             ui.stop_scrollbar_drag();
             ui.stop_resize_drag();
+            reorder_action = ui.finish_metric_order_drag(y);
         }
         let pressed = self.pressed_action.take();
         release_capture();
+        if reorder_action != UiAction::None {
+            actions::dispatch(self, hwnd, &reorder_action);
+            self.ensure_animating(hwnd);
+            invalidate(hwnd);
+            return;
+        }
         if let Some((action, selection)) = pressed
             && selection == self.state.selected_process
             && self
@@ -3840,6 +3856,7 @@ impl WindowHandler for VeltApp {
             ui.stop_search_drag();
             ui.stop_scrollbar_drag();
             ui.stop_resize_drag();
+            ui.cancel_metric_order_drag();
         }
         invalidate(hwnd);
     }
@@ -3851,6 +3868,7 @@ impl WindowHandler for VeltApp {
                 ui.clear_permission_focus();
                 ui.close_context_menu();
                 ui.hotkey_recording = false;
+                ui.cancel_metric_order_drag();
             }
         }
         if !focused {
@@ -3881,6 +3899,15 @@ impl WindowHandler for VeltApp {
     }
 
     fn on_mouse_right_up(&mut self, hwnd: HWND, x: f32, y: f32) {
+        if self
+            .ui
+            .as_mut()
+            .is_some_and(VeltUi::cancel_metric_order_drag)
+        {
+            release_capture();
+            invalidate(hwnd);
+            return;
+        }
         let opened = self
             .ui
             .as_mut()
@@ -3909,7 +3936,10 @@ impl WindowHandler for VeltApp {
             ui.clear_onboarding_focus_ring();
             ui.mouse_down = true;
             ui.hotkey_recording = false;
-            if ui.start_scrollbar_drag(x, y) || ui.start_resize_drag(x, y) {
+            if ui.start_scrollbar_drag(x, y)
+                || ui.start_resize_drag(x, y)
+                || ui.start_metric_order_drag(x, y)
+            {
                 set_capture(hwnd);
                 invalidate(hwnd);
                 return;
@@ -4207,6 +4237,16 @@ impl WindowHandler for VeltApp {
 
     #[inline(never)]
     fn on_key_down(&mut self, hwnd: HWND, vk: u16, ctrl: bool) {
+        if vk == 27
+            && self
+                .ui
+                .as_mut()
+                .is_some_and(VeltUi::cancel_metric_order_drag)
+        {
+            release_capture();
+            invalidate(hwnd);
+            return;
+        }
         // Keyboard routing follows paint order. Never let overlay input
         // reach lower text fields or selected process actions.
         if ctrl
@@ -5628,11 +5668,13 @@ impl WindowHandler for VeltApp {
         let Some(ui) = &self.ui else {
             return CursorKind::Arrow;
         };
-        if ui.is_resize_hover(x, y) {
+        if ui.is_metric_order_drag_active() {
+            CursorKind::SizeNS
+        } else if ui.is_resize_hover(x, y) {
             CursorKind::SizeWE
         } else if ui.is_text_input_at(x, y) {
             CursorKind::IBeam
-        } else if ui.hit_test(x, y) != UiAction::None {
+        } else if ui.is_metric_order_row_hover(x, y) || ui.hit_test(x, y) != UiAction::None {
             CursorKind::Hand
         } else {
             CursorKind::Arrow

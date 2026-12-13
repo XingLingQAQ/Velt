@@ -962,28 +962,23 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             sync_floating_pill_layout(&app.pill_shared);
             sync_taskbar_display_layout(&app.pill_shared);
         }
-        UiAction::MoveWidgetMetricUp(metric, mask) => {
-            let next = {
-                let mut st = app.pill_shared.borrow_mut();
-                if st.settings.widget_metric_order.move_up_within(metric, mask) {
-                    st.save_settings();
-                }
-                st.settings.widget_metric_order
+        UiAction::ReorderWidgetMetric {
+            metric,
+            target_visible_idx,
+            is_taskbar,
+        } => {
+            let mask = if is_taskbar {
+                velt_core::TASKBAR_SUPPORTED_METRICS
+            } else {
+                velt_core::FLOATING_SUPPORTED_METRICS
             };
-            if let Some(ui) = &mut app.ui {
-                ui.widget_metric_order = next;
-            }
-            sync_floating_pill_layout(&app.pill_shared);
-            sync_taskbar_display_layout(&app.pill_shared);
-        }
-        UiAction::MoveWidgetMetricDown(metric, mask) => {
             let next = {
                 let mut st = app.pill_shared.borrow_mut();
-                if st
-                    .settings
-                    .widget_metric_order
-                    .move_down_within(metric, mask)
-                {
+                if st.settings.widget_metric_order.move_to_visible_slot_mask(
+                    metric,
+                    target_visible_idx,
+                    mask,
+                ) {
                     st.save_settings();
                 }
                 st.settings.widget_metric_order

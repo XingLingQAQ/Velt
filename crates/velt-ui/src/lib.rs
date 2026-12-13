@@ -462,8 +462,11 @@ pub enum UiAction {
     SetWidgetNetSpeedOrder(velt_core::NetSpeedOrder),
     SetWidgetDensity(velt_core::WidgetDensity),
     ToggleWidgetShowLabels,
-    MoveWidgetMetricUp(velt_core::WidgetMetric, u8),
-    MoveWidgetMetricDown(velt_core::WidgetMetric, u8),
+    ReorderWidgetMetric {
+        metric: velt_core::WidgetMetric,
+        target_visible_idx: usize,
+        is_taskbar: bool,
+    },
     ToggleIfeo,
     ToggleCpuUseUtility,
     StartWindowSpy,
@@ -1178,6 +1181,8 @@ pub struct VeltUi {
     pub(crate) drawer_edge_x: Option<(f32, f32, f32)>,
     pub(crate) drawer_panel_rect: Rect,
     pub(crate) resize_drag: Option<ResizeDrag>,
+    pub(crate) metric_order_card: Option<MetricOrderCardLayout>,
+    pub(crate) metric_order_drag: Option<MetricOrderDragState>,
     pub(crate) drawer_scroll: ScrollState,
     pub(crate) context_menu: ContextMenuState,
     pub(crate) context_menu_scroll: f32,
@@ -1289,6 +1294,38 @@ pub(crate) enum ResizeDrag {
         start_w: f32,
     },
 }
+
+/// Cached layout of the currently rendered Settings metric-order card (zero heap allocations).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MetricOrderCardLayout {
+    pub card: Rect,
+    pub row_h: f32,
+    pub is_taskbar: bool,
+    pub row_count: usize,
+    pub metrics: [velt_core::WidgetMetric; velt_core::WIDGET_METRIC_COUNT],
+    pub checkbox_x: f32,
+    pub checkbox_w: f32,
+    pub grip_end_x: f32,
+}
+
+/// Active or armed drag-to-reorder state for the Settings metric-order editor.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MetricOrderDragState {
+    pub metric: velt_core::WidgetMetric,
+    pub is_taskbar: bool,
+    pub start_y: f32,
+    pub current_y: f32,
+    pub pointer_offset_y: f32,
+    pub origin_vis_idx: usize,
+    pub target_insert_idx: usize,
+    pub card_y: f32,
+    pub row_h: f32,
+    pub row_count: usize,
+    pub active: bool,
+    pub started_on_grip: bool,
+}
+
+const METRIC_DRAG_DEADZONE_PX: f32 = 4.0;
 pub(crate) const MENU_W: f32 = 216.0;
 pub(crate) const SUBMENU_W: f32 = 224.0;
 pub(crate) const MENU_ITEM_H: f32 = 30.0;
@@ -1590,6 +1627,8 @@ impl VeltUi {
             drawer_edge_x: None,
             drawer_panel_rect: Rect::default(),
             resize_drag: None,
+            metric_order_card: None,
+            metric_order_drag: None,
             drawer_scroll: ScrollState::default(),
             context_menu: ContextMenuState::default(),
             context_menu_scroll: 0.0,
@@ -1647,6 +1686,8 @@ impl VeltUi {
         }
         self.active_tab = tab;
         self.hotkey_recording = false;
+        self.metric_order_drag = None;
+        self.metric_order_card = None;
         self.page_generation = self.page_generation.wrapping_add(1);
         self.clear_text_focus();
         self.col_menu_open = false;
@@ -2381,6 +2422,8 @@ impl VeltUi {
 
     pub fn set_settings_category(&mut self, idx: usize) {
         self.hotkey_recording = false;
+        self.metric_order_drag = None;
+        self.metric_order_card = None;
         self.settings_category = idx.min(tabs::settings::SETTINGS_CATEGORY_COUNT - 1);
         self.clear_text_focus();
         self.settings_reveal_rules = false;
@@ -3661,6 +3704,153 @@ impl VeltUi {
 
     pub fn stop_resize_drag(&mut self) {
         self.resize_drag = None;
+    }
+
+    pub(crate) fn metric_order_insert_idx(
+        y: f32,
+        card_y: f32,
+        row_h: f32,
+        row_count: usize,
+    ) -> usize {
+        if row_count == 0 || row_h <= 0.0 {
+            return 0;
+        }
+        let rel = (y - card_y) / row_h;
+        if rel <= 0.5 {
+            0
+        } else {
+            ((rel + 0.5).floor() as usize).min(row_count)
+        }
+    }
+
+    pub(crate) fn metric_order_drop_target(
+        origin_vis_idx: usize,
+        target_insert_idx: usize,
+        row_count: usize,
+    ) -> Option<usize> {
+        if row_count <= 1 || origin_vis_idx >= row_count {
+            return None;
+        }
+        let insert = target_insert_idx.min(row_count);
+        if insert == origin_vis_idx || insert == origin_vis_idx + 1 {
+            return None;
+        }
+        let dest = if insert > origin_vis_idx {
+            insert - 1
+        } else {
+            insert
+        };
+        Some(dest.min(row_count - 1))
+    }
+
+    /// Arms or starts a drag-to-reorder gesture inside the Settings metric-order card.
+    /// Pressing on the checkbox returns `false` so normal checkbox toggle hit-testing handles it.
+    pub fn start_metric_order_drag(&mut self, x: f32, y: f32) -> bool {
+        if self.active_tab != ActiveTab::Settings
+            || self.any_overlay_open()
+            || self.is_context_menu_open()
+        {
+            return false;
+        }
+        let Some(layout) = self.metric_order_card else {
+            return false;
+        };
+        if layout.row_count <= 1 || !layout.card.contains(x, y) {
+            return false;
+        }
+        // Checkbox presses toggle visibility directly rather than starting a drag.
+        if x >= layout.checkbox_x - 4.0 && x <= layout.checkbox_x + layout.checkbox_w + 4.0 {
+            return false;
+        }
+        let vis_idx = ((y - layout.card.y) / layout.row_h).floor() as isize;
+        if vis_idx < 0 || (vis_idx as usize) >= layout.row_count {
+            return false;
+        }
+        let vis_idx = vis_idx as usize;
+        let started_on_grip = x <= layout.grip_end_x;
+        let row_top = layout.card.y + vis_idx as f32 * layout.row_h;
+        let target_insert_idx =
+            Self::metric_order_insert_idx(y, layout.card.y, layout.row_h, layout.row_count);
+        self.metric_order_drag = Some(MetricOrderDragState {
+            metric: layout.metrics[vis_idx],
+            is_taskbar: layout.is_taskbar,
+            start_y: y,
+            current_y: y,
+            pointer_offset_y: (y - row_top).clamp(0.0, layout.row_h),
+            origin_vis_idx: vis_idx,
+            target_insert_idx,
+            card_y: layout.card.y,
+            row_h: layout.row_h,
+            row_count: layout.row_count,
+            active: started_on_grip,
+            started_on_grip,
+        });
+        true
+    }
+
+    /// Updates an armed or active metric-order drag as the pointer moves.
+    pub fn update_metric_order_drag(&mut self, y: f32) -> bool {
+        let Some(drag) = &mut self.metric_order_drag else {
+            return false;
+        };
+        drag.current_y = y;
+        if !drag.active && (y - drag.start_y).abs() >= METRIC_DRAG_DEADZONE_PX {
+            drag.active = true;
+        }
+        drag.target_insert_idx =
+            Self::metric_order_insert_idx(y, drag.card_y, drag.row_h, drag.row_count);
+        true
+    }
+
+    /// Completes a metric-order drag on pointer up. Returns `UiAction::ReorderWidgetMetric`
+    /// if an active drag moved the row to a different visible slot, or `UiAction::None`.
+    pub fn finish_metric_order_drag(&mut self, y: f32) -> UiAction {
+        let Some(mut drag) = self.metric_order_drag.take() else {
+            return UiAction::None;
+        };
+        drag.current_y = y;
+        drag.target_insert_idx =
+            Self::metric_order_insert_idx(y, drag.card_y, drag.row_h, drag.row_count);
+        if !drag.active {
+            return UiAction::None;
+        }
+        let Some(target_visible_idx) = Self::metric_order_drop_target(
+            drag.origin_vis_idx,
+            drag.target_insert_idx,
+            drag.row_count,
+        ) else {
+            return UiAction::None;
+        };
+        UiAction::ReorderWidgetMetric {
+            metric: drag.metric,
+            target_visible_idx,
+            is_taskbar: drag.is_taskbar,
+        }
+    }
+
+    /// Cancels any armed or active metric-order drag cleanly.
+    pub fn cancel_metric_order_drag(&mut self) -> bool {
+        self.metric_order_drag.take().is_some()
+    }
+
+    pub fn is_metric_order_drag_active(&self) -> bool {
+        self.metric_order_drag.is_some_and(|d| d.active)
+    }
+
+    pub fn is_metric_order_row_hover(&self, x: f32, y: f32) -> bool {
+        if self.active_tab != ActiveTab::Settings
+            || self.any_overlay_open()
+            || self.is_context_menu_open()
+        {
+            return false;
+        }
+        self.metric_order_card
+            .is_some_and(|layout| layout.row_count > 1 && layout.card.contains(x, y))
+    }
+
+    #[cfg(test)]
+    pub fn metric_order_drag_state(&self) -> Option<MetricOrderDragState> {
+        self.metric_order_drag
     }
 
     pub fn reset_divider_at(&mut self, x: f32, y: f32) -> bool {

@@ -1544,7 +1544,7 @@ pub static ZH_CN: Strings = Strings {
         row_pill_bars_title: "显示进度条与波形",
         row_pill_bars_desc: "在胶囊与面板中展示轻量负载条与迷你曲线",
         group_metric_order: "指标显示与排序",
-        group_metric_order_hint: "至少保留 1 项启用 · 排序同步至浮窗与状态栏",
+        group_metric_order_hint: "拖动调整顺序 · 至少保留 1 项启用",
         metric_row_cpu: "CPU 占用",
         metric_row_mem: "内存占用",
         metric_row_net: "实时网速",

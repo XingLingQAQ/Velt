@@ -198,6 +198,7 @@ impl VeltUi {
 
         for pass in 0..2 {
             self.permission_status_rect = None;
+            self.metric_order_card = None;
             #[cfg(test)]
             self.settings_row_bounds.borrow_mut().clear();
             let offset = self.list_scroll.offset;
@@ -2168,23 +2169,40 @@ impl VeltUi {
         };
         let enabled_count = active_metrics.count_within(supported_mask);
         let order = self.widget_metric_order;
-        let row_count = order
-            .as_slice()
-            .iter()
-            .filter(|m| (m.bit() & supported_mask) != 0)
-            .count();
+        let mut visible_metrics = [WidgetMetric::Cpu; velt_core::WIDGET_METRIC_COUNT];
+        let mut row_count = 0usize;
+        for &m in order.as_slice() {
+            if (m.bit() & supported_mask) != 0 && row_count < velt_core::WIDGET_METRIC_COUNT {
+                visible_metrics[row_count] = m;
+                row_count += 1;
+            }
+        }
         let row_h = 42.0;
         let card_h = row_count as f32 * row_h;
         let card = self.draw_grouped_card_shell(page.x, page.y, page.w, card_h);
+        let grip_cx = card.x + ROW_PAD_X + 4.0;
+        let grip_end_x = card.x + ROW_PAD_X + 16.0;
+        let checkbox_x = card.x + ROW_PAD_X + 22.0;
+        let checkbox_w = 16.0;
+        self.metric_order_card = Some(MetricOrderCardLayout {
+            card,
+            row_h,
+            is_taskbar,
+            row_count,
+            metrics: visible_metrics,
+            checkbox_x,
+            checkbox_w,
+            grip_end_x,
+        });
+
         let preview_metrics = is_taskbar.then(|| self.live_preview_pill_metrics(state));
+        let active_drag = self
+            .metric_order_drag
+            .filter(|d| d.active && d.is_taskbar == is_taskbar);
 
         let mut ry = card.y;
-        let mut visible_idx = 0usize;
-        for &metric in order.as_slice() {
+        for (visible_idx, &metric) in visible_metrics[..row_count].iter().enumerate() {
             let bit = metric.bit();
-            if (bit & supported_mask) == 0 {
-                continue;
-            }
             if visible_idx > 0 {
                 self.painter.draw_line(
                     card.x + ROW_PAD_X,
@@ -2202,209 +2220,309 @@ impl VeltUi {
 
             let enabled = active_metrics.has(bit);
             let locked_last = enabled && enabled_count <= 1;
-            let btn_w = 28.0;
-            let btn_h = 24.0;
-            let btn_gap = 6.0;
-            let down_r = Rect::new(
-                card.x + card.w - ROW_PAD_X - btn_w,
-                ry + (row_h - btn_h) * 0.5,
-                btn_w,
-                btn_h,
+            let is_drag_source = active_drag.is_some_and(|d| d.metric == metric);
+            let row_rect = Rect::new(card.x + 6.0, ry + 3.0, card.w - 12.0, row_h - 6.0);
+            let cb = Rect::new(
+                checkbox_x,
+                ry + (row_h - checkbox_w) * 0.5,
+                checkbox_w,
+                checkbox_w,
             );
-            let up_r = Rect::new(down_r.x - btn_gap - btn_w, down_r.y, btn_w, btn_h);
+            let cb_hit = Rect::new(cb.x - 4.0, ry + 5.0, cb.w + 8.0, row_h - 10.0);
+            let row_hovered = active_drag.is_none()
+                && !self.any_overlay_open()
+                && row_rect.contains(self.hover_pos.0, self.hover_pos.1);
+            let cb_hovered = row_hovered && cb_hit.contains(self.hover_pos.0, self.hover_pos.1);
 
-            let toggle_area = Rect::new(
-                card.x + ROW_PAD_X - 4.0,
-                ry + 3.0,
-                (up_r.x - (card.x + ROW_PAD_X) - 6.0).max(40.0),
-                row_h - 6.0,
-            );
-            let row_hovered = !self.any_overlay_open()
-                && !locked_last
-                && toggle_area.contains(self.hover_pos.0, self.hover_pos.1);
-            if row_hovered {
-                self.painter.fill_rounded_rect(toggle_area, 6.0, &t.hover);
+            if is_drag_source {
+                let slot_r = Rect::new(card.x + 8.0, ry + 4.0, card.w - 16.0, row_h - 8.0);
+                self.painter.fill_rounded_rect(slot_r, 6.0, &t.subtle);
+                self.painter
+                    .stroke_rounded_rect(slot_r, 6.0, 1.0, &t.border);
+            } else if row_hovered {
+                self.painter.fill_rounded_rect(row_rect, 6.0, &t.hover);
             }
 
-            // Checkbox indicator
-            let cb = Rect::new(card.x + ROW_PAD_X, ry + (row_h - 16.0) * 0.5, 16.0, 16.0);
-            if enabled {
-                let fill = if locked_last { t.text_3 } else { t.ink };
-                self.painter.fill_rounded_rect(cb, 4.0, &fill);
-                self.draw_checkmark(cb.x + 8.0, cb.y + 8.0, &t.panel);
-            } else {
-                self.painter.fill_rounded_rect(cb, 4.0, &t.subtle);
-                self.painter.stroke_rounded_rect(
-                    cb,
-                    4.0,
-                    1.0,
-                    if row_hovered {
-                        &t.ink
-                    } else {
-                        &t.border_strong
-                    },
-                );
-            }
-
-            let (title, tag) = match metric {
-                WidgetMetric::Cpu => (ss.metric_row_cpu, "CPU"),
-                WidgetMetric::Memory => (ss.metric_row_mem, "MEM"),
-                WidgetMetric::Network => (ss.metric_row_net, "NET"),
-                WidgetMetric::Gpu => (ss.metric_row_gpu, "GPU"),
-                WidgetMetric::Disk => (ss.metric_row_disk, "DSK"),
-                WidgetMetric::Npu => (ss.metric_row_npu, "NPU"),
-                WidgetMetric::Temperature => (ss.metric_row_temp, "TEMP"),
-            };
-            let title_x = cb.x + cb.w + 10.0;
-            let badge_w = if is_taskbar { 64.0 } else { 44.0 };
-            let title_w = (up_r.x - title_x - badge_w - 14.0).max(60.0);
-            self.painter.draw_text(
-                title,
-                Rect::new(title_x, ry, title_w, row_h),
-                if enabled {
-                    FontStyle::BodyMedium
-                } else {
-                    FontStyle::Body
-                },
-                TextAlign::Left,
-                if enabled { &t.text_1 } else { &t.text_3 },
+            self.draw_metric_order_row_content(
+                card.x,
+                card.w,
+                ry,
+                row_h,
+                grip_cx,
+                checkbox_x,
+                checkbox_w,
+                metric,
+                is_taskbar,
+                enabled,
+                locked_last,
+                row_hovered,
+                cb_hovered,
+                is_drag_source,
+                false,
+                preview_metrics,
             );
 
-            // Subtle mono badge (short tag or live taskbar value)
-            let badge_r = Rect::new(
-                up_r.x - badge_w - 10.0,
-                ry + (row_h - 20.0) * 0.5,
-                badge_w,
-                20.0,
-            );
-            self.painter.fill_rounded_rect(badge_r, 5.0, &t.subtle);
-            if let Some(pm) = preview_metrics {
-                let mut buf = std::mem::take(&mut self.label_buf);
-                buf.clear();
-                match metric {
-                    WidgetMetric::Cpu => {
-                        if let Some(c) = pm.cpu_pct {
-                            let _ = write!(&mut buf, "{c:.0}%");
-                        } else {
-                            buf.push('—');
-                        }
-                    }
-                    WidgetMetric::Memory => {
-                        let _ = write!(&mut buf, "{:.0}%", pm.mem_pct);
-                    }
-                    WidgetMetric::Network => {
-                        let _ = write!(
-                            &mut buf,
-                            "{}",
-                            if self.widget_net_speed_order == NetSpeedOrder::UploadTop {
-                                "↑ / ↓"
-                            } else {
-                                "↓ / ↑"
-                            }
-                        );
-                    }
-                    WidgetMetric::Gpu => {
-                        let _ = write!(&mut buf, "{:.0}%", pm.gpu_pct.unwrap_or(0.0));
-                    }
-                    WidgetMetric::Disk => {
-                        let _ = write!(&mut buf, "{:.0}%", pm.disk_pct.unwrap_or(0.0));
-                    }
-                    _ => buf.push_str(tag),
-                }
-                self.painter.draw_text(
-                    &buf,
-                    badge_r,
-                    FontStyle::SmallMono,
-                    TextAlign::Center,
-                    if enabled { &t.text_2 } else { &t.text_3 },
-                );
-                self.label_buf = buf;
-            } else {
-                self.painter.draw_text(
-                    tag,
-                    badge_r,
-                    FontStyle::SmallMono,
-                    TextAlign::Center,
-                    if enabled { &t.text_2 } else { &t.text_3 },
-                );
-            }
-
-            if !locked_last {
+            if !locked_last && active_drag.is_none() {
                 let action = if is_taskbar {
                     UiAction::ToggleTaskbarDisplayMetric(bit)
                 } else {
                     UiAction::ToggleFloatingPillMetric(bit)
                 };
-                self.push_hit(toggle_area, action);
+                self.push_hit(cb_hit, action);
             }
 
-            // Up / Down reorder buttons
-            let can_up = order.can_move_up_within(metric, supported_mask);
-            let can_down = order.can_move_down_within(metric, supported_mask);
-            self.draw_reorder_arrow_btn(
-                up_r,
-                true,
-                can_up,
-                UiAction::MoveWidgetMetricUp(metric, supported_mask),
+            ry += row_h;
+        }
+
+        // Active drag overlay: lifted ghost row + 2px accent insertion indicator bar on top
+        if let Some(drag) = active_drag {
+            let ghost_y = (drag.current_y - drag.pointer_offset_y)
+                .clamp(card.y - 4.0, card.y + card_h - row_h + 4.0);
+            let ghost_r = Rect::new(card.x + 4.0, ghost_y + 2.0, card.w - 8.0, row_h - 4.0);
+            let shadow_col = windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: if t.mode == ThemeMode::Dark {
+                    0.36
+                } else {
+                    0.12
+                },
+            };
+            self.painter.fill_rounded_rect(
+                Rect::new(ghost_r.x, ghost_r.y + 3.0, ghost_r.w, ghost_r.h),
+                8.0,
+                &shadow_col,
             );
-            self.draw_reorder_arrow_btn(
-                down_r,
+            self.painter.fill_rounded_rect(ghost_r, 7.0, &t.panel);
+            self.painter.fill_rounded_rect(ghost_r, 7.0, &t.accent_soft);
+            self.painter
+                .stroke_rounded_rect(ghost_r, 7.0, 1.5, &t.accent);
+
+            let enabled = active_metrics.has(drag.metric.bit());
+            let locked_last = enabled && enabled_count <= 1;
+            self.draw_metric_order_row_content(
+                card.x,
+                card.w,
+                ghost_y,
+                row_h,
+                grip_cx,
+                checkbox_x,
+                checkbox_w,
+                drag.metric,
+                is_taskbar,
+                enabled,
+                locked_last,
                 false,
-                can_down,
-                UiAction::MoveWidgetMetricDown(metric, supported_mask),
+                false,
+                false,
+                true,
+                preview_metrics,
             );
 
-            ry += row_h;
-            visible_idx += 1;
+            // Draw the 2px accent insertion indicator on top so the exact drop gap is always visible.
+            let line_y = (card.y + drag.target_insert_idx as f32 * row_h)
+                .clamp(card.y + 1.0, card.y + card_h - 1.0);
+            let bar_x = card.x + 12.0;
+            let bar_w = (card.w - 24.0).max(20.0);
+            self.painter.fill_rounded_rect(
+                Rect::new(bar_x, line_y - 1.0, bar_w, 2.0),
+                1.0,
+                &t.accent,
+            );
+            self.painter.fill_circle(bar_x, line_y, 3.0, &t.accent);
+            self.painter
+                .fill_circle(bar_x + bar_w, line_y, 3.0, &t.accent);
         }
 
         page.y += card_h + GROUP_GAP;
     }
 
-    fn draw_reorder_arrow_btn(&mut self, r: Rect, is_up: bool, enabled: bool, action: UiAction) {
-        let t = self.theme;
-        let hovered =
-            enabled && !self.any_overlay_open() && r.contains(self.hover_pos.0, self.hover_pos.1);
-        let bg = if !enabled {
-            t.subtle
-        } else if hovered {
-            t.hover
-        } else {
-            t.panel
-        };
-        let border = if !enabled {
-            t.border
-        } else if hovered {
-            t.ink
-        } else {
-            t.border_strong
-        };
-        let fg = if !enabled {
-            t.border_strong
-        } else if hovered {
-            t.text_1
-        } else {
-            t.text_2
-        };
-        self.painter.fill_rounded_rect(r, 5.0, &bg);
-        self.painter.stroke_rounded_rect(r, 5.0, 1.0, &border);
-        let cx = r.x + r.w * 0.5;
-        let cy = r.y + r.h * 0.5;
-        if is_up {
-            self.painter.draw_line(cx, cy - 4.0, cx, cy + 4.0, 1.3, &fg);
-            self.painter
-                .draw_line(cx - 3.2, cy - 0.8, cx, cy - 4.0, 1.3, &fg);
-            self.painter
-                .draw_line(cx + 3.2, cy - 0.8, cx, cy - 4.0, 1.3, &fg);
-        } else {
-            self.painter.draw_line(cx, cy - 4.0, cx, cy + 4.0, 1.3, &fg);
-            self.painter
-                .draw_line(cx - 3.2, cy + 0.8, cx, cy + 4.0, 1.3, &fg);
-            self.painter
-                .draw_line(cx + 3.2, cy + 0.8, cx, cy + 4.0, 1.3, &fg);
+    fn draw_drag_grip_dots(
+        &self,
+        cx: f32,
+        cy: f32,
+        color: &windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F,
+    ) {
+        const DX: [f32; 2] = [-2.5, 2.5];
+        const DY: [f32; 3] = [-4.5, 0.0, 4.5];
+        for &dy in &DY {
+            for &dx in &DX {
+                self.painter.fill_circle(cx + dx, cy + dy, 1.25, color);
+            }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_metric_order_row_content(
+        &mut self,
+        card_x: f32,
+        card_w: f32,
+        ry: f32,
+        row_h: f32,
+        grip_cx: f32,
+        checkbox_x: f32,
+        checkbox_w: f32,
+        metric: WidgetMetric,
+        is_taskbar: bool,
+        enabled: bool,
+        locked_last: bool,
+        row_hovered: bool,
+        cb_hovered: bool,
+        dimmed_source: bool,
+        is_ghost: bool,
+        preview_metrics: Option<PillMetrics>,
+    ) {
+        let ss = &velt_core::i18n::strings().ui_settings;
+        let t = self.theme;
+        let cy = ry + row_h * 0.5;
+
+        // 6-dot drag grip handle (leftmost)
+        let grip_col = if is_ghost {
+            &t.accent
+        } else if dimmed_source {
+            &t.border_strong
+        } else if row_hovered {
+            &t.text_2
+        } else {
+            &t.text_3
+        };
+        self.draw_drag_grip_dots(grip_cx, cy, grip_col);
+
+        // Checkbox indicator
+        let cb = Rect::new(
+            checkbox_x,
+            ry + (row_h - checkbox_w) * 0.5,
+            checkbox_w,
+            checkbox_w,
+        );
         if enabled {
-            self.push_hit(r, action);
+            let fill = if dimmed_source {
+                t.border_strong
+            } else if locked_last {
+                t.text_3
+            } else {
+                t.ink
+            };
+            self.painter.fill_rounded_rect(cb, 4.0, &fill);
+            self.draw_checkmark(cb.x + 8.0, cb.y + 8.0, &t.panel);
+        } else {
+            self.painter.fill_rounded_rect(cb, 4.0, &t.subtle);
+            self.painter.stroke_rounded_rect(
+                cb,
+                4.0,
+                1.0,
+                if dimmed_source {
+                    &t.border
+                } else if cb_hovered {
+                    &t.ink
+                } else {
+                    &t.border_strong
+                },
+            );
+        }
+
+        let (title, tag) = match metric {
+            WidgetMetric::Cpu => (ss.metric_row_cpu, "CPU"),
+            WidgetMetric::Memory => (ss.metric_row_mem, "MEM"),
+            WidgetMetric::Network => (ss.metric_row_net, "NET"),
+            WidgetMetric::Gpu => (ss.metric_row_gpu, "GPU"),
+            WidgetMetric::Disk => (ss.metric_row_disk, "DSK"),
+            WidgetMetric::Npu => (ss.metric_row_npu, "NPU"),
+            WidgetMetric::Temperature => (ss.metric_row_temp, "TEMP"),
+        };
+
+        let badge_w = if is_taskbar { 64.0 } else { 44.0 };
+        let badge_r = Rect::new(
+            card_x + card_w - ROW_PAD_X - badge_w,
+            ry + (row_h - 20.0) * 0.5,
+            badge_w,
+            20.0,
+        );
+        let title_x = cb.x + cb.w + 10.0;
+        let title_w = (badge_r.x - title_x - 12.0).max(60.0);
+        let title_color = if dimmed_source {
+            &t.text_3
+        } else if enabled || is_ghost {
+            &t.text_1
+        } else {
+            &t.text_3
+        };
+        self.painter.draw_text(
+            title,
+            Rect::new(title_x, ry, title_w, row_h),
+            if enabled || is_ghost {
+                FontStyle::BodyMedium
+            } else {
+                FontStyle::Body
+            },
+            TextAlign::Left,
+            title_color,
+        );
+
+        // Right-aligned read-only value/tag pill
+        let pill_bg = if is_ghost { &t.panel } else { &t.subtle };
+        self.painter.fill_rounded_rect(badge_r, 5.0, pill_bg);
+        if is_ghost {
+            self.painter
+                .stroke_rounded_rect(badge_r, 5.0, 1.0, &t.border);
+        }
+        let pill_fg = if dimmed_source {
+            &t.text_3
+        } else if enabled {
+            &t.text_2
+        } else {
+            &t.text_3
+        };
+        if let Some(pm) = preview_metrics {
+            let mut buf = std::mem::take(&mut self.label_buf);
+            buf.clear();
+            match metric {
+                WidgetMetric::Cpu => {
+                    if let Some(c) = pm.cpu_pct {
+                        let _ = write!(&mut buf, "{c:.0}%");
+                    } else {
+                        buf.push('—');
+                    }
+                }
+                WidgetMetric::Memory => {
+                    let _ = write!(&mut buf, "{:.0}%", pm.mem_pct);
+                }
+                WidgetMetric::Network => {
+                    let _ = write!(
+                        &mut buf,
+                        "{}",
+                        if self.widget_net_speed_order == NetSpeedOrder::UploadTop {
+                            "↑ / ↓"
+                        } else {
+                            "↓ / ↑"
+                        }
+                    );
+                }
+                WidgetMetric::Gpu => {
+                    let _ = write!(&mut buf, "{:.0}%", pm.gpu_pct.unwrap_or(0.0));
+                }
+                WidgetMetric::Disk => {
+                    let _ = write!(&mut buf, "{:.0}%", pm.disk_pct.unwrap_or(0.0));
+                }
+                _ => buf.push_str(tag),
+            }
+            self.painter.draw_text(
+                &buf,
+                badge_r,
+                FontStyle::SmallMono,
+                TextAlign::Center,
+                pill_fg,
+            );
+            self.label_buf = buf;
+        } else {
+            self.painter.draw_text(
+                tag,
+                badge_r,
+                FontStyle::SmallMono,
+                TextAlign::Center,
+                pill_fg,
+            );
         }
     }
 

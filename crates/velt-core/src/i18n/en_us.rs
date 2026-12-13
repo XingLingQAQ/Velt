@@ -1544,7 +1544,7 @@ pub static EN_US: Strings = Strings {
         row_pill_bars_title: "Show Bars & Sparklines",
         row_pill_bars_desc: "Display micro load bars and inline sparklines",
         group_metric_order: "Metric Order & Visibility",
-        group_metric_order_hint: "Keep at least 1 enabled · order syncs with taskbar",
+        group_metric_order_hint: "Drag to reorder · Keep at least 1 enabled",
         metric_row_cpu: "CPU Usage",
         metric_row_mem: "Memory Usage",
         metric_row_net: "Network Speed",

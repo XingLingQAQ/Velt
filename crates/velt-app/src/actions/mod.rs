@@ -212,8 +212,7 @@ pub(crate) fn dispatch(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Disp
         | UiAction::SetWidgetNetSpeedOrder(..)
         | UiAction::SetWidgetDensity(..)
         | UiAction::ToggleWidgetShowLabels
-        | UiAction::MoveWidgetMetricUp(..)
-        | UiAction::MoveWidgetMetricDown(..)
+        | UiAction::ReorderWidgetMetric { .. }
         | UiAction::ToggleIfeo
         | UiAction::ToggleCpuUseUtility
         | UiAction::ToggleLaunchAtStartup

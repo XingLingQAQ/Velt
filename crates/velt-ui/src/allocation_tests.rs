@@ -2089,6 +2089,17 @@ fn widget_metric_order_card_rows_and_controls_align_within_card_bounds()
             let card = bounds[card_idx];
             let rows = &bounds[card_idx + 1..card_idx + 1 + expected_rows];
 
+            let layout = ui
+                .metric_order_card
+                .expect("metric_order_card layout should be cached after paint");
+            assert_eq!(layout.is_taskbar, is_taskbar);
+            assert_eq!(layout.row_count, expected_rows);
+            assert!((layout.card.x - card.x).abs() < 0.01);
+            assert!((layout.card.y - card.y).abs() < 0.01);
+            assert!((layout.card.w - card.w).abs() < 0.01);
+            assert!((layout.card.h - card.h).abs() < 0.01);
+            assert!(layout.grip_end_x < layout.checkbox_x);
+
             let find_hit = |action: UiAction| -> Option<Rect> {
                 ui.hit_regions
                     .iter()
@@ -2096,7 +2107,15 @@ fn widget_metric_order_card_rows_and_controls_align_within_card_bounds()
                     .map(|h| h.rect)
             };
 
+            // No up/down reorder buttons remain; drag-to-reorder handles ordering.
+            assert!(
+                !ui.hit_regions
+                    .iter()
+                    .any(|h| matches!(h.action, UiAction::ReorderWidgetMetric { .. }))
+            );
+
             for (idx, (&metric, &row)) in visible_metrics.iter().zip(rows.iter()).enumerate() {
+                assert_eq!(layout.metrics[idx], metric);
                 assert!(
                     (row.y - (card.y + idx as f32 * row_h)).abs() < 0.01,
                     "row {idx} y mismatch: row={row:?} card={card:?}"
@@ -2109,46 +2128,139 @@ fn widget_metric_order_card_rows_and_controls_align_within_card_bounds()
                 } else {
                     UiAction::ToggleFloatingPillMetric(metric.bit())
                 };
-                let toggle_r = find_hit(toggle_action)
-                    .expect("toggle hit region should exist when multiple metrics are enabled");
+                let cb_r = find_hit(toggle_action).expect(
+                    "checkbox toggle hit region should exist when multiple metrics are enabled",
+                );
                 assert!(
-                    toggle_r.y >= row.y + 2.5 && toggle_r.y + toggle_r.h <= row.y + row.h - 2.5
+                    cb_r.y >= row.y + 4.5 && cb_r.y + cb_r.h <= row.y + row.h - 4.5,
+                    "checkbox hit must sit cleanly inside row: cb={cb_r:?} row={row:?}"
                 );
-                assert!(toggle_r.y >= card.y && toggle_r.y + toggle_r.h <= card.y + card.h);
-                assert!(((toggle_r.y + toggle_r.h * 0.5) - row_cy).abs() < 0.01);
-
-                let up_r = find_hit(UiAction::MoveWidgetMetricUp(metric, supported_mask));
-                let down_r = find_hit(UiAction::MoveWidgetMetricDown(metric, supported_mask));
-                assert_eq!(up_r.is_some(), idx > 0, "row {idx} up-button enabled state");
-                assert_eq!(
-                    down_r.is_some(),
-                    idx + 1 < expected_rows,
-                    "row {idx} down-button enabled state"
+                assert!(cb_r.y >= card.y && cb_r.y + cb_r.h <= card.y + card.h);
+                assert!(((cb_r.y + cb_r.h * 0.5) - row_cy).abs() < 0.01);
+                assert!(
+                    cb_r.x >= layout.grip_end_x,
+                    "checkbox hit must sit to the right of the grip handle"
                 );
-
-                for btn_r in [up_r, down_r].into_iter().flatten() {
-                    assert!((btn_r.w - 28.0).abs() < 0.01);
-                    assert!((btn_r.h - 24.0).abs() < 0.01);
-                    assert!(
-                        btn_r.y >= card.y + 8.5 && btn_r.y + btn_r.h <= card.y + card.h - 8.5,
-                        "row {idx} reorder button must stay strictly inside card bounds: btn={btn_r:?} card={card:?}"
-                    );
-                    assert!(
-                        (btn_r.y - (row.y + 9.0)).abs() < 0.01,
-                        "row {idx} reorder button must sit 9px below row top: btn={btn_r:?} row={row:?}"
-                    );
-                    assert!(
-                        ((btn_r.y + btn_r.h * 0.5) - row_cy).abs() < 0.01,
-                        "row {idx} reorder button vertical center must match row center"
-                    );
-                    assert!(toggle_r.x + toggle_r.w < btn_r.x);
-                }
-                if let (Some(u), Some(d)) = (up_r, down_r) {
-                    assert!((u.y - d.y).abs() < 0.01);
-                    assert!(u.x + u.w < d.x);
-                }
             }
         }
+        Ok(())
+    })
+}
+
+#[test]
+fn widget_metric_order_drag_threshold_insert_math_drop_and_cancel()
+-> Result<(), Box<dyn std::error::Error>> {
+    // Insertion index math across a 5-row card starting at y = 100, row_h = 42.
+    assert_eq!(VeltUi::metric_order_insert_idx(50.0, 100.0, 42.0, 5), 0);
+    assert_eq!(VeltUi::metric_order_insert_idx(120.0, 100.0, 42.0, 5), 0);
+    assert_eq!(VeltUi::metric_order_insert_idx(122.0, 100.0, 42.0, 5), 1);
+    assert_eq!(VeltUi::metric_order_insert_idx(162.0, 100.0, 42.0, 5), 1);
+    assert_eq!(VeltUi::metric_order_insert_idx(164.0, 100.0, 42.0, 5), 2);
+    assert_eq!(VeltUi::metric_order_insert_idx(290.0, 100.0, 42.0, 5), 5);
+    assert_eq!(VeltUi::metric_order_insert_idx(400.0, 100.0, 42.0, 5), 5);
+
+    // Drop target mapping (self-slot no-ops return None).
+    assert_eq!(VeltUi::metric_order_drop_target(1, 0, 5), Some(0));
+    assert_eq!(VeltUi::metric_order_drop_target(1, 1, 5), None);
+    assert_eq!(VeltUi::metric_order_drop_target(1, 2, 5), None);
+    assert_eq!(VeltUi::metric_order_drop_target(1, 3, 5), Some(2));
+    assert_eq!(VeltUi::metric_order_drop_target(1, 5, 5), Some(4));
+    assert_eq!(VeltUi::metric_order_drop_target(4, 0, 5), Some(0));
+    assert_eq!(VeltUi::metric_order_drop_target(4, 4, 5), None);
+    assert_eq!(VeltUi::metric_order_drop_target(4, 5, 5), None);
+
+    with_render_window(1240, 2400, |hwnd| {
+        let mut ui = VeltUi::new(96)?;
+        ui.set_render_preference(RenderPreference::Software);
+        ui.resize(1240, 2400, 96);
+        ui.set_active_tab(ActiveTab::Settings);
+        ui.set_settings_category(2); // Taskbar & Tray (5 rows)
+        let state = AppState::new();
+        ui.paint(hwnd, &state);
+
+        let layout = ui.metric_order_card.expect("taskbar metric card layout");
+        let row0_y = layout.card.y + layout.row_h * 0.5;
+        let row3_below_mid_y = layout.card.y + layout.row_h * 3.75;
+
+        // 1. Pressing on checkbox must NOT start drag.
+        assert!(!ui.start_metric_order_drag(layout.checkbox_x + 4.0, row0_y));
+        assert!(ui.metric_order_drag_state().is_none());
+
+        // 2. Pressing on row body arms drag with active=false; < 4px stays inactive; >= 4px activates.
+        let body_x = layout.checkbox_x + layout.checkbox_w + 40.0;
+        assert!(ui.start_metric_order_drag(body_x, row0_y));
+        assert!(!ui.is_metric_order_drag_active());
+        assert!(ui.update_metric_order_drag(row0_y + 3.0));
+        assert!(!ui.is_metric_order_drag_active());
+        assert!(ui.update_metric_order_drag(row0_y + 5.0));
+        assert!(ui.is_metric_order_drag_active());
+
+        // Drag row 0 (Cpu) below row 3 midpoint -> insert gap 4 -> final visible index 3.
+        assert!(ui.update_metric_order_drag(row3_below_mid_y));
+        let drag = ui.metric_order_drag_state().expect("drag state");
+        assert_eq!(drag.metric, velt_core::WidgetMetric::Cpu);
+        assert_eq!(drag.target_insert_idx, 4);
+
+        let action = ui.finish_metric_order_drag(row3_below_mid_y);
+        assert_eq!(
+            action,
+            UiAction::ReorderWidgetMetric {
+                metric: velt_core::WidgetMetric::Cpu,
+                target_visible_idx: 3,
+                is_taskbar: true,
+            }
+        );
+        assert!(ui.metric_order_drag_state().is_none());
+
+        // 3. Pressing on grip handle activates immediately; cancel clears cleanly.
+        let grip_x = layout.grip_end_x - 6.0;
+        assert!(ui.start_metric_order_drag(grip_x, row0_y));
+        assert!(ui.is_metric_order_drag_active());
+        assert!(ui.cancel_metric_order_drag());
+        assert!(ui.metric_order_drag_state().is_none());
+        assert!(!ui.cancel_metric_order_drag());
+
+        // 4. Switching settings category or tab cancels active drag cleanly.
+        assert!(ui.start_metric_order_drag(grip_x, row0_y));
+        assert!(ui.is_metric_order_drag_active());
+        ui.set_settings_category(1);
+        assert!(ui.metric_order_drag_state().is_none());
+
+        ui.set_settings_category(2);
+        ui.paint(hwnd, &state);
+        assert!(ui.start_metric_order_drag(grip_x, row0_y));
+        ui.set_active_tab(ActiveTab::Processes);
+        assert!(ui.metric_order_drag_state().is_none());
+
+        Ok(())
+    })
+}
+
+#[test]
+fn widget_metric_order_drag_steady_frame_zero_allocations() -> Result<(), Box<dyn std::error::Error>>
+{
+    with_render_window(1240, 2400, |hwnd| {
+        let mut ui = VeltUi::new(96)?;
+        ui.set_render_preference(RenderPreference::Software);
+        ui.resize(1240, 2400, 96);
+        ui.set_active_tab(ActiveTab::Settings);
+        ui.set_settings_category(2);
+        let state = AppState::new();
+        ui.paint(hwnd, &state);
+
+        let layout = ui.metric_order_card.expect("taskbar metric card layout");
+        let grip_x = layout.grip_end_x - 6.0;
+        let row1_y = layout.card.y + layout.row_h * 1.5;
+        assert!(ui.start_metric_order_drag(grip_x, row1_y));
+
+        let mut step = 0usize;
+        assert_warmed_no_alloc(|| {
+            let y = layout.card.y + layout.row_h * (0.3 + (step % 4) as f32 * 1.1);
+            step += 1;
+            ui.update_metric_order_drag(y);
+            ui.paint(hwnd, &state);
+        });
+        assert!(ui.cancel_metric_order_drag());
         Ok(())
     })
 }
