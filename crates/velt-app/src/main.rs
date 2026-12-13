@@ -110,6 +110,11 @@ fn pill_cfg_from_settings(s: &VeltSettings) -> PillDisplayConfig {
         byte_unit: s.byte_unit,
         metrics: s.floating_pill_metrics,
         show_bars: s.floating_pill_show_bars,
+        net_speed_order: s.widget_net_speed_order,
+        metric_order: s.widget_metric_order,
+        density: s.widget_density,
+        opacity_pct: s.floating_pill_opacity,
+        show_labels: s.widget_show_labels,
     }
 }
 
@@ -125,6 +130,11 @@ fn taskbar_cfg_from_settings(
         show_tray_preview: s.taskbar_show_tray_preview,
         vertical,
         dark_taskbar,
+        net_speed_order: s.widget_net_speed_order,
+        metric_order: s.widget_metric_order,
+        density: s.widget_density,
+        opacity_pct: s.floating_pill_opacity,
+        show_labels: s.widget_show_labels,
     }
 }
 
@@ -3572,6 +3582,10 @@ impl WindowHandler for VeltApp {
                 ui.taskbar_show_tray_preview = settings_copy.taskbar_show_tray_preview;
                 ui.taskbar_display_auto_hide_fullscreen =
                     settings_copy.taskbar_display_auto_hide_fullscreen;
+                ui.widget_net_speed_order = settings_copy.widget_net_speed_order;
+                ui.widget_metric_order = settings_copy.widget_metric_order;
+                ui.widget_density = settings_copy.widget_density;
+                ui.widget_show_labels = settings_copy.widget_show_labels;
                 ui.cpu_alert_threshold = settings_copy.cpu_alert_threshold;
                 ui.mem_alert_threshold = settings_copy.mem_alert_threshold;
                 ui.fullscreen_throttle_sampling = settings_copy.fullscreen_throttle_sampling;
@@ -3676,6 +3690,10 @@ impl WindowHandler for VeltApp {
                 TaskbarDockSide::Center => 1,
                 TaskbarDockSide::Right => 2,
             };
+            ui.widget_net_speed_order = pill_settings.widget_net_speed_order;
+            ui.widget_metric_order = pill_settings.widget_metric_order;
+            ui.widget_density = pill_settings.widget_density;
+            ui.widget_show_labels = pill_settings.widget_show_labels;
         }
         self.sync_port_collection();
         self.sync_caret_timer(hwnd, false);

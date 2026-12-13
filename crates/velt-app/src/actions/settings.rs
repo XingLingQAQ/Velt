@@ -1,8 +1,9 @@
 use velt_core::autostart_task::{RemoveOutcome, TaskStatus};
 use velt_core::{
-    CloseBehavior, CoreError, IFEO_VERIFY_FAILED_WIN32, IfeoRemoveOutcome, TaskbarDockSide,
-    VeltSettings, WatchdogRule, is_elevated, is_run_at_startup, is_taskmgr_replaced,
-    parse_settings_json, remove_taskmgr_replacement, serialize_settings_json, set_run_at_startup,
+    CloseBehavior, CoreError, FLOATING_SUPPORTED_METRICS, IFEO_VERIFY_FAILED_WIN32,
+    IfeoRemoveOutcome, TASKBAR_SUPPORTED_METRICS, TaskbarDockSide, VeltSettings, WatchdogRule,
+    is_elevated, is_run_at_startup, is_taskmgr_replaced, parse_settings_json,
+    remove_taskmgr_replacement, serialize_settings_json, set_run_at_startup,
     set_taskmgr_replacement,
 };
 use velt_ui::theme::AccentColor;
@@ -326,6 +327,10 @@ fn apply_full_settings(app: &mut VeltApp, hwnd: HWND, next: VeltSettings, toast_
         };
         ui.taskbar_show_tray_preview = next.taskbar_show_tray_preview;
         ui.taskbar_display_auto_hide_fullscreen = next.taskbar_display_auto_hide_fullscreen;
+        ui.widget_net_speed_order = next.widget_net_speed_order;
+        ui.widget_metric_order = next.widget_metric_order;
+        ui.widget_density = next.widget_density;
+        ui.widget_show_labels = next.widget_show_labels;
 
         ui.sync_anomaly_notifications(&app.state.leak_detector);
         ui.show_toast(
@@ -827,13 +832,22 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             }
             if let Some(p) = app.pill_shared.borrow().pill_hwnd {
                 set_pill_opacity(p, op);
+                invalidate(p);
+            }
+            if let Some(th) = app.pill_shared.borrow().taskbar_hwnd {
+                invalidate(th);
             }
         }
         UiAction::ToggleFloatingPillMetric(bit) => {
             let next = {
                 let mut st = app.pill_shared.borrow_mut();
-                st.settings.floating_pill_metrics.toggle(bit);
-                st.save_settings();
+                if st
+                    .settings
+                    .floating_pill_metrics
+                    .toggle_non_empty(bit, FLOATING_SUPPORTED_METRICS)
+                {
+                    st.save_settings();
+                }
                 st.settings.floating_pill_metrics
             };
             if let Some(ui) = &mut app.ui {
@@ -897,13 +911,87 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         UiAction::ToggleTaskbarDisplayMetric(bit) => {
             let next = {
                 let mut st = app.pill_shared.borrow_mut();
-                st.settings.taskbar_display_metrics.toggle(bit);
-                st.save_settings();
+                if st
+                    .settings
+                    .taskbar_display_metrics
+                    .toggle_non_empty(bit, TASKBAR_SUPPORTED_METRICS)
+                {
+                    st.save_settings();
+                }
                 st.settings.taskbar_display_metrics
             };
             if let Some(ui) = &mut app.ui {
                 ui.taskbar_display_metrics = next;
             }
+            sync_taskbar_display_layout(&app.pill_shared);
+        }
+        UiAction::SetWidgetNetSpeedOrder(order) => {
+            {
+                let mut st = app.pill_shared.borrow_mut();
+                st.settings.widget_net_speed_order = order;
+                st.save_settings();
+            }
+            if let Some(ui) = &mut app.ui {
+                ui.widget_net_speed_order = order;
+            }
+            sync_floating_pill_layout(&app.pill_shared);
+            sync_taskbar_display_layout(&app.pill_shared);
+        }
+        UiAction::SetWidgetDensity(density) => {
+            {
+                let mut st = app.pill_shared.borrow_mut();
+                st.settings.widget_density = density;
+                st.save_settings();
+            }
+            if let Some(ui) = &mut app.ui {
+                ui.widget_density = density;
+            }
+            sync_floating_pill_layout(&app.pill_shared);
+            sync_taskbar_display_layout(&app.pill_shared);
+        }
+        UiAction::ToggleWidgetShowLabels => {
+            let next = {
+                let mut st = app.pill_shared.borrow_mut();
+                st.settings.widget_show_labels = !st.settings.widget_show_labels;
+                st.save_settings();
+                st.settings.widget_show_labels
+            };
+            if let Some(ui) = &mut app.ui {
+                ui.widget_show_labels = next;
+            }
+            sync_floating_pill_layout(&app.pill_shared);
+            sync_taskbar_display_layout(&app.pill_shared);
+        }
+        UiAction::MoveWidgetMetricUp(metric, mask) => {
+            let next = {
+                let mut st = app.pill_shared.borrow_mut();
+                if st.settings.widget_metric_order.move_up_within(metric, mask) {
+                    st.save_settings();
+                }
+                st.settings.widget_metric_order
+            };
+            if let Some(ui) = &mut app.ui {
+                ui.widget_metric_order = next;
+            }
+            sync_floating_pill_layout(&app.pill_shared);
+            sync_taskbar_display_layout(&app.pill_shared);
+        }
+        UiAction::MoveWidgetMetricDown(metric, mask) => {
+            let next = {
+                let mut st = app.pill_shared.borrow_mut();
+                if st
+                    .settings
+                    .widget_metric_order
+                    .move_down_within(metric, mask)
+                {
+                    st.save_settings();
+                }
+                st.settings.widget_metric_order
+            };
+            if let Some(ui) = &mut app.ui {
+                ui.widget_metric_order = next;
+            }
+            sync_floating_pill_layout(&app.pill_shared);
             sync_taskbar_display_layout(&app.pill_shared);
         }
         UiAction::SetTaskbarLayoutMode(layout_mode) => {

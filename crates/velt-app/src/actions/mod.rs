@@ -209,6 +209,11 @@ pub(crate) fn dispatch(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Disp
         | UiAction::ToggleTaskbarDisplayMetric(..)
         | UiAction::SetTaskbarDisplaySide(..)
         | UiAction::ToggleTaskbarDisplayAutoHide
+        | UiAction::SetWidgetNetSpeedOrder(..)
+        | UiAction::SetWidgetDensity(..)
+        | UiAction::ToggleWidgetShowLabels
+        | UiAction::MoveWidgetMetricUp(..)
+        | UiAction::MoveWidgetMetricDown(..)
         | UiAction::ToggleIfeo
         | UiAction::ToggleCpuUseUtility
         | UiAction::ToggleLaunchAtStartup

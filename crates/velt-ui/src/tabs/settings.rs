@@ -12,9 +12,9 @@ use crate::pill::{
 use crate::theme::{AccentColor, Theme, ThemeMode};
 use crate::*;
 use velt_core::{
-    ByteUnit, CloseBehavior, METRIC_CPU, METRIC_DISK, METRIC_GPU, METRIC_MEM, METRIC_NET,
-    METRIC_NPU, METRIC_TEMP, PillDoubleClickAction, PillSurface, PriorityClass, RuleAction,
-    TaskbarLayoutMode, TrayIconStyle,
+    ByteUnit, CloseBehavior, FLOATING_SUPPORTED_METRICS, NetSpeedOrder, PillDoubleClickAction,
+    PillSurface, PriorityClass, RuleAction, TASKBAR_SUPPORTED_METRICS, TaskbarLayoutMode,
+    TrayIconStyle, WidgetDensity, WidgetMetric,
 };
 use velt_state::AppState;
 
@@ -105,8 +105,6 @@ const fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
         a,
     }
 }
-
-const OPACITY_STOPS: [u8; 7] = [40, 50, 60, 70, 80, 90, 100];
 
 impl VeltUi {
     #[inline(never)]
@@ -781,12 +779,12 @@ impl VeltUi {
             self.draw_appearance_typography_group(page);
             any = true;
         }
-        if self.search_matches("桌面浮窗 悬浮窗 预览 灵动胶囊 精工面板 极简微条 环形仪表 材质 不透明度 透明度 指标 双击 锁定 磁吸 穿透 pill float") {
+        if self.search_matches("桌面浮窗 悬浮窗 预览 灵动胶囊 精工面板 极简微条 环形仪表 材质 不透明度 透明度 指标 排序 顺序 上传 下载 网速 密度 紧凑 标准 宽松 标签 进度条 双击 锁定 磁吸 穿透 pill float overlay opacity net speed upload download order density compact standard comfortable labels") {
             self.draw_floating_pill_page(page, state);
             any = true;
         }
         if self.search_matches(
-            "任务栏 状态栏 停靠 对齐 靠左 居中 靠右 托盘 动态图标 走势 占比柱 数字 taskbar tray",
+            "任务栏 状态栏 停靠 对齐 靠左 居中 靠右 托盘 动态图标 走势 占比柱 数字 上传 下载 网速 排序 顺序 指标 taskbar tray net speed upload download order metric",
         ) {
             self.draw_taskbar_tray_page(page, state);
             any = true;
@@ -1527,6 +1525,7 @@ impl VeltUi {
         self.draw_floating_preview_stage(page, state);
         self.draw_floating_style_cards(page);
         self.draw_floating_material_metrics_card(page);
+        self.draw_widget_metric_order_card(page, false, state);
         self.draw_floating_interaction_card(page);
     }
 
@@ -1663,6 +1662,11 @@ impl VeltUi {
             byte_unit: self.byte_unit,
             metrics: self.floating_pill_metrics,
             show_bars: self.floating_pill_show_bars,
+            net_speed_order: self.widget_net_speed_order,
+            metric_order: self.widget_metric_order,
+            density: self.widget_density,
+            opacity_pct: self.floating_pill_opacity,
+            show_labels: self.widget_show_labels,
         };
         let (pw, ph) = pill_dimensions(&cfg, metrics.gpu_pct.is_some(), metrics.disk_pct.is_some());
         let pill_rect = Rect::new(
@@ -1959,11 +1963,14 @@ impl VeltUi {
     fn draw_floating_material_metrics_card(&mut self, page: &mut Rect) {
         let ss = &velt_core::i18n::strings().ui_settings;
         self.draw_group_header(page, ss.group_pill_surface, None);
-        let t = self.theme;
         let h1 = Self::grouped_row_height(page.w, 240.0);
-        let h2 = Self::grouped_row_height(page.w, 224.0);
-        let h3 = if page.w < 580.0 { 114.0 } else { 86.0 };
-        let card = self.draw_grouped_card_shell(page.x, page.y, page.w, h1 + h2 + h3);
+        let h2 = Self::grouped_row_height(page.w, 240.0);
+        let h3 = Self::grouped_row_height(page.w, 224.0);
+        let h4 = Self::grouped_row_height(page.w, 212.0);
+        let h5 = Self::grouped_row_height(page.w, 34.0);
+        let h6 = Self::grouped_row_height(page.w, 34.0);
+        let total_h = h1 + h2 + h3 + h4 + h5 + h6;
+        let card = self.draw_grouped_card_shell(page.x, page.y, page.w, total_h);
 
         let mut ry = card.y;
         // Row 1: Surface material
@@ -1999,127 +2006,406 @@ impl VeltUi {
         );
         ry += h1;
 
-        // Row 2: Opacity interactive slider
+        // Row 2: Size & Density (synced across Floating Pill & Taskbar)
         let c2 = self.draw_grouped_row(
             card.x,
             ry,
             card.w,
             h2,
             true,
-            ss.row_opacity_title,
-            ss.row_opacity_desc,
-            (224.0, 28.0),
+            ss.row_widget_density_title,
+            ss.row_widget_density_desc,
+            (240.0, 30.0),
         );
-        let pct_w = 40.0;
-        let track_r = Rect::new(c2.x, c2.y + 11.0, (c2.w - pct_w - 8.0).max(60.0), 6.0);
-        self.painter.fill_rounded_rect(track_r, 3.0, &t.border);
-        let frac =
-            ((self.floating_pill_opacity.clamp(40, 100) as f32 - 40.0) / 60.0).clamp(0.0, 1.0);
-        let fill_w = (track_r.w * frac).max(6.0);
-        self.painter.fill_rounded_rect(
-            Rect::new(track_r.x, track_r.y, fill_w, track_r.h),
-            3.0,
-            &t.ink,
+        self.draw_segmented_control(
+            c2,
+            &[
+                (
+                    ss.widget_density_compact,
+                    self.widget_density == WidgetDensity::Compact,
+                    UiAction::SetWidgetDensity(WidgetDensity::Compact),
+                ),
+                (
+                    ss.widget_density_standard,
+                    self.widget_density == WidgetDensity::Standard,
+                    UiAction::SetWidgetDensity(WidgetDensity::Standard),
+                ),
+                (
+                    ss.widget_density_comfortable,
+                    self.widget_density == WidgetDensity::Comfortable,
+                    UiAction::SetWidgetDensity(WidgetDensity::Comfortable),
+                ),
+            ],
         );
-        let thumb_cx = track_r.x + track_r.w * frac;
-        let thumb_cy = track_r.y + track_r.h * 0.5;
-        self.painter.fill_circle(thumb_cx, thumb_cy, 7.0, &t.panel);
-        self.painter
-            .stroke_circle(thumb_cx, thumb_cy, 7.0, 1.8, &t.ink);
-
-        // 7 non-overlapping clickable stops across the slider track
-        let seg_w = track_r.w / OPACITY_STOPS.len() as f32;
-        for (i, &op) in OPACITY_STOPS.iter().enumerate() {
-            let hr = Rect::new(track_r.x + i as f32 * seg_w, c2.y, seg_w, c2.h);
-            self.push_hit(hr, UiAction::SetFloatingPillOpacity(op));
-        }
-
-        let mut buf = std::mem::take(&mut self.label_buf);
-        buf.clear();
-        let _ = write!(&mut buf, "{}%", self.floating_pill_opacity);
-        self.painter.draw_text(
-            &buf,
-            Rect::new(c2.x + c2.w - pct_w, c2.y, pct_w, c2.h),
-            FontStyle::SmallMono,
-            TextAlign::Right,
-            &t.text_1,
-        );
-        self.label_buf = buf;
         ry += h2;
 
-        // Row 3: Metric pills
-        self.painter.draw_line(
-            card.x + ROW_PAD_X,
-            ry + 0.5,
-            card.x + card.w - ROW_PAD_X,
-            ry + 0.5,
-            1.0,
-            &t.border,
+        // Row 3: Background Opacity (4 clean preset pills: 70%, 85%, 95%, 100%)
+        let c3 = self.draw_grouped_row(
+            card.x,
+            ry,
+            card.w,
+            h3,
+            true,
+            ss.row_opacity_title,
+            ss.row_opacity_desc,
+            (224.0, 30.0),
         );
-        self.painter.draw_text(
-            ss.row_pill_metrics_title,
-            Rect::new(
-                card.x + ROW_PAD_X,
-                ry + 12.0,
-                card.w - ROW_PAD_X * 2.0,
-                20.0,
-            ),
-            FontStyle::BodyMedium,
-            TextAlign::Left,
-            &t.text_1,
+        self.draw_segmented_control(
+            c3,
+            &[
+                (
+                    "70%",
+                    self.floating_pill_opacity <= 77,
+                    UiAction::SetFloatingPillOpacity(70),
+                ),
+                (
+                    "85%",
+                    (78..=89).contains(&self.floating_pill_opacity),
+                    UiAction::SetFloatingPillOpacity(85),
+                ),
+                (
+                    "95%",
+                    (90..=97).contains(&self.floating_pill_opacity),
+                    UiAction::SetFloatingPillOpacity(95),
+                ),
+                (
+                    "100%",
+                    self.floating_pill_opacity >= 98,
+                    UiAction::SetFloatingPillOpacity(100),
+                ),
+            ],
         );
-        let chips: [(&str, bool, UiAction, f32); 7] = [
-            (
-                "CPU",
-                self.floating_pill_metrics.has(METRIC_CPU),
-                UiAction::ToggleFloatingPillMetric(METRIC_CPU),
-                52.0,
-            ),
-            (
-                ss.metric_mem,
-                self.floating_pill_metrics.has(METRIC_MEM),
-                UiAction::ToggleFloatingPillMetric(METRIC_MEM),
-                64.0,
-            ),
-            (
-                ss.metric_net,
-                self.floating_pill_metrics.has(METRIC_NET),
-                UiAction::ToggleFloatingPillMetric(METRIC_NET),
-                64.0,
-            ),
-            (
-                "GPU",
-                self.floating_pill_metrics.has(METRIC_GPU),
-                UiAction::ToggleFloatingPillMetric(METRIC_GPU),
-                52.0,
-            ),
-            (
-                "NPU",
-                self.floating_pill_metrics.has(METRIC_NPU),
-                UiAction::ToggleFloatingPillMetric(METRIC_NPU),
-                52.0,
-            ),
-            (
-                ss.metric_temp,
-                self.floating_pill_metrics.has(METRIC_TEMP),
-                UiAction::ToggleFloatingPillMetric(METRIC_TEMP),
-                58.0,
-            ),
-            (
-                ss.metric_bars,
-                self.floating_pill_show_bars,
-                UiAction::ToggleFloatingPillShowBars,
-                108.0,
-            ),
-        ];
-        self.draw_chip_row(
-            card.x + ROW_PAD_X,
-            ry + 40.0,
-            card.w - ROW_PAD_X * 2.0,
-            &chips,
+        ry += h3;
+
+        // Row 4: Network Speed Order (Issue #24: Upload Top / Download Top)
+        let c4 = self.draw_grouped_row(
+            card.x,
+            ry,
+            card.w,
+            h4,
+            true,
+            ss.row_net_order_title,
+            ss.row_net_order_desc,
+            (212.0, 30.0),
+        );
+        self.draw_segmented_control(
+            c4,
+            &[
+                (
+                    ss.net_order_upload_top,
+                    self.widget_net_speed_order == NetSpeedOrder::UploadTop,
+                    UiAction::SetWidgetNetSpeedOrder(NetSpeedOrder::UploadTop),
+                ),
+                (
+                    ss.net_order_download_top,
+                    self.widget_net_speed_order == NetSpeedOrder::DownloadTop,
+                    UiAction::SetWidgetNetSpeedOrder(NetSpeedOrder::DownloadTop),
+                ),
+            ],
+        );
+        ry += h4;
+
+        // Row 5: Show Metric Labels
+        let c5 = self.draw_grouped_row(
+            card.x,
+            ry,
+            card.w,
+            h5,
+            true,
+            ss.row_widget_labels_title,
+            ss.row_widget_labels_desc,
+            (32.0, 18.0),
+        );
+        self.draw_pill_switch(
+            c5,
+            self.widget_show_labels,
+            UiAction::ToggleWidgetShowLabels,
+        );
+        ry += h5;
+
+        // Row 6: Show Bars & Sparklines
+        let c6 = self.draw_grouped_row(
+            card.x,
+            ry,
+            card.w,
+            h6,
+            true,
+            ss.row_pill_bars_title,
+            ss.row_pill_bars_desc,
+            (32.0, 18.0),
+        );
+        self.draw_pill_switch(
+            c6,
+            self.floating_pill_show_bars,
+            UiAction::ToggleFloatingPillShowBars,
         );
 
-        page.y += h1 + h2 + h3 + GROUP_GAP;
+        page.y += total_h + GROUP_GAP;
+    }
+
+    fn draw_widget_metric_order_card(
+        &mut self,
+        page: &mut Rect,
+        is_taskbar: bool,
+        state: &AppState,
+    ) {
+        let ss = &velt_core::i18n::strings().ui_settings;
+        self.draw_group_header(
+            page,
+            ss.group_metric_order,
+            Some(ss.group_metric_order_hint),
+        );
+        let t = self.theme;
+        let supported_mask = if is_taskbar {
+            TASKBAR_SUPPORTED_METRICS
+        } else {
+            FLOATING_SUPPORTED_METRICS
+        };
+        let active_metrics = if is_taskbar {
+            self.taskbar_display_metrics
+        } else {
+            self.floating_pill_metrics
+        };
+        let enabled_count = active_metrics.count_within(supported_mask);
+        let order = self.widget_metric_order;
+        let row_count = order
+            .as_slice()
+            .iter()
+            .filter(|m| (m.bit() & supported_mask) != 0)
+            .count();
+        let row_h = 42.0;
+        let card_h = row_count as f32 * row_h;
+        let card = self.draw_grouped_card_shell(page.x, page.y, page.w, card_h);
+        let preview_metrics = is_taskbar.then(|| self.live_preview_pill_metrics(state));
+
+        let mut ry = card.y;
+        let mut visible_idx = 0usize;
+        for &metric in order.as_slice() {
+            let bit = metric.bit();
+            if (bit & supported_mask) == 0 {
+                continue;
+            }
+            if visible_idx > 0 {
+                self.painter.draw_line(
+                    card.x + ROW_PAD_X,
+                    ry + 0.5,
+                    card.x + card.w - ROW_PAD_X,
+                    ry + 0.5,
+                    1.0,
+                    &t.border,
+                );
+            }
+            #[cfg(test)]
+            self.settings_row_bounds
+                .borrow_mut()
+                .push(Rect::new(card.x, ry, card.w, row_h));
+
+            let enabled = active_metrics.has(bit);
+            let locked_last = enabled && enabled_count <= 1;
+            let btn_w = 28.0;
+            let btn_h = 24.0;
+            let btn_gap = 6.0;
+            let down_r = Rect::new(
+                card.x + card.w - ROW_PAD_X - btn_w,
+                ry + (row_h - btn_h) * 0.5,
+                btn_w,
+                btn_h,
+            );
+            let up_r = Rect::new(down_r.x - btn_gap - btn_w, down_r.y, btn_w, btn_h);
+
+            let toggle_area = Rect::new(
+                card.x + ROW_PAD_X - 4.0,
+                ry + 3.0,
+                (up_r.x - (card.x + ROW_PAD_X) - 6.0).max(40.0),
+                row_h - 6.0,
+            );
+            let row_hovered = !self.any_overlay_open()
+                && !locked_last
+                && toggle_area.contains(self.hover_pos.0, self.hover_pos.1);
+            if row_hovered {
+                self.painter.fill_rounded_rect(toggle_area, 6.0, &t.hover);
+            }
+
+            // Checkbox indicator
+            let cb = Rect::new(card.x + ROW_PAD_X, ry + (row_h - 16.0) * 0.5, 16.0, 16.0);
+            if enabled {
+                let fill = if locked_last { t.text_3 } else { t.ink };
+                self.painter.fill_rounded_rect(cb, 4.0, &fill);
+                self.draw_checkmark(cb.x + 8.0, cb.y + 8.0, &t.panel);
+            } else {
+                self.painter.fill_rounded_rect(cb, 4.0, &t.subtle);
+                self.painter.stroke_rounded_rect(
+                    cb,
+                    4.0,
+                    1.0,
+                    if row_hovered {
+                        &t.ink
+                    } else {
+                        &t.border_strong
+                    },
+                );
+            }
+
+            let (title, tag) = match metric {
+                WidgetMetric::Cpu => (ss.metric_row_cpu, "CPU"),
+                WidgetMetric::Memory => (ss.metric_row_mem, "MEM"),
+                WidgetMetric::Network => (ss.metric_row_net, "NET"),
+                WidgetMetric::Gpu => (ss.metric_row_gpu, "GPU"),
+                WidgetMetric::Disk => (ss.metric_row_disk, "DSK"),
+                WidgetMetric::Npu => (ss.metric_row_npu, "NPU"),
+                WidgetMetric::Temperature => (ss.metric_row_temp, "TEMP"),
+            };
+            let title_x = cb.x + cb.w + 10.0;
+            let badge_w = if is_taskbar { 64.0 } else { 44.0 };
+            let title_w = (up_r.x - title_x - badge_w - 14.0).max(60.0);
+            self.painter.draw_text(
+                title,
+                Rect::new(title_x, ry, title_w, row_h),
+                if enabled {
+                    FontStyle::BodyMedium
+                } else {
+                    FontStyle::Body
+                },
+                TextAlign::Left,
+                if enabled { &t.text_1 } else { &t.text_3 },
+            );
+
+            // Subtle mono badge (short tag or live taskbar value)
+            let badge_r = Rect::new(
+                up_r.x - badge_w - 10.0,
+                ry + (row_h - 20.0) * 0.5,
+                badge_w,
+                20.0,
+            );
+            self.painter.fill_rounded_rect(badge_r, 5.0, &t.subtle);
+            if let Some(pm) = preview_metrics {
+                let mut buf = std::mem::take(&mut self.label_buf);
+                buf.clear();
+                match metric {
+                    WidgetMetric::Cpu => {
+                        if let Some(c) = pm.cpu_pct {
+                            let _ = write!(&mut buf, "{c:.0}%");
+                        } else {
+                            buf.push('—');
+                        }
+                    }
+                    WidgetMetric::Memory => {
+                        let _ = write!(&mut buf, "{:.0}%", pm.mem_pct);
+                    }
+                    WidgetMetric::Network => {
+                        let _ = write!(
+                            &mut buf,
+                            "{}",
+                            if self.widget_net_speed_order == NetSpeedOrder::UploadTop {
+                                "↑ / ↓"
+                            } else {
+                                "↓ / ↑"
+                            }
+                        );
+                    }
+                    WidgetMetric::Gpu => {
+                        let _ = write!(&mut buf, "{:.0}%", pm.gpu_pct.unwrap_or(0.0));
+                    }
+                    WidgetMetric::Disk => {
+                        let _ = write!(&mut buf, "{:.0}%", pm.disk_pct.unwrap_or(0.0));
+                    }
+                    _ => buf.push_str(tag),
+                }
+                self.painter.draw_text(
+                    &buf,
+                    badge_r,
+                    FontStyle::SmallMono,
+                    TextAlign::Center,
+                    if enabled { &t.text_2 } else { &t.text_3 },
+                );
+                self.label_buf = buf;
+            } else {
+                self.painter.draw_text(
+                    tag,
+                    badge_r,
+                    FontStyle::SmallMono,
+                    TextAlign::Center,
+                    if enabled { &t.text_2 } else { &t.text_3 },
+                );
+            }
+
+            if !locked_last {
+                let action = if is_taskbar {
+                    UiAction::ToggleTaskbarDisplayMetric(bit)
+                } else {
+                    UiAction::ToggleFloatingPillMetric(bit)
+                };
+                self.push_hit(toggle_area, action);
+            }
+
+            // Up / Down reorder buttons
+            let can_up = order.can_move_up_within(metric, supported_mask);
+            let can_down = order.can_move_down_within(metric, supported_mask);
+            self.draw_reorder_arrow_btn(
+                up_r,
+                true,
+                can_up,
+                UiAction::MoveWidgetMetricUp(metric, supported_mask),
+            );
+            self.draw_reorder_arrow_btn(
+                down_r,
+                false,
+                can_down,
+                UiAction::MoveWidgetMetricDown(metric, supported_mask),
+            );
+
+            ry += row_h;
+            visible_idx += 1;
+        }
+
+        page.y += card_h + GROUP_GAP;
+    }
+
+    fn draw_reorder_arrow_btn(&mut self, r: Rect, is_up: bool, enabled: bool, action: UiAction) {
+        let t = self.theme;
+        let hovered =
+            enabled && !self.any_overlay_open() && r.contains(self.hover_pos.0, self.hover_pos.1);
+        let bg = if !enabled {
+            t.subtle
+        } else if hovered {
+            t.hover
+        } else {
+            t.panel
+        };
+        let border = if !enabled {
+            t.border
+        } else if hovered {
+            t.ink
+        } else {
+            t.border_strong
+        };
+        let fg = if !enabled {
+            t.border_strong
+        } else if hovered {
+            t.text_1
+        } else {
+            t.text_2
+        };
+        self.painter.fill_rounded_rect(r, 5.0, &bg);
+        self.painter.stroke_rounded_rect(r, 5.0, 1.0, &border);
+        let cx = r.x + r.w * 0.5;
+        let cy = r.y + r.h * 0.5;
+        if is_up {
+            self.painter.draw_line(cx, cy - 4.0, cx, cy + 4.0, 1.3, &fg);
+            self.painter
+                .draw_line(cx - 3.2, cy - 0.8, cx, cy - 4.0, 1.3, &fg);
+            self.painter
+                .draw_line(cx + 3.2, cy - 0.8, cx, cy - 4.0, 1.3, &fg);
+        } else {
+            self.painter.draw_line(cx, cy - 4.0, cx, cy + 4.0, 1.3, &fg);
+            self.painter
+                .draw_line(cx - 3.2, cy + 0.8, cx, cy + 4.0, 1.3, &fg);
+            self.painter
+                .draw_line(cx + 3.2, cy + 0.8, cx, cy + 4.0, 1.3, &fg);
+        }
+        if enabled {
+            self.push_hit(r, action);
+        }
     }
 
     fn draw_floating_interaction_card(&mut self, page: &mut Rect) {
@@ -2217,61 +2503,6 @@ impl VeltUi {
         page.y += h1 + h2 + h3 + h4 + GROUP_GAP;
     }
 
-    fn draw_chip_row(
-        &mut self,
-        x0: f32,
-        y0: f32,
-        max_w: f32,
-        chips: &[(&str, bool, UiAction, f32)],
-    ) {
-        let t = self.theme;
-        let mut x = x0;
-        let mut y = y0;
-        let h = 28.0;
-        let gap = 8.0;
-        for (label, active, action, w) in chips {
-            let cw = (*w).min(max_w);
-            if x > x0 && x + cw > x0 + max_w + 0.5 {
-                x = x0;
-                y += h + 6.0;
-            }
-            let r = Rect::new(x, y, cw, h);
-            let hovered =
-                !self.any_overlay_open() && r.contains(self.hover_pos.0, self.hover_pos.1);
-            let bg = if *active {
-                t.panel
-            } else if hovered {
-                t.nav_active
-            } else {
-                t.subtle
-            };
-            let border = if *active {
-                t.ink
-            } else if hovered {
-                t.border_strong
-            } else {
-                t.border
-            };
-            let fg = if *active { t.text_1 } else { t.text_3 };
-            self.painter.fill_rounded_rect(r, 14.0, &bg);
-            self.painter
-                .stroke_rounded_rect(r, 14.0, if *active { 1.25 } else { 1.0 }, &border);
-            self.painter.draw_text(
-                label,
-                r,
-                if *active {
-                    FontStyle::BodyMedium
-                } else {
-                    FontStyle::Small
-                },
-                TextAlign::Center,
-                &fg,
-            );
-            self.push_hit(r, action.clone());
-            x += cw + gap;
-        }
-    }
-
     // =========================================================================
     // Page 2: 状态栏与托盘 (Screenshot 7)
     // =========================================================================
@@ -2283,7 +2514,7 @@ impl VeltUi {
         let h1 = Self::grouped_row_height(page.w, 34.0);
         let h2 = Self::grouped_row_height(page.w, 240.0);
         let h3 = Self::grouped_row_height(page.w, 174.0);
-        let h4 = if page.w < 580.0 { 114.0 } else { 86.0 };
+        let h4 = Self::grouped_row_height(page.w, 212.0);
         let h5 = Self::grouped_row_height(page.w, 34.0);
         let card = self.draw_grouped_card_shell(page.x, page.y, page.w, h1 + h2 + h3 + h4 + h5);
 
@@ -2369,95 +2600,32 @@ impl VeltUi {
         );
         ry += h3;
 
-        // Row 4: Live-value taskbar metric pills (zero alloc via label_buf slices)
-        self.painter.draw_line(
-            card.x + ROW_PAD_X,
-            ry + 0.5,
-            card.x + card.w - ROW_PAD_X,
-            ry + 0.5,
-            1.0,
-            &t.border,
+        // Row 4: Network Speed Order (synced across Floating Pill & Taskbar)
+        let c4 = self.draw_grouped_row(
+            card.x,
+            ry,
+            card.w,
+            h4,
+            true,
+            ss.row_net_order_title,
+            ss.row_net_order_desc,
+            (212.0, 30.0),
         );
-        self.painter.draw_text(
-            ss.row_taskbar_metrics_title,
-            Rect::new(
-                card.x + ROW_PAD_X,
-                ry + 12.0,
-                card.w - ROW_PAD_X * 2.0,
-                20.0,
-            ),
-            FontStyle::BodyMedium,
-            TextAlign::Left,
-            &t.text_1,
+        self.draw_segmented_control(
+            c4,
+            &[
+                (
+                    ss.net_order_upload_top,
+                    self.widget_net_speed_order == NetSpeedOrder::UploadTop,
+                    UiAction::SetWidgetNetSpeedOrder(NetSpeedOrder::UploadTop),
+                ),
+                (
+                    ss.net_order_download_top,
+                    self.widget_net_speed_order == NetSpeedOrder::DownloadTop,
+                    UiAction::SetWidgetNetSpeedOrder(NetSpeedOrder::DownloadTop),
+                ),
+            ],
         );
-        let metrics = self.live_preview_pill_metrics(state);
-        let mut buf = std::mem::take(&mut self.label_buf);
-        buf.clear();
-        let cpu_start = buf.len();
-        if let Some(cpu) = metrics.cpu_pct {
-            let _ = write!(&mut buf, "CPU {cpu:.0}%");
-        } else {
-            buf.push_str("CPU —");
-        }
-        let cpu_end = buf.len();
-        let mem_start = buf.len();
-        let _ = write!(
-            &mut buf,
-            "{} {:.0}%",
-            ss.taskbar_mem_prefix, metrics.mem_pct
-        );
-        let mem_end = buf.len();
-        let gpu_start = buf.len();
-        let _ = write!(&mut buf, "GPU {:.0}%", metrics.gpu_pct.unwrap_or(0.0));
-        let gpu_end = buf.len();
-        let disk_start = buf.len();
-        let _ = write!(
-            &mut buf,
-            "{} {:.0}%",
-            ss.taskbar_disk_prefix,
-            metrics.disk_pct.unwrap_or(0.0)
-        );
-        let disk_end = buf.len();
-
-        let tb_chips: [(&str, bool, UiAction, f32); 5] = [
-            (
-                &buf[cpu_start..cpu_end],
-                self.taskbar_display_metrics.has(METRIC_CPU),
-                UiAction::ToggleTaskbarDisplayMetric(METRIC_CPU),
-                82.0,
-            ),
-            (
-                &buf[mem_start..mem_end],
-                self.taskbar_display_metrics.has(METRIC_MEM),
-                UiAction::ToggleTaskbarDisplayMetric(METRIC_MEM),
-                82.0,
-            ),
-            (
-                ss.taskbar_live_net,
-                self.taskbar_display_metrics.has(METRIC_NET),
-                UiAction::ToggleTaskbarDisplayMetric(METRIC_NET),
-                86.0,
-            ),
-            (
-                &buf[gpu_start..gpu_end],
-                self.taskbar_display_metrics.has(METRIC_GPU),
-                UiAction::ToggleTaskbarDisplayMetric(METRIC_GPU),
-                82.0,
-            ),
-            (
-                &buf[disk_start..disk_end],
-                self.taskbar_display_metrics.has(METRIC_DISK),
-                UiAction::ToggleTaskbarDisplayMetric(METRIC_DISK),
-                82.0,
-            ),
-        ];
-        self.draw_chip_row(
-            card.x + ROW_PAD_X,
-            ry + 40.0,
-            card.w - ROW_PAD_X * 2.0,
-            &tb_chips,
-        );
-        self.label_buf = buf;
         ry += h4;
 
         let c5 = self.draw_grouped_row(
@@ -2476,6 +2644,8 @@ impl VeltUi {
             UiAction::ToggleTaskbarShowTrayPreview,
         );
         page.y += h1 + h2 + h3 + h4 + h5 + GROUP_GAP;
+
+        self.draw_widget_metric_order_card(page, true, state);
 
         // System tray dynamic icon 4 cards
         self.draw_group_header(page, ss.group_tray_icon, Some(ss.group_tray_icon_hint));
