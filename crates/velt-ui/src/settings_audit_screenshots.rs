@@ -106,6 +106,7 @@ fn build_realistic_state() -> AppState {
                     engine_video_decode: 3.0,
                     temp_celsius: Some(51),
                     power_watts: Some(46.0),
+                    ..Default::default()
                 }],
                 gpu_process_engines: Vec::new(),
                 npus: Vec::new(),

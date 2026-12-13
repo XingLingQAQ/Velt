@@ -345,12 +345,22 @@ pub struct GpuAdapterSample {
     pub vram_used_bytes: u64,
     pub vram_total_bytes: u64,
     pub shared_vram_used_bytes: u64,
+    pub shared_vram_total_bytes: u64,
     pub engine_3d: f32,
     pub engine_copy: f32,
     pub engine_video_encode: f32,
     pub engine_video_decode: f32,
     pub temp_celsius: Option<u32>,
     pub power_watts: Option<f32>,
+    pub core_clock_mhz: Option<u32>,
+    pub memory_clock_mhz: Option<u32>,
+    pub power_limit_watts: Option<f32>,
+    pub max_temp_celsius: Option<u32>,
+    pub max_core_clock_mhz: Option<u32>,
+    pub driver_version: Option<String>,
+    pub driver_date: Option<String>,
+    pub directx_version: Option<String>,
+    pub engine_count: u16,
 }
 
 /// A process's utilization of one physical GPU engine, before busiest-engine reduction.
