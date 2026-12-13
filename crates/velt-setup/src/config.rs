@@ -33,7 +33,7 @@ where
         }
         if s.eq_ignore_ascii_case("--uninstall") || s.eq_ignore_ascii_case("/uninstall") {
             if opts.uninstall {
-                return Err("请勿重复指定卸载参数");
+                return Err(crate::i18n::strings().cli_dup_uninstall);
             }
             opts.uninstall = true;
         } else if let Some(val) = s
@@ -41,7 +41,7 @@ where
             .or_else(|| s.strip_prefix("--dir="))
         {
             if opts.install_dir.is_some() {
-                return Err("请勿重复指定目录");
+                return Err(crate::i18n::strings().cli_dup_dir);
             }
             validate_install_dir(val)?;
             let norm = normalize_install_dir(val);
@@ -50,16 +50,16 @@ where
             }
         } else if s.eq_ignore_ascii_case("--install-dir") || s.eq_ignore_ascii_case("--dir") {
             if opts.install_dir.is_some() {
-                return Err("请勿重复指定目录");
+                return Err(crate::i18n::strings().cli_dup_dir);
             }
-            let next = iter.next().ok_or("请提供安装目录的完整路径")?;
+            let next = iter.next().ok_or(crate::i18n::strings().cli_missing_dir)?;
             validate_install_dir(next.as_ref())?;
             let norm = normalize_install_dir(next.as_ref());
             if !norm.is_empty() {
                 opts.install_dir = Some(norm);
             }
         } else {
-            return Err("未知参数。使用 --uninstall 或 --install-dir <绝对目录>。");
+            return Err(crate::i18n::strings().cli_unknown_arg);
         }
     }
     Ok(opts)
@@ -76,7 +76,7 @@ pub fn validate_install_dir(raw: &str) -> Result<(), &'static str> {
         || !matches!(path.components().next(), Some(std::path::Component::Prefix(p))
             if matches!(p.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::UNC(_, _)))
     {
-        return Err("请选择有效的绝对目录，路径不能包含引号或换行");
+        return Err(crate::i18n::strings().cli_invalid_dir);
     }
     Ok(())
 }

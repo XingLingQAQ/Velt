@@ -109,7 +109,8 @@ impl SetupUi {
             account: format!(
                 "{}\\{}",
                 std::env::var("USERDOMAIN").unwrap_or_default(),
-                std::env::var("USERNAME").unwrap_or_else(|_| "当前用户".into())
+                std::env::var("USERNAME")
+                    .unwrap_or_else(|_| crate::i18n::strings().ui_current_user_fallback.into())
             ),
         }
     }
@@ -324,14 +325,15 @@ impl SetupUi {
         work: impl FnOnce(&mut dyn FnMut(f32, &str)) -> Result<(), String> + Send + 'static,
     ) {
         use windows::Win32::UI::WindowsAndMessaging::SetTimer;
+        let s = crate::i18n::strings();
         self.progress = 0.05;
-        self.status_text = "正在检查安装位置与账户…".into();
+        self.status_text = s.ui_checking_location_account.into();
         self.error_text = None;
         self.shared_progress = Arc::new(Mutex::new(SharedProgress::default()));
         // SAFETY: the timer belongs to this live UI window and is cancelled
         // by the UI on completion; a lost final PostMessage is not fatal.
         if unsafe { SetTimer(Some(hwnd), WORK_TIMER, 250, None) } == 0 {
-            self.worker_failed("无法启动进度监控，尚未开始操作。".into());
+            self.worker_failed(s.ui_progress_monitor_failed.into());
             return;
         }
         let shared = Arc::clone(&self.shared_progress);
@@ -355,7 +357,7 @@ impl SetupUi {
                         post(WM_APP_PROGRESS);
                     })
                 }))
-                .unwrap_or_else(|_| Err("维护线程异常退出，请检查安装状态。".into()));
+                .unwrap_or_else(|_| Err(crate::i18n::strings().ui_worker_aborted.into()));
                 let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
                 guard.error = result.err();
                 guard.finished = true;
@@ -363,7 +365,10 @@ impl SetupUi {
                 post(WM_APP_WORK_DONE);
             });
         if let Err(e) = spawned {
-            self.worker_failed(format!("无法启动维护线程：{e}"));
+            self.worker_failed(format!(
+                "{}{e}",
+                crate::i18n::strings().ui_worker_spawn_failed_prefix
+            ));
         }
     }
 
@@ -421,12 +426,13 @@ impl SetupUi {
         ctx.clear(PALETTE.bg);
         self.draw_titlebar(ctx);
 
+        let s = crate::i18n::strings();
         match self.screen {
             Screen::InstallConfig => self.draw_install_config(ctx),
-            Screen::InstallProgress => self.draw_progress(ctx, "正在安装 Velt..."),
+            Screen::InstallProgress => self.draw_progress(ctx, s.ui_installing_heading),
             Screen::InstallDone => self.draw_install_done(ctx),
             Screen::UninstallConfirm => self.draw_uninstall_confirm(ctx),
-            Screen::UninstallProgress => self.draw_progress(ctx, "正在卸载 Velt..."),
+            Screen::UninstallProgress => self.draw_progress(ctx, s.ui_uninstalling_heading),
             Screen::UninstallDone => self.draw_uninstall_done(ctx),
         }
 
@@ -440,11 +446,12 @@ impl SetupUi {
     }
 
     fn draw_titlebar(&self, ctx: &DrawCtx<'_>) {
+        let s = crate::i18n::strings();
         ctx.draw_velt_logo(Rect::new(16.0, 10.0, 16.0, 16.0));
         let title = if self.is_uninstall_title() {
-            format!("Velt 卸载程序 v{APP_VERSION}")
+            format!("{}{APP_VERSION}", s.ui_titlebar_uninstall_prefix)
         } else {
-            format!("Velt 安装程序 v{APP_VERSION}")
+            format!("{}{APP_VERSION}", s.ui_titlebar_install_prefix)
         };
         ctx.draw_text(
             &title,
@@ -517,15 +524,19 @@ impl SetupUi {
     }
 
     fn draw_install_config(&self, ctx: &DrawCtx<'_>) {
+        let s = crate::i18n::strings();
         self.draw_brand_header(
             ctx,
             &format!("Velt v{APP_VERSION}"),
-            &format!("全机安装 · 账户 {} · 请先退出 Velt", self.account),
+            &format!(
+                "{}{}{}",
+                s.ui_machine_install_prefix, self.account, s.ui_machine_install_suffix
+            ),
         );
 
         ctx.draw_text(
-            "安装位置",
-            Rect::new(28.0, 118.0, 120.0, 18.0),
+            s.ui_install_location,
+            Rect::new(28.0, 118.0, 160.0, 18.0),
             TextStyle::BodyMedium,
             PALETTE.text_1,
         );
@@ -552,14 +563,14 @@ impl SetupUi {
             PALETTE.text_1,
         );
 
-        self.draw_secondary_button(ctx, rect_browse_btn(), HitId::BrowseBtn, "浏览...");
+        self.draw_secondary_button(ctx, rect_browse_btn(), HitId::BrowseBtn, s.ui_browse);
 
         let card_r = Rect::new(28.0, 192.0, 504.0, 134.0);
         ctx.fill_round_rect(card_r, 10.0, PALETTE.card);
         ctx.stroke_round_rect(card_r, 10.0, 1.0, PALETTE.border);
         ctx.draw_text(
-            "安装选项",
-            Rect::new(44.0, 204.0, 120.0, 18.0),
+            s.ui_install_options,
+            Rect::new(44.0, 204.0, 160.0, 18.0),
             TextStyle::Small,
             PALETTE.text_3,
         );
@@ -569,14 +580,14 @@ impl SetupUi {
             rect_check(0),
             HitId::CheckDesktop,
             self.desktop_shortcut,
-            "创建桌面快捷方式",
+            s.ui_opt_desktop,
         );
         self.draw_checkbox(
             ctx,
             rect_check(1),
             HitId::CheckStartMenu,
             self.start_menu_shortcut,
-            "创建开始菜单快捷方式",
+            s.ui_opt_start_menu_full,
         );
         self.draw_checkbox(
             ctx,
@@ -584,9 +595,9 @@ impl SetupUi {
             HitId::CheckAutostart,
             self.autostart,
             if self.installed_detected {
-                "启用自启（不选保留原设置）"
+                s.ui_opt_autostart_existing
             } else {
-                "开机自动启动"
+                s.ui_opt_autostart_fresh
             },
         );
         self.draw_checkbox(
@@ -594,12 +605,12 @@ impl SetupUi {
             rect_check(3),
             HitId::CheckTaskmgr,
             self.replace_taskmgr,
-            "全机默认任务管理器（不选保留）",
+            s.ui_opt_replace_taskmgr,
         );
 
         if validate_install_dir(&self.install_dir).is_err() {
             ctx.draw_text(
-                "请填写有效的绝对目录。不会自动改用默认位置。",
+                s.ui_invalid_dir_hint,
                 Rect::new(28.0, 354.0, 504.0, 38.0),
                 TextStyle::Small,
                 PALETTE.danger,
@@ -607,12 +618,17 @@ impl SetupUi {
             return;
         }
         if self.installed_detected {
-            self.draw_secondary_button(ctx, rect_footer_left(), HitId::SecondaryBtn, "卸载");
+            self.draw_secondary_button(
+                ctx,
+                rect_footer_left(),
+                HitId::SecondaryBtn,
+                s.ui_btn_uninstall,
+            );
             self.draw_primary_button(
                 ctx,
                 rect_footer_primary(),
                 HitId::PrimaryBtn,
-                "覆盖更新",
+                s.ui_btn_overwrite_update,
                 false,
             );
         } else {
@@ -620,7 +636,7 @@ impl SetupUi {
                 ctx,
                 rect_footer_primary(),
                 HitId::PrimaryBtn,
-                "立即安装",
+                s.ui_btn_install_now,
                 false,
             );
         }
@@ -630,7 +646,7 @@ impl SetupUi {
         self.draw_brand_header(
             ctx,
             &format!("Velt v{APP_VERSION}"),
-            "轻量级 Windows 任务管理器",
+            crate::i18n::strings().ui_tagline,
         );
 
         let card_r = Rect::new(28.0, 134.0, 504.0, 152.0);
@@ -696,7 +712,7 @@ impl SetupUi {
                 PALETTE.danger,
             );
             ctx.draw_text(
-                "安装结果需要确认",
+                crate::i18n::strings().ui_install_needs_confirm,
                 Rect::new(102.0, 104.0, 404.0, 26.0),
                 TextStyle::Heading,
                 PALETTE.text_1,
@@ -708,16 +724,20 @@ impl SetupUi {
                 PALETTE.danger,
             );
         } else {
+            let s = crate::i18n::strings();
             let badge = Rect::new(52.0, 106.0, 36.0, 36.0);
             ctx.fill_round_rect(badge, 18.0, rgba(0x16A34A, 0.12));
             ctx.draw_checkmark(badge, 2.2, PALETTE.success);
             ctx.draw_text(
-                "安装完成",
+                s.ui_install_complete,
                 Rect::new(102.0, 104.0, 404.0, 26.0),
                 TextStyle::Heading,
                 PALETTE.text_1,
             );
-            let sub = format!("Velt v{APP_VERSION} 已成功安装到 {}", self.install_dir);
+            let sub = format!(
+                "Velt v{APP_VERSION}{}{}",
+                s.ui_installed_to_mid, self.install_dir
+            );
             ctx.draw_text(
                 &sub,
                 Rect::new(102.0, 136.0, 404.0, 44.0),
@@ -729,18 +749,25 @@ impl SetupUi {
                 rect_launch_check(),
                 HitId::CheckLaunch,
                 self.launch_after,
-                "立即启动 Velt",
+                s.ui_launch_now,
             );
         }
 
-        self.draw_primary_button(ctx, rect_footer_primary(), HitId::PrimaryBtn, "完成", false);
+        self.draw_primary_button(
+            ctx,
+            rect_footer_primary(),
+            HitId::PrimaryBtn,
+            crate::i18n::strings().ui_btn_done,
+            false,
+        );
     }
 
     fn draw_uninstall_confirm(&self, ctx: &DrawCtx<'_>) {
+        let s = crate::i18n::strings();
         self.draw_brand_header(
             ctx,
-            &format!("卸载 Velt v{APP_VERSION}"),
-            &format!("安装位置：{}", self.install_dir),
+            &format!("{}{APP_VERSION}", s.ui_uninstall_heading_prefix),
+            &format!("{}{}", s.ui_install_dir_prefix, self.install_dir),
         );
 
         let card_r = Rect::new(28.0, 132.0, 504.0, 136.0);
@@ -748,8 +775,8 @@ impl SetupUi {
         ctx.stroke_round_rect(card_r, 10.0, 1.0, PALETTE.border);
         ctx.draw_text(
             &format!(
-                "全机程序及本安装绑定；仅处理 {} 的自启及快捷方式。请先退出 Velt。",
-                self.account
+                "{}{}{}",
+                s.ui_uninstall_scope_prefix, self.account, s.ui_uninstall_scope_suffix
             ),
             Rect::new(48.0, 150.0, 464.0, 42.0),
             TextStyle::Small,
@@ -760,27 +787,33 @@ impl SetupUi {
             rect_delete_data_check(),
             HitId::CheckDeleteData,
             self.delete_user_data,
-            "清理 %APPDATA%\\Velt 的设置、历史、规则和关注（保留 Pulse）",
+            s.ui_clean_user_data,
         );
 
-        self.draw_secondary_button(ctx, rect_footer_cancel(), HitId::SecondaryBtn, "取消");
+        self.draw_secondary_button(
+            ctx,
+            rect_footer_cancel(),
+            HitId::SecondaryBtn,
+            s.ui_btn_cancel,
+        );
         self.draw_primary_button(
             ctx,
             rect_footer_primary(),
             HitId::PrimaryBtn,
-            "开始卸载",
+            s.ui_btn_start_uninstall,
             true,
         );
     }
 
     fn draw_uninstall_done(&self, ctx: &DrawCtx<'_>) {
+        let s = crate::i18n::strings();
         let card_r = Rect::new(28.0, 76.0, 504.0, 180.0);
         ctx.fill_round_rect(card_r, 10.0, PALETTE.card);
         ctx.stroke_round_rect(card_r, 10.0, 1.0, PALETTE.border);
 
         if let Some(err) = &self.error_text {
             ctx.draw_text(
-                "卸载结果需要确认",
+                s.ui_uninstall_needs_confirm,
                 Rect::new(52.0, 104.0, 456.0, 26.0),
                 TextStyle::Heading,
                 PALETTE.text_1,
@@ -796,20 +829,26 @@ impl SetupUi {
             ctx.fill_round_rect(badge, 18.0, rgba(0x16A34A, 0.12));
             ctx.draw_checkmark(badge, 2.2, PALETTE.success);
             ctx.draw_text(
-                "卸载完成",
+                s.ui_uninstall_complete,
                 Rect::new(102.0, 104.0, 404.0, 26.0),
                 TextStyle::Heading,
                 PALETTE.text_1,
             );
             ctx.draw_text(
-                "已移除主程序。运行中的卸载器重启后清理，其他文件保留。",
-                Rect::new(102.0, 138.0, 404.0, 24.0),
+                s.ui_uninstall_done_desc,
+                Rect::new(102.0, 138.0, 404.0, 42.0),
                 TextStyle::Small,
                 PALETTE.text_2,
             );
         }
 
-        self.draw_primary_button(ctx, rect_footer_primary(), HitId::PrimaryBtn, "完成", false);
+        self.draw_primary_button(
+            ctx,
+            rect_footer_primary(),
+            HitId::PrimaryBtn,
+            s.ui_btn_done,
+            false,
+        );
     }
 
     fn draw_checkbox(&self, ctx: &DrawCtx<'_>, rect: Rect, id: HitId, checked: bool, label: &str) {

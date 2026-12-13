@@ -9,23 +9,25 @@ pub(super) fn authorize_location(
     uninstall: bool,
     target_exists: bool,
 ) -> Result<(), String> {
+    let s = crate::i18n::strings();
     validate_install_dir(selected)?;
     if let Some(owner) = registered {
         validate_install_dir(owner)?;
         if !normalize_install_dir(owner).eq_ignore_ascii_case(&normalize_install_dir(selected)) {
             return Err(format!(
-                "此电脑已登记另一处 Velt：{owner}。请先维护原位置。"
+                "{}{owner}{}",
+                s.maint_other_install_prefix, s.maint_other_install_suffix
             ));
         }
     } else if uninstall || target_exists {
-        return Err("未能确认此目录属于已登记的 Velt，已保留文件。请核对安装位置后重试。".into());
+        return Err(s.maint_unverified_dir.into());
     }
     Ok(())
 }
 
 pub(super) fn check_quiet(active: bool) -> Result<(), String> {
     if active {
-        Err("Velt 仍在运行。请从主窗口或托盘选择“退出”，等设置保存后再重试；安装程序不会强制结束进程。".into())
+        Err(crate::i18n::strings().maint_velt_running.into())
     } else {
         Ok(())
     }
@@ -39,7 +41,7 @@ pub(super) fn clear_owned_binding(
     if read()?.is_some_and(|value| is_velt_ifeo_debugger(&value, install_dir)) {
         clear()?;
         if read()?.is_some_and(|value| is_velt_ifeo_debugger(&value, install_dir)) {
-            return Err("旧绑定仍在，已保留程序和卸载入口。".into());
+            return Err(crate::i18n::strings().maint_old_binding_remains.into());
         }
     }
     Ok(())
@@ -56,13 +58,14 @@ const USER_FILES: [&str; 5] = [
 ];
 
 pub(super) fn clean_data(root: &Path) -> Result<(), String> {
+    let s = crate::i18n::strings();
     let dir = root.join("Velt");
     if !dir.try_exists().map_err(|e| e.to_string())? {
         return Ok(());
     }
     file_ops::reject_reparse_path(&dir).map_err(|e| e.to_string())?;
     if !dir.is_dir() {
-        return Err("Velt 配置位置不是目录，未清理。".into());
+        return Err(s.maint_config_not_dir.into());
     }
     let mut owned = Vec::new();
     for name in USER_FILES {
@@ -70,13 +73,20 @@ pub(super) fn clean_data(root: &Path) -> Result<(), String> {
         if path.try_exists().map_err(|e| e.to_string())? {
             file_ops::reject_reparse_path(&path).map_err(|e| e.to_string())?;
             if !path.is_file() {
-                return Err(format!("{name} 不是普通文件，未清理。"));
+                return Err(format!("{name}{}", s.maint_not_regular_file_suffix));
             }
             owned.push(path);
         }
     }
     for path in owned {
-        fs::remove_file(&path).map_err(|e| format!("清理未完成（{}）：{e}", path.display()))?;
+        fs::remove_file(&path).map_err(|e| {
+            format!(
+                "{}{}{}{e}",
+                s.maint_clean_incomplete_prefix,
+                path.display(),
+                s.maint_clean_incomplete_mid
+            )
+        })?;
     }
     Ok(())
 }
@@ -88,7 +98,11 @@ fn previous(path: &Path) -> Result<Option<Vec<u8>>, String> {
     file_ops::reject_reparse_path(path).map_err(|e| e.to_string())?;
     let meta = fs::metadata(path).map_err(|e| e.to_string())?;
     if !meta.is_file() || meta.len() > 128 * 1024 * 1024 {
-        return Err(format!("无法备份原程序：{}", path.display()));
+        return Err(format!(
+            "{}{}",
+            crate::i18n::strings().maint_backup_failed_prefix,
+            path.display()
+        ));
     }
     fs::read(path).map(Some).map_err(|e| e.to_string())
 }
@@ -103,7 +117,8 @@ fn restore(path: &Path, bytes: Option<&[u8]>) -> std::io::Result<()> {
 fn unchanged(path: &Path, expected: Option<&[u8]>) -> Result<(), String> {
     if previous(path)?.as_deref() != expected {
         return Err(format!(
-            "文件在维护期间发生变化，已保留：{}",
+            "{}{}",
+            crate::i18n::strings().maint_file_changed_prefix,
             path.display()
         ));
     }
@@ -131,12 +146,19 @@ pub(super) fn install_pair(
     let mut intent = super::retry::Intent::begin(paths, before, Some(payload), registered)?;
     let mut changed = [false; 2];
     let mut uncertain = false;
+    let s = crate::i18n::strings();
     let result = (|| {
         for (step, idx) in [(1, 1), (2, 0)] {
             unchanged(paths[idx], before[idx])?;
             if before[idx] != Some(payload[idx]) {
-                file_ops::atomic_write(paths[idx], payload[idx])
-                    .map_err(|e| format!("无法保存 {}：{e}", paths[idx].display()))?;
+                file_ops::atomic_write(paths[idx], payload[idx]).map_err(|e| {
+                    format!(
+                        "{}{}{}{e}",
+                        s.maint_save_failed_prefix,
+                        paths[idx].display(),
+                        s.maint_save_failed_sep
+                    )
+                })?;
                 changed[idx] = true;
             }
             unchanged(paths[idx], Some(payload[idx]))?;
@@ -153,16 +175,15 @@ pub(super) fn install_pair(
     })();
     if let Err(error) = result {
         if uncertain {
-            return Err(format!(
-                "登记未能完整核验，已保留两份程序及维护记录。请用原安装包和目录重试；若登记缺失关键字段请先人工核对：{error}"
-            ));
+            return Err(format!("{}{error}", s.maint_reg_uncertain_prefix));
         }
         let mut errors = vec![error];
         for idx in 0..2 {
             if changed[idx] {
                 let outcome = unchanged(paths[idx], Some(payload[idx])).and_then(|()| {
-                    restore(paths[idx], before[idx])
-                        .map_err(|e| format!("{} 回退失败：{e}", paths[idx].display()))
+                    restore(paths[idx], before[idx]).map_err(|e| {
+                        format!("{}{}{e}", paths[idx].display(), s.maint_rollback_failed_mid)
+                    })
                 });
                 if let Err(reason) = outcome {
                     errors.push(reason);
@@ -183,9 +204,9 @@ pub(super) fn install_pair(
                 errors.push(reason);
             }
         } else {
-            errors.push("保留了未完成的维护记录。请使用同一安装包和目录重试。".into());
+            errors.push(s.maint_unfinished_record.into());
         }
-        return Err(errors.join("；"));
+        return Err(errors.join(s.maint_error_joiner));
     }
     // Registration succeeded: never roll files back on a retirement error.
     intent.mark(3)?;
@@ -213,12 +234,14 @@ pub(super) fn remove_pair(
     clean_helper: impl FnOnce() -> Result<(), String>,
     unregister: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
+    let s = crate::i18n::strings();
     verify()?;
     let owned = |intent: &super::retry::Intent, index, path: &Path| -> Result<bool, String> {
         let bytes = previous(path)?;
         if bytes.is_some() && !intent.matches_original(index, bytes.as_deref())? {
             return Err(format!(
-                "维护目标已经改变，保留现有文件及登记：{}",
+                "{}{}",
+                s.maint_target_changed_prefix,
                 path.display()
             ));
         }
@@ -227,9 +250,9 @@ pub(super) fn remove_pair(
     let have_helper = owned(&intent, 1, helper)?;
     if owned(&intent, 0, app)? {
         if !have_helper {
-            return Err("卸载器已经变化，保留现有程序和登记。".into());
+            return Err(s.maint_uninstaller_changed.into());
         }
-        fs::remove_file(app).map_err(|e| format!("主程序仍在，保留卸载入口供重试：{e}"))?;
+        fs::remove_file(app).map_err(|e| format!("{}{e}", s.maint_app_still_present_prefix))?;
     }
     intent.mark(1)?;
     verify()?;

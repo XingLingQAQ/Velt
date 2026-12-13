@@ -135,10 +135,12 @@ fn create_reg_key(root: HKEY, subkey: &str) -> Result<RegHandle, String> {
             None,
         )
     };
-    status
-        .ok()
-        .map(|_| RegHandle(hkey))
-        .map_err(|e| format!("无法打开注册表项 {subkey}: {e}"))
+    status.ok().map(|_| RegHandle(hkey)).map_err(|e| {
+        format!(
+            "{}{subkey}: {e}",
+            crate::i18n::strings().ops_reg_open_prefix
+        )
+    })
 }
 
 fn query_reg_sz(root: HKEY, subkey: &str, name: &str) -> Result<Option<String>, String> {
@@ -181,15 +183,18 @@ fn query_reg_sz_from_key(key: &RegHandle, name: &str) -> Result<Option<String>, 
     }
     .ok()
     .map_err(|e| e.to_string())?;
-    let bytes = buf.get(..size as usize).ok_or("读取启动设置失败，请重试")?;
+    let bytes = buf
+        .get(..size as usize)
+        .ok_or(crate::i18n::strings().ops_reg_read_startup_failed)?;
     decode_owned_reg_string(reg_type, bytes).map(Some)
 }
 
 fn decode_owned_reg_string(kind: REG_VALUE_TYPE, bytes: &[u8]) -> Result<String, String> {
+    let msg = crate::i18n::strings().ops_reg_unrecognized_setting;
     if kind != REG_SZ && kind != REG_EXPAND_SZ {
-        return Err("已有设置无法识别，未作更改".into());
+        return Err(msg.into());
     }
-    decode_reg_sz(bytes).ok_or_else(|| "已有设置无法识别，未作更改".into())
+    decode_reg_sz(bytes).ok_or_else(|| msg.into())
 }
 
 fn set_reg_sz(key: &RegHandle, name: &str, value: &str) -> Result<(), String> {
@@ -198,9 +203,10 @@ fn set_reg_sz(key: &RegHandle, name: &str, value: &str) -> Result<(), String> {
     // SAFETY: wname is NUL-terminated UTF-16 and bytes is valid REG_SZ payload.
     let status =
         unsafe { RegSetValueExW(key.0, PCWSTR(wname.as_ptr()), Some(0), REG_SZ, Some(&bytes)) };
-    status
-        .ok()
-        .map_err(|e| format!("写入注册表值 {name} 失败: {e}"))
+    status.ok().map_err(|e| {
+        let s = crate::i18n::strings();
+        format!("{}{name}{}{e}", s.ops_reg_write_prefix, s.ops_reg_write_mid)
+    })
 }
 
 fn set_reg_dword(key: &RegHandle, name: &str, value: u32) -> Result<(), String> {
@@ -216,9 +222,10 @@ fn set_reg_dword(key: &RegHandle, name: &str, value: u32) -> Result<(), String> 
             Some(&bytes),
         )
     };
-    status
-        .ok()
-        .map_err(|e| format!("写入注册表值 {name} 失败: {e}"))
+    status.ok().map_err(|e| {
+        let s = crate::i18n::strings();
+        format!("{}{name}{}{e}", s.ops_reg_write_prefix, s.ops_reg_write_mid)
+    })
 }
 
 fn delete_reg_key(root: HKEY, subkey: &str) -> Result<(), String> {
@@ -228,20 +235,29 @@ fn delete_reg_key(root: HKEY, subkey: &str) -> Result<(), String> {
     if status.is_ok() || status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND {
         Ok(())
     } else {
-        status
-            .ok()
-            .map_err(|e| format!("删除注册表项 {subkey} 失败: {e}"))
+        status.ok().map_err(|e| {
+            let s = crate::i18n::strings();
+            format!(
+                "{}{subkey}{}{e}",
+                s.ops_reg_delete_prefix, s.ops_reg_delete_mid
+            )
+        })
     }
 }
 
 fn registered_installation() -> Result<Option<String>, String> {
+    let s = crate::i18n::strings();
     let Some(key) = open_reg_key(HKEY_LOCAL_MACHINE, UNINSTALL_REG_SUBKEY, KEY_QUERY_VALUE.0)?
     else {
         return Ok(None);
     };
     let read = |name| {
-        query_reg_sz_from_key(&key, name)?
-            .ok_or_else(|| format!("安装登记缺少 {name}，请先修复登记。"))
+        query_reg_sz_from_key(&key, name)?.ok_or_else(|| {
+            format!(
+                "{}{name}{}",
+                s.ops_reg_missing_field_prefix, s.ops_reg_missing_field_suffix
+            )
+        })
     };
     let location = read("InstallLocation")?;
     validate_install_dir(&location)?;
@@ -257,7 +273,7 @@ fn registered_installation() -> Result<Option<String>, String> {
         || !(uninstall.eq_ignore_ascii_case(&legacy)
             || uninstall.eq_ignore_ascii_case(&expected.uninstall_string))
     {
-        return Err("共享卸载记录与 Velt 安装位置不一致，未作更改。".into());
+        return Err(s.ops_reg_uninstall_mismatch.into());
     }
     Ok(Some(owner))
 }
@@ -311,7 +327,7 @@ fn confirm_account() -> Result<(), String> {
             Ok(bytes)
         }
     }
-    let blocked = "无法确认安装账户与桌面用户一致；请使用同一账户维护。";
+    let blocked = crate::i18n::strings().ops_account_mismatch;
     // SAFETY: the shell PID is queried for its token only. Both token
     // buffers stay live until the binary identity comparison completes.
     unsafe {
@@ -346,7 +362,9 @@ pub fn pick_folder_dialog(hwnd: HWND) -> Option<String> {
             dialog
                 .SetOptions(opts | FOS_PICKFOLDERS | FOS_PATHMUSTEXIST)
                 .ok()?;
-            dialog.SetTitle(w!("选择 Velt 安装目录")).ok()?;
+            dialog
+                .SetTitle(crate::i18n::browse_dialog_title_wide())
+                .ok()?;
             if dialog.Show(Some(hwnd)).is_err() {
                 return None;
             }
@@ -374,8 +392,9 @@ fn known_folder_path(folder_id: &GUID) -> Option<PathBuf> {
 }
 
 fn create_shortcut(lnk_path: &Path, target_exe: &Path, description: &str) -> Result<(), String> {
+    let s = crate::i18n::strings();
     if let Some(parent) = lnk_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("创建快捷方式目录失败: {e}"))?;
+        fs::create_dir_all(parent).map_err(|e| format!("{}{e}", s.ops_shortcut_dir_failed))?;
     }
     // SAFETY: STA COM IShellLinkW + IPersistFile usage on valid NUL-terminated UTF-16 strings.
     unsafe {
@@ -383,7 +402,7 @@ fn create_shortcut(lnk_path: &Path, target_exe: &Path, description: &str) -> Res
         let need_uninit = hr.is_ok();
         let res = (|| -> Result<(), String> {
             let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
-                .map_err(|e| format!("创建 ShellLink COM 对象失败: {e}"))?;
+                .map_err(|e| format!("{}{e}", s.ops_shortcut_com_failed))?;
             let wtarget = to_wide(&target_exe.to_string_lossy());
             let wdir = to_wide(
                 &target_exe
@@ -393,20 +412,25 @@ fn create_shortcut(lnk_path: &Path, target_exe: &Path, description: &str) -> Res
             );
             let wdesc = to_wide(description);
             link.SetPath(PCWSTR(wtarget.as_ptr()))
-                .map_err(|e| format!("设置快捷方式路径失败: {e}"))?;
+                .map_err(|e| format!("{}{e}", s.ops_shortcut_path_failed))?;
             link.SetWorkingDirectory(PCWSTR(wdir.as_ptr()))
-                .map_err(|e| format!("设置快捷方式工作目录失败: {e}"))?;
+                .map_err(|e| format!("{}{e}", s.ops_shortcut_workdir_failed))?;
             link.SetDescription(PCWSTR(wdesc.as_ptr()))
-                .map_err(|e| format!("设置快捷方式描述失败: {e}"))?;
+                .map_err(|e| format!("{}{e}", s.ops_shortcut_desc_failed))?;
             link.SetIconLocation(PCWSTR(wtarget.as_ptr()), 0)
-                .map_err(|e| format!("设置快捷方式图标失败: {e}"))?;
+                .map_err(|e| format!("{}{e}", s.ops_shortcut_icon_failed))?;
             let persist: IPersistFile = link
                 .cast()
-                .map_err(|e| format!("获取 IPersistFile 接口失败: {e}"))?;
+                .map_err(|e| format!("{}{e}", s.ops_shortcut_persist_failed))?;
             let wlnk = to_wide(&lnk_path.to_string_lossy());
-            persist
-                .Save(PCWSTR(wlnk.as_ptr()), true)
-                .map_err(|e| format!("保存快捷方式 {} 失败: {e}", lnk_path.display()))?;
+            persist.Save(PCWSTR(wlnk.as_ptr()), true).map_err(|e| {
+                format!(
+                    "{}{}{}{e}",
+                    s.ops_shortcut_save_prefix,
+                    lnk_path.display(),
+                    s.ops_shortcut_save_mid
+                )
+            })?;
             Ok(())
         })();
         if need_uninit {
@@ -435,7 +459,7 @@ fn find_velt_pids_in_dir(install_dir: &str) -> Result<Vec<(u32, i64)>, String> {
     // SAFETY: Toolhelp process snapshot enumerated cleanly and closed before return.
     unsafe {
         let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-            return Err("无法确认程序已退出，请稍后重试。".into());
+            return Err(crate::i18n::strings().ops_cannot_confirm_exit.into());
         };
         let mut entry = PROCESSENTRY32W {
             dwSize: size_of::<PROCESSENTRY32W>() as u32,
@@ -491,7 +515,7 @@ fn require_quiet(install_dir: &str) -> Result<(), String> {
             .read(true)
             .share_mode(0)
             .open(&image)
-            .map_err(|e| format!("主程序仍在使用或不可读；请退出 Velt 后重试：{e}"))?;
+            .map_err(|e| format!("{}{e}", crate::i18n::strings().ops_exe_in_use_prefix))?;
     }
     Ok(())
 }
@@ -551,20 +575,21 @@ fn remove_owned_autostart(exe_path: &Path, name: &str) -> Result<(), String> {
 fn set_autostart(enable: bool, exe_path: &Path) -> Result<(), String> {
     use crate::autostart_task::TaskStatus;
     let status = crate::autostart_task::repair_security(exe_path).map_err(|e| e.to_string())?;
+    let s = crate::i18n::strings();
     if enable
         && matches!(
             status,
             TaskStatus::Foreign | TaskStatus::InvalidConfiguration
         )
     {
-        return Err("高权限自启存在冲突，请在原安装位置修复或关闭后重试".into());
+        return Err(s.ops_elevated_autostart_conflict.into());
     }
     if enable && status != TaskStatus::Enabled {
         let key = create_reg_key(HKEY_CURRENT_USER, RUN_REG_SUBKEY)?;
         if query_reg_sz_from_key(&key, APP_NAME)?
             .is_some_and(|value| !startup_value_matches(&value, exe_path))
         {
-            return Err("另一位置的 Velt 正在使用自启动设置，请先在那里关闭".into());
+            return Err(s.ops_other_autostart_active.into());
         }
         let cmd = format!(
             "{} --no-elevate --minimized",
@@ -602,15 +627,16 @@ fn should_cleanup_ifeo_on_uninstall(existing_debugger: Option<&str>, install_dir
 }
 
 fn set_ifeo(enable: bool, exe_path: &Path) -> Result<(), String> {
+    let s = crate::i18n::strings();
     if enable {
         let key = create_reg_key(HKEY_LOCAL_MACHINE, TASKMGR_IFEO_SUBKEY)?;
         let Some(dir) = exe_path.parent() else {
-            return Err("缺少安装目录".into());
+            return Err(s.ops_missing_install_dir.into());
         };
         if query_reg_sz_from_key(&key, "Debugger")?
             .is_some_and(|value| !is_velt_ifeo_debugger(&value, &dir.to_string_lossy()))
         {
-            return Err("任务管理器已由其他程序接管，请先关闭原设置".into());
+            return Err(s.ops_ifeo_other_owner.into());
         }
         set_reg_sz(&key, "Debugger", &format_ifeo_debugger_command(exe_path))
     } else {
@@ -623,7 +649,7 @@ fn set_ifeo(enable: bool, exe_path: &Path) -> Result<(), String> {
             return Ok(());
         };
         let Some(dir) = exe_path.parent() else {
-            return Err("缺少安装目录".into());
+            return Err(s.ops_missing_install_dir.into());
         };
         if !query_reg_sz_from_key(&key, "Debugger")?
             .is_some_and(|value| is_velt_ifeo_debugger(&value, &dir.to_string_lossy()))
@@ -660,32 +686,52 @@ fn owns_shortcut(path: &Path, exe: &Path) -> Result<bool, String> {
                 .is_ok_and(|raw| raw.eq_ignore_ascii_case(&exe.to_string_lossy())))
         })();
         CoUninitialize();
-        check.map_err(|e| format!("无法核对快捷方式 {}：{e}", path.display()))
+        check.map_err(|e| {
+            let s = crate::i18n::strings();
+            format!(
+                "{}{}{}{e}",
+                s.ops_shortcut_verify_prefix,
+                path.display(),
+                s.ops_shortcut_verify_sep
+            )
+        })
     }
 }
 
 fn install_link(folder: &GUID, exe: &Path) -> Result<(), String> {
+    let s = crate::i18n::strings();
     let path = known_folder_path(folder)
-        .ok_or("无法获取当前用户快捷方式目录")?
+        .ok_or(s.ops_shortcut_user_dir_missing)?
         .join("Velt.lnk");
     if path.try_exists().map_err(|e| e.to_string())? {
         if owns_shortcut(&path, exe)? {
             return Ok(());
         }
-        return Err(format!("已保留其他位置的快捷方式：{}", path.display()));
+        return Err(format!(
+            "{}{}",
+            s.ops_shortcut_other_kept_prefix,
+            path.display()
+        ));
     }
-    create_shortcut(&path, exe, "Velt 任务管理器")
+    create_shortcut(&path, exe, s.ops_shortcut_desc_text)
 }
 
 fn remove_shortcuts(exe: &Path) -> Result<(), String> {
+    let s = crate::i18n::strings();
     // The installer only creates links for this user. Never remove public links.
     for folder in [&FOLDERID_Desktop, &FOLDERID_Programs] {
-        let dir = known_folder_path(folder).ok_or("无法核对当前用户的快捷方式目录")?;
+        let dir = known_folder_path(folder).ok_or(s.ops_shortcut_verify_dir_missing)?;
         for name in ["Velt.lnk", "Pulse.lnk"] {
             let link = dir.join(name);
             if link.try_exists().map_err(|e| e.to_string())? && owns_shortcut(&link, exe)? {
-                fs::remove_file(&link)
-                    .map_err(|e| format!("清理快捷方式失败（{}）：{e}", link.display()))?;
+                fs::remove_file(&link).map_err(|e| {
+                    format!(
+                        "{}{}{}{e}",
+                        s.ops_shortcut_clean_prefix,
+                        link.display(),
+                        s.ops_shortcut_clean_mid
+                    )
+                })?;
             }
         }
     }
@@ -693,13 +739,14 @@ fn remove_shortcuts(exe: &Path) -> Result<(), String> {
 }
 
 fn preflight_dir(path: &Path) -> Result<(), String> {
+    let s = crate::i18n::strings();
     let mut dir = path;
     while !dir.try_exists().map_err(|e| e.to_string())? {
-        dir = dir.parent().ok_or("安装目录不可用")?;
+        dir = dir.parent().ok_or(s.ops_dir_unavailable)?;
     }
     file_ops::reject_reparse_path(dir).map_err(|e| e.to_string())?;
     if !dir.is_dir() {
-        return Err("安装目录无效".into());
+        return Err(s.ops_dir_invalid.into());
     }
     Ok(())
 }
@@ -730,24 +777,26 @@ where
     )?;
     confirm_account()?;
     require_quiet(&install_dir)?;
+    let s = crate::i18n::strings();
     let current = std::env::current_exe().map_err(|e| e.to_string())?;
     if current
         .to_string_lossy()
         .eq_ignore_ascii_case(&uninstaller.to_string_lossy())
     {
-        return Err("请使用独立的 Velt 安装程序进行修复。".into());
+        return Err(s.ops_use_standalone_installer.into());
     }
-    let setup_bytes = fs::read(current).map_err(|e| format!("读取安装程序失败：{e}"))?;
+    let setup_bytes =
+        fs::read(current).map_err(|e| format!("{}{e}", s.ops_read_installer_failed_prefix))?;
     let existing = query_reg_sz(HKEY_LOCAL_MACHINE, TASKMGR_IFEO_SUBKEY, "Debugger")?;
-    on_progress(0.15, "已确认程序退出，正在准备安装目录…");
+    on_progress(0.15, s.ops_prog_prepare_dir);
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     file_ops::reject_reparse_path(dir).map_err(|e| e.to_string())?;
     let entry = build_uninstall_entry(&install_dir, (raw_bytes.len() + setup_bytes.len()) as u64);
-    on_progress(0.35, "正在保存程序和维护入口…");
+    on_progress(0.35, s.ops_prog_save_binaries);
     let registration = || {
         use maintenance::PublicationError::{NotStarted, Uncertain};
         if registered_installation().map_err(NotStarted)? != overlay {
-            return Err(NotStarted("安装登记已变化，未覆盖，请重试。".into()));
+            return Err(NotStarted(s.ops_reg_changed_not_started.into()));
         }
         if let Err(error) = write_uninstall_registry(&entry) {
             // Do not delete an unverified key after a partially completed
@@ -758,7 +807,7 @@ where
             return Err(Uncertain(error));
         }
         if registered_installation().map_err(Uncertain)?.as_deref() != Some(install_dir.as_str()) {
-            return Err(Uncertain("登记写入后位置不匹配。".into()));
+            return Err(Uncertain(s.ops_reg_location_mismatch.into()));
         }
         Ok(())
     };
@@ -783,37 +832,41 @@ where
                 || query_reg_sz(HKEY_LOCAL_MACHINE, TASKMGR_IFEO_SUBKEY, "Debugger"),
                 || set_ifeo(false, &exe),
             )
-            .map_err(|e| format!("{error}；恢复原设置失败：{e}"))?;
+            .map_err(|e| format!("{error}{}{e}", s.ops_restore_settings_failed_mid))?;
         }
         return Err(error);
     }
-    on_progress(0.75, "程序已登记，正在应用用户选项…");
+    on_progress(0.75, s.ops_prog_apply_options);
     let mut errors = Vec::new();
     let mut apply = |label: &str, result: Result<(), String>| {
         if let Err(e) = result {
-            errors.push(format!("{label}：{e}"));
+            errors.push(format!("{label}{}{e}", s.maint_save_failed_sep));
         }
     };
     if opts.desktop_shortcut {
-        apply("桌面快捷方式", install_link(&FOLDERID_Desktop, &exe));
+        apply(
+            s.ops_opt_desktop_shortcut,
+            install_link(&FOLDERID_Desktop, &exe),
+        );
     }
     if opts.start_menu_shortcut {
-        apply("开始菜单", install_link(&FOLDERID_Programs, &exe));
+        apply(s.ops_opt_start_menu, install_link(&FOLDERID_Programs, &exe));
     }
     // Unchecked on upgrade means preserve either startup mechanism, not disable.
     if opts.autostart {
-        apply("自启动", set_autostart(true, &exe));
+        apply(s.ops_opt_autostart, set_autostart(true, &exe));
     }
     if should_sync_ifeo_on_install(opts.replace_taskmgr, existing.as_deref(), &install_dir) {
-        apply("任务管理器", set_ifeo(true, &exe));
+        apply(s.ops_opt_taskmgr, set_ifeo(true, &exe));
     }
     if !errors.is_empty() {
         return Err(format!(
-            "已安装，部分选项未完成；可重试。{}",
-            errors.join("；")
+            "{}{}",
+            s.ops_installed_partial_prefix,
+            errors.join(s.maint_error_joiner)
         ));
     }
-    on_progress(1.0, "安装完成");
+    on_progress(1.0, s.ops_prog_install_done);
     Ok(())
 }
 
@@ -821,12 +874,13 @@ pub fn run_uninstall<F>(opts: &UninstallOptions, mut on_progress: F) -> Result<(
 where
     F: FnMut(f32, &str),
 {
+    let s = crate::i18n::strings();
     validate_install_dir(&opts.install_dir)?;
     let install_dir = normalize_install_dir(&opts.install_dir);
     let dir = Path::new(&install_dir);
     file_ops::reject_reparse_path(dir).map_err(|e| e.to_string())?;
     if !dir.is_dir() {
-        return Err("卸载目录无效，请选择 Velt 的安装目录".into());
+        return Err(s.ops_uninstall_dir_invalid.into());
     }
     let exe = dir.join("velt.exe");
     let helper = dir.join("uninstall.exe");
@@ -840,7 +894,7 @@ where
         .is_some_and(|n| n.eq_ignore_ascii_case("uninstall.exe"))
         && !self_uninstall
     {
-        return Err("卸载程序与所选目录不一致，请使用原安装位置的卸载入口。".into());
+        return Err(s.ops_uninstaller_dir_mismatch.into());
     }
     let check_registration = || {
         maintenance::authorize_location(
@@ -852,25 +906,27 @@ where
     };
     check_registration()?;
     if helper.try_exists().map_err(|e| e.to_string())? {
-        file_ops::reject_reparse_path(&helper).map_err(|e| format!("无法验证卸载程序：{e}"))?;
+        file_ops::reject_reparse_path(&helper)
+            .map_err(|e| format!("{}{e}", s.ops_verify_uninstaller_failed_prefix))?;
     }
     confirm_account()?;
     require_quiet(&install_dir)?;
     let data = if opts.delete_user_data {
         Some(
             known_folder_path(&windows::Win32::UI::Shell::FOLDERID_RoamingAppData)
-                .ok_or("无法确认当前账户的配置目录，未卸载。")?,
+                .ok_or(s.ops_appdata_unavailable)?,
         )
     } else {
         None
     };
 
     let removal = maintenance::begin_removal(&exe, &helper)?;
-    on_progress(0.15, "已确认退出，正在核对任务管理器绑定…");
+    on_progress(0.15, s.ops_prog_verify_bindings);
     let read = || query_reg_sz(HKEY_LOCAL_MACHINE, TASKMGR_IFEO_SUBKEY, "Debugger");
     maintenance::clear_owned_binding(&install_dir, read, || set_ifeo(false, &exe))?;
-    on_progress(0.35, "正在移除本安装的用户设置和快捷方式…");
-    crate::autostart_task::remove(&exe).map_err(|e| format!("无法核对自启动：{e}"))?;
+    on_progress(0.35, s.ops_prog_remove_user_items);
+    crate::autostart_task::remove(&exe)
+        .map_err(|e| format!("{}{e}", s.ops_verify_autostart_failed_prefix))?;
     remove_owned_autostart(&exe, APP_NAME)?;
     remove_owned_autostart(&exe, "Pulse")?;
     remove_shortcuts(&exe)?;
@@ -878,7 +934,7 @@ where
         maintenance::clean_data(&data)?;
     }
 
-    on_progress(0.75, "正在移除程序文件…");
+    on_progress(0.75, s.ops_prog_remove_files);
     maintenance::remove_pair(
         removal,
         &exe,
@@ -887,7 +943,7 @@ where
             check_registration()?;
             require_quiet(&install_dir)?;
             if should_cleanup_ifeo_on_uninstall(read()?.as_deref(), &install_dir) {
-                return Err("绑定已变化，为避免系统入口失效，已保留程序和卸载入口。".into());
+                return Err(s.ops_binding_changed_kept.into());
             }
             Ok(())
         },
@@ -896,17 +952,24 @@ where
                 schedule_self_delete(&install_dir)
             } else {
                 file_ops::reject_reparse_path(&helper).map_err(|e| e.to_string())?;
-                fs::remove_file(&helper)
-                    .map_err(|e| format!("主程序已移除，卸载器仍在 {}：{e}", helper.display()))
+                fs::remove_file(&helper).map_err(|e| {
+                    format!(
+                        "{}{}{}{e}",
+                        s.ops_helper_remains_prefix,
+                        helper.display(),
+                        s.ops_helper_remains_sep
+                    )
+                })
             }
         },
         || delete_reg_key(HKEY_LOCAL_MACHINE, UNINSTALL_REG_SUBKEY),
     )?;
-    on_progress(1.0, "卸载完成");
+    on_progress(1.0, s.ops_prog_uninstall_done);
     Ok(())
 }
 
 fn schedule_self_delete(install_dir: &str) -> Result<(), String> {
+    let s = crate::i18n::strings();
     let current = std::env::current_exe().map_err(|e| e.to_string())?;
     validate_install_dir(install_dir)?;
     if !current.to_string_lossy().eq_ignore_ascii_case(
@@ -914,7 +977,7 @@ fn schedule_self_delete(install_dir: &str) -> Result<(), String> {
             .join("uninstall.exe")
             .to_string_lossy(),
     ) {
-        return Err("已移除主程序，卸载器路径不匹配，未安排清理。".into());
+        return Err(s.ops_helper_path_mismatch.into());
     }
     file_ops::reject_reparse_path(&current).map_err(|e| e.to_string())?;
     let wide = to_wide(&current.to_string_lossy());
@@ -927,13 +990,14 @@ fn schedule_self_delete(install_dir: &str) -> Result<(), String> {
             windows::Win32::Storage::FileSystem::MOVEFILE_DELAY_UNTIL_REBOOT,
         )
     }
-    .map_err(|e| format!("主程序已移除，但无法安排重启清理卸载器：{e}"))
+    .map_err(|e| format!("{}{e}", s.ops_schedule_cleanup_failed_prefix))
 }
 
 pub fn launch_velt(install_dir: &str) -> Result<(), String> {
+    let s = crate::i18n::strings();
     let exe = PathBuf::from(normalize_install_dir(install_dir)).join("velt.exe");
     if !exe.is_file() {
-        return Err("安装目录不存在可启动的主程序。".into());
+        return Err(s.ops_launch_missing_exe.into());
     }
     let wexe = to_wide(&exe.to_string_lossy());
     let wdir = to_wide(&normalize_install_dir(install_dir));
@@ -949,8 +1013,8 @@ pub fn launch_velt(install_dir: &str) -> Result<(), String> {
         );
         if (status.0 as isize) <= 32 {
             return Err(format!(
-                "安装已完成，但启动失败（{}）。请手动启动。",
-                status.0 as isize
+                "{}{}{}",
+                s.ops_launch_failed_prefix, status.0 as isize, s.ops_launch_failed_suffix
             ));
         }
     }

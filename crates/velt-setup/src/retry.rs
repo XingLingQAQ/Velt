@@ -26,25 +26,32 @@ const MAGIC: &[u8] = b"Velt-maintenance\x01";
 const FRESH: u8 = 1;
 const REPLACE: u8 = 2;
 const REMOVE: u8 = 3;
-const INCOMPATIBLE: &str = "检测到未完成的维护。安装位置、版本或文件不一致，未继续；请使用同一安装包及原目录重试，或先人工核对。";
-const INVALID: &str = "维护记录不完整或无法核对；保留原记录和文件，请先人工核对。";
 type Digest = [u8; 32];
 
+fn incompatible_err() -> &'static str {
+    crate::i18n::strings().retry_incompatible
+}
+
+fn invalid_err() -> &'static str {
+    crate::i18n::strings().retry_invalid
+}
+
 fn digest(bytes: &[u8]) -> Result<Digest, String> {
+    let s = crate::i18n::strings();
     if bytes.len() > 128 * 1024 * 1024 {
-        return Err("维护文件超过可核验上限。".into());
+        return Err(s.retry_file_too_large.into());
     }
     let mut out = [0; 32];
     // SAFETY: SHA-256 pseudo-handle is managed by Windows. The bounded input
     // and fixed-size output are valid for the duration of this call.
     unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, bytes, &mut out) }
         .ok()
-        .map_err(|e| format!("无法核对文件摘要：{e}"))?;
+        .map_err(|e| format!("{}{e}", s.retry_digest_failed_prefix))?;
     Ok(out)
 }
 
 fn check_io(e: std::io::Error) -> String {
-    format!("维护记录不可用或另一个维护任务正在运行：{e}")
+    format!("{}{e}", crate::i18n::strings().retry_io_failed_prefix)
 }
 
 pub(super) fn pending(parent: &Path) -> Result<bool, String> {
@@ -69,9 +76,9 @@ impl Intent {
         payload: Option<[&[u8]; 2]>,
         registered: bool,
     ) -> Result<Self, String> {
-        let parent = paths[0].parent().ok_or(INVALID)?;
+        let parent = paths[0].parent().ok_or_else(invalid_err)?;
         if paths[1].parent() != Some(parent) || paths[0] == paths[1] {
-            return Err(INVALID.into());
+            return Err(invalid_err().into());
         }
         let directory = file_ops::StagingDir::open(parent).map_err(check_io)?;
         let mut binding = Vec::new();
@@ -93,7 +100,7 @@ impl Intent {
             (true, true) => REPLACE,
             (true, false) => FRESH,
             (false, true) => REMOVE,
-            (false, false) => return Err(INCOMPATIBLE.into()),
+            (false, false) => return Err(incompatible_err().into()),
         };
         let marker = parent.join(NAME);
         // Publish a complete immutable header without replacing any existing
@@ -102,7 +109,7 @@ impl Intent {
             if (purpose == FRESH && current != [None, None])
                 || (purpose == REMOVE && current[1].is_none())
             {
-                return Err(INCOMPATIBLE.into());
+                return Err(incompatible_err().into());
             }
             let mut data = MAGIC.to_vec();
             data.push(purpose);
@@ -136,12 +143,12 @@ impl Intent {
             .map_err(check_io)?;
         let meta = file.metadata().map_err(check_io)?;
         if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-            return Err(INVALID.into());
+            return Err(invalid_err().into());
         }
         let body = MAGIC.len() + 1 + 32 + 4 * 33;
         let header = body + 32;
         if !(header..=header + 3).contains(&(meta.len() as usize)) || meta.len() > 512 {
-            return Err(INVALID.into());
+            return Err(invalid_err().into());
         }
         let mut data = vec![0; meta.len() as usize];
         file.read_exact(&mut data).map_err(check_io)?;
@@ -149,11 +156,11 @@ impl Intent {
             || data[body..header] != digest(&data[..body])?
             || data[header..] != [1, 2, 3][..data.len() - header]
         {
-            return Err(INVALID.into());
+            return Err(invalid_err().into());
         }
         let saved = data[MAGIC.len()];
         if data[MAGIC.len() + 1..MAGIC.len() + 33] != identity {
-            return Err(INCOMPATIBLE.into());
+            return Err(incompatible_err().into());
         }
         let mut fields = [None; 4];
         for (slot, chunk) in fields
@@ -162,8 +169,8 @@ impl Intent {
         {
             match chunk[0] {
                 0 if chunk[1..].iter().all(|&b| b == 0) => {}
-                1 => *slot = Some(chunk[1..].try_into().map_err(|_| INVALID)?),
-                _ => return Err(INVALID.into()),
+                1 => *slot = Some(chunk[1..].try_into().map_err(|_| invalid_err())?),
+                _ => return Err(invalid_err().into()),
             }
         }
         let old = [fields[0], fields[1]];
@@ -183,7 +190,7 @@ impl Intent {
                 stage,
             }
             .finish()?;
-            return Err("前次移除已核对完毕。请重新开始安装。".into());
+            return Err(crate::i18n::strings().retry_prev_removal_verified.into());
         }
         if (saved != purpose && !(saved == FRESH && purpose == REPLACE && current == desired))
             || fields[2..] != desired
@@ -192,11 +199,11 @@ impl Intent {
                 && (old[1].is_none()
                     || (current[1].is_none() && (current[0].is_some() || stage < 1))))
         {
-            return Err(INCOMPATIBLE.into());
+            return Err(incompatible_err().into());
         }
         for index in 0..2 {
             if current[index] != old[index] && current[index] != desired[index] {
-                return Err(INCOMPATIBLE.into());
+                return Err(incompatible_err().into());
             }
         }
         // Never trust a digest in an unregistered directory as proof that an
@@ -204,10 +211,10 @@ impl Intent {
         if purpose == FRESH
             && before
                 .into_iter()
-                .zip(payload.ok_or(INCOMPATIBLE)?)
+                .zip(payload.ok_or_else(incompatible_err)?)
                 .any(|(live, new)| live.is_some_and(|b| b != new))
         {
-            return Err(INCOMPATIBLE.into());
+            return Err(incompatible_err().into());
         }
         Ok(Self {
             file,
@@ -232,7 +239,7 @@ impl Intent {
             return Ok(());
         }
         if step != self.stage + 1 || step > 3 {
-            return Err(INVALID.into());
+            return Err(invalid_err().into());
         }
         self.file.seek(SeekFrom::End(0)).map_err(check_io)?;
         self.file.write_all(&[step]).map_err(check_io)?;
@@ -253,6 +260,6 @@ impl Intent {
                 std::mem::size_of_val(&disposition) as u32,
             )
         }
-        .map_err(|e| format!("维护已执行，无法关闭本次记录，请先核对：{e}"))
+        .map_err(|e| format!("{}{e}", crate::i18n::strings().retry_close_failed_prefix))
     }
 }

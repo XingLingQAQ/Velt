@@ -3,15 +3,25 @@ use std::ffi::c_void;
 
 include!(concat!(env!("OUT_DIR"), "/embedded_payload.rs"));
 
-use super::payload_codec::decompress_lzms;
+use super::payload_codec::{PayloadDecodeError, decompress_lzms};
 #[cfg(test)]
 const COMPRESS_ALGORITHM_LZMS: u32 = 5;
 
 pub fn decompress_velt_exe() -> Result<Vec<u8>, String> {
+    let s = crate::i18n::strings();
     if !HAS_EMBEDDED_VELT || VELT_EXE_COMPRESSED.is_empty() {
-        return Err("安装包未内嵌 velt.exe，请先构建 Release 版主程序".to_string());
+        return Err(s.payload_missing_velt.to_string());
     }
-    decompress_lzms(VELT_EXE_COMPRESSED, VELT_EXE_RAW_LEN)
+    decompress_lzms(VELT_EXE_COMPRESSED, VELT_EXE_RAW_LEN).map_err(|err| match err {
+        PayloadDecodeError::Empty => s.payload_empty.to_string(),
+        PayloadDecodeError::InitFailed => s.payload_lzms_init_failed.to_string(),
+        PayloadDecodeError::SizeMismatch { expected, actual } => format!(
+            "{}{expected}{}{actual}{}",
+            s.payload_decompress_failed_prefix,
+            s.payload_decompress_failed_mid,
+            s.payload_decompress_failed_suffix
+        ),
+    })
 }
 
 #[cfg(test)]

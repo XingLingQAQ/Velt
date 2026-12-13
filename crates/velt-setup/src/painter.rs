@@ -144,7 +144,7 @@ fn make_format(
     center_v: bool,
     wrap: bool,
 ) -> windows_core::Result<IDWriteTextFormat> {
-    // SAFETY: Standard DirectWrite text format initialization with static font family name.
+    // SAFETY: Standard DirectWrite text format initialization with static font family name and locale.
     unsafe {
         let fmt = dwrite.CreateTextFormat(
             w!("Segoe UI Variable Text"),
@@ -153,7 +153,7 @@ fn make_format(
             DWRITE_FONT_STYLE_NORMAL,
             DWRITE_FONT_STRETCH_NORMAL,
             size,
-            w!("zh-CN"),
+            crate::i18n::dwrite_locale_wide(),
         )?;
         fmt.SetTextAlignment(if center_h {
             DWRITE_TEXT_ALIGNMENT_CENTER

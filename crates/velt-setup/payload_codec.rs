@@ -33,15 +33,38 @@ impl Drop for DecompressorGuard {
     }
 }
 
-pub fn decompress_lzms(compressed: &[u8], expected_len: usize) -> Result<Vec<u8>, String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PayloadDecodeError {
+    Empty,
+    InitFailed,
+    SizeMismatch { expected: usize, actual: usize },
+}
+
+impl std::fmt::Display for PayloadDecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => write!(f, "Embedded application payload is empty"),
+            Self::InitFailed => write!(f, "Failed to initialize Windows LZMS decompressor"),
+            Self::SizeMismatch { expected, actual } => write!(
+                f,
+                "Failed to decompress payload (expected {expected} bytes, got {actual} bytes)"
+            ),
+        }
+    }
+}
+
+pub fn decompress_lzms(
+    compressed: &[u8],
+    expected_len: usize,
+) -> Result<Vec<u8>, PayloadDecodeError> {
     if compressed.is_empty() || expected_len == 0 {
-        return Err("内嵌程序负载为空".to_string());
+        return Err(PayloadDecodeError::Empty);
     }
     let mut handle: *mut c_void = std::ptr::null_mut();
     // SAFETY: handle receives the newly created LZMS decompressor handle.
     let ok = unsafe { CreateDecompressor(COMPRESS_ALGORITHM_LZMS, std::ptr::null(), &mut handle) };
     if ok == 0 || handle.is_null() {
-        return Err("初始化 Windows LZMS 解压器失败".to_string());
+        return Err(PayloadDecodeError::InitFailed);
     }
     let _guard = DecompressorGuard(handle);
 
@@ -59,9 +82,10 @@ pub fn decompress_lzms(compressed: &[u8], expected_len: usize) -> Result<Vec<u8>
         )
     };
     if ok == 0 || written != expected_len {
-        return Err(format!(
-            "解压程序负载失败（期望 {expected_len} 字节，实际 {written} 字节）"
-        ));
+        return Err(PayloadDecodeError::SizeMismatch {
+            expected: expected_len,
+            actual: written,
+        });
     }
     Ok(out)
 }
