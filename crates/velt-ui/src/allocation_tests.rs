@@ -2264,3 +2264,54 @@ fn widget_metric_order_drag_steady_frame_zero_allocations() -> Result<(), Box<dy
         Ok(())
     })
 }
+
+#[test]
+fn settings_net_speed_order_controls_exist_in_floating_and_taskbar_tabs()
+-> Result<(), Box<dyn std::error::Error>> {
+    use velt_core::NetSpeedOrder;
+
+    assert_eq!(
+        crate::tabs::settings::net_speed_order_badge(NetSpeedOrder::UploadTop),
+        "↑ / ↓"
+    );
+    assert_eq!(
+        crate::tabs::settings::net_speed_order_badge(NetSpeedOrder::DownloadTop),
+        "↓ / ↑"
+    );
+
+    with_render_window(1240, 2400, |hwnd| {
+        let mut ui = VeltUi::new(96)?;
+        ui.set_render_preference(RenderPreference::Software);
+        ui.resize(1240, 2400, 96);
+        ui.set_active_tab(ActiveTab::Settings);
+        let state = AppState::new();
+
+        for category in [1usize, 2usize] {
+            ui.set_settings_category(category);
+            ui.paint(hwnd, &state);
+
+            let up_hit = ui
+                .hit_regions
+                .iter()
+                .find(|h| h.action == UiAction::SetWidgetNetSpeedOrder(NetSpeedOrder::UploadTop))
+                .map(|h| h.rect)
+                .unwrap_or_else(|| {
+                    panic!("category {category} must expose UploadTop segmented control")
+                });
+            let down_hit = ui
+                .hit_regions
+                .iter()
+                .find(|h| h.action == UiAction::SetWidgetNetSpeedOrder(NetSpeedOrder::DownloadTop))
+                .map(|h| h.rect)
+                .unwrap_or_else(|| {
+                    panic!("category {category} must expose DownloadTop segmented control")
+                });
+
+            assert!(up_hit.w > 40.0 && down_hit.w > 40.0);
+            assert!(up_hit.x < down_hit.x);
+            assert!((up_hit.y - down_hit.y).abs() < 0.01);
+        }
+
+        Ok(())
+    })
+}

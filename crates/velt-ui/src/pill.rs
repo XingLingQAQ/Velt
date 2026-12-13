@@ -3300,6 +3300,182 @@ mod tests {
         assert!(vcw < vsw && vsw < vlw);
         assert!(vch < vsh && vsh < vlh);
     }
+
+    #[test]
+    fn net_pair_order_respects_upload_and_download_top() {
+        let rx = Some(1_887_436); // 1.8M
+        let tx = Some(241_664); // 236K
+        assert_eq!(
+            net_pair_order(NetSpeedOrder::UploadTop, rx, tx),
+            (("↑", tx), ("↓", rx))
+        );
+        assert_eq!(
+            net_pair_order(NetSpeedOrder::DownloadTop, rx, tx),
+            (("↓", rx), ("↑", tx))
+        );
+        assert_eq!(
+            net_pair_order(NetSpeedOrder::UploadTop, None, Some(0)),
+            (("↑", Some(0)), ("↓", None))
+        );
+        assert_eq!(
+            net_pair_order(NetSpeedOrder::DownloadTop, None, Some(0)),
+            (("↓", None), ("↑", Some(0)))
+        );
+    }
+
+    #[test]
+    fn net_speed_order_changes_rendered_output_across_all_pill_and_taskbar_modes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use windows::Win32::Graphics::Direct2D::Common::{
+            D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
+        };
+        use windows::Win32::Graphics::Direct2D::{
+            D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+        use windows::Win32::Graphics::Imaging::{
+            CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
+            WICBitmapCacheOnLoad,
+        };
+        use windows::Win32::System::Com::{
+            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+        };
+
+        // SAFETY: COM STA initialization is safe and idempotent on the test thread.
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        // SAFETY: Creating the standard Windows WIC factory after COM init.
+        let wic: IWICImagingFactory =
+            unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? };
+
+        let render_pixels = |w: f32,
+                             h: f32,
+                             draw_fn: &dyn Fn(&Painter, Rect, &mut String)|
+         -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+            let px_w = w.ceil().max(1.0) as u32;
+            let px_h = h.ceil().max(1.0) as u32;
+            let mut painter = Painter::new(96, 100)?;
+            let props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                ..Default::default()
+            };
+            // SAFETY: WIC factory and D2D factory are valid for the lifetime of this call.
+            let (bmp, rt) = unsafe {
+                let bmp = wic.CreateBitmap(
+                    px_w,
+                    px_h,
+                    &GUID_WICPixelFormat32bppPBGRA,
+                    WICBitmapCacheOnLoad,
+                )?;
+                let rt = painter
+                    .d2d_factory()
+                    .CreateWicBitmapRenderTarget(&bmp, &props)?;
+                (bmp, rt)
+            };
+            let bg = D2D1_COLOR_F {
+                r: 0.10,
+                g: 0.11,
+                b: 0.12,
+                a: 1.0,
+            };
+            painter.begin_offscreen(rt, px_w, px_h, bg)?;
+            let mut buf = String::with_capacity(64);
+            draw_fn(&painter, Rect::new(0.0, 0.0, w, h), &mut buf);
+            painter.end_offscreen()?;
+
+            let stride = px_w * 4;
+            let mut pixels = vec![0u8; (stride * px_h) as usize];
+            // SAFETY: Buffer size matches stride * px_h for the 32bpp PBGRA WIC bitmap.
+            unsafe { bmp.CopyPixels(std::ptr::null(), stride, &mut pixels)? };
+            Ok(pixels)
+        };
+
+        let theme = Theme::dark();
+        let metrics = PillMetrics {
+            cpu_pct: Some(34.0),
+            mem_pct: 61.0,
+            mem_used_bytes: 9_800_000_000,
+            rx_bps: Some(1_887_436), // 1.8M
+            tx_bps: Some(241_664),   // 236K
+            gpu_pct: Some(22.0),
+            npu_pct: None,
+            disk_pct: Some(14.0),
+            temp_celsius: Some(54),
+            cpu_spark: [20.0; 16],
+        };
+
+        for style in [
+            PillStyle::Compact,
+            PillStyle::Card,
+            PillStyle::Micro,
+            PillStyle::Ring,
+        ] {
+            let up_cfg = PillDisplayConfig {
+                style,
+                metrics: MonitorMetrics(velt_core::FLOATING_SUPPORTED_METRICS),
+                net_speed_order: NetSpeedOrder::UploadTop,
+                ..PillDisplayConfig::default()
+            };
+            let down_cfg = PillDisplayConfig {
+                net_speed_order: NetSpeedOrder::DownloadTop,
+                ..up_cfg
+            };
+            let (w, h) = pill_dimensions(&up_cfg, true, true);
+            let up_px = render_pixels(w, h, &|p, r, buf| {
+                draw_floating_pill_widget(
+                    p, &theme, r, &up_cfg, metrics, 34.0, 61.0, buf, None, None,
+                );
+            })?;
+            let down_px = render_pixels(w, h, &|p, r, buf| {
+                draw_floating_pill_widget(
+                    p, &theme, r, &down_cfg, metrics, 34.0, 61.0, buf, None, None,
+                );
+            })?;
+            assert_ne!(
+                up_px, down_px,
+                "Floating Pill style {style:?} must render differently for UploadTop vs DownloadTop"
+            );
+        }
+
+        for (layout_mode, vertical) in [
+            (TaskbarLayoutMode::CompactSingle, false),
+            (TaskbarLayoutMode::DualRow, false),
+            (TaskbarLayoutMode::SplitDual, false),
+            (TaskbarLayoutMode::CompactSingle, true),
+        ] {
+            let up_cfg = TaskbarDisplayConfig {
+                layout_mode,
+                vertical,
+                metrics: MonitorMetrics(velt_core::TASKBAR_SUPPORTED_METRICS),
+                net_speed_order: NetSpeedOrder::UploadTop,
+                ..TaskbarDisplayConfig::default()
+            };
+            let down_cfg = TaskbarDisplayConfig {
+                net_speed_order: NetSpeedOrder::DownloadTop,
+                ..up_cfg
+            };
+            let (w, h) = taskbar_dimensions(&up_cfg, true, true);
+            let up_px = render_pixels(w, h, &|p, r, buf| {
+                draw_taskbar_capsule_widget(p, &theme, r, &up_cfg, metrics, 34.0, 61.0, buf, false);
+            })?;
+            let down_px = render_pixels(w, h, &|p, r, buf| {
+                draw_taskbar_capsule_widget(
+                    p, &theme, r, &down_cfg, metrics, 34.0, 61.0, buf, false,
+                );
+            })?;
+            assert_ne!(
+                up_px, down_px,
+                "Taskbar widget ({layout_mode:?}, vertical={vertical}) must render differently for UploadTop vs DownloadTop"
+            );
+        }
+
+        Ok(())
+    }
 }
 
 #[test]

@@ -128,6 +128,17 @@ impl VeltApp {
     }
 }
 
+fn apply_widget_net_speed_order(
+    settings: &mut VeltSettings,
+    ui: Option<&mut VeltUi>,
+    order: velt_core::NetSpeedOrder,
+) {
+    settings.widget_net_speed_order = order;
+    if let Some(ui) = ui {
+        ui.widget_net_speed_order = order;
+    }
+}
+
 fn autostart_toggle_plan(
     elevated: bool,
     normal: impl FnOnce() -> Result<bool, String>,
@@ -928,11 +939,8 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         UiAction::SetWidgetNetSpeedOrder(order) => {
             {
                 let mut st = app.pill_shared.borrow_mut();
-                st.settings.widget_net_speed_order = order;
+                apply_widget_net_speed_order(&mut st.settings, app.ui.as_mut(), order);
                 st.save_settings();
-            }
-            if let Some(ui) = &mut app.ui {
-                ui.widget_net_speed_order = order;
             }
             sync_floating_pill_layout(&app.pill_shared);
             sync_taskbar_display_layout(&app.pill_shared);
@@ -1947,5 +1955,40 @@ mod tests {
         );
         assert!(!enabled);
         assert_eq!(msg, s.app.settings_taskmgr_restored);
+    }
+
+    #[test]
+    fn set_widget_net_speed_order_propagates_to_settings_ui_and_widget_configs() {
+        use super::apply_widget_net_speed_order;
+        use crate::{pill_cfg_from_settings, taskbar_cfg_from_settings};
+        use velt_core::{NetSpeedOrder, VeltSettings};
+        use velt_ui::VeltUi;
+
+        let mut settings = VeltSettings::default();
+        let mut ui = VeltUi::new(96).expect("ui init");
+
+        apply_widget_net_speed_order(&mut settings, Some(&mut ui), NetSpeedOrder::DownloadTop);
+        assert_eq!(settings.widget_net_speed_order, NetSpeedOrder::DownloadTop);
+        assert_eq!(ui.widget_net_speed_order, NetSpeedOrder::DownloadTop);
+        assert_eq!(
+            pill_cfg_from_settings(&settings).net_speed_order,
+            NetSpeedOrder::DownloadTop
+        );
+        assert_eq!(
+            taskbar_cfg_from_settings(&settings, false, true).net_speed_order,
+            NetSpeedOrder::DownloadTop
+        );
+
+        apply_widget_net_speed_order(&mut settings, Some(&mut ui), NetSpeedOrder::UploadTop);
+        assert_eq!(settings.widget_net_speed_order, NetSpeedOrder::UploadTop);
+        assert_eq!(ui.widget_net_speed_order, NetSpeedOrder::UploadTop);
+        assert_eq!(
+            pill_cfg_from_settings(&settings).net_speed_order,
+            NetSpeedOrder::UploadTop
+        );
+        assert_eq!(
+            taskbar_cfg_from_settings(&settings, true, false).net_speed_order,
+            NetSpeedOrder::UploadTop
+        );
     }
 }

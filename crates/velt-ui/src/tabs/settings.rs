@@ -54,6 +54,13 @@ fn isolated_network_preview_uses_readiness_not_placeholders() -> windows_core::R
     Ok(())
 }
 
+pub(crate) const fn net_speed_order_badge(order: NetSpeedOrder) -> &'static str {
+    match order {
+        NetSpeedOrder::UploadTop => "↑ / ↓",
+        NetSpeedOrder::DownloadTop => "↓ / ↑",
+    }
+}
+
 pub(crate) const SETTINGS_CATEGORY_COUNT: usize = 6;
 
 pub(crate) fn settings_categories() -> [&'static str; SETTINGS_CATEGORY_COUNT] {
@@ -2489,15 +2496,7 @@ impl VeltUi {
                     let _ = write!(&mut buf, "{:.0}%", pm.mem_pct);
                 }
                 WidgetMetric::Network => {
-                    let _ = write!(
-                        &mut buf,
-                        "{}",
-                        if self.widget_net_speed_order == NetSpeedOrder::UploadTop {
-                            "↑ / ↓"
-                        } else {
-                            "↓ / ↑"
-                        }
-                    );
+                    buf.push_str(net_speed_order_badge(self.widget_net_speed_order));
                 }
                 WidgetMetric::Gpu => {
                     let _ = write!(&mut buf, "{:.0}%", pm.gpu_pct.unwrap_or(0.0));
@@ -2516,8 +2515,13 @@ impl VeltUi {
             );
             self.label_buf = buf;
         } else {
+            let badge_txt = if metric == WidgetMetric::Network {
+                net_speed_order_badge(self.widget_net_speed_order)
+            } else {
+                tag
+            };
             self.painter.draw_text(
-                tag,
+                badge_txt,
                 badge_r,
                 FontStyle::SmallMono,
                 TextAlign::Center,
