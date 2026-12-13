@@ -2052,3 +2052,103 @@ fn webview2_host_groups_and_overview_drawer_have_zero_allocation_steady_frames()
         Ok(())
     })
 }
+
+#[test]
+fn widget_metric_order_card_rows_and_controls_align_within_card_bounds()
+-> Result<(), Box<dyn std::error::Error>> {
+    with_render_window(1240, 2400, |hwnd| {
+        let mut ui = VeltUi::new(96)?;
+        ui.set_render_preference(RenderPreference::Software);
+        ui.resize(1240, 2400, 96);
+        ui.set_active_tab(ActiveTab::Settings);
+        let state = AppState::new();
+
+        for (category, is_taskbar, supported_mask, expected_rows) in [
+            (1usize, false, velt_core::FLOATING_SUPPORTED_METRICS, 6usize),
+            (2usize, true, velt_core::TASKBAR_SUPPORTED_METRICS, 5usize),
+        ] {
+            ui.set_settings_category(category);
+            ui.paint(hwnd, &state);
+
+            let order = ui.widget_metric_order;
+            let visible_metrics: Vec<velt_core::WidgetMetric> = order
+                .as_slice()
+                .iter()
+                .copied()
+                .filter(|m| (m.bit() & supported_mask) != 0)
+                .collect();
+            assert_eq!(visible_metrics.len(), expected_rows);
+
+            let row_h = 42.0_f32;
+            let expected_card_h = expected_rows as f32 * row_h;
+            let bounds = ui.settings_row_bounds.borrow();
+            let card_idx = bounds
+                .iter()
+                .position(|r| (r.h - expected_card_h).abs() < 0.01)
+                .expect("metric order card shell should be recorded in settings_row_bounds");
+            let card = bounds[card_idx];
+            let rows = &bounds[card_idx + 1..card_idx + 1 + expected_rows];
+
+            let find_hit = |action: UiAction| -> Option<Rect> {
+                ui.hit_regions
+                    .iter()
+                    .find(|h| h.action == action)
+                    .map(|h| h.rect)
+            };
+
+            for (idx, (&metric, &row)) in visible_metrics.iter().zip(rows.iter()).enumerate() {
+                assert!(
+                    (row.y - (card.y + idx as f32 * row_h)).abs() < 0.01,
+                    "row {idx} y mismatch: row={row:?} card={card:?}"
+                );
+                assert!((row.h - row_h).abs() < 0.01);
+                let row_cy = row.y + row.h * 0.5;
+
+                let toggle_action = if is_taskbar {
+                    UiAction::ToggleTaskbarDisplayMetric(metric.bit())
+                } else {
+                    UiAction::ToggleFloatingPillMetric(metric.bit())
+                };
+                let toggle_r = find_hit(toggle_action)
+                    .expect("toggle hit region should exist when multiple metrics are enabled");
+                assert!(
+                    toggle_r.y >= row.y + 2.5 && toggle_r.y + toggle_r.h <= row.y + row.h - 2.5
+                );
+                assert!(toggle_r.y >= card.y && toggle_r.y + toggle_r.h <= card.y + card.h);
+                assert!(((toggle_r.y + toggle_r.h * 0.5) - row_cy).abs() < 0.01);
+
+                let up_r = find_hit(UiAction::MoveWidgetMetricUp(metric, supported_mask));
+                let down_r = find_hit(UiAction::MoveWidgetMetricDown(metric, supported_mask));
+                assert_eq!(up_r.is_some(), idx > 0, "row {idx} up-button enabled state");
+                assert_eq!(
+                    down_r.is_some(),
+                    idx + 1 < expected_rows,
+                    "row {idx} down-button enabled state"
+                );
+
+                for btn_r in [up_r, down_r].into_iter().flatten() {
+                    assert!((btn_r.w - 28.0).abs() < 0.01);
+                    assert!((btn_r.h - 24.0).abs() < 0.01);
+                    assert!(
+                        btn_r.y >= card.y + 8.5 && btn_r.y + btn_r.h <= card.y + card.h - 8.5,
+                        "row {idx} reorder button must stay strictly inside card bounds: btn={btn_r:?} card={card:?}"
+                    );
+                    assert!(
+                        (btn_r.y - (row.y + 9.0)).abs() < 0.01,
+                        "row {idx} reorder button must sit 9px below row top: btn={btn_r:?} row={row:?}"
+                    );
+                    assert!(
+                        ((btn_r.y + btn_r.h * 0.5) - row_cy).abs() < 0.01,
+                        "row {idx} reorder button vertical center must match row center"
+                    );
+                    assert!(toggle_r.x + toggle_r.w < btn_r.x);
+                }
+                if let (Some(u), Some(d)) = (up_r, down_r) {
+                    assert!((u.y - d.y).abs() < 0.01);
+                    assert!(u.x + u.w < d.x);
+                }
+            }
+        }
+        Ok(())
+    })
+}
