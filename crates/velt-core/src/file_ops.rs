@@ -29,7 +29,9 @@ pub(crate) fn reject_reparse_path(path: &Path) -> io::Result<()> {
         }
         let metadata = fs::symlink_metadata(part)?;
         if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-            return Err(io::Error::other("不支持链接或重解析点路径"));
+            return Err(io::Error::other(
+                crate::i18n::strings().core.file_ops_reparse_unsupported,
+            ));
         }
     }
     Ok(())
@@ -56,7 +58,9 @@ impl StagingDir {
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
             .open(path)?;
         if lock.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-            return Err(io::Error::other("不支持链接或重解析点路径"));
+            return Err(io::Error::other(
+                crate::i18n::strings().core.file_ops_reparse_unsupported,
+            ));
         }
         Ok(Self {
             path: path.to_owned(),
@@ -74,7 +78,7 @@ pub(crate) fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let parent = path
         .parent()
-        .ok_or_else(|| io::Error::other("缺少目标目录"))?;
+        .ok_or_else(|| io::Error::other(crate::i18n::strings().core.file_ops_missing_target_dir))?;
     let staging = StagingDir::create(parent)?;
     let temp = staging.path.join("replacement");
     let result = (|| {

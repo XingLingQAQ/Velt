@@ -181,7 +181,7 @@ pub fn inspect_process_env(pid: u32) -> Result<ProcessEnvInfo, CoreError> {
             command_line: nt::command_line(handle).unwrap_or_default(),
             current_directory: String::new(),
             env_vars: Vec::new(),
-            status_note: "32 位 WOW64 进程暂不支持跨架构读取 PEB 环境块".to_owned(),
+            status_note: crate::i18n::strings().core.peb_wow64_unsupported.to_owned(),
         });
     }
 

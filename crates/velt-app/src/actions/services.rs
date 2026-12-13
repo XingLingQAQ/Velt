@@ -37,19 +37,31 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                         if let Ok(mut slot) = slot.lock() {
                             *slot = Some(());
                         }
-                        super::concat_str(&item.name, " ", if target { "已启用" } else { "已禁用" })
+                        let s = velt_core::i18n::strings();
+                        super::concat_str(
+                            &item.name,
+                            " ",
+                            if target {
+                                s.common.enabled
+                            } else {
+                                s.common.disabled
+                            },
+                        )
                     }
                     Err(CoreError::AccessDenied) => {
+                        let s = velt_core::i18n::strings();
                         if relaunch_elevated_with_args(&takeover_args) {
-                            "已请求管理员授权，请授权后重试".to_string()
+                            s.app.admin_requested_retry.to_string()
                         } else {
-                            "需要管理员权限才能修改此启动项".to_string()
+                            s.app.admin_required_modify_startup.to_string()
                         }
                     }
-                    Err(e) => super::fmt_err("修改启动项失败", &e),
+                    Err(e) => {
+                        super::fmt_err(velt_core::i18n::strings().errors.modify_startup_failed, &e)
+                    }
                 });
             } else if let Some(ui) = &mut app.ui {
-                ui.show_toast("未找到目标启动项（列表已更新）");
+                ui.show_toast(velt_core::i18n::strings().app.startup_not_found);
             }
         }
         UiAction::AddStartupItem => {
@@ -60,9 +72,15 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                         if let Ok(mut slot) = slot.lock() {
                             *slot = Some(());
                         }
-                        super::concat_str("已添加启动项: ", &name, "")
+                        super::concat_str(
+                            velt_core::i18n::strings().app.startup_added_prefix,
+                            &name,
+                            "",
+                        )
                     }
-                    Err(e) => super::fmt_err("添加启动项失败", &e),
+                    Err(e) => {
+                        super::fmt_err(velt_core::i18n::strings().errors.add_startup_failed, &e)
+                    }
                 });
             }
         }
@@ -75,7 +93,11 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             if let Some(item) = found {
                 if is_protected_startup_item(&item) {
                     if let Some(ui) = &mut app.ui {
-                        ui.show_toast("系统保护或应用包启动项仅支持禁用");
+                        ui.show_toast(
+                            velt_core::i18n::strings()
+                                .app
+                                .startup_protected_disable_only,
+                        );
                     }
                 } else if let Some(ui) = &mut app.ui {
                     let is_folder = item.source == StartupSource::StartupFolder;
@@ -86,7 +108,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                     );
                 }
             } else if let Some(ui) = &mut app.ui {
-                ui.show_toast("未找到目标启动项（列表已更新）");
+                ui.show_toast(velt_core::i18n::strings().app.startup_not_found);
             }
         }
         UiAction::ConfirmDeleteStartup(id) => {
@@ -105,7 +127,11 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             if let Some(item) = item {
                 if is_protected_startup_item(&item) {
                     if let Some(ui) = &mut app.ui {
-                        ui.show_toast("系统保护或应用包启动项仅支持禁用");
+                        ui.show_toast(
+                            velt_core::i18n::strings()
+                                .app
+                                .startup_protected_disable_only,
+                        );
                     }
                 } else {
                     let takeover_args = format_takeover_args(
@@ -123,25 +149,37 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                             if let Ok(mut slot) = slot.lock() {
                                 *slot = Some(());
                             }
+                            let s = velt_core::i18n::strings();
                             if item.source == StartupSource::StartupFolder {
-                                super::concat_str("已将启动项「", &item.name, "」移至回收站")
+                                super::concat_str(
+                                    s.app.startup_recycled_prefix,
+                                    &item.name,
+                                    s.app.startup_recycled_suffix,
+                                )
                             } else {
-                                super::concat_str("已删除启动项: ", &item.name, "")
+                                super::concat_str(s.app.startup_deleted_prefix, &item.name, "")
                             }
                         }
                         Err(CoreError::AccessDenied) => {
+                            let s = velt_core::i18n::strings();
                             if relaunch_elevated_with_args(&takeover_args) {
-                                "已请求管理员授权，请授权后重试".to_string()
+                                s.app.admin_requested_retry.to_string()
                             } else {
-                                "需要管理员权限才能删除此启动项".to_string()
+                                s.app.admin_required_delete_startup.to_string()
                             }
                         }
-                        Err(CoreError::Win32(1223)) => "已取消删除启动项".to_string(),
-                        Err(e) => super::fmt_err("删除启动项失败", &e),
+                        Err(CoreError::Win32(1223)) => velt_core::i18n::strings()
+                            .app
+                            .startup_delete_cancelled
+                            .to_string(),
+                        Err(e) => super::fmt_err(
+                            velt_core::i18n::strings().errors.delete_startup_failed,
+                            &e,
+                        ),
                     });
                 }
             } else if let Some(ui) = &mut app.ui {
-                ui.show_toast("未找到目标启动项（列表已更新）");
+                ui.show_toast(velt_core::i18n::strings().app.startup_not_found);
             }
         }
         UiAction::RequestDeleteService(name) => {
@@ -154,7 +192,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                     ui.open_delete_service_confirm(name.clone());
                 }
             } else if let Some(ui) = &mut app.ui {
-                ui.show_toast("未找到目标服务（列表已更新）");
+                ui.show_toast(velt_core::i18n::strings().app.service_not_found);
             }
         }
         UiAction::ConfirmDeleteService(name) => {
@@ -186,22 +224,32 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                         if let Ok(mut slot) = slot.lock() {
                             *slot = Some(());
                         }
-                        super::concat_str("已删除服务 ", &svc.name, "")
+                        super::concat_str(
+                            velt_core::i18n::strings().app.service_deleted_prefix,
+                            &svc.name,
+                            "",
+                        )
                     }
                     Err(CoreError::AccessDenied) if velt_core::is_elevated() => {
-                        "此服务受保护，或当前账户没有删除权限".to_string()
+                        velt_core::i18n::strings()
+                            .app
+                            .service_protected_or_no_perm
+                            .to_string()
                     }
                     Err(CoreError::AccessDenied) => {
+                        let s = velt_core::i18n::strings();
                         if relaunch_elevated_with_args(&takeover_args) {
-                            "已请求管理员授权，请授权后重试".to_string()
+                            s.app.admin_requested_retry.to_string()
                         } else {
-                            "需要管理员权限才能删除服务".to_string()
+                            s.app.admin_required_delete_service.to_string()
                         }
                     }
-                    Err(e) => super::fmt_err("删除服务失败", &e),
+                    Err(e) => {
+                        super::fmt_err(velt_core::i18n::strings().errors.delete_service_failed, &e)
+                    }
                 });
             } else if let Some(ui) = &mut app.ui {
-                ui.show_toast("未找到目标服务（列表已更新）");
+                ui.show_toast(velt_core::i18n::strings().app.service_not_found);
             }
         }
         UiAction::CancelDeleteConfirm => {
@@ -219,17 +267,18 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 Some(exe) => {
                     app.run_task(move || {
                         let ok = open_file_location(&exe);
+                        let s = velt_core::i18n::strings();
                         (if ok {
-                            "已在资源管理器中定位"
+                            s.common.located_in_explorer
                         } else {
-                            "无法打开启动项位置"
+                            s.app.open_startup_location_failed
                         })
                         .to_owned()
                     });
                 }
                 None => {
                     if let Some(ui) = &mut app.ui {
-                        ui.show_toast("未找到目标启动项（列表已更新）");
+                        ui.show_toast(velt_core::i18n::strings().app.startup_not_found);
                     }
                 }
             }
@@ -244,16 +293,17 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 Some(cmd) => {
                     let ok = !cmd.is_empty() && app.write_input_clipboard(hwnd, &cmd);
                     if let Some(ui) = &mut app.ui {
+                        let s = velt_core::i18n::strings();
                         ui.show_toast(if ok {
-                            "已复制启动命令"
+                            s.app.copied_startup_cmd
                         } else {
-                            "复制失败"
+                            s.common.copy_failed
                         });
                     }
                 }
                 None => {
                     if let Some(ui) = &mut app.ui {
-                        ui.show_toast("未找到目标启动项（列表已更新）");
+                        ui.show_toast(velt_core::i18n::strings().app.startup_not_found);
                     }
                 }
             }
@@ -266,9 +316,10 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 if let Ok(mut slot) = slot.lock() {
                     *slot = Some(());
                 }
+                let s = velt_core::i18n::strings();
                 match result {
-                    Ok(()) => super::fmt_u64("已断开会话 ", sid as u64, ""),
-                    Err(e) => super::fmt_err("断开失败", &e),
+                    Ok(()) => super::fmt_u64(s.app.session_disconnected_prefix, sid as u64, ""),
+                    Err(e) => super::fmt_err(s.errors.disconnect_session_failed, &e),
                 }
             });
         }
@@ -294,9 +345,10 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 if let Ok(mut slot) = slot.lock() {
                     *slot = Some(());
                 }
+                let s = velt_core::i18n::strings();
                 match result {
-                    Ok(()) => super::fmt_u64("已注销会话 ", sid as u64, ""),
-                    Err(e) => super::fmt_err("注销失败", &e),
+                    Ok(()) => super::fmt_u64(s.app.session_logged_off_prefix, sid as u64, ""),
+                    Err(e) => super::fmt_err(s.errors.logoff_session_failed, &e),
                 }
             });
         }
@@ -317,21 +369,22 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                     if let Ok(mut slot) = slot.lock() {
                         *slot = Some(());
                     }
+                    let s = velt_core::i18n::strings();
                     match result {
                         Ok(()) => super::concat_str(
-                            "服务 ",
+                            s.app.service_prefix,
                             &svc.name,
                             if svc.status == velt_core::ServiceStatus::Running {
-                                " 已停止"
+                                s.app.service_stopped_suffix
                             } else {
-                                " 已启动"
+                                s.app.service_started_suffix
                             },
                         ),
-                        Err(e) => super::fmt_err("服务操作失败", &e),
+                        Err(e) => super::fmt_err(s.errors.service_action_failed, &e),
                     }
                 });
             } else if let Some(ui) = &mut app.ui {
-                ui.show_toast("未找到目标服务（列表已更新）");
+                ui.show_toast(velt_core::i18n::strings().app.service_not_found);
             }
         }
         UiAction::RestartService(name) => {
@@ -342,21 +395,31 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 .cloned();
             if let Some(svc) = svc {
                 if let Some(ui) = &mut app.ui {
-                    ui.show_toast(super::concat_str("正在重启服务 ", &svc.name, "..."));
+                    let s = velt_core::i18n::strings();
+                    ui.show_toast(super::concat_str(
+                        s.app.service_restarting_prefix,
+                        &svc.name,
+                        s.app.service_restarting_suffix,
+                    ));
                 }
                 let svc_slot = app.pending_services.clone();
-                app.run_task(move || match restart_service(&svc.name) {
-                    Ok(()) => {
-                        if let Ok(mut g) = svc_slot.lock() {
-                            *g = Some(());
+                app.run_task(move || {
+                    let s = velt_core::i18n::strings();
+                    match restart_service(&svc.name) {
+                        Ok(()) => {
+                            if let Ok(mut g) = svc_slot.lock() {
+                                *g = Some(());
+                            }
+                            super::concat_str(s.app.service_restarted_prefix, &svc.name, "")
                         }
-                        super::concat_str("已重启服务 ", &svc.name, "")
+                        Err(CoreError::AccessDenied) => {
+                            s.app.admin_required_restart_service.to_owned()
+                        }
+                        Err(e) => super::fmt_err(s.errors.restart_service_failed, &e),
                     }
-                    Err(CoreError::AccessDenied) => "需要管理员权限重启服务".to_owned(),
-                    Err(e) => super::fmt_err("重启失败", &e),
                 });
             } else if let Some(ui) = &mut app.ui {
-                ui.show_toast("未找到目标服务（列表已更新）");
+                ui.show_toast(velt_core::i18n::strings().app.service_not_found);
             }
         }
         UiAction::CopyStartupName(id) => {
@@ -369,16 +432,17 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 Some(name) => {
                     let ok = !name.is_empty() && app.write_input_clipboard(hwnd, &name);
                     if let Some(ui) = &mut app.ui {
+                        let s = velt_core::i18n::strings();
                         ui.show_toast(if ok {
-                            super::concat_str("已复制名称 ", &name, "")
+                            velt_core::i18n::fmt1(s.common.copy_name_fmt, &name)
                         } else {
-                            "复制失败".to_owned()
+                            s.common.copy_failed.to_owned()
                         });
                     }
                 }
                 None => {
                     if let Some(ui) = &mut app.ui {
-                        ui.show_toast("未找到目标启动项（列表已更新）");
+                        ui.show_toast(velt_core::i18n::strings().app.startup_not_found);
                     }
                 }
             }
@@ -393,16 +457,17 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 Some(text) => {
                     let ok = app.write_input_clipboard(hwnd, &text);
                     if let Some(ui) = &mut app.ui {
+                        let s = velt_core::i18n::strings();
                         ui.show_toast(if ok {
-                            "已复制启动项整行详情"
+                            s.app.copied_startup_row
                         } else {
-                            "复制失败"
+                            s.common.copy_failed
                         });
                     }
                 }
                 None => {
                     if let Some(ui) = &mut app.ui {
-                        ui.show_toast("未找到目标启动项（列表已更新）");
+                        ui.show_toast(velt_core::i18n::strings().app.startup_not_found);
                     }
                 }
             }
@@ -417,16 +482,17 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 Some(svc_name) => {
                     let ok = !svc_name.is_empty() && app.write_input_clipboard(hwnd, &svc_name);
                     if let Some(ui) = &mut app.ui {
+                        let s = velt_core::i18n::strings();
                         ui.show_toast(if ok {
-                            "已复制服务名"
+                            s.app.copied_service_name
                         } else {
-                            "复制失败"
+                            s.common.copy_failed
                         });
                     }
                 }
                 None => {
                     if let Some(ui) = &mut app.ui {
-                        ui.show_toast("未找到目标服务（列表已更新）");
+                        ui.show_toast(velt_core::i18n::strings().app.service_not_found);
                     }
                 }
             }
@@ -441,16 +507,17 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 Some(text) => {
                     let ok = app.write_input_clipboard(hwnd, &text);
                     if let Some(ui) = &mut app.ui {
+                        let s = velt_core::i18n::strings();
                         ui.show_toast(if ok {
-                            "已复制服务整行详情"
+                            s.app.copied_service_row
                         } else {
-                            "复制失败"
+                            s.common.copy_failed
                         });
                     }
                 }
                 None => {
                     if let Some(ui) = &mut app.ui {
-                        ui.show_toast("未找到目标服务（列表已更新）");
+                        ui.show_toast(velt_core::i18n::strings().app.service_not_found);
                     }
                 }
             }

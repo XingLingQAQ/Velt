@@ -133,7 +133,33 @@ fn refresh_memory_overview(ui: &mut VeltUi, state: &AppState) {
     }
 }
 
-type PendingCleanQueue = Arc<Mutex<Vec<(&'static str, MemoryCleanReport)>>>;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CleanTrigger {
+    Manual,
+    Tray,
+    Threshold,
+    Scheduled,
+    Hotkey,
+    Pill,
+    Taskbar,
+}
+
+impl CleanTrigger {
+    fn label(self) -> &'static str {
+        let s = velt_core::i18n::strings();
+        match self {
+            Self::Manual => s.core.trigger_manual,
+            Self::Tray => s.core.trigger_tray,
+            Self::Threshold => s.core.trigger_threshold,
+            Self::Scheduled => s.core.trigger_scheduled,
+            Self::Hotkey => s.core.trigger_hotkey,
+            Self::Pill => s.core.trigger_pill,
+            Self::Taskbar => s.core.trigger_taskbar,
+        }
+    }
+}
+
+type PendingCleanQueue = Arc<Mutex<Vec<(CleanTrigger, MemoryCleanReport)>>>;
 
 struct CleanInFlightGuard(Arc<AtomicBool>);
 
@@ -182,7 +208,7 @@ struct PillShared {
 
 fn cpu_label(cpu: Option<f32>) -> String {
     cpu.map_or_else(
-        || "待采样".to_owned(),
+        || velt_core::i18n::strings().app.pending_sample.to_owned(),
         |value| format!("{:.0}%", Fixed::new(value)),
     )
 }
@@ -197,6 +223,7 @@ impl PillShared {
     fn apply_loaded_settings(&mut self, outcome: velt_core::SettingsLoadOutcome) {
         self.settings_load_failed = outcome.is_error();
         self.settings = outcome.into_settings();
+        velt_core::i18n::apply_language_setting(self.settings.language);
         self.settings_revision = self.settings_revision.wrapping_add(1);
         self.settings_dirty = false;
         self.settings_unwritten = false;
@@ -204,12 +231,13 @@ impl PillShared {
     }
 
     fn settings_warning(&self) -> Option<&'static str> {
+        let s = velt_core::i18n::strings();
         if self.settings_load_failed {
-            Some("读取失败，设置仅本次有效")
+            Some(s.app.settings_warn_load_failed)
         } else if self.data_dir.is_none() {
-            Some("无数据目录，设置仅本次有效")
+            Some(s.app.settings_warn_no_data_dir)
         } else if self.settings_unwritten {
-            Some("写入失败，设置尚未保存")
+            Some(s.app.settings_warn_save_failed)
         } else {
             None
         }
@@ -252,31 +280,28 @@ impl PillShared {
     }
 
     fn retry_settings(&mut self) -> &'static str {
+        let s = velt_core::i18n::strings();
         let Some(dir) = &self.data_dir else {
-            return "无数据目录，请先导出本次设置，恢复目录后重启";
+            return s.app.settings_retry_no_data_dir;
         };
         if self.settings_load_failed {
             // Never replace a repaired file with the in-memory defaults. Back up the
             // session separately, then let the next startup reapply all OS preferences.
             return match velt_core::load_settings_checked_from(&dir.join("settings.json")) {
-                velt_core::SettingsLoadOutcome::Loaded(_) => {
-                    "原配置已可读取，请导出本次设置后重启以载入原件"
-                }
+                velt_core::SettingsLoadOutcome::Loaded(_) => s.app.settings_retry_original_readable,
                 velt_core::SettingsLoadOutcome::LoadError(_) => {
-                    "原配置仍不可读，已保护原件，请导出本次设置"
+                    s.app.settings_retry_original_unreadable
                 }
-                velt_core::SettingsLoadOutcome::Missing(_) => {
-                    "未找到原配置，请先导出本次设置，重启后再导入"
-                }
+                velt_core::SettingsLoadOutcome::Missing(_) => s.app.settings_retry_original_missing,
             };
         }
         self.save_settings();
         if self.settings_save_failed {
-            "设置仍无法保存，请先导出本次设置"
+            s.app.settings_retry_save_failed
         } else if self.settings_dirty {
-            "已重新提交保存，完成后警告会消失"
+            s.app.settings_retry_submitted
         } else {
-            "设置已保存"
+            s.app.settings_saved
         }
     }
 
@@ -300,7 +325,7 @@ enum PillRole {
     Taskbar,
 }
 
-fn spawn_pill_clean(shared: &Rc<RefCell<PillShared>>, source: &'static str) {
+fn spawn_pill_clean(shared: &Rc<RefCell<PillShared>>, source: CleanTrigger) {
     let (pending_clean, clean_in_flight, raw_main) = {
         let st = shared.borrow();
         (
@@ -530,7 +555,7 @@ impl PillHandler for AppPillHandler {
                 }
             }
             velt_core::PillDoubleClickAction::CleanMemory => {
-                spawn_pill_clean(&self.shared, "浮窗");
+                spawn_pill_clean(&self.shared, CleanTrigger::Pill);
             }
             velt_core::PillDoubleClickAction::CycleStyle => {
                 {
@@ -598,7 +623,7 @@ impl PillHandler for AppPillHandler {
                 .as_ref()
                 .is_some_and(|v| v.hit_test_clean_btn(lx, ly))
         {
-            spawn_pill_clean(&self.shared, "浮窗");
+            spawn_pill_clean(&self.shared, CleanTrigger::Pill);
             return true;
         }
         false
@@ -617,112 +642,115 @@ impl PillHandler for AppPillHandler {
                 st.settings.taskbar_display_side,
             )
         };
+        let t = &velt_core::i18n::strings().tray;
         let entries = match self.role {
             PillRole::Taskbar => vec![
                 PopupMenuEntry::Header(format!(
-                    "任务栏显示 · CPU {cpu} · MEM {mem:.0}%",
+                    "{} · CPU {cpu} · MEM {mem:.0}%",
+                    t.taskbar_header_prefix,
                     cpu = cpu_label(cpu),
                     mem = Fixed::new(mem)
                 )),
                 PopupMenuEntry::Action {
                     id: 20,
-                    label: "打开 / 隐藏 Velt".to_owned(),
+                    label: t.open_hide_velt.to_owned(),
                     checked: false,
                     danger: false,
                 },
                 PopupMenuEntry::Action {
                     id: 1,
-                    label: "一键清理内存".to_owned(),
+                    label: t.clean_memory_quick.to_owned(),
                     checked: false,
                     danger: false,
                 },
                 PopupMenuEntry::Separator,
                 PopupMenuEntry::Action {
                     id: 21,
-                    label: "显示位置：左侧".to_owned(),
+                    label: t.taskbar_pos_left.to_owned(),
                     checked: dock_side == TaskbarDockSide::Left,
                     danger: false,
                 },
                 PopupMenuEntry::Action {
                     id: 22,
-                    label: "显示位置：右侧".to_owned(),
+                    label: t.taskbar_pos_right.to_owned(),
                     checked: dock_side == TaskbarDockSide::Right,
                     danger: false,
                 },
                 PopupMenuEntry::Separator,
                 PopupMenuEntry::Action {
                     id: 23,
-                    label: "关闭任务栏显示".to_owned(),
+                    label: t.close_taskbar_display.to_owned(),
                     checked: false,
                     danger: false,
                 },
             ],
             PillRole::Floating => vec![
                 PopupMenuEntry::Header(format!(
-                    "桌面悬浮窗 · CPU {cpu} · MEM {mem:.0}%",
+                    "{} · CPU {cpu} · MEM {mem:.0}%",
+                    t.pill_header_prefix,
                     cpu = cpu_label(cpu),
                     mem = Fixed::new(mem)
                 )),
                 PopupMenuEntry::Action {
                     id: 1,
-                    label: "一键清理内存".to_owned(),
+                    label: t.clean_memory_quick.to_owned(),
                     checked: false,
                     danger: false,
                 },
                 PopupMenuEntry::Separator,
                 PopupMenuEntry::Action {
                     id: 2,
-                    label: "样式：紧凑胶囊".to_owned(),
+                    label: t.pill_style_compact.to_owned(),
                     checked: style == 0,
                     danger: false,
                 },
                 PopupMenuEntry::Action {
                     id: 3,
-                    label: "样式：双行卡片".to_owned(),
+                    label: t.pill_style_two_line.to_owned(),
                     checked: style == 1,
                     danger: false,
                 },
                 PopupMenuEntry::Action {
                     id: 4,
-                    label: "样式：微标条".to_owned(),
+                    label: t.pill_style_bar.to_owned(),
                     checked: style == 2,
                     danger: false,
                 },
                 PopupMenuEntry::Separator,
                 PopupMenuEntry::Action {
                     id: 5,
-                    label: "透明度：100%".to_owned(),
+                    label: t.pill_opacity_100.to_owned(),
                     checked: opacity == 100,
                     danger: false,
                 },
                 PopupMenuEntry::Action {
                     id: 6,
-                    label: "透明度：92%".to_owned(),
+                    label: t.pill_opacity_92.to_owned(),
                     checked: opacity == 92,
                     danger: false,
                 },
                 PopupMenuEntry::Action {
                     id: 7,
-                    label: "透明度：82%".to_owned(),
+                    label: t.pill_opacity_82.to_owned(),
                     checked: opacity == 82,
                     danger: false,
                 },
                 PopupMenuEntry::Action {
                     id: 8,
-                    label: "透明度：72%".to_owned(),
+                    label: t.pill_opacity_72.to_owned(),
                     checked: opacity == 72,
                     danger: false,
                 },
                 PopupMenuEntry::Separator,
                 PopupMenuEntry::Action {
                     id: 9,
-                    label: "锁定位置".to_owned(),
+                    label: t.pill_lock_position.to_owned(),
                     checked: locked,
                     danger: false,
                 },
                 PopupMenuEntry::Action {
                     id: 10,
-                    label: "关闭桌面悬浮窗".to_owned(),
+                    label: t.close_desktop_pill.to_owned(),
                     checked: false,
                     danger: false,
                 },
@@ -747,9 +775,9 @@ impl PillHandler for AppPillHandler {
             1 => spawn_pill_clean(
                 &self.shared,
                 if self.role == PillRole::Taskbar {
-                    "任务栏"
+                    CleanTrigger::Taskbar
                 } else {
-                    "浮窗"
+                    CleanTrigger::Pill
                 },
             ),
             2..=4 => {
@@ -908,6 +936,7 @@ impl ReadRetry {
         true
     }
     fn observed(&mut self, issue: Option<ReadIssue>) -> Option<&'static str> {
+        let s = velt_core::i18n::strings();
         match issue {
             None => {
                 *self = Self::default();
@@ -915,16 +944,16 @@ impl ReadRetry {
             }
             Some(ReadIssue::Denied) => {
                 self.blocked = true;
-                Some("权限不足，按 F5 重试")
+                Some(s.app.notice_access_denied_f5)
             }
             Some(ReadIssue::Temporary) => {
                 self.failures = self.failures.saturating_add(1);
                 if self.failures > 3 {
                     self.blocked = true;
-                    Some("读取失败，按 F5 重试")
+                    Some(s.app.notice_read_failed_f5)
                 } else {
                     self.skip = (1 << (self.failures - 1)) - 1;
-                    Some("读取异常，将自动重试")
+                    Some(s.app.notice_read_error_auto_retry)
                 }
             }
         }
@@ -1116,7 +1145,14 @@ fn replace_binding(
         Ok(()) => (requested, None),
         Err(error) => match previous {
             Some(old) if set(Some(old)).is_ok() => (previous, Some(error)),
-            Some(_) => (None, Some("新快捷键冲突，且原快捷键恢复失败，当前未注册")),
+            Some(_) => (
+                None,
+                Some(
+                    velt_core::i18n::strings()
+                        .app
+                        .hotkey_conflict_restore_failed,
+                ),
+            ),
             None => (None, Some(error)),
         },
     }
@@ -1237,9 +1273,14 @@ fn drain_after_close(
             ) {
                 on_slow();
             }
-            handle
-                .join()
-                .unwrap_or_else(|_| vec!["保存工作线程异常终止".into()])
+            handle.join().unwrap_or_else(|_| {
+                vec![
+                    velt_core::i18n::strings()
+                        .app
+                        .shutdown_save_worker_aborted
+                        .into(),
+                ]
+            })
         }
         Err(_) => {
             // Resource exhaustion must not drop the final settings/watch edit.
@@ -1307,18 +1348,29 @@ impl Drop for VeltApp {
                         other => other,
                     };
                     if let Err(error) = result {
-                        errors.push(format!("观察记录：{error}"));
+                        errors.push(format!(
+                            "{}{error}",
+                            velt_core::i18n::strings().app.shutdown_watch_prefix
+                        ));
                     }
                 }
                 if let Some((path, store)) = fallback
                     && let Err(error) = store.save_to_path(&path)
                 {
-                    errors.push(format!("观察记录：{error}"));
+                    errors.push(format!(
+                        "{}{error}",
+                        velt_core::i18n::strings().app.shutdown_watch_prefix
+                    ));
                 }
                 if let Some(handle) = thread
                     && handle.join().is_err()
                 {
-                    errors.push("维护工作线程异常终止".into());
+                    errors.push(
+                        velt_core::i18n::strings()
+                            .app
+                            .shutdown_maint_worker_aborted
+                            .into(),
+                    );
                 }
                 let mut settings = pending;
                 while let Ok(result) = ready.try_recv() {
@@ -1337,12 +1389,18 @@ impl Drop for VeltApp {
                     }
                 }
                 if let Err(error) = flush_rules(&mut rules, save_rules) {
-                    errors.push(format!("监控规则：{error}"));
+                    errors.push(format!(
+                        "{}{error}",
+                        velt_core::i18n::strings().app.shutdown_rules_prefix
+                    ));
                 }
                 if let Some(write) = settings
                     && let Err(error) = velt_core::save_settings_to(&write.path, &write.value)
                 {
-                    errors.push(format!("设置：{error}"));
+                    errors.push(format!(
+                        "{}{error}",
+                        velt_core::i18n::strings().app.shutdown_settings_prefix
+                    ));
                 }
                 if let Some(worker) = collector.as_mut()
                     && !worker.stop_with_timeout(std::time::Duration::from_millis(250))
@@ -1358,7 +1416,11 @@ impl Drop for VeltApp {
             let message = errors.join("\n");
             eprintln!("Velt: {message}");
             if self.instance_guard.is_some() {
-                show_message_box("Velt · 部分数据未保存", &message, true);
+                show_message_box(
+                    velt_core::i18n::strings().app.shutdown_partial_save_title,
+                    &message,
+                    true,
+                );
             }
         }
     }
@@ -1555,17 +1617,20 @@ impl VeltApp {
                         file_cnt += 1;
                     }
                 }
+                let s = velt_core::i18n::strings();
                 let summary = if paths.len() > 1 {
                     Some(format!(
-                        "已选 {} 项（{} 个文件，{} 个文件夹）",
+                        "{}{}{}{}{}{}{}",
+                        s.app.hunter_selected_prefix,
                         paths.len(),
+                        s.app.hunter_selected_files_mid,
                         file_cnt,
-                        dir_cnt
+                        s.app.hunter_selected_folders_mid,
+                        dir_cnt,
+                        s.app.hunter_selected_suffix
                     ))
                 } else if dir_cnt == 1 {
-                    Some(
-                        "当前目标为文件夹：已启用目录内文件 + 工作目录/映像句柄联合检测".to_owned(),
-                    )
+                    Some(s.app.hunter_folder_mode_hint.to_owned())
                 } else {
                     None
                 };
@@ -1622,7 +1687,10 @@ impl VeltApp {
                 let mut history = HistoryStore::load();
                 if let Some(issue) = history.load_issue() {
                     let _ = output.send(MaintenanceResult::HistoryWarning(format!(
-                        "{issue}，已保留原件；本次仅在内存中采样"
+                        "{issue}{}",
+                        velt_core::i18n::strings()
+                            .app
+                            .history_issue_memory_only_suffix
                     )));
                     post_snapshot_ready(raw_hwnd);
                 }
@@ -1704,9 +1772,13 @@ impl VeltApp {
                             if history.load_issue().is_none() {
                                 let result = history.save();
                                 if !history_save_failed && let Err(err) = &result {
-                                    let _ = output.send(MaintenanceResult::HistoryWarning(
-                                        format!("历史保存失败，将重试：{err}"),
-                                    ));
+                                    let _ =
+                                        output.send(MaintenanceResult::HistoryWarning(format!(
+                                            "{}{err}",
+                                            velt_core::i18n::strings()
+                                                .app
+                                                .history_save_failed_prefix
+                                        )));
                                     post_snapshot_ready(raw_hwnd);
                                 }
                                 history_save_failed = result.is_err();
@@ -1737,7 +1809,7 @@ impl VeltApp {
             || self.maintenance.is_none())
             && let Some(ui) = &mut self.ui
         {
-            ui.show_toast("无法启动后台工作线程");
+            ui.show_toast(velt_core::i18n::strings().app.worker_start_failed);
         }
     }
 
@@ -1935,7 +2007,12 @@ impl VeltApp {
         if let Err(err) = spawned {
             self.update_in_flight = false;
             if let Some(ui) = &mut self.ui {
-                ui.update_status = UpdateStatus::Error(format!("无法启动更新检查线程：{err}"));
+                ui.update_status = UpdateStatus::Error(format!(
+                    "{}{err}",
+                    velt_core::i18n::strings()
+                        .app
+                        .update_thread_start_failed_prefix
+                ));
             }
         }
     }
@@ -2075,7 +2152,10 @@ impl VeltApp {
                     result: Ok(()),
                 } => {
                     if let Some(ui) = &mut self.ui {
-                        let warning = format!("{tag_name} 需要人工核验；当前版本将继续运行");
+                        let warning = format!(
+                            "{tag_name}{}",
+                            velt_core::i18n::strings().app.update_manual_verify_suffix
+                        );
                         ui.update_status = UpdateStatus::Error(warning.clone());
                         ui.show_toast(warning);
                     }
@@ -2085,7 +2165,11 @@ impl VeltApp {
                 } => {
                     if let Some(ui) = &mut self.ui {
                         ui.update_status = UpdateStatus::Error(err.clone());
-                        ui.show_toast(actions::concat_str("自动更新失败：", &err, ""));
+                        ui.show_toast(actions::concat_str(
+                            velt_core::i18n::strings().app.auto_update_failed_prefix,
+                            &err,
+                            "",
+                        ));
                     }
                 }
             }
@@ -2186,11 +2270,12 @@ impl VeltApp {
             st.save_settings();
         }
         if let Some(ui) = &mut self.ui {
+            let s = velt_core::i18n::strings();
             ui.floating_pill_enabled = enabled;
             ui.show_toast(if enabled {
-                "已开启桌面悬浮窗"
+                s.app.pill_enabled
             } else {
-                "已关闭桌面悬浮窗"
+                s.app.pill_disabled
             });
         }
         if enabled {
@@ -2212,11 +2297,12 @@ impl VeltApp {
             st.save_settings();
         }
         if let Some(ui) = &mut self.ui {
+            let s = velt_core::i18n::strings();
             ui.taskbar_display_enabled = enabled;
             ui.show_toast(if enabled {
-                "已开启任务栏显示"
+                s.app.taskbar_enabled
             } else {
-                "已关闭任务栏显示"
+                s.app.taskbar_disabled
             });
         }
         if enabled {
@@ -2247,7 +2333,7 @@ impl VeltApp {
             .start();
         let Some(id) = id else {
             if let Some(ui) = &mut self.ui {
-                ui.show_toast("待处理的任务已满，未执行本次操作，请稍后再试");
+                ui.show_toast(velt_core::i18n::strings().app.task_queue_full);
             }
             return;
         };
@@ -2257,7 +2343,12 @@ impl VeltApp {
             .name("velt-action".into())
             .spawn(Box::new(move || {
                 let msg = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task))
-                    .unwrap_or_else(|_| "后台任务中断，操作结果未确认".to_owned());
+                    .unwrap_or_else(|_| {
+                        velt_core::i18n::strings()
+                            .app
+                            .bg_task_interrupted
+                            .to_owned()
+                    });
                 slot.lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .finish(id, msg);
@@ -2269,7 +2360,13 @@ impl VeltApp {
             self.pending_toast
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .finish(id, format!("无法启动任务：{err}"));
+                .finish(
+                    id,
+                    format!(
+                        "{}{err}",
+                        velt_core::i18n::strings().app.task_start_failed_prefix
+                    ),
+                );
             if hwnd != 0 {
                 post_snapshot_ready(hwnd);
             }
@@ -2277,16 +2374,19 @@ impl VeltApp {
     }
 
     fn run_flush_dns(&mut self) {
-        self.run_task(|| match flush_dns_cache() {
-            Ok(()) => "已刷新系统 DNS 解析缓存".to_owned(),
-            Err(CoreError::AccessDenied) | Err(CoreError::Win32(5)) => {
-                "刷新 DNS 缓存需要管理员权限".to_owned()
+        self.run_task(|| {
+            let s = velt_core::i18n::strings();
+            match flush_dns_cache() {
+                Ok(()) => s.app.dns_flushed.to_owned(),
+                Err(CoreError::AccessDenied) | Err(CoreError::Win32(5)) => {
+                    s.app.dns_flush_admin_required.to_owned()
+                }
+                Err(e) => actions::fmt_err(s.errors.flush_dns_failed, &e),
             }
-            Err(e) => actions::fmt_err("刷新 DNS 缓存失败", &e),
         });
     }
 
-    fn record_memory_clean(&mut self, trigger: &'static str, report: &MemoryCleanReport) {
+    fn record_memory_clean(&mut self, trigger: CleanTrigger, report: &MemoryCleanReport) {
         if let Some(ui) = &mut self.ui {
             ui.last_mem_clean_summary = Some(report.message.clone());
             ui.mem_last_freed_bytes = Some(report.freed_bytes);
@@ -2299,7 +2399,7 @@ impl VeltApp {
                     0,
                     MemoryCleanLogEntry {
                         timestamp_unix: now_unix_secs(),
-                        trigger,
+                        trigger: trigger.label(),
                         before_pct: report.before_pct,
                         after_pct: report.after_pct,
                         freed_bytes: report.freed_bytes,
@@ -2376,13 +2476,13 @@ impl VeltApp {
         &mut self,
         mode: MemoryCleanMode,
         targets: MemoryCleanTargets,
-        trigger: &'static str,
+        trigger: CleanTrigger,
     ) {
         let Some(guard) = CleanInFlightGuard::try_acquire(&self.clean_in_flight) else {
-            if trigger == "手动"
+            if trigger == CleanTrigger::Manual
                 && let Some(ui) = &mut self.ui
             {
-                ui.show_toast("内存清理正在进行中，请稍候");
+                ui.show_toast(velt_core::i18n::strings().app.mem_clean_in_progress);
             }
             return;
         };
@@ -2390,12 +2490,15 @@ impl VeltApp {
         self.run_task(move || {
             let _guard = guard;
             let mut report = clean_system_memory_with_targets(mode, targets);
-            if trigger == "快捷键" {
+            if trigger == CleanTrigger::Hotkey {
+                let s = velt_core::i18n::strings();
                 report.message.clear();
-                report.message.push_str("已释放 ");
+                report.message.push_str(s.app.mem_clean_hotkey_freed_prefix);
                 velt_core::write_freed_bytes(&mut report.message, report.freed_bytes);
                 if report.elevated_needed {
-                    report.message.push_str("；部分项目需要管理员权限");
+                    report
+                        .message
+                        .push_str(s.app.mem_clean_partial_admin_suffix);
                 }
             }
             let message = report.message.clone();
@@ -2406,7 +2509,7 @@ impl VeltApp {
         });
     }
 
-    fn run_memory_clean_with_trigger(&mut self, mode: MemoryCleanMode, trigger: &'static str) {
+    fn run_memory_clean_with_trigger(&mut self, mode: MemoryCleanMode, trigger: CleanTrigger) {
         self.run_memory_clean_targets_with_trigger(
             mode,
             MemoryCleanTargets::from_mode(mode),
@@ -2415,11 +2518,15 @@ impl VeltApp {
     }
 
     fn run_memory_clean(&mut self, mode: MemoryCleanMode) {
-        self.run_memory_clean_with_trigger(mode, "手动");
+        self.run_memory_clean_with_trigger(mode, CleanTrigger::Manual);
     }
 
     fn run_memory_clean_targets(&mut self, targets: MemoryCleanTargets) {
-        self.run_memory_clean_targets_with_trigger(MemoryCleanMode::Gentle, targets, "手动");
+        self.run_memory_clean_targets_with_trigger(
+            MemoryCleanMode::Gentle,
+            targets,
+            CleanTrigger::Manual,
+        );
     }
 
     fn sync_caret_timer(&mut self, hwnd: HWND, reset: bool) {
@@ -2644,20 +2751,26 @@ impl VeltApp {
                             .iter()
                             .find(|p| (p.pid, p.create_time) == identity)
                     })
-                    .map_or("进程", |p| p.name.as_str());
-                ui.show_toast(format!("已锁定窗口进程: {name} (PID {pid})"));
+                    .map_or(velt_core::i18n::strings().app.process_fallback_name, |p| {
+                        p.name.as_str()
+                    });
+                ui.show_toast(format!(
+                    "{}{name} (PID {pid})",
+                    velt_core::i18n::strings().app.spy_locked_prefix
+                ));
             }
             self.refresh_selected_detail();
         } else if let Some(ui) = &mut self.ui {
+            let s = velt_core::i18n::strings();
             if retry && created > 0 && !self.state.paused && !self.state.ctrl_frozen {
                 self.pending_window_pick = Some(WindowPick {
                     identity,
                     previous: self.state.selected_process,
                     page: ui.page_generation,
                 });
-                ui.show_toast("窗口进程尚未确认，等待下一次采样");
+                ui.show_toast(s.app.spy_pending_confirm);
             } else {
-                ui.show_toast("窗口进程已退出或身份不符，未更改选择");
+                ui.show_toast(s.app.spy_exited_or_mismatch);
             }
         }
         self.ensure_animating(hwnd);
@@ -2706,7 +2819,7 @@ impl VeltApp {
                 ui.selected_handles.clear();
                 ui.selected_modules.clear();
                 ui.selected_trust = None;
-                ui.detail_notice = Some("进程身份待确认或已退出");
+                ui.detail_notice = Some(velt_core::i18n::strings().app.detail_pending_or_exited);
             }
             return;
         };
@@ -2756,7 +2869,7 @@ impl VeltApp {
                 self.detail_in_flight = true;
                 worker.request(key);
             } else {
-                ui.detail_notice = Some("详情查询服务不可用");
+                ui.detail_notice = Some(velt_core::i18n::strings().app.detail_service_unavailable);
             }
         }
         // A fast detail refresh must never supersede an unfinished handle query.
@@ -2765,16 +2878,17 @@ impl VeltApp {
             && self.handles_in_flight != Some(handles_key)
             && self.handles_retry.can_start()
         {
+            let s = velt_core::i18n::strings();
             if let Some(worker) = &self.handles_worker {
                 self.handles_in_flight = Some(handles_key);
                 ui.handles_notice = Some(if ui.selected_handles.is_empty() {
-                    "正在读取句柄…"
+                    s.app.handles_loading
                 } else {
-                    "正在更新，以下是上次结果"
+                    s.app.handles_updating
                 });
                 worker.request(handles_key);
             } else {
-                ui.handles_notice = Some("句柄查询服务不可用");
+                ui.handles_notice = Some(s.app.handles_service_unavailable);
             }
         }
     }
@@ -2830,12 +2944,13 @@ impl VeltApp {
     }
 
     fn terminate_pid_with_toast(&mut self, pid: u32, created: i64) {
-        self.run_task(
-            move || match terminate_process_for_instance(pid, Some(created)) {
-                Ok(()) => actions::fmt_u64("已结束进程 PID ", pid as u64, ""),
-                Err(e) => actions::fmt_err("结束失败", &e),
-            },
-        );
+        self.run_task(move || {
+            let s = velt_core::i18n::strings();
+            match terminate_process_for_instance(pid, Some(created)) {
+                Ok(()) => actions::fmt_u64(s.app.pid_terminated_prefix, pid as u64, ""),
+                Err(e) => actions::fmt_err(s.errors.terminate_failed, &e),
+            }
+        });
     }
 
     fn toggle_suspend_pid(&mut self, pid: u32, created: i64) {
@@ -2858,18 +2973,18 @@ impl VeltApp {
             } else {
                 suspend_process_for_instance(pid, Some(created))
             };
-
+            let s = velt_core::i18n::strings();
             match res {
                 Ok(()) => actions::fmt_u64(
                     if suspended {
-                        "已恢复 PID "
+                        s.app.pid_resumed_prefix
                     } else {
-                        "已挂起 PID "
+                        s.app.pid_suspended_prefix
                     },
                     pid as u64,
                     "",
                 ),
-                Err(e) => actions::fmt_err("操作失败", &e),
+                Err(e) => actions::fmt_err(s.errors.action_failed, &e),
             }
         });
     }
@@ -2880,6 +2995,7 @@ impl VeltApp {
     }
 
     fn inspect_lock_paths(&mut self, raw_paths: &[String]) {
+        let s = velt_core::i18n::strings();
         let paths: Vec<String> = raw_paths
             .iter()
             .map(|p| normalize_lock_path(p))
@@ -2887,7 +3003,7 @@ impl VeltApp {
             .collect();
         if paths.is_empty() {
             if let Some(ui) = &mut self.ui {
-                ui.show_toast("请输入或选择有效的文件 / 文件夹路径");
+                ui.show_toast(s.app.hunter_enter_valid_path);
             }
             return;
         }
@@ -2900,7 +3016,7 @@ impl VeltApp {
                 .unwrap_or(&paths[0])
                 .to_owned()
         } else {
-            actions::fmt_u64("", paths.len() as u64, " 个目标")
+            actions::fmt_u64("", paths.len() as u64, s.app.hunter_targets_suffix)
         };
 
         if let Some(ui) = &mut self.ui {
@@ -2912,9 +3028,9 @@ impl VeltApp {
             ui.trigger_tab_fade();
             ui.reset_scroll();
             ui.show_toast(actions::concat_str(
-                "正在检测 ",
+                s.app.hunter_scanning_prefix,
                 &short_label,
-                " 占用进程...",
+                s.app.hunter_scanning_suffix,
             ));
         }
         if let (Some(worker), Some(ui)) = (&self.locker_worker, &self.ui) {
@@ -3018,7 +3134,7 @@ impl VeltApp {
             && let Some(ui) = &mut self.ui
             && ui.is_elevated
         {
-            ui.show_toast("当前已是管理员，无需重启");
+            ui.show_toast(velt_core::i18n::strings().app.already_elevated);
             return;
         }
         #[cfg(test)]
@@ -3037,17 +3153,23 @@ impl VeltApp {
                     ui.hunter_mode = HunterMode::Port;
                     ui.hunter_port_input = actions::fmt_u64(":", port as u64, "");
                     ui.clear_text_focus();
-                    ui.show_toast("请核对端口和进程，在列表中选择目标。尚未结束任何进程。");
+                    ui.show_toast(velt_core::i18n::strings().app.palette_select_port_first);
                 }
                 self.select_tab(ActiveTab::Hunter);
             }
             PaletteCommand::FindLock(path) => self.inspect_file_locks(&path),
             PaletteCommand::ServiceControl { op, name } => {
                 if let Some(ui) = &mut self.ui {
-                    ui.show_toast(actions::concat_str("正在执行服务 ", &name, "..."));
+                    let s = velt_core::i18n::strings();
+                    ui.show_toast(actions::concat_str(
+                        s.app.service_running_prefix,
+                        &name,
+                        s.app.service_running_suffix,
+                    ));
                 }
                 let svc_slot = self.pending_services.clone();
                 self.run_task(move || {
+                    let s = velt_core::i18n::strings();
                     let res = match op {
                         ServiceOp::Start => start_service(&name),
                         ServiceOp::Stop => stop_service(&name),
@@ -3058,9 +3180,9 @@ impl VeltApp {
                             if let Ok(mut g) = svc_slot.lock() {
                                 *g = Some(());
                             }
-                            actions::concat_str("已执行服务 ", &name, "")
+                            actions::concat_str(s.app.service_executed_prefix, &name, "")
                         }
-                        Err(e) => actions::fmt_err("服务操作失败", &e),
+                        Err(e) => actions::fmt_err(s.errors.service_action_failed, &e),
                     }
                 });
             }
@@ -3075,7 +3197,12 @@ impl VeltApp {
                             ok_cnt += 1;
                         }
                     }
-                    actions::fmt_u64("已为 ", ok_cnt as u64, " 个进程开启 EcoQoS")
+                    let s = velt_core::i18n::strings();
+                    actions::fmt_u64(
+                        s.app.eco_enabled_count_prefix,
+                        ok_cnt as u64,
+                        s.app.eco_enabled_count_suffix,
+                    )
                 });
             }
             PaletteCommand::TrimMemory(target) => {
@@ -3087,7 +3214,12 @@ impl VeltApp {
                             ok_cnt += 1;
                         }
                     }
-                    actions::fmt_u64("已清理 ", ok_cnt as u64, " 个进程工作集")
+                    let s = velt_core::i18n::strings();
+                    actions::fmt_u64(
+                        s.app.trimmed_ws_count_prefix,
+                        ok_cnt as u64,
+                        s.app.trimmed_ws_count_suffix,
+                    )
                 });
             }
             PaletteCommand::CleanMemory { deep } => {
@@ -3110,20 +3242,22 @@ impl VeltApp {
                 }
                 self.sync_theme(self.hwnd.unwrap_or_default());
                 if let Some(ui) = &mut self.ui {
+                    let s = velt_core::i18n::strings();
                     ui.show_toast(if dark {
-                        "已切换深色主题"
+                        s.app.theme_switched_dark
                     } else {
-                        "已切换浅色主题"
+                        s.app.theme_switched_light
                     });
                 }
             }
             PaletteCommand::Elevate => {
                 let ok = self.request_elevated_takeover(self.hwnd);
                 if let Some(ui) = &mut self.ui {
+                    let s = velt_core::i18n::strings();
                     ui.show_toast(if ok {
-                        "正在请求 UAC 提权..."
+                        s.app.uac_requesting
                     } else {
-                        "已取消或未能发起 UAC 提权"
+                        s.app.uac_cancelled_or_failed
                     });
                 }
             }
@@ -3212,10 +3346,11 @@ impl VeltApp {
             velt_win32::ClipboardRead::Text(text) => Some(text),
             other => {
                 if let Some(ui) = &mut self.ui {
+                    let s = velt_core::i18n::strings();
                     ui.show_toast(if matches!(other, velt_win32::ClipboardRead::TooLong) {
-                        "剪贴板文字超过 32768 个 UTF-16 单元，未粘贴"
+                        s.app.clipboard_too_long
                     } else {
-                        "剪贴板不是完整的 Unicode 文本，未粘贴"
+                        s.app.clipboard_invalid_unicode
                     });
                 }
                 self.ensure_animating(hwnd);
@@ -3274,14 +3409,15 @@ impl VeltApp {
         {
             return false;
         }
+        let s = velt_core::i18n::strings();
         let message = if text.is_empty() {
-            "无可用内容可复制"
+            s.app.clipboard_nothing_to_copy
         } else if ticket.sequence == 0 || ticket.sequence != self.copy_sequence() {
-            "剪贴板状态已改变或无法确认，未覆盖"
+            s.app.clipboard_changed_not_overwritten
         } else if self.commit_clipboard(hwnd, text, Some(ticket.sequence)) {
             success
         } else {
-            "复制失败，未确认写入剪贴板"
+            s.app.clipboard_copy_unconfirmed
         };
         if let Some(ui) = &mut self.ui {
             ui.show_toast(message);
@@ -3325,7 +3461,13 @@ impl WindowHandler for VeltApp {
         self.hwnd = Some(hwnd);
         self.dpi = dpi;
         if !self.prepare_instance(close_and_wait_takeover) {
-            show_message_box("Velt", "暂时无法接管，请稍后重试。", true);
+            show_message_box(
+                "Velt",
+                velt_core::i18n::strings()
+                    .app
+                    .takeover_temporarily_unavailable,
+                true,
+            );
             force_close_window(hwnd);
             return;
         }
@@ -3441,10 +3583,20 @@ impl WindowHandler for VeltApp {
                     self.last_interval_clean = Some(std::time::Instant::now());
                 }
                 if let Some(issue) = self.state.process_watch.load_issue() {
-                    ui.show_toast(format!("{issue}，原件已保留，本次更改仅在内存保存"));
+                    ui.show_toast(format!(
+                        "{issue}{}",
+                        velt_core::i18n::strings()
+                            .app
+                            .watch_issue_memory_only_suffix
+                    ));
                 }
                 if let Some(msg) = self.pill_shared.borrow().settings_warning() {
-                    ui.queue_alert(format!("{msg}。可在设置页重试或导出备份"));
+                    ui.queue_alert(format!(
+                        "{msg}{}",
+                        velt_core::i18n::strings()
+                            .app
+                            .settings_alert_retry_hint_suffix
+                    ));
                 }
                 self.ui = Some(ui);
                 self.refresh_autostart_settings();
@@ -3618,7 +3770,7 @@ impl WindowHandler for VeltApp {
             if let Some(identity) = end_window_spy_instance_at_cursor(hwnd) {
                 self.accept_window_pick(hwnd, identity, true);
             } else if let Some(ui) = &mut self.ui {
-                ui.show_toast("无法确认窗口所属进程，未更改选择");
+                ui.show_toast(velt_core::i18n::strings().app.spy_window_process_unknown);
             }
             invalidate(hwnd);
             return;
@@ -3810,7 +3962,7 @@ impl WindowHandler for VeltApp {
             if let Some(ui) = &mut self.ui {
                 ui.window_spy_active = true;
                 ui.close_context_menu();
-                ui.show_toast("按住准星拖拽到目标桌面窗口后松手...");
+                ui.show_toast(velt_core::i18n::strings().app.spy_drag_hint);
             }
             begin_window_spy(hwnd);
             invalidate(hwnd);
@@ -3960,7 +4112,7 @@ impl WindowHandler for VeltApp {
 
     fn on_hotkey_overflow(&mut self, hwnd: HWND) {
         if let Some(ui) = &mut self.ui {
-            ui.queue_alert("快捷键队列已满，多余操作未执行".into());
+            ui.queue_alert(velt_core::i18n::strings().app.hotkey_queue_full.into());
         }
         self.ensure_animating(hwnd);
         invalidate(hwnd);
@@ -3993,7 +4145,7 @@ impl WindowHandler for VeltApp {
                 if let Some(ui) = &mut self.ui {
                     ui.window_spy_active = true;
                     ui.close_context_menu();
-                    ui.show_toast("按住准星拖拽到目标桌面窗口后松手...");
+                    ui.show_toast(velt_core::i18n::strings().app.spy_drag_hint);
                 }
                 begin_window_spy(hwnd);
             }
@@ -4013,7 +4165,11 @@ impl WindowHandler for VeltApp {
             return;
         }
         let targets = self.pill_shared.borrow().settings.mem_clean_targets;
-        self.run_memory_clean_targets_with_trigger(MemoryCleanMode::Gentle, targets, "快捷键");
+        self.run_memory_clean_targets_with_trigger(
+            MemoryCleanMode::Gentle,
+            targets,
+            CleanTrigger::Hotkey,
+        );
         self.ensure_animating(hwnd);
     }
 
@@ -4114,7 +4270,9 @@ impl WindowHandler for VeltApp {
                     let ok = self.write_input_clipboard(hwnd, &copied);
                     if let Some(ui) = &mut self.ui {
                         if !ok {
-                            ui.show_toast("剪贴板不可用，原文本已保留");
+                            ui.show_toast(
+                                velt_core::i18n::strings().app.clipboard_unavailable_kept,
+                            );
                         } else if cut {
                             self.state.search_query.replace_range(s0..s1, "");
                             ui.search_caret = s0;
@@ -4453,7 +4611,7 @@ impl WindowHandler for VeltApp {
                 collector.refresh();
             }
             if let Some(ui) = &mut self.ui {
-                ui.show_toast("已请求刷新");
+                ui.show_toast(velt_core::i18n::strings().app.refresh_requested);
             }
             self.detail_request = None;
             self.refresh_selected_detail();
@@ -4571,9 +4729,9 @@ impl WindowHandler for VeltApp {
                             }
                             self.state.tree_view = false;
                             ui.reset_scroll();
-                            ui.show_toast("多个进程匹配，请选择具体实例");
+                            ui.show_toast(velt_core::i18n::strings().app.port_multiple_matches);
                         } else {
-                            ui.show_toast("未找到匹配的端口进程");
+                            ui.show_toast(velt_core::i18n::strings().app.port_no_matching_process);
                         }
                     }
                     self.refresh_selected_detail();
@@ -4817,10 +4975,10 @@ impl WindowHandler for VeltApp {
             self.record_memory_clean(trigger, &report);
             // SAFETY: hwnd is the live main window; these queries do not change visibility.
             let visible = unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() };
-            if trigger == "快捷键" && !visible {
+            if trigger == CleanTrigger::Hotkey && !visible {
                 velt_win32::show_tray_notification(hwnd, &report.message);
             }
-            if trigger == "浮窗"
+            if trigger == CleanTrigger::Pill
                 && let Some(ui) = &mut self.ui
             {
                 ui.show_toast(report.message);
@@ -4855,16 +5013,21 @@ impl WindowHandler for VeltApp {
                             .unwrap_or_default();
                         ui.hunter_lockers = rows;
                         ui.hunter_error = None;
+                        let s = velt_core::i18n::strings();
                         if cnt == 0 {
                             ui.show_toast(actions::concat_str(
                                 &pending.short_label,
-                                " 当前无进程占用",
+                                s.app.hunter_no_lockers_suffix,
                                 "",
                             ));
                         } else {
                             ui.show_toast(format!(
-                                "{} 被 {} 等 {cnt} 个进程占用",
-                                pending.short_label, first_desc
+                                "{}{}{}{}{cnt}{}",
+                                pending.short_label,
+                                s.app.hunter_locked_by_mid,
+                                first_desc,
+                                s.app.hunter_locked_count_mid,
+                                s.app.hunter_locked_count_suffix
                             ));
                         }
                     }
@@ -4884,12 +5047,22 @@ impl WindowHandler for VeltApp {
             .ready
             .take();
         if let Some((ticket, text)) = pending {
-            dirty |= self.finish_copy(hwnd, ticket, &text, "已复制文件 SHA-256");
+            dirty |= self.finish_copy(
+                hwnd,
+                ticket,
+                &text,
+                velt_core::i18n::strings().app.copied_file_sha256,
+            );
         }
         if let Some(ui) = &mut self.ui
             && std::mem::take(&mut self.pill_shared.borrow_mut().settings_save_failed)
         {
-            ui.queue_alert("设置未能保存，当前改动仅本次有效。可在设置页重试或导出备份".to_owned());
+            ui.queue_alert(
+                velt_core::i18n::strings()
+                    .app
+                    .settings_save_failed_session_only
+                    .to_owned(),
+            );
             dirty = true;
         }
         if let Some(ui) = &mut self.ui {
@@ -4901,9 +5074,13 @@ impl WindowHandler for VeltApp {
                     .ready,
             );
             let n = results.len();
+            let s = velt_core::i18n::strings();
             while let Some(mut msg) = results.pop_front() {
                 if n > 1 && results.is_empty() {
-                    msg.push_str(&format!(" · 本批 {n} 项，按 F8 查看"));
+                    msg.push_str(&format!(
+                        "{}{n}{}",
+                        s.app.alert_batch_prefix, s.app.alert_batch_suffix
+                    ));
                 }
                 ui.show_toast(msg);
             }
@@ -4914,7 +5091,12 @@ impl WindowHandler for VeltApp {
         }
         let copy_path = self.copy_path_worker.as_ref().and_then(QueryWorker::take);
         if let Some((ticket, path)) = copy_path {
-            dirty |= self.finish_copy(hwnd, ticket, &path, "已复制进程路径");
+            dirty |= self.finish_copy(
+                hwnd,
+                ticket,
+                &path,
+                velt_core::i18n::strings().app.copied_process_path,
+            );
         }
         if let Some((pid, created, page, trust)) =
             self.trust_worker.as_ref().and_then(QueryWorker::take)
@@ -4950,7 +5132,8 @@ impl WindowHandler for VeltApp {
                 ui.detail_loading = false;
                 ui.detail_notice = self.detail_retry.observed(result.issue);
                 if result.exited {
-                    ui.detail_notice = Some("目标进程已退出");
+                    let s = velt_core::i18n::strings();
+                    ui.detail_notice = Some(s.app.detail_target_exited);
                     ui.handles_notice = None;
                     self.handles_in_flight = None;
                     self.detail_request = None;
@@ -4960,7 +5143,7 @@ impl WindowHandler for VeltApp {
                     ui.selected_handles.clear();
                     ui.selected_modules.clear();
                     ui.selected_trust = None;
-                    ui.show_toast("目标进程已退出，无法读取详情");
+                    ui.show_toast(s.app.detail_target_exited_toast);
                 } else {
                     ui.selected_detail = result.detail;
                     ui.selected_env = result.env;
@@ -5002,9 +5185,10 @@ impl WindowHandler for VeltApp {
                     ui.selected_handles.clear();
                     ui.selected_modules.clear();
                     ui.selected_trust = None;
-                    ui.detail_notice = Some("目标进程已退出");
+                    let s = velt_core::i18n::strings();
+                    ui.detail_notice = Some(s.app.detail_target_exited);
                     ui.handles_notice = None;
-                    ui.show_toast("目标进程已退出，无法读取详情");
+                    ui.show_toast(s.app.detail_target_exited_toast);
                 }
                 Err(_) => ui.selected_handles.clear(),
             }
@@ -5024,7 +5208,10 @@ impl WindowHandler for VeltApp {
                 Ok(TabData::Services(items)) if ui.active_tab == ActiveTab::Services => {
                     ui.set_services(items)
                 }
-                Err(e) => ui.show_toast(actions::fmt_err("读取页面数据失败", &e)),
+                Err(e) => ui.show_toast(actions::fmt_err(
+                    velt_core::i18n::strings().errors.read_page_failed,
+                    &e,
+                )),
                 _ => {}
             }
         }
@@ -5041,7 +5228,12 @@ impl WindowHandler for VeltApp {
                     && let Some(ui) = &mut self.ui
                 {
                     shared.settings_save_failed = false;
-                    ui.queue_alert("设置未能保存，可在设置页重试或导出备份".to_owned());
+                    ui.queue_alert(
+                        velt_core::i18n::strings()
+                            .app
+                            .settings_save_failed_retry_hint
+                            .to_owned(),
+                    );
                 }
                 dirty = true;
             }
@@ -5056,7 +5248,7 @@ impl WindowHandler for VeltApp {
                     }
                     MaintenanceResult::RulesSaved(_, Err(_)) => {
                         dirty = true;
-                        ui.show_toast("规则未能保存，退出时将重试");
+                        ui.show_toast(velt_core::i18n::strings().app.rules_save_failed_retry_exit);
                     }
                     MaintenanceResult::History(page, points)
                         if ui.active_tab == ActiveTab::Performance
@@ -5101,8 +5293,10 @@ impl WindowHandler for VeltApp {
                     && previous != omitted
                     && let Some(ui) = &mut self.ui
                 {
+                    let s = velt_core::i18n::strings();
                     ui.show_toast(format!(
-                        "每个程序最多观察 16 个实例，当前有 {omitted} 个超出上限未记录"
+                        "{}{omitted}{}",
+                        s.app.watch_max_instances_prefix, s.app.watch_max_instances_suffix
                     ));
                 }
             }
@@ -5114,7 +5308,7 @@ impl WindowHandler for VeltApp {
             {
                 self.state.process_watch.dirty = true;
                 if let Some(ui) = &mut self.ui {
-                    ui.show_toast("观察记录未能保存，请检查磁盘空间和写入权限");
+                    ui.show_toast(velt_core::i18n::strings().app.watch_save_failed);
                 }
             }
             if self.state.process_watch.dirty
@@ -5162,7 +5356,7 @@ impl WindowHandler for VeltApp {
                 self.run_memory_clean_targets_with_trigger(
                     MemoryCleanMode::Gentle,
                     MemoryCleanTargets::gentle(),
-                    "阈值",
+                    CleanTrigger::Threshold,
                 );
             }
             if let Some(mins) = auto_interval {
@@ -5174,7 +5368,7 @@ impl WindowHandler for VeltApp {
                     self.run_memory_clean_targets_with_trigger(
                         MemoryCleanMode::Gentle,
                         mem_targets,
-                        "定时",
+                        CleanTrigger::Scheduled,
                     );
                 }
             }
@@ -5249,8 +5443,11 @@ impl WindowHandler for VeltApp {
                 {
                     ui.wait_chain_modal = Some(report)
                 }
-                Ok(_) => ui.show_toast("目标进程已变化，请重新选择"),
-                Err(e) => ui.show_toast(actions::fmt_err("等待链分析失败", &e)),
+                Ok(_) => ui.show_toast(velt_core::i18n::strings().app.wait_chain_target_changed),
+                Err(e) => ui.show_toast(actions::fmt_err(
+                    velt_core::i18n::strings().errors.wait_chain_failed,
+                    &e,
+                )),
             }
         }
         let (fs_throttle, fs_silence, base_interval_ms, fs_active) = {
@@ -5496,61 +5693,62 @@ impl WindowHandler for VeltApp {
         if !top_procs.is_empty() {
             entries.push(PopupMenuEntry::Separator);
         }
+        let t = &velt_core::i18n::strings().tray;
         entries.extend([
             PopupMenuEntry::Action {
                 id: 1,
-                label: "打开 / 隐藏 Velt".to_owned(),
+                label: t.open_hide_velt.to_owned(),
                 checked: false,
                 danger: false,
             },
             PopupMenuEntry::Action {
                 id: 2,
-                label: "桌面悬浮窗".to_owned(),
+                label: t.desktop_pill.to_owned(),
                 checked: pill_enabled,
                 danger: false,
             },
             PopupMenuEntry::Action {
                 id: 9,
-                label: "任务栏显示".to_owned(),
+                label: t.taskbar_display.to_owned(),
                 checked: taskbar_enabled,
                 danger: false,
             },
             PopupMenuEntry::Separator,
             PopupMenuEntry::Action {
                 id: 3,
-                label: "温和清理内存".to_owned(),
+                label: t.clean_memory_gentle.to_owned(),
                 checked: false,
                 danger: false,
             },
             PopupMenuEntry::Action {
                 id: 4,
-                label: "深度清理内存".to_owned(),
+                label: t.clean_memory_deep.to_owned(),
                 checked: false,
                 danger: false,
             },
             PopupMenuEntry::Action {
                 id: 5,
-                label: "刷新 DNS 缓存".to_owned(),
+                label: t.flush_dns.to_owned(),
                 checked: false,
                 danger: false,
             },
             PopupMenuEntry::Separator,
             PopupMenuEntry::Action {
                 id: 6,
-                label: "切换深/浅色主题".to_owned(),
+                label: t.toggle_theme.to_owned(),
                 checked: false,
                 danger: false,
             },
             PopupMenuEntry::Action {
                 id: 7,
-                label: "主窗口始终置顶".to_owned(),
+                label: t.always_on_top.to_owned(),
                 checked: always_on_top,
                 danger: false,
             },
             PopupMenuEntry::Separator,
             PopupMenuEntry::Action {
                 id: 8,
-                label: "退出 Velt".to_owned(),
+                label: t.exit_velt.to_owned(),
                 checked: false,
                 danger: true,
             },
@@ -5571,7 +5769,11 @@ impl WindowHandler for VeltApp {
                     restore_and_focus_window(hwnd);
                     if !self.state.reveal_process(pid) {
                         if let Some(ui) = &mut self.ui {
-                            ui.show_toast("目标进程已退出或当前不可见");
+                            ui.show_toast(
+                                velt_core::i18n::strings()
+                                    .app
+                                    .target_process_exited_or_hidden,
+                            );
                         }
                         invalidate(hwnd);
                         return;
@@ -5608,10 +5810,10 @@ impl WindowHandler for VeltApp {
                 self.set_taskbar_display_enabled(next);
             }
             TrayMenuCmd::CleanMemoryGentle => {
-                self.run_memory_clean_with_trigger(MemoryCleanMode::Gentle, "托盘");
+                self.run_memory_clean_with_trigger(MemoryCleanMode::Gentle, CleanTrigger::Tray);
             }
             TrayMenuCmd::CleanMemoryDeep => {
-                self.run_memory_clean_with_trigger(MemoryCleanMode::Deep, "托盘");
+                self.run_memory_clean_with_trigger(MemoryCleanMode::Deep, CleanTrigger::Tray);
             }
             TrayMenuCmd::FlushDns => self.run_flush_dns(),
             TrayMenuCmd::ToggleTheme => {
@@ -5641,7 +5843,7 @@ impl WindowHandler for VeltApp {
                 if !self.request_elevated_takeover(Some(hwnd))
                     && let Some(ui) = &mut self.ui
                 {
-                    ui.show_toast("已取消或未能发起 UAC 提权");
+                    ui.show_toast(velt_core::i18n::strings().app.uac_cancelled_or_failed);
                     invalidate(hwnd);
                 }
             }
@@ -5705,24 +5907,25 @@ fn parse_bounds(spec: &str) -> Option<WindowBounds> {
 }
 
 fn parse_launch_args<I: IntoIterator<Item = String>>(args: I) -> Result<LaunchArgs, &'static str> {
+    let s = velt_core::i18n::strings();
     let mut out = LaunchArgs::default();
     let mut seen = HashSet::new();
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
         let flag = arg.to_ascii_lowercase();
         if !seen.insert(flag.clone()) {
-            return Err("启动参数重复");
+            return Err(s.app.cli_duplicate_arg);
         }
         let mut value = || {
             iter.next()
                 .filter(|v| !v.trim().is_empty() && !v.starts_with("--"))
-                .ok_or("启动参数缺少值")
+                .ok_or(s.app.cli_missing_value)
         };
         match flag.as_str() {
             "--recover-taskmgr" => out.recover_taskmgr = true,
             "--ifeo-taskmgr" => {
                 if seen.len() != 1 {
-                    return Err("请勿混用任务管理器和其他启动选项");
+                    return Err(s.app.cli_taskmgr_mix_error);
                 }
                 out.ifeo_taskmgr = true;
                 // IFEO appends the native program and its own arguments. None of
@@ -5733,7 +5936,7 @@ fn parse_launch_args<I: IntoIterator<Item = String>>(args: I) -> Result<LaunchAr
                         .next()
                         .is_some_and(|name| name.eq_ignore_ascii_case("taskmgr.exe"))
                 {
-                    return Err("任务管理器启动参数无效");
+                    return Err(s.app.cli_taskmgr_invalid_arg);
                 }
                 break;
             }
@@ -5747,10 +5950,12 @@ fn parse_launch_args<I: IntoIterator<Item = String>>(args: I) -> Result<LaunchAr
                         .parse::<u32>()
                         .ok()
                         .filter(|pid| *pid > 0 && *pid != std::process::id())
-                        .ok_or("接管进程号无效")?,
+                        .ok_or(s.app.cli_invalid_takeover_pid)?,
                 )
             }
-            "--bounds" => out.bounds = Some(parse_bounds(&value()?).ok_or("窗口位置或尺寸无效")?),
+            "--bounds" => {
+                out.bounds = Some(parse_bounds(&value()?).ok_or(s.app.cli_invalid_bounds)?)
+            }
             "--tab" => {
                 out.tab = Some(
                     value()?
@@ -5758,14 +5963,14 @@ fn parse_launch_args<I: IntoIterator<Item = String>>(args: I) -> Result<LaunchAr
                         .parse::<u8>()
                         .ok()
                         .filter(|idx| ActiveTab::from_nav_index(*idx).nav_index() == *idx as usize)
-                        .ok_or("页签编号无效")?,
+                        .ok_or(s.app.cli_invalid_tab)?,
                 )
             }
-            _ => return Err("不支持的启动选项"),
+            _ => return Err(s.app.cli_unsupported_option),
         }
     }
     if out.recover_taskmgr && seen.len() != 1 {
-        return Err("恢复选项必须单独使用");
+        return Err(s.app.cli_recover_must_be_alone);
     }
     Ok(out)
 }
@@ -5824,20 +6029,23 @@ fn startup_error_message(
     remove: impl FnOnce() -> Result<IfeoRemoveOutcome, String>,
     launch: impl FnOnce() -> bool,
 ) -> String {
-    let mut message = format!("Velt 无法启动：{error}");
+    let s = velt_core::i18n::strings();
+    let mut message = format!("{}{error}", s.app.startup_failed_prefix);
     if !owns_binding {
         return message;
     }
     match remove() {
         Ok(IfeoRemoveOutcome::Removed | IfeoRemoveOutcome::Missing) => {
-            message.push_str("\n已确认 Windows 任务管理器未由 Velt 接管。");
+            message.push_str(s.app.startup_taskmgr_not_owned);
             if !launch() {
-                message.push_str("系统任务管理器未能打开，请稍后手动重试。");
+                message.push_str(s.app.startup_taskmgr_open_failed);
             }
         }
-        Ok(IfeoRemoveOutcome::Foreign) => message.push_str("\n接管设置由其他程序管理，未作更改。"),
+        Ok(IfeoRemoveOutcome::Foreign) => message.push_str(s.app.startup_taskmgr_foreign),
         Err(reason) => message.push_str(&format!(
-            "\n恢复任务管理器失败：{reason}。可使用管理员权限运行 velt.exe --recover-taskmgr 重试。"
+            "{}{reason}{}",
+            s.app.startup_taskmgr_recover_failed_prefix,
+            s.app.startup_taskmgr_recover_failed_suffix
         )),
     }
     message
@@ -5850,7 +6058,11 @@ fn report_startup_error(error: impl std::fmt::Display) {
         || remove_taskmgr_replacement().map_err(|e| e.to_string()),
         launch_native_taskmgr,
     );
-    show_message_box("Velt 启动失败", &message, true);
+    show_message_box(
+        velt_core::i18n::strings().app.startup_failed_title,
+        &message,
+        true,
+    );
 }
 
 fn format_takeover_args(
@@ -5883,13 +6095,12 @@ fn format_takeover_args(
 
 fn main() -> std::process::ExitCode {
     use std::process::ExitCode;
+    let initial_settings = velt_core::load_settings();
+    velt_core::i18n::apply_language_setting(initial_settings.language);
+    let s = velt_core::i18n::strings();
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
     if args.len() == 1 && matches!(args[0].to_str(), Some("--help" | "-h" | "/?")) {
-        show_message_box(
-            "Velt 启动选项",
-            "velt.exe [--minimized] [--no-elevate] [--tab 0-7]\n恢复系统任务管理器：velt.exe --recover-taskmgr",
-            false,
-        );
+        show_message_box(s.app.cli_help_title, s.app.cli_help_body, false);
         return ExitCode::SUCCESS;
     }
     if args.first().is_some_and(|arg| arg == "--apply-update") {
@@ -5900,14 +6111,10 @@ fn main() -> std::process::ExitCode {
                 .and_then(|raw| raw.parse::<u32>().ok())
                 .is_some_and(|pid| pid > 0)
         {
-            show_message_box("Velt", "更新助手启动参数错误", true);
+            show_message_box("Velt", s.app.updater_helper_args_invalid, true);
             return ExitCode::from(2);
         }
-        show_message_box(
-            "Velt",
-            "当前版本未启用可信自动安装，请在发布页人工核验并安装。",
-            true,
-        );
+        show_message_box("Velt", s.app.updater_manual_install_only, true);
         return ExitCode::FAILURE;
     }
     let Some(args) = args
@@ -5915,13 +6122,13 @@ fn main() -> std::process::ExitCode {
         .map(|s| s.into_string().ok())
         .collect::<Option<Vec<_>>>()
     else {
-        show_message_box("Velt", "启动参数包含无法解析的字符", true);
+        show_message_box("Velt", s.app.cli_invalid_chars, true);
         return ExitCode::from(2);
     };
     let launch = match parse_launch_args(args) {
         Ok(args) => args,
         Err(message) => {
-            show_message_box("Velt 启动参数错误", message, true);
+            show_message_box(s.app.cli_arg_error_title, message, true);
             return ExitCode::from(2);
         }
     };
@@ -5929,28 +6136,20 @@ fn main() -> std::process::ExitCode {
     if launch.recover_taskmgr {
         match remove_taskmgr_replacement() {
             Ok(IfeoRemoveOutcome::Removed) => {
-                show_message_box("Velt 安全恢复", "已恢复 Windows 默认任务管理器。", false);
+                show_message_box(s.app.recover_title, s.app.recover_restored, false);
             }
             Ok(IfeoRemoveOutcome::Missing) => {
-                show_message_box(
-                    "Velt 安全恢复",
-                    "当前未检测到任务管理器替换项，无需恢复。",
-                    false,
-                );
+                show_message_box(s.app.recover_title, s.app.recover_not_needed, false);
                 return ExitCode::from(3);
             }
             Ok(IfeoRemoveOutcome::Foreign) => {
-                show_message_box(
-                    "Velt 安全恢复",
-                    "当前任务管理器由其他位置或外部程序接管，未作更改，请从原程序关闭。",
-                    true,
-                );
+                show_message_box(s.app.recover_title, s.app.recover_foreign, true);
                 return ExitCode::FAILURE;
             }
             Err(e) => {
                 show_message_box(
-                    "Velt 安全恢复失败",
-                    &format!("恢复失败，请以管理员身份运行 velt.exe --recover-taskmgr：{e}"),
+                    s.app.recover_failed_title,
+                    &format!("{}{e}", s.app.recover_failed_prefix),
                     true,
                 );
                 return ExitCode::FAILURE;
@@ -5968,7 +6167,7 @@ fn main() -> std::process::ExitCode {
             if handoff_default_permission(
                 &launch,
                 is_elevated,
-                || velt_core::load_settings().default_run_as_admin,
+                || initial_settings.default_run_as_admin,
                 || matches!(velt_core::has_unmarked_login_command(), Ok(false)),
                 relaunch_elevated_with_args,
             ) {
@@ -5992,7 +6191,7 @@ fn main() -> std::process::ExitCode {
         Ok(None) => return ExitCode::SUCCESS,
         Err(LaunchUnavailable::AlreadyRunning) => {
             if !start_minimized && !activate_existing_instance() {
-                show_message_box("Velt", "已有实例未确认激活，请等待它启动后重试。", true);
+                show_message_box("Velt", s.app.single_instance_not_activated, true);
                 return ExitCode::FAILURE;
             }
             return ExitCode::SUCCESS;
@@ -6000,13 +6199,17 @@ fn main() -> std::process::ExitCode {
         Err(LaunchUnavailable::LockFailed(error)) => {
             show_message_box(
                 "Velt",
-                &format!("无法取得单实例锁：{error}。未修改任何启动设置。"),
+                &format!(
+                    "{}{error}{}",
+                    s.app.single_instance_lock_failed_prefix,
+                    s.app.single_instance_lock_failed_suffix
+                ),
                 true,
             );
             return ExitCode::FAILURE;
         }
         Err(LaunchUnavailable::TakeoverFailed) => {
-            show_message_box("Velt", "接管未完成，未修改启动设置。请稍后重试。", true);
+            show_message_box("Velt", s.app.takeover_incomplete, true);
             return ExitCode::FAILURE;
         }
     };

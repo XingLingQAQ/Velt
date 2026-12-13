@@ -45,30 +45,41 @@ fn normal_startup_error(action: &str, error: CoreError) -> String {
         CoreError::NotFound => ERROR_NOT_FOUND.to_hresult(),
         CoreError::NtStatus(code) => windows::core::HRESULT(code),
     };
+    let s = velt_core::i18n::strings();
     let hint = if code == ERROR_ALREADY_EXISTS.to_hresult() {
-        "另一位置的 Velt 正在使用此设置，请先在那里关闭"
+        s.app.settings_hint_other_location
     } else if code == ERROR_ACCESS_DENIED.to_hresult() {
-        "请检查账户权限后重试"
+        s.app.settings_hint_check_perms
     } else {
-        "请重新打开设置后重试"
+        s.app.settings_hint_reopen
     };
-    format!("{action}失败（0x{:08X}），{hint}", code.0 as u32)
+    format!(
+        "{action}{}(0x{:08X}){}{hint}",
+        s.app.settings_action_failed_mid, code.0 as u32, s.app.settings_action_failed_sep
+    )
 }
 
 fn elevated_startup_error(error: velt_core::autostart_task::TaskQueryError) -> String {
+    let s = velt_core::i18n::strings();
     let hint = if error.code == windows::Win32::Foundation::ERROR_ALREADY_EXISTS.to_hresult() {
-        "另一位置或账户正在使用此启动项，请先在那里关闭"
+        s.app.settings_hint_other_location_or_acct
     } else if error.code == windows::Win32::Foundation::ERROR_ACCESS_DENIED.to_hresult() {
-        "请以管理员身份重启后重试"
+        s.app.settings_hint_restart_admin
     } else {
-        "请重新打开设置后重试"
+        s.app.settings_hint_reopen
     };
-    format!("{error}，{hint}")
+    format!("{error}{}{hint}", s.app.settings_action_failed_sep)
 }
 
 #[inline(never)]
 fn current_exe_path() -> Result<std::path::PathBuf, String> {
-    std::env::current_exe().map_err(|e| format!("无法获取程序位置，请重新启动后重试（{e}）"))
+    let s = velt_core::i18n::strings();
+    std::env::current_exe().map_err(|e| {
+        format!(
+            "{}{e}{}",
+            s.app.settings_exe_path_failed_prefix, s.app.settings_exe_path_failed_suffix
+        )
+    })
 }
 
 fn query_elevated_startup() -> Result<TaskStatus, String> {
@@ -84,10 +95,14 @@ impl VeltApp {
             self.pill_shared.borrow_mut().settings.launch_at_startup = *enabled;
         }
         if let Some(ui) = &mut self.ui {
+            let s = velt_core::i18n::strings();
             ui.launch_at_startup = match normal {
                 Ok(true) => AutostartState::Enabled,
                 Ok(false) => AutostartState::Disabled,
-                Err(error) => AutostartState::Unknown(normal_startup_error("读取普通自启", error)),
+                Err(error) => AutostartState::Unknown(normal_startup_error(
+                    s.app.settings_read_normal_autostart,
+                    error,
+                )),
             };
             ui.elevated_autostart = match high {
                 Ok(TaskStatus::Enabled) => AutostartState::Enabled,
@@ -105,6 +120,7 @@ fn autostart_toggle_plan(
     normal: impl FnOnce() -> Result<bool, String>,
     high: impl FnOnce() -> Result<TaskStatus, String>,
 ) -> Result<(bool, bool), String> {
+    let s = velt_core::i18n::strings();
     if !elevated {
         if normal()? {
             return Ok((false, false));
@@ -112,15 +128,15 @@ fn autostart_toggle_plan(
         return match high()? {
             TaskStatus::Enabled => Ok((true, true)),
             TaskStatus::Missing | TaskStatus::Disabled => Ok((true, false)),
-            TaskStatus::Foreign => Err("另一位置或账户正在使用高权限自启，请先在那里关闭".into()),
+            TaskStatus::Foreign => Err(s.app.settings_elevated_autostart_foreign.into()),
             TaskStatus::InvalidConfiguration => {
-                Err("高权限自启设置异常，请先修复或关闭后再试".into())
+                Err(s.app.settings_elevated_autostart_invalid.into())
             }
         };
     }
     match high()? {
         TaskStatus::Enabled => Ok((false, false)),
-        TaskStatus::Foreign => Err("另一位置或账户正在使用高权限自启，请先在那里关闭".into()),
+        TaskStatus::Foreign => Err(s.app.settings_elevated_autostart_foreign.into()),
         TaskStatus::Missing | TaskStatus::Disabled | TaskStatus::InvalidConfiguration => {
             Ok((true, normal()?))
         }
@@ -128,17 +144,22 @@ fn autostart_toggle_plan(
 }
 
 fn change_autostart(app: &mut VeltApp, elevated: bool) {
+    let s = velt_core::i18n::strings();
     let message = (|| -> Result<String, String> {
         let (enable, other_enabled) = autostart_toggle_plan(
             elevated,
-            || is_run_at_startup().map_err(|e| normal_startup_error("读取普通自启", e)),
+            || {
+                is_run_at_startup()
+                    .map_err(|e| normal_startup_error(s.app.settings_read_normal_autostart, e))
+            },
             query_elevated_startup,
         )?;
         if (elevated || enable && other_enabled) && !velt_core::is_elevated() {
-            return Err("请先点击“以管理员身份重启”，再更改高权限自启".into());
+            return Err(s.app.settings_elevated_autostart_need_admin.into());
         }
         let set_normal = |enabled| {
-            set_run_at_startup(enabled).map_err(|e| normal_startup_error("更改普通自启", e))
+            set_run_at_startup(enabled)
+                .map_err(|e| normal_startup_error(s.app.settings_change_normal_autostart, e))
         };
         let set_high = |enabled| {
             let exe = current_exe_path()?;
@@ -148,7 +169,7 @@ fn change_autostart(app: &mut VeltApp, elevated: bool) {
                 match velt_core::autostart_task::remove(&exe).map_err(elevated_startup_error)? {
                     RemoveOutcome::Removed | RemoveOutcome::Missing => Ok(()),
                     RemoveOutcome::Foreign => {
-                        Err("启动项已属于另一位置或账户，未作更改，请重新打开设置".into())
+                        Err(s.app.settings_autostart_foreign_unchanged.into())
                     }
                 }
             }
@@ -159,10 +180,10 @@ fn change_autostart(app: &mut VeltApp, elevated: bool) {
             apply_autostart_toggle(enable, other_enabled, set_normal, set_high)?;
         }
         Ok(match (elevated, enable) {
-            (true, true) => "已开启高权限自启，普通自启已关闭",
-            (true, false) => "已关闭高权限自启",
-            (false, true) => "已开启普通自启动",
-            (false, false) => "已关闭普通自启动",
+            (true, true) => s.app.settings_elevated_autostart_on,
+            (true, false) => s.app.settings_elevated_autostart_off,
+            (false, true) => s.app.settings_normal_autostart_on,
+            (false, false) => s.app.settings_normal_autostart_off,
         }
         .into())
     })();
@@ -185,20 +206,32 @@ fn confirm_import_permission(hwnd: HWND) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{
         IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_YESNO, MessageBoxW,
     };
-    // SAFETY: The dialog is modal to the live window and uses static UTF-16 literals.
+    let s = velt_core::i18n::strings();
+    let body: Vec<u16> = s
+        .app
+        .settings_import_admin_confirm_body
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let title: Vec<u16> = s
+        .app
+        .settings_import_admin_confirm_title
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: The dialog is modal to the live window and both UTF-16 buffers are NUL-terminated.
     unsafe {
         MessageBoxW(
             Some(hwnd),
-            windows::core::w!(
-                "这份配置将默认运行权限设为管理员。下次手动启动时，Windows 会请求确认。是否导入此选择？选择“否”将使用普通用户，其他配置照常导入。"
-            ),
-            windows::core::w!("确认默认运行权限"),
+            windows::core::PCWSTR(body.as_ptr()),
+            windows::core::PCWSTR(title.as_ptr()),
             MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
         ) == IDYES
     }
 }
 
 fn apply_full_settings(app: &mut VeltApp, hwnd: HWND, next: VeltSettings, toast_msg: &'static str) {
+    velt_core::i18n::apply_language_setting(next.language);
     app.pill_shared.borrow_mut().settings = next.clone();
     app.sync_theme(hwnd);
     set_window_topmost(hwnd, next.always_on_top);
@@ -286,7 +319,9 @@ fn apply_full_settings(app: &mut VeltApp, hwnd: HWND, next: VeltSettings, toast_
             if ui.default_permission_pending
                 && app.pill_shared.borrow().settings_warning().is_some()
             {
-                "默认运行权限未保存，请重试或导出备份"
+                velt_core::i18n::strings()
+                    .app
+                    .settings_admin_default_unsaved
             } else {
                 toast_msg
             },
@@ -320,11 +355,20 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 if let Some(ui) = &mut app.ui {
                     ui.set_custom_accent(AccentColor::Custom, Some(hex));
                     ui.clear_text_focus();
-                    ui.show_toast(format!("已应用自定义主题色 #{hex:06X}"));
+                    ui.show_toast(format!(
+                        "{}#{hex:06X}",
+                        velt_core::i18n::strings()
+                            .app
+                            .settings_custom_accent_applied_prefix
+                    ));
                 }
                 app.sync_theme(hwnd);
             } else if let Some(ui) = &mut app.ui {
-                ui.show_toast("请输入 6 位十六进制色值，例如 #3B82F6");
+                ui.show_toast(
+                    velt_core::i18n::strings()
+                        .app
+                        .settings_custom_accent_invalid,
+                );
             }
         }
         UiAction::SetThemeDark(dark) => {
@@ -383,8 +427,13 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 st.save_settings();
             }
             if let Some(ui) = &mut app.ui {
+                let s = velt_core::i18n::strings();
                 ui.sample_interval_ms = ms;
-                ui.show_toast(super::fmt_u64("刷新频率已设为 ", ms, " ms"));
+                ui.show_toast(super::fmt_u64(
+                    s.app.settings_refresh_rate_prefix,
+                    ms,
+                    s.app.settings_refresh_rate_suffix,
+                ));
             }
             app.restart_collector(ms);
         }
@@ -481,11 +530,12 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             };
             set_window_topmost(hwnd, next);
             if let Some(ui) = &mut app.ui {
+                let s = velt_core::i18n::strings();
                 ui.always_on_top = next;
                 ui.show_toast(if next {
-                    "已开启主窗口始终置顶"
+                    s.app.settings_always_on_top_on
                 } else {
-                    "已取消主窗口置顶"
+                    s.app.settings_always_on_top_off
                 });
             }
         }
@@ -497,11 +547,12 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 st.settings.trim_on_tray_hide
             };
             if let Some(ui) = &mut app.ui {
+                let s = velt_core::i18n::strings();
                 ui.trim_on_tray_hide = next;
                 ui.show_toast(if next {
-                    "已开启隐藏到托盘时自动释放内存"
+                    s.app.settings_trim_on_hide_on
                 } else {
-                    "已关闭隐藏到托盘时自动释放内存"
+                    s.app.settings_trim_on_hide_off
                 });
             }
         }
@@ -518,11 +569,12 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 velt_ui::painter::RenderPreference::Software
             };
             if let Some(ui) = &mut app.ui {
+                let s = velt_core::i18n::strings();
                 ui.set_render_preference(pref);
                 ui.show_toast(if next {
-                    "已开启硬件加速"
+                    s.app.settings_hw_accel_on
                 } else {
-                    "已关闭硬件加速"
+                    s.app.settings_hw_accel_off
                 });
             }
         }
@@ -648,11 +700,12 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 st.settings.pill_click_through
             };
             if let Some(ui) = &mut app.ui {
+                let s = velt_core::i18n::strings();
                 ui.pill_click_through = next;
                 ui.show_toast(if next {
-                    "已开启悬浮窗鼠标穿透"
+                    s.app.settings_pill_click_through_on
                 } else {
-                    "已关闭悬浮窗鼠标穿透"
+                    s.app.settings_pill_click_through_off
                 });
             }
             sync_floating_pill_layout(&app.pill_shared);
@@ -826,10 +879,11 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                     TaskbarDockSide::Center => 1,
                     TaskbarDockSide::Right => 2,
                 };
+                let s = velt_core::i18n::strings();
                 ui.show_toast(match next_side {
-                    TaskbarDockSide::Left => "已设为优先靠左，空间不足时自动避让",
-                    TaskbarDockSide::Center => "已设为优先居中，空间不足时自动避让",
-                    TaskbarDockSide::Right => "已设为优先靠右，空间不足时自动避让",
+                    TaskbarDockSide::Left => s.app.settings_taskbar_side_left,
+                    TaskbarDockSide::Center => s.app.settings_taskbar_side_center,
+                    TaskbarDockSide::Right => s.app.settings_taskbar_side_right,
                 });
             }
             sync_taskbar_display_layout(&app.pill_shared);
@@ -876,6 +930,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             }
         }
         UiAction::ApplyMonitorPreset(preset) => {
+            let s = velt_core::i18n::strings();
             let (ms, cpu_th, mem_th, leak, fs_hide, fs_throttle, fs_silence, label) = match preset {
                 1 => (
                     500u64,
@@ -885,10 +940,28 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                     false,
                     false,
                     false,
-                    "开发者深度监控",
+                    s.app.settings_preset_dev,
                 ),
-                2 => (2000u64, 95u8, 90u8, false, true, true, true, "游戏免打扰"),
-                _ => (1000u64, 85u8, 85u8, true, true, true, true, "平衡办公"),
+                2 => (
+                    2000u64,
+                    95u8,
+                    90u8,
+                    false,
+                    true,
+                    true,
+                    true,
+                    s.app.settings_preset_gaming,
+                ),
+                _ => (
+                    1000u64,
+                    85u8,
+                    85u8,
+                    true,
+                    true,
+                    true,
+                    true,
+                    s.app.settings_preset_balanced,
+                ),
             };
             {
                 let mut st = app.pill_shared.borrow_mut();
@@ -913,7 +986,11 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 ui.fullscreen_throttle_sampling = fs_throttle;
                 ui.fullscreen_silence_alerts = fs_silence;
                 ui.sync_anomaly_notifications(&app.state.leak_detector);
-                ui.show_toast(super::concat_str("已应用场景方案: ", label, ""));
+                ui.show_toast(super::concat_str(
+                    s.app.settings_preset_applied_prefix,
+                    label,
+                    "",
+                ));
             }
         }
         UiAction::SetCpuAlertThreshold(pct) => {
@@ -1001,12 +1078,13 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 } else {
                     std::fs::write(&path, json)
                 };
+                let s = velt_core::i18n::strings();
                 let msg = match result {
-                    Ok(()) => "配置已导出为 JSON 文件",
+                    Ok(()) => s.app.settings_exported_json,
                     Err(ref err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                        "备份文件已存在，请选择一个新文件名"
+                        s.app.settings_export_exists
                     }
-                    Err(_) => "导出配置文件失败，请检查目标路径权限",
+                    Err(_) => s.app.settings_export_failed,
                 };
                 if let Some(ui) = &mut app.ui {
                     ui.show_toast(msg);
@@ -1015,6 +1093,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         }
         UiAction::ImportSettingsJson => {
             if let Some(path) = pick_open_json_dialog(hwnd) {
+                let s = velt_core::i18n::strings();
                 match std::fs::read_to_string(&path) {
                     Ok(text) => {
                         if let Some(mut imported) = parse_settings_json(&text) {
@@ -1027,15 +1106,17 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                                 app,
                                 hwnd,
                                 imported,
-                                "已导入配置；默认运行权限在下次手动启动生效",
+                                velt_core::i18n::strings()
+                                    .app
+                                    .settings_imported_admin_next_launch,
                             );
                         } else if let Some(ui) = &mut app.ui {
-                            ui.show_toast("配置文件格式无效");
+                            ui.show_toast(s.app.settings_import_invalid_format);
                         }
                     }
                     Err(_) => {
                         if let Some(ui) = &mut app.ui {
-                            ui.show_toast("读取配置文件失败");
+                            ui.show_toast(s.app.settings_import_read_failed);
                         }
                     }
                 }
@@ -1047,19 +1128,22 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 app,
                 hwnd,
                 defaults,
-                "已恢复出厂默认设置（已保留看门狗规则）",
+                velt_core::i18n::strings().app.settings_reset_defaults,
             );
         }
         UiAction::RepairElevatedAutostartAccess => {
+            let s = velt_core::i18n::strings();
             let result = (|| -> Result<&'static str, String> {
                 let exe = current_exe_path()?;
                 match velt_core::autostart_task::repair_security(&exe)
                     .map_err(elevated_startup_error)?
                 {
-                    TaskStatus::Enabled | TaskStatus::Disabled => Ok("已修复自启访问权限"),
-                    TaskStatus::Missing => Ok("尚未开启高权限自启，无需修复"),
-                    TaskStatus::Foreign => Err("另一位置或账户正在使用此启动项，未作更改".into()),
-                    TaskStatus::InvalidConfiguration => Ok("访问权限已修复，启动设置仍需修复"),
+                    TaskStatus::Enabled | TaskStatus::Disabled => {
+                        Ok(s.app.settings_autostart_acl_repaired)
+                    }
+                    TaskStatus::Missing => Ok(s.app.settings_autostart_acl_not_needed),
+                    TaskStatus::Foreign => Err(s.app.settings_autostart_acl_foreign.into()),
+                    TaskStatus::InvalidConfiguration => Ok(s.app.settings_autostart_acl_partial),
                 }
             })();
             app.refresh_autostart_settings();
@@ -1081,11 +1165,12 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 collector.set_cpu_use_utility(next);
             }
             if let Some(ui) = &mut app.ui {
+                let s = velt_core::i18n::strings();
                 ui.cpu_use_utility = next;
                 ui.show_toast(if next {
-                    "已切换为按处理器效用计算 CPU 占用"
+                    s.app.settings_cpu_utility_on
                 } else {
-                    "已切换为标准 CPU 占用计算"
+                    s.app.settings_cpu_utility_off
                 });
             }
         }
@@ -1096,32 +1181,33 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             } else {
                 remove_taskmgr_replacement()
             };
+            let s = velt_core::i18n::strings();
             let msg = match res {
                 Ok(outcome) => {
                     if let Some(ui) = &mut app.ui {
                         ui.ifeo_enabled = is_taskmgr_replaced();
                     }
                     if target {
-                        "已设为系统默认任务管理器".to_string()
+                        s.app.settings_taskmgr_replaced.to_string()
                     } else if outcome == IfeoRemoveOutcome::Foreign {
-                        "任务管理器已由其他程序接管，未作更改".to_string()
+                        s.app.settings_taskmgr_foreign_unchanged.to_string()
                     } else {
-                        "已关闭此程序的任务管理器替换".to_string()
+                        s.app.settings_taskmgr_restored.to_string()
                     }
                 }
                 Err(CoreError::AccessDenied) => {
                     if app.request_elevated_takeover(Some(hwnd)) {
-                        "需要管理员权限，已请求 UAC 提权".to_string()
+                        s.app.settings_taskmgr_uac_requested.to_string()
                     } else {
-                        "需要管理员权限才能更改默认任务管理器".to_string()
+                        s.app.settings_taskmgr_need_admin.to_string()
                     }
                 }
                 Err(CoreError::Win32(code))
                     if code == windows::Win32::Foundation::ERROR_ALREADY_EXISTS.0 =>
                 {
-                    "任务管理器已由其他程序接管，请先关闭原设置".to_string()
+                    s.app.settings_taskmgr_foreign_close_first.to_string()
                 }
-                Err(e) => super::fmt_err("更改默认任务管理器失败", &e),
+                Err(e) => super::fmt_err(s.errors.change_taskmgr_failed, &e),
             };
             if let Some(ui) = &mut app.ui {
                 ui.show_toast(msg);
@@ -1137,15 +1223,16 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 (st.settings_dirty, st.settings_warning())
             };
             if let Some(ui) = &mut app.ui {
+                let s = velt_core::i18n::strings();
                 ui.default_run_as_admin = admin;
                 ui.default_permission_pending = pending;
                 ui.settings_warning = warning;
                 ui.show_toast(if warning.is_some() {
-                    "默认运行权限未保存，请重试或导出备份"
+                    s.app.settings_admin_default_unsaved
                 } else if admin {
-                    "保存后，下次手动启动将请求 Windows 管理员确认"
+                    s.app.settings_admin_default_on_saved
                 } else {
-                    "保存后，下次手动启动不主动提权"
+                    s.app.settings_admin_default_off_saved
                 });
             }
         }
@@ -1159,16 +1246,17 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         }
         UiAction::AddRule => {
             if let Some(ui) = &mut app.ui {
+                let s = velt_core::i18n::strings();
                 let pat = ui.rule_input.trim().to_owned();
                 if pat.is_empty() {
-                    ui.show_toast("请输入进程名 (如 chrome.exe)");
+                    ui.show_toast(s.app.settings_rule_enter_name);
                 } else {
                     let Some(next_id) = velt_core::allocate_rule_id(&ui.rules) else {
-                        ui.show_toast("无法再添加规则，已有规则仍可使用");
+                        ui.show_toast(s.app.settings_rule_limit_reached);
                         return Some(DispatchFlow::Continue);
                     };
                     if ui.rule_action_idx % 3 == 2 && ui.rule_memory_threshold().is_none() {
-                        ui.show_toast("请输入有效的内存阈值（MB），至少为 1");
+                        ui.show_toast(s.app.settings_rule_invalid_mem_mb);
                         return Some(DispatchFlow::Continue);
                     }
                     let action = ui.current_rule_action();
@@ -1184,7 +1272,11 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                     if let Some(tx) = &app.maintenance {
                         tx.send(Maintenance::Rules(app.rules.clone()));
                     }
-                    ui.show_toast(super::concat_str("已添加规则: ", &pat, ""));
+                    ui.show_toast(super::concat_str(
+                        s.app.settings_rule_added_prefix,
+                        &pat,
+                        "",
+                    ));
                 }
             }
         }
@@ -1211,7 +1303,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                     tx.send(Maintenance::Rules(app.rules.clone()));
                 }
                 ui.show_toast(super::concat_str(
-                    "已删除规则: ",
+                    velt_core::i18n::strings().app.settings_rule_deleted_prefix,
                     &removed.process_pattern,
                     "",
                 ));
@@ -1227,12 +1319,13 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             app.state.leak_detector.set_enabled(enabled);
             app.state.view_rev = app.state.view_rev.wrapping_add(1);
             if let Some(ui) = &mut app.ui {
+                let s = velt_core::i18n::strings();
                 ui.leak_detection_enabled = enabled;
                 ui.sync_anomaly_notifications(&app.state.leak_detector);
                 ui.show_toast(if enabled {
-                    "已开启进程异常检测"
+                    s.app.settings_anomaly_detection_on
                 } else {
-                    "已关闭进程异常检测"
+                    s.app.settings_anomaly_detection_off
                 });
             }
         }
@@ -1244,11 +1337,12 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 st.settings.hover_pause_sort
             };
             if let Some(ui) = &mut app.ui {
+                let s = velt_core::i18n::strings();
                 ui.hover_pause_sort = enabled;
                 ui.show_toast(if enabled {
-                    "已开启悬停暂停排序"
+                    s.app.settings_hover_pause_sort_on
                 } else {
-                    "已关闭悬停暂停排序"
+                    s.app.settings_hover_pause_sort_off
                 });
             }
         }
@@ -1259,13 +1353,18 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 st.save_settings();
             }
             if let Some(ui) = &mut app.ui {
+                let s = velt_core::i18n::strings();
                 ui.byte_unit = unit;
                 let label = match unit {
-                    velt_core::ByteUnit::Legacy => "传统 (KB/MB/GB)",
-                    velt_core::ByteUnit::BinaryIec => "二进制 IEC (KiB/MiB/GiB)",
-                    velt_core::ByteUnit::DecimalSi => "十进制 SI (kB/MB/GB)",
+                    velt_core::ByteUnit::Legacy => s.app.settings_byte_unit_legacy,
+                    velt_core::ByteUnit::BinaryIec => s.app.settings_byte_unit_iec,
+                    velt_core::ByteUnit::DecimalSi => s.app.settings_byte_unit_si,
                 };
-                ui.show_toast(super::concat_str("字节单位已切换为: ", label, ""));
+                ui.show_toast(super::concat_str(
+                    s.app.settings_byte_unit_switched_prefix,
+                    label,
+                    "",
+                ));
             }
         }
         UiAction::OpenColPicker => {
@@ -1312,7 +1411,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 ui.show_col_net = defaults.proc_col_net;
                 ui.show_col_threads = defaults.proc_col_threads;
                 ui.proc_extra_cols = defaults.proc_extra_cols;
-                ui.show_toast("已恢复默认进程列");
+                ui.show_toast(velt_core::i18n::strings().app.settings_proc_cols_reset);
             }
         }
         UiAction::RestoreLeakIgnored(idx) => {
@@ -1333,7 +1432,11 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                     if idx < ui.leak_ignored_processes.len() {
                         ui.leak_ignored_processes.remove(idx);
                     }
-                    ui.show_toast(super::concat_str("已恢复监测 ", &name, ""));
+                    ui.show_toast(super::concat_str(
+                        velt_core::i18n::strings().app.settings_leak_restored_prefix,
+                        &name,
+                        "",
+                    ));
                 }
             }
         }
@@ -1347,7 +1450,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             app.state.view_rev = app.state.view_rev.wrapping_add(1);
             if let Some(ui) = &mut app.ui {
                 ui.leak_ignored_processes.clear();
-                ui.show_toast("已清空资源泄漏忽略列表");
+                ui.show_toast(velt_core::i18n::strings().app.settings_leak_ignored_cleared);
             }
         }
         UiAction::WinMinimize => {

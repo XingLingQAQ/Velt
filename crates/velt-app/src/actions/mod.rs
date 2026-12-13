@@ -298,7 +298,7 @@ pub(crate) fn dispatch(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Disp
     };
     handled.unwrap_or_else(|| {
         if let Some(ui) = &mut app.ui {
-            ui.show_toast("当前操作未能由对应页面处理，请重新选择目标");
+            ui.show_toast(velt_core::i18n::strings().app.action_unhandled_for_page);
         }
         DispatchFlow::ReturnEarly
     })

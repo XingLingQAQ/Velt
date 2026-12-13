@@ -59,7 +59,12 @@ pub(crate) fn check_system_path_anomaly(exe_path: &str, process_name: &str) -> O
     {
         None
     } else {
-        Some("非常规目录运行的系统同名进程".to_owned())
+        Some(
+            crate::i18n::strings()
+                .core
+                .trust_unusual_system_name
+                .to_owned(),
+        )
     }
 }
 

@@ -68,80 +68,106 @@ fn format_rate_mb_s(bps: u64) -> String {
 }
 
 pub fn format_process_row_detail(row: &ProcessRow) -> String {
-    let status = row.status_label().unwrap_or("运行中");
+    let i18n = velt_core::i18n::strings();
+    let s = &i18n.state;
+    let status = row.status_label().unwrap_or(i18n.common.running);
     let mem_mb = row.memory_bytes as f64 / (1024.0 * 1024.0);
     let disk_mb = row.disk_bytes_per_sec as f64 / (1024.0 * 1024.0);
     let net_mb = row.net_bps as f64 / (1024.0 * 1024.0);
     format!(
-        "{}\tPID: {}\t状态: {}\tCPU: {:.1}%\tGPU: {:.1}%\t内存: {:.1} MB\t磁盘: {:.2} MB/s\t网络: {:.2} MB/s\t线程: {}\t句柄: {}",
+        "{}\tPID: {}\t{}: {}\tCPU: {:.1}%\tGPU: {:.1}%\t{}: {:.1} MB\t{}: {:.2} MB/s\t{}: {:.2} MB/s\t{}: {}\t{}: {}",
         row.name,
         row.pid,
+        s.csv_col_status,
         status,
         Fixed::new(row.cpu_percent),
         Fixed::new(row.gpu_percent),
+        s.csv_col_memory,
         Fixed::new(mem_mb),
+        s.csv_col_disk,
         Fixed::new(disk_mb),
+        s.csv_col_network,
         Fixed::new(net_mb),
+        s.csv_col_threads,
         row.threads,
+        s.csv_col_handles,
         row.handles
     )
 }
 
 pub fn format_service_row_detail(svc: &ServiceInfo) -> String {
+    let s = &velt_core::i18n::strings().state;
     let pid = svc.pid.map_or_else(|| "—".to_owned(), |p| p.to_string());
     format!(
-        "{}\t{}\tPID: {}\t状态: {}\t启动类型: {}",
+        "{}\t{}\tPID: {}\t{}: {}\t{}: {}",
         svc.name,
         svc.display_name,
         pid,
+        s.csv_col_status,
         service_status_label(svc.status),
+        s.csv_col_start_type,
         service_start_type_label(svc.start_type)
     )
 }
 
 pub fn format_startup_row_detail(item: &StartupItem) -> String {
+    let i18n = velt_core::i18n::strings();
+    let s = &i18n.state;
     let state = if item.enabled {
-        "已启用"
+        i18n.common.enabled
     } else {
-        "已禁用"
+        i18n.common.disabled
     };
     format!(
-        "{}\t来源: {}\t状态: {}\t命令: {}",
+        "{}\t{}: {}\t{}: {}\t{}: {}",
         item.name,
+        s.csv_col_source,
         startup_source_label(item.source),
+        s.csv_col_status,
         state,
+        s.csv_col_command,
         item.command
     )
 }
 
 pub fn format_port_row_detail(port: &ListeningPort) -> String {
+    let s = &velt_core::i18n::strings().state;
     let proto = port_protocol_label(port);
     format!(
-        "{}\t{}:{}\t状态: {}\tPID: {}\t进程: {}",
-        proto, port.local_addr, port.local_port, port.state, port.pid, port.process_name
+        "{}\t{}:{}\t{}: {}\tPID: {}\t{}: {}",
+        proto,
+        port.local_addr,
+        port.local_port,
+        s.csv_col_status,
+        port.state,
+        port.pid,
+        s.csv_col_process,
+        port.process_name
     )
 }
 
 fn service_status_label(status: ServiceStatus) -> &'static str {
+    let i18n = velt_core::i18n::strings();
     match status {
-        ServiceStatus::Running => "运行中",
-        ServiceStatus::Stopped => "已停止",
-        ServiceStatus::Paused => "已暂停",
-        ServiceStatus::StartPending => "正在启动",
-        ServiceStatus::StopPending => "正在停止",
-        ServiceStatus::Other(_) => "其他",
+        ServiceStatus::Running => i18n.common.running,
+        ServiceStatus::Stopped => i18n.state.svc_status_stopped,
+        ServiceStatus::Paused => i18n.state.svc_status_paused,
+        ServiceStatus::StartPending => i18n.state.svc_status_start_pending,
+        ServiceStatus::StopPending => i18n.state.svc_status_stop_pending,
+        ServiceStatus::Other(_) => i18n.common.other,
     }
 }
 
 fn service_start_type_label(start_type: ServiceStartType) -> &'static str {
+    let i18n = velt_core::i18n::strings();
     match start_type {
-        ServiceStartType::Auto => "自动",
-        ServiceStartType::AutoDelayed => "自动 (延迟)",
-        ServiceStartType::Manual => "手动",
-        ServiceStartType::Disabled => "已禁用",
-        ServiceStartType::Boot => "引导",
-        ServiceStartType::System => "系统",
-        ServiceStartType::Unknown => "未知",
+        ServiceStartType::Auto => i18n.state.svc_start_auto,
+        ServiceStartType::AutoDelayed => i18n.state.svc_start_auto_delayed,
+        ServiceStartType::Manual => i18n.state.svc_start_manual,
+        ServiceStartType::Disabled => i18n.common.disabled,
+        ServiceStartType::Boot => i18n.state.svc_start_boot,
+        ServiceStartType::System => i18n.state.svc_start_system,
+        ServiceStartType::Unknown => i18n.common.unknown,
     }
 }
 
@@ -149,7 +175,7 @@ fn startup_source_label(source: StartupSource) -> &'static str {
     match source {
         StartupSource::RegistryCurrentUser => "HKCU Run",
         StartupSource::RegistryLocalMachine => "HKLM Run",
-        StartupSource::StartupFolder => "启动文件夹",
+        StartupSource::StartupFolder => velt_core::i18n::strings().state.startup_folder,
     }
 }
 
@@ -185,27 +211,29 @@ pub fn export_processes_csv(items: &[ProcessListItem], cols: ProcessCsvColumns) 
 }
 
 fn export_rows<'a>(rows: impl Iterator<Item = &'a ProcessRow>, cols: ProcessCsvColumns) -> String {
+    let i18n = velt_core::i18n::strings();
+    let s = &i18n.state;
     let mut out = String::from(UTF8_BOM);
-    let mut headers = vec!["名称"];
+    let mut headers = vec![s.csv_col_name];
     if cols.show_pid {
         headers.push("PID");
     }
     if cols.show_status {
-        headers.push("状态");
+        headers.push(s.csv_col_status);
     }
     headers.push("CPU");
     if cols.show_gpu {
         headers.push("GPU");
     }
-    headers.push("内存");
+    headers.push(s.csv_col_memory);
     if cols.show_disk {
-        headers.push("磁盘");
+        headers.push(s.csv_col_disk);
     }
     if cols.show_net {
-        headers.push("网络");
+        headers.push(s.csv_col_network);
     }
     if cols.show_threads {
-        headers.push("线程");
+        headers.push(s.csv_col_threads);
     }
     push_csv_row(&mut out, &headers);
 
@@ -217,7 +245,7 @@ fn export_rows<'a>(rows: impl Iterator<Item = &'a ProcessRow>, cols: ProcessCsvC
             fields.push(r.pid.to_string());
         }
         if cols.show_status {
-            fields.push(r.status_label().unwrap_or("运行中").to_owned());
+            fields.push(r.status_label().unwrap_or(i18n.common.running).to_owned());
         }
         buf.clear();
         let _ = write!(buf, "{:.1}%", Fixed::new(r.cpu_percent));
@@ -244,10 +272,18 @@ fn export_rows<'a>(rows: impl Iterator<Item = &'a ProcessRow>, cols: ProcessCsvC
 }
 
 pub fn export_services_csv(services: &[&ServiceInfo]) -> String {
+    let s = &velt_core::i18n::strings().state;
     let mut out = String::from(UTF8_BOM);
     push_csv_row(
         &mut out,
-        &["服务名", "显示名称", "PID", "状态", "启动类型", "描述"],
+        &[
+            s.csv_col_service_name,
+            s.csv_col_display_name,
+            "PID",
+            s.csv_col_status,
+            s.csv_col_start_type,
+            s.csv_col_description,
+        ],
     );
     for svc in services {
         let pid = svc.pid.map_or_else(String::new, |p| p.to_string());
@@ -267,13 +303,23 @@ pub fn export_services_csv(services: &[&ServiceInfo]) -> String {
 }
 
 pub fn export_startup_csv(items: &[StartupItem]) -> String {
+    let i18n = velt_core::i18n::strings();
+    let s = &i18n.state;
     let mut out = String::from(UTF8_BOM);
-    push_csv_row(&mut out, &["名称", "来源", "状态", "命令"]);
+    push_csv_row(
+        &mut out,
+        &[
+            s.csv_col_name,
+            s.csv_col_source,
+            s.csv_col_status,
+            s.csv_col_command,
+        ],
+    );
     for item in items {
         let state = if item.enabled {
-            "已启用"
+            i18n.common.enabled
         } else {
-            "已禁用"
+            i18n.common.disabled
         };
         push_csv_row(
             &mut out,
@@ -289,10 +335,18 @@ pub fn export_startup_csv(items: &[StartupItem]) -> String {
 }
 
 pub fn export_ports_csv(ports: &[&ListeningPort]) -> String {
+    let s = &velt_core::i18n::strings().state;
     let mut out = String::from(UTF8_BOM);
     push_csv_row(
         &mut out,
-        &["协议", "本地地址", "本地端口", "状态", "PID", "进程"],
+        &[
+            s.csv_col_protocol,
+            s.csv_col_local_addr,
+            s.csv_col_local_port,
+            s.csv_col_status,
+            "PID",
+            s.csv_col_process,
+        ],
     );
     for port in ports {
         let proto = port_protocol_label(port);

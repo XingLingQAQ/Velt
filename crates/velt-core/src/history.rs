@@ -371,20 +371,21 @@ impl HistoryStore {
     }
 
     pub(crate) fn decode_reader(mut reader: impl Read, file_len: Option<u64>) -> Self {
+        let s = &crate::i18n::strings().core;
         let mut header = [0u8; 8];
         if reader.read_exact(&mut header).is_err() || &header[0..4] != MAGIC {
-            return Self::read_only("历史文件头无效或无法读取");
+            return Self::read_only(s.history_invalid_header);
         }
         let ver = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
         let (record_bytes, top_count) = match ver {
             VERSION_V1 => (RECORD_BYTES_V1, 3usize),
             VERSION_V2 => (RECORD_BYTES_V2, 5usize),
             VERSION_V3 => (RECORD_BYTES_V3, 5usize),
-            _ => return Self::read_only("不支持的历史文件版本"),
+            _ => return Self::read_only(s.history_unsupported_version),
         };
         let max_bytes = 8 + MAX_HISTORY_ENTRIES as u64 * record_bytes as u64;
         if file_len.is_some_and(|len| len > max_bytes) {
-            return Self::read_only("历史记录超过当前版本容量");
+            return Self::read_only(s.history_exceeds_capacity);
         }
         let expected = file_len
             .and_then(|len| len.checked_sub(8))
@@ -402,12 +403,12 @@ impl HistoryStore {
                 Ok(0) if file_len.is_none_or(|len| len == consumed) => break,
                 Ok(1) => (),
                 _ => {
-                    store.load_issue = Some("历史文件未能完整读取");
+                    store.load_issue = Some(s.history_incomplete_read);
                     break;
                 }
             }
             if reader.read_exact(&mut chunk[1..record_bytes]).is_err() {
-                store.load_issue = Some("历史记录被截断，仅显示完整部分");
+                store.load_issue = Some(s.history_truncated);
                 break;
             }
             consumed += record_bytes as u64;
@@ -421,7 +422,7 @@ impl HistoryStore {
                     0 if net_kbps == 0 => None,
                     1 => Some(net_kbps),
                     _ => {
-                        store.load_issue = Some("历史记录网络采样标记无效");
+                        store.load_issue = Some(s.history_invalid_net_flag);
                         break;
                     }
                 }
@@ -439,11 +440,11 @@ impl HistoryStore {
             for tp in top_processes.iter_mut().take(top_count) {
                 let nlen = chunk[off] as usize;
                 if nlen > 23 {
-                    store.load_issue = Some("历史记录名称长度无效");
+                    store.load_issue = Some(s.history_invalid_name_len);
                     break 'records;
                 }
                 let Ok(name) = std::str::from_utf8(&chunk[off + 1..off + 1 + nlen]) else {
-                    store.load_issue = Some("历史记录名称编码无效");
+                    store.load_issue = Some(s.history_invalid_name_utf8);
                     break 'records;
                 };
                 let name = name.to_owned();
@@ -478,23 +479,24 @@ impl HistoryStore {
 
     pub fn load() -> Self {
         let Some(path) = history_file_path() else {
-            return Self::read_only("无法确定历史文件位置");
+            return Self::read_only(crate::i18n::strings().core.history_path_unavailable);
         };
         Self::load_from_path(&path)
     }
 
     pub fn load_from_path(path: &Path) -> Self {
+        let s = &crate::i18n::strings().core;
         let file = match std::fs::File::open(path) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::new(),
-            Err(_) => return Self::read_only("历史文件无法打开"),
+            Err(_) => return Self::read_only(s.history_open_failed),
         };
         let Ok(meta) = file.metadata() else {
-            return Self::read_only("无法读取历史文件信息");
+            return Self::read_only(s.history_meta_failed);
         };
         let file_len = meta.len();
         if file_len > MAX_HISTORY_FILE_BYTES || !meta.is_file() {
-            return Self::read_only("历史文件类型或大小异常");
+            return Self::read_only(s.history_invalid_file_type_or_size);
         }
         let mut store = Self::decode_reader(BufReader::new(file.take(file_len)), Some(file_len));
         store.prune_before(now_unix_secs());
@@ -530,8 +532,9 @@ impl HistoryStore {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        let path =
-            history_file_path().ok_or_else(|| std::io::Error::other("无法确定历史文件位置"))?;
+        let path = history_file_path().ok_or_else(|| {
+            std::io::Error::other(crate::i18n::strings().core.history_path_unavailable)
+        })?;
         self.save_to_path(&path)
     }
 }

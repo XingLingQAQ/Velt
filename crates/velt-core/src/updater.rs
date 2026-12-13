@@ -124,9 +124,15 @@ fn last_win32_error_code() -> u32 {
     unsafe { windows::Win32::Foundation::GetLastError().0 }
 }
 
+fn fmt_win32_error(code: u32) -> String {
+    format!(
+        "{}{code}",
+        crate::i18n::strings().core.updater_win32_error_prefix
+    )
+}
+
 fn last_win32_error() -> String {
-    let code = last_win32_error_code();
-    format!("Win32 错误 {code}")
+    fmt_win32_error(last_win32_error_code())
 }
 
 fn is_retryable_winhttp_error(code: u32) -> bool {
@@ -203,7 +209,7 @@ fn winhttp_get_bytes_with_proxy(
         ));
         if session.0.is_null() {
             let code = last_win32_error_code();
-            return Err((code, format!("Win32 错误 {code}")));
+            return Err((code, fmt_win32_error(code)));
         }
         let _ = WinHttpSetTimeouts(session.0, 5_000, 5_000, 15_000, 15_000);
 
@@ -216,7 +222,7 @@ fn winhttp_get_bytes_with_proxy(
         ));
         if connect.0.is_null() {
             let code = last_win32_error_code();
-            return Err((code, format!("Win32 错误 {code}")));
+            return Err((code, fmt_win32_error(code)));
         }
 
         let path_w = to_wide_null(&parsed.path_and_query);
@@ -236,7 +242,7 @@ fn winhttp_get_bytes_with_proxy(
         ));
         if request.0.is_null() {
             let code = last_win32_error_code();
-            return Err((code, format!("Win32 错误 {code}")));
+            return Err((code, fmt_win32_error(code)));
         }
 
         let headers_w: Option<Vec<u16>> =
@@ -244,11 +250,11 @@ fn winhttp_get_bytes_with_proxy(
         let headers_slice: Option<&[u16]> = headers_w.as_deref();
         if WinHttpSendRequest(request.0, headers_slice, None, 0, 0, 0).is_err() {
             let code = last_win32_error_code();
-            return Err((code, format!("Win32 错误 {code}")));
+            return Err((code, fmt_win32_error(code)));
         }
         if WinHttpReceiveResponse(request.0, std::ptr::null_mut()).is_err() {
             let code = last_win32_error_code();
-            return Err((code, format!("Win32 错误 {code}")));
+            return Err((code, fmt_win32_error(code)));
         }
 
         let mut status: u32 = 0;
@@ -264,7 +270,7 @@ fn winhttp_get_bytes_with_proxy(
         .is_err()
         {
             let code = last_win32_error_code();
-            return Err((code, format!("Win32 错误 {code}")));
+            return Err((code, fmt_win32_error(code)));
         }
 
         let mut out = Vec::new();
@@ -272,7 +278,7 @@ fn winhttp_get_bytes_with_proxy(
             let mut avail: u32 = 0;
             if WinHttpQueryDataAvailable(request.0, &mut avail).is_err() {
                 let code = last_win32_error_code();
-                return Err((code, format!("Win32 错误 {code}")));
+                return Err((code, fmt_win32_error(code)));
             }
             if avail == 0 {
                 break;
@@ -290,7 +296,7 @@ fn winhttp_get_bytes_with_proxy(
             .is_err()
             {
                 let code = last_win32_error_code();
-                return Err((code, format!("Win32 错误 {code}")));
+                return Err((code, fmt_win32_error(code)));
             }
             out.truncate(start + read as usize);
             if read == 0 {
@@ -697,18 +703,28 @@ pub fn check_latest_release(current_version: &str) -> Result<ReleaseInfo, String
                 return Ok(info);
             }
         }
-        return Err(format!("GitHub API 返回 HTTP {status}"));
+        return Err(format!(
+            "{}{status}",
+            crate::i18n::strings().core.updater_github_http_prefix
+        ));
     } else if status != 404 {
-        return Err(format!("GitHub API 返回 HTTP {status}"));
+        return Err(format!(
+            "{}{status}",
+            crate::i18n::strings().core.updater_github_http_prefix
+        ));
     }
 
     let (tag_status, tag_bytes) =
         winhttp_get_bytes(GITHUB_TAGS_URL, Some("application/vnd.github+json"))?;
+    let s = &crate::i18n::strings().core;
     if tag_status != 200 {
-        return Err(format!("检查更新失败（HTTP {tag_status}）"));
+        return Err(format!(
+            "{}{tag_status}{}",
+            s.updater_check_http_prefix, s.updater_check_http_suffix
+        ));
     }
     let text = String::from_utf8_lossy(&tag_bytes);
-    parse_tags_json(&text, current_version).ok_or_else(|| "未解析到可用版本信息".to_owned())
+    parse_tags_json(&text, current_version).ok_or_else(|| s.updater_no_version_parsed.to_owned())
 }
 
 // Keep the update check and manual release page available, but fail closed at
@@ -716,17 +732,24 @@ pub fn check_latest_release(current_version: &str) -> Result<ReleaseInfo, String
 // Do not enable staging until authenticated metadata and an acknowledged,
 // reversible handoff have been implemented together.
 fn require_authenticated_update() -> Result<(), String> {
-    Err("尚未配置可信发布者签名，已保留当前版本。请从官方发布页核验后手动更新。".into())
+    Err(crate::i18n::strings()
+        .core
+        .updater_untrusted_publisher
+        .into())
 }
 
 pub fn download_and_apply_update(download_url: &str) -> Result<PathBuf, String> {
     require_authenticated_update()?;
     let (status, bytes) = winhttp_get_bytes(download_url, None)?;
+    let s = &crate::i18n::strings().core;
     if status != 200 {
-        return Err(format!("下载更新失败（HTTP {status}）"));
+        return Err(format!(
+            "{}{status}{}",
+            s.updater_download_http_prefix, s.updater_download_http_suffix
+        ));
     }
     if bytes.len() < 64 || &bytes[..2] != b"MZ" {
-        return Err("下载文件校验失败：非有效 Windows 可执行文件".to_owned());
+        return Err(s.updater_invalid_pe.to_owned());
     }
     let current_exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let dir = StagingDir::create(&std::env::temp_dir()).map_err(|e| e.to_string())?;
@@ -828,7 +851,13 @@ fn replace_and_start(
     }
     match start() {
         Ok(true) => fs::remove_file(backup).map_err(|e| e.to_string()),
-        Ok(false) => Err(format!("新版尚未就绪，旧版本已保留在 {}", backup.display())),
+        Ok(false) => Err(format!(
+            "{}{}",
+            crate::i18n::strings()
+                .core
+                .updater_new_version_not_ready_prefix,
+            backup.display()
+        )),
         Err(error) => {
             let original = fs::read(backup).map_err(|e| e.to_string())?;
             atomic_write(current, &original).map_err(|e| e.to_string())?;
@@ -841,7 +870,9 @@ fn replace_and_start(
 pub fn run_update_helper(current: &Path, old_pid: u32) -> Result<(), String> {
     require_authenticated_update()?;
     let helper = std::env::current_exe().map_err(|e| e.to_string())?;
-    let parent = helper.parent().ok_or("无法确定更新目录")?;
+    let parent = helper
+        .parent()
+        .ok_or(crate::i18n::strings().core.updater_dir_unknown)?;
     let _dir = StagingDir::open(parent).map_err(|e| e.to_string())?;
     let new_exe = parent.join("velt-new.exe");
     reject_reparse_path(&new_exe).map_err(|e| e.to_string())?;
@@ -874,7 +905,10 @@ pub fn run_update_helper(current: &Path, old_pid: u32) -> Result<(), String> {
             unsafe { WaitForSingleObject(HANDLE(event.as_raw_handle()), 30_000) } == WAIT_OBJECT_0;
         // SAFETY: child is the owned process handle returned by CreateProcessW.
         match unsafe { WaitForSingleObject(HANDLE(child.as_raw_handle()), 0) } {
-            WAIT_OBJECT_0 => Err("新版本启动失败，已尝试恢复旧版本".to_owned()),
+            WAIT_OBJECT_0 => Err(crate::i18n::strings()
+                .core
+                .updater_launch_failed_restored
+                .to_owned()),
             WAIT_TIMEOUT => Ok(ready),
             _ => Err(std::io::Error::last_os_error().to_string()),
         }

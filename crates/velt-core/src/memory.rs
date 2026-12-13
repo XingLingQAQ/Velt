@@ -160,12 +160,16 @@ pub fn clean_history_file_path() -> Option<std::path::PathBuf> {
 }
 
 fn clean_trigger_from_token(token: &str) -> &'static str {
+    let s = &crate::i18n::strings().core;
     match token.trim().trim_matches('"') {
-        "手动" => "手动",
-        "托盘" => "托盘",
-        "阈值" => "阈值",
-        "定时" => "定时",
-        _ => "手动",
+        "手动" | "Manual" | "manual" => s.trigger_manual,
+        "托盘" | "Tray" | "tray" => s.trigger_tray,
+        "阈值" | "Threshold" | "threshold" => s.trigger_threshold,
+        "定时" | "Scheduled" | "scheduled" => s.trigger_scheduled,
+        "快捷键" | "Hotkey" | "hotkey" => s.trigger_hotkey,
+        "浮窗" | "Overlay" | "Pill" | "pill" => s.trigger_pill,
+        "任务栏" | "Taskbar" | "taskbar" => s.trigger_taskbar,
+        _ => s.trigger_manual,
     }
 }
 
@@ -212,7 +216,10 @@ pub(crate) fn parse_clean_history(content: &str) -> Vec<MemoryCleanLogEntry> {
         else {
             continue;
         };
-        let trigger = extract_json_token(obj, "src").map_or("手动", clean_trigger_from_token);
+        let trigger = extract_json_token(obj, "src").map_or(
+            crate::i18n::strings().core.trigger_manual,
+            clean_trigger_from_token,
+        );
         let before_pct = extract_json_token(obj, "before")
             .and_then(|v| v.parse::<u8>().ok())
             .unwrap_or(0)
@@ -417,20 +424,25 @@ pub(crate) fn compute_report(
     let freed_bytes = before_used.saturating_sub(after_used);
     let before_pct = memory_usage_percent(before_used, total_phys);
     let after_pct = memory_usage_percent(after_used, total_phys);
+    let s = &crate::i18n::strings().core;
     let message = if elevated_needed {
-        "部分清理需要管理员权限，请以管理员身份运行 Velt 后重试".to_owned()
+        s.mem_clean_admin_required.to_owned()
     } else if freed_bytes > 0 {
         format!(
-            "已释放 {}（{}% → {}%）",
+            "{}{}{}{before_pct}{}{after_pct}{}",
+            s.mem_clean_freed_prefix,
             format_freed_bytes(freed_bytes),
-            before_pct,
-            after_pct
+            s.mem_clean_freed_open_paren,
+            s.mem_clean_freed_arrow,
+            s.mem_clean_freed_close_paren,
         )
     } else {
         format!(
-            "已完成{}内存清理（当前占用 {}%）",
+            "{}{}{}{after_pct}{}",
+            s.mem_clean_done_prefix,
             mode_label(mode),
-            after_pct
+            s.mem_clean_done_mid,
+            s.mem_clean_done_suffix,
         )
     };
 
@@ -447,9 +459,10 @@ pub(crate) fn compute_report(
 }
 
 fn mode_label(mode: MemoryCleanMode) -> &'static str {
+    let s = &crate::i18n::strings().core;
     match mode {
-        MemoryCleanMode::Gentle => "温和",
-        MemoryCleanMode::Deep => "深度",
+        MemoryCleanMode::Gentle => s.mem_mode_gentle,
+        MemoryCleanMode::Deep => s.mem_mode_deep,
     }
 }
 

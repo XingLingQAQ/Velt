@@ -195,23 +195,24 @@ impl ProcessRow {
     }
 
     pub fn is_elevated(&self) -> bool {
-        self.integrity == "高" || self.integrity == "系统"
+        velt_core::i18n::is_elevated_integrity(&self.integrity)
     }
 
     /// Estimates power impact level (`0..=4`) from CPU, GPU, and disk activity.
     pub fn power_usage_level(&self) -> (&'static str, u8) {
+        let s = &velt_core::i18n::strings().state;
         let disk_mb = self.disk_bytes_per_sec as f32 / (1024.0 * 1024.0);
         let score = self.cpu_percent + self.gpu_percent * 0.5 + disk_mb * 0.5;
         if score >= 35.0 {
-            ("极高", 4)
+            (s.power_very_high, 4)
         } else if score >= 15.0 {
-            ("高", 3)
+            (s.power_high, 3)
         } else if score >= 4.0 {
-            ("中", 2)
+            (s.power_medium, 2)
         } else if score >= 0.5 {
-            ("低", 1)
+            (s.power_low, 1)
         } else {
-            ("极低", 0)
+            (s.power_very_low, 0)
         }
     }
 
@@ -230,12 +231,13 @@ impl ProcessRow {
     }
 
     pub fn status_label(&self) -> Option<&'static str> {
+        let s = &velt_core::i18n::strings().state;
         if self.is_hung {
-            Some("无响应")
+            Some(s.status_hung)
         } else if self.is_suspended {
-            Some("已挂起")
+            Some(s.status_suspended)
         } else if self.is_efficiency_mode {
-            Some("效率模式")
+            Some(s.status_efficiency_mode)
         } else {
             None
         }
@@ -1991,9 +1993,9 @@ pub enum PortProtoFilter {
 }
 
 impl PortProtoFilter {
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
-            Self::All => "全部协议",
+            Self::All => velt_core::i18n::strings().state.filter_all_protocols,
             Self::Tcp => "TCP",
             Self::TcpV6 => "TCPv6",
             Self::Udp => "UDP",
@@ -2022,9 +2024,9 @@ pub enum PortStateFilter {
 }
 
 impl PortStateFilter {
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
-            Self::All => "全部状态",
+            Self::All => velt_core::i18n::strings().state.filter_all_states,
             Self::Listening => "LISTENING",
             Self::Bound => "BOUND",
         }

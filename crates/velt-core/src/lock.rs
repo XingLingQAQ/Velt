@@ -31,16 +31,17 @@ impl Drop for RmSession {
 }
 
 fn app_type_label(app_type: windows::Win32::System::RestartManager::RM_APP_TYPE) -> &'static str {
+    let s = crate::i18n::strings();
     if app_type == RmMainWindow {
-        "窗口应用"
+        s.core.lock_type_window_app
     } else if app_type == RmOtherWindow {
-        "后台窗口"
+        s.core.lock_type_background_window
     } else if app_type == RmService {
-        "Windows 服务"
+        s.core.lock_type_windows_service
     } else if app_type == RmCritical {
-        "关键进程"
+        s.core.lock_type_critical_process
     } else {
-        "其他"
+        s.common.other
     }
 }
 
@@ -256,18 +257,17 @@ pub fn find_file_lockers(path: &str) -> Result<Vec<FileLockerInfo>, CoreError> {
 }
 
 pub fn format_lock_error(err: &CoreError) -> String {
+    let s = &crate::i18n::strings().core;
     match err {
-        CoreError::AccessDenied => {
-            "权限不足，无法检测受保护路径，请以管理员身份运行后重试".to_owned()
-        }
+        CoreError::AccessDenied => s.lock_err_access_denied.to_owned(),
         CoreError::Win32(code) if *code == ERROR_ACCESS_DENIED.0 => {
-            "权限不足，无法检测受保护路径，请以管理员身份运行后重试".to_owned()
+            s.lock_err_access_denied.to_owned()
         }
         CoreError::Win32(code) if *code == ERROR_INVALID_PARAMETER.0 => {
-            "路径无效或为空，请输入有效的文件或目录路径".to_owned()
+            s.lock_err_invalid_path.to_owned()
         }
-        CoreError::NotFound => "目标路径不存在，请检查路径是否正确".to_owned(),
-        other => format!("查占用失败: {other}"),
+        CoreError::NotFound => s.lock_err_not_found.to_owned(),
+        other => format!("{}{other}", s.lock_err_generic_prefix),
     }
 }
 
@@ -295,7 +295,7 @@ pub fn find_lockers_for_paths(
         list
     };
     if normalized_paths.is_empty() {
-        return Err("路径无效或为空，请输入有效的文件或目录路径".to_owned());
+        return Err(crate::i18n::strings().core.lock_err_invalid_path.to_owned());
     }
 
     let has_dir = normalized_paths.iter().any(|p| Path::new(p).is_dir());
@@ -360,7 +360,7 @@ pub fn find_lockers_for_paths(
                     create_time: proc_item.create_time,
                     process_name: proc_item.name.clone(),
                     service_name: String::new(),
-                    app_type: "进程映像",
+                    app_type: crate::i18n::strings().core.lock_type_process_image,
                     matched_target: target_path.clone(),
                 });
             }
@@ -381,7 +381,7 @@ pub fn find_lockers_for_paths(
                         create_time: *created,
                         process_name: (*name).to_owned(),
                         service_name: String::new(),
-                        app_type: "工作目录占用",
+                        app_type: crate::i18n::strings().core.lock_type_working_dir,
                         matched_target: target_path.clone(),
                     });
                 }

@@ -172,11 +172,12 @@ impl ProcessCategory {
         }
     }
 
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
+        let s = &crate::i18n::strings().core;
         match self {
-            Self::App => "应用",
-            Self::Background => "后台进程",
-            Self::Windows => "Windows 进程",
+            Self::App => s.cat_app,
+            Self::Background => s.cat_background,
+            Self::Windows => s.cat_windows,
         }
     }
 }
@@ -775,13 +776,13 @@ impl SystemCollector {
                     process.is_hung = hung;
                 }
                 process.arch = "x64".to_owned();
-                process.integrity = "中".to_owned();
+                process.integrity = crate::i18n::strings().core.integrity_medium.to_owned();
             } else {
                 process.semantic_tag =
                     semantic::extract_semantic_tag(&process.name, None, None).unwrap_or_default();
                 process.user = "SYSTEM".into();
                 process.arch = "x64".to_owned();
-                process.integrity = "系统".to_owned();
+                process.integrity = crate::i18n::strings().core.integrity_system.to_owned();
             }
             process.category = classify_process_category(
                 process.pid,
@@ -1042,7 +1043,7 @@ impl SystemCollector {
                         process::query_efficiency_mode(process.pid, Some(process.create_time));
                 } else {
                     process.arch = "x64".to_owned();
-                    process.integrity = "中".to_owned();
+                    process.integrity = crate::i18n::strings().core.integrity_medium.to_owned();
                 }
                 if (self.extra_cols_mask & EXTRA_COL_COMMAND_LINE) != 0 {
                     if !self.cmd_cache.contains_key(&key)
@@ -1095,7 +1096,7 @@ impl SystemCollector {
                     semantic::extract_semantic_tag(&process.name, None, None).unwrap_or_default();
                 process.user = "SYSTEM".into();
                 process.arch = "x64".to_owned();
-                process.integrity = "系统".to_owned();
+                process.integrity = crate::i18n::strings().core.integrity_system.to_owned();
             }
             process.category = classify_process_category(
                 process.pid,
@@ -1223,7 +1224,15 @@ fn select_network_summary(
                 a.name.clone(),
                 a.link_speed_bps,
             ),
-            None => (0, 0, "所选网卡已断开".to_owned(), 0),
+            None => (
+                0,
+                0,
+                crate::i18n::strings()
+                    .core
+                    .net_adapter_disconnected
+                    .to_owned(),
+                0,
+            ),
         };
     }
     let hw: Vec<&NetworkAdapterSample> = adapters.iter().filter(|a| a.is_hardware).collect();
@@ -1243,7 +1252,15 @@ fn select_network_summary(
     let label = match active.as_slice() {
         [] => String::new(),
         [only] => only.name.clone(),
-        many => format!("全部网卡 ({})", many.len()),
+        many => {
+            let s = &crate::i18n::strings().core;
+            format!(
+                "{}{}{}",
+                s.net_all_adapters_prefix,
+                many.len(),
+                s.net_all_adapters_suffix
+            )
+        }
     };
     (rx, tx, label, max_link)
 }

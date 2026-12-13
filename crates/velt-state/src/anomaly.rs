@@ -29,14 +29,15 @@ impl AnomalyKind {
         Self::RuleMemory,
     ];
 
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
+        let s = &velt_core::i18n::strings().state;
         match self {
-            Self::Memory => "内存持续增长",
-            Self::Handles => "句柄持续增长",
-            Self::ChildProcesses => "子进程持续增长",
-            Self::Cpu => "持续高 CPU",
-            Self::Hung => "持续无响应",
-            Self::RuleMemory => "内存超过设定值",
+            Self::Memory => s.anomaly_memory,
+            Self::Handles => s.anomaly_handles,
+            Self::ChildProcesses => s.anomaly_child_processes,
+            Self::Cpu => s.anomaly_cpu,
+            Self::Hung => s.anomaly_hung,
+            Self::RuleMemory => s.anomaly_rule_memory,
         }
     }
 
@@ -52,14 +53,15 @@ impl AnomalyKind {
         matches!(self, Self::Memory | Self::RuleMemory)
     }
 
-    pub const fn threshold_label(self) -> &'static str {
+    pub fn threshold_label(self) -> &'static str {
+        let s = &velt_core::i18n::strings().state;
         match self {
-            Self::Memory => "60 秒增长 ≥ 32 MB 且 ≥ 15%",
-            Self::Handles => "60 秒增长 ≥ 200 且 ≥ 15%",
-            Self::ChildProcesses => "60 秒增长 ≥ 6 且 ≥ 50%",
-            Self::Cpu => "≥ 80% 持续 30 秒",
-            Self::Hung => "无响应持续 10 秒",
-            Self::RuleMemory => "超过设定值持续 2 秒",
+            Self::Memory => s.anomaly_criteria_memory,
+            Self::Handles => s.anomaly_criteria_handles,
+            Self::ChildProcesses => s.anomaly_criteria_child_processes,
+            Self::Cpu => s.anomaly_criteria_cpu,
+            Self::Hung => s.anomaly_criteria_hung,
+            Self::RuleMemory => s.anomaly_criteria_rule_memory,
         }
     }
 }
@@ -78,13 +80,14 @@ impl AnomalyPhase {
     pub const fn is_active(self) -> bool {
         matches!(self, Self::Active | Self::Recovering)
     }
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
+        let s = &velt_core::i18n::strings().state;
         match self {
-            Self::WarmingUp => "观察中",
-            Self::Normal => "正常",
-            Self::Pending => "确认中",
-            Self::Active => "持续异常",
-            Self::Recovering => "恢复观察",
+            Self::WarmingUp => s.anomaly_state_warming_up,
+            Self::Normal => s.anomaly_state_normal,
+            Self::Pending => s.anomaly_state_pending,
+            Self::Active => s.anomaly_state_active,
+            Self::Recovering => s.anomaly_state_recovering,
         }
     }
 }

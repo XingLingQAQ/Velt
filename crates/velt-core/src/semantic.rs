@@ -122,23 +122,24 @@ fn extract_chromium_tag(cmd_line: &str) -> Option<String> {
         .split(|c: char| c.is_whitespace() || c == '"' || c == '\'')
         .next()
         .unwrap_or("");
+    let s = &crate::i18n::strings().core;
     let label = match proc_type {
         "gpu-process" => "GPU",
-        "renderer" => "渲染",
+        "renderer" => s.sem_renderer,
         "utility" => {
             if lower.contains("network.mojom.networkservice") {
-                "网络"
+                s.sem_network
             } else if lower.contains("audio.mojom.audioservice") {
-                "音频"
+                s.sem_audio
             } else if lower.contains("storage.mojom.storageservice") {
-                "存储"
+                s.sem_storage
             } else {
-                "实用工具"
+                s.sem_utility
             }
         }
-        "ppapi" | "plugin" => "插件",
-        "crashpad-handler" => "崩溃报告",
-        "extension" => "扩展",
+        "ppapi" | "plugin" => s.sem_plugin,
+        "crashpad-handler" => s.sem_crashpad,
+        "extension" => s.sem_extension,
         _ => return None,
     };
     Some(label.to_owned())

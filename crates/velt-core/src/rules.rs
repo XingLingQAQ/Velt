@@ -46,17 +46,26 @@ impl RuleAction {
 
     pub fn write_label(self, out: &mut String) {
         out.clear();
+        let s = &crate::i18n::strings().core;
         match self {
-            Self::Priority(PriorityClass::Idle) => out.push_str("优先级: 低"),
-            Self::Priority(PriorityClass::BelowNormal) => out.push_str("优先级: 低于正常"),
-            Self::Priority(PriorityClass::Normal) => out.push_str("优先级: 正常"),
-            Self::Priority(PriorityClass::AboveNormal) => out.push_str("优先级: 高于正常"),
-            Self::Priority(PriorityClass::High) => out.push_str("优先级: 高"),
-            Self::Priority(PriorityClass::Realtime) => out.push_str("优先级: 实时"),
-            Self::EcoQoS(true) => out.push_str("开启 EcoQoS"),
-            Self::EcoQoS(false) => out.push_str("关闭 EcoQoS"),
+            Self::Priority(PriorityClass::Idle) => out.push_str(s.rule_priority_idle),
+            Self::Priority(PriorityClass::BelowNormal) => {
+                out.push_str(s.rule_priority_below_normal)
+            }
+            Self::Priority(PriorityClass::Normal) => out.push_str(s.rule_priority_normal),
+            Self::Priority(PriorityClass::AboveNormal) => {
+                out.push_str(s.rule_priority_above_normal)
+            }
+            Self::Priority(PriorityClass::High) => out.push_str(s.rule_priority_high),
+            Self::Priority(PriorityClass::Realtime) => out.push_str(s.rule_priority_realtime),
+            Self::EcoQoS(true) => out.push_str(s.rule_eco_on),
+            Self::EcoQoS(false) => out.push_str(s.rule_eco_off),
             Self::MemoryAlertMb(mb) => {
-                let _ = write!(out, "内存告警 ≥ {mb} MB");
+                let _ = write!(
+                    out,
+                    "{}{mb}{}",
+                    s.rule_mem_alert_prefix, s.rule_mem_alert_suffix
+                );
             }
         }
     }

@@ -69,14 +69,14 @@ impl DiskBusProtocol {
         }
     }
 
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::Nvme => "NVMe",
             Self::Sata => "SATA",
             Self::Usb => "USB",
             Self::Scsi => "SCSI",
             Self::Raid => "RAID",
-            Self::Unknown => "未知",
+            Self::Unknown => crate::i18n::strings().common.unknown,
         }
     }
 }
@@ -94,15 +94,16 @@ pub enum SmartHealthStatus {
 }
 
 impl SmartHealthStatus {
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
+        let s = &crate::i18n::strings().core;
         match self {
-            Self::Healthy => "健康",
-            Self::Warning => "警告",
-            Self::Critical => "异常",
-            Self::ProtectedSkipped => "已跳过（控制器保护）",
-            Self::Sleeping => "已休眠",
-            Self::AccessDenied => "需管理员权限",
-            Self::Unavailable => "不可用",
+            Self::Healthy => s.smart_healthy,
+            Self::Warning => s.smart_warning,
+            Self::Critical => s.smart_critical,
+            Self::ProtectedSkipped => s.smart_protected_skipped,
+            Self::Sleeping => s.smart_sleeping,
+            Self::AccessDenied => s.smart_access_denied,
+            Self::Unavailable => s.smart_unavailable,
         }
     }
 }
@@ -943,7 +944,8 @@ impl SmartIo for WindowsSmartIo {
 }
 
 fn query_disk_smart_health_with(drive_index: u32, io: &impl SmartIo) -> DiskSmartHealth {
-    let default_model = format!("物理磁盘 {drive_index}");
+    let s = &crate::i18n::strings().core;
+    let default_model = format!("{}{drive_index}", s.smart_physical_drive_prefix);
 
     // Open with zero access first to check power state and basic descriptors without waking sleeping drives.
     let meta_handle = match io.open(drive_index, 0) {
@@ -954,7 +956,7 @@ fn query_disk_smart_health_with(drive_index: u32, io: &impl SmartIo) -> DiskSmar
                 model: default_model,
                 protocol: DiskBusProtocol::Unknown,
                 status: SmartHealthStatus::AccessDenied,
-                status_detail: "需要管理员权限才能读取磁盘健康信息".to_owned(),
+                status_detail: s.smart_admin_for_health.to_owned(),
                 remaining_life_percent: None,
                 temperature_celsius: None,
                 power_on_hours: None,
@@ -969,7 +971,7 @@ fn query_disk_smart_health_with(drive_index: u32, io: &impl SmartIo) -> DiskSmar
                 drive_index,
                 default_model,
                 DiskBusProtocol::Unknown,
-                "无法打开物理磁盘设备",
+                s.smart_open_device_failed,
             );
         }
     };
@@ -980,7 +982,7 @@ fn query_disk_smart_health_with(drive_index: u32, io: &impl SmartIo) -> DiskSmar
             drive_index,
             default_model,
             DiskBusProtocol::Unknown,
-            "无法确认磁盘电源状态，已跳过查询",
+            s.smart_power_state_unknown,
         );
     }
     if power_on == Some(false) {
@@ -989,7 +991,7 @@ fn query_disk_smart_health_with(drive_index: u32, io: &impl SmartIo) -> DiskSmar
             model: default_model,
             protocol: DiskBusProtocol::Unknown,
             status: SmartHealthStatus::Sleeping,
-            status_detail: "磁盘处于休眠或停转状态，已跳过查询以避免唤醒".to_owned(),
+            status_detail: s.smart_sleeping_detail.to_owned(),
             remaining_life_percent: None,
             temperature_celsius: None,
             power_on_hours: None,
@@ -1005,7 +1007,7 @@ fn query_disk_smart_health_with(drive_index: u32, io: &impl SmartIo) -> DiskSmar
             drive_index,
             default_model,
             DiskBusProtocol::Unknown,
-            "无法确认磁盘控制器，已跳过查询",
+            s.smart_controller_unknown,
         );
     };
     if is_protected_raid_controller(0, 0, "", "", &controller_driver) {
@@ -1013,7 +1015,7 @@ fn query_disk_smart_health_with(drive_index: u32, io: &impl SmartIo) -> DiskSmar
             drive_index,
             default_model,
             DiskBusProtocol::Unknown,
-            "已跳过此磁盘的健康查询，以保护设备",
+            s.smart_protected_device_detail,
         );
         health.status = SmartHealthStatus::ProtectedSkipped;
         return health;
@@ -1024,7 +1026,7 @@ fn query_disk_smart_health_with(drive_index: u32, io: &impl SmartIo) -> DiskSmar
             drive_index,
             default_model,
             DiskBusProtocol::Unknown,
-            "无法确认磁盘控制器，已跳过查询",
+            s.smart_controller_unknown,
         );
     };
     let model = if raw_model.is_empty() {
@@ -1040,7 +1042,7 @@ fn query_disk_smart_health_with(drive_index: u32, io: &impl SmartIo) -> DiskSmar
             drive_index,
             model,
             protocol,
-            "无法确认磁盘控制器，已跳过查询",
+            s.smart_controller_unknown,
         );
     }
 
@@ -1051,7 +1053,7 @@ fn query_disk_smart_health_with(drive_index: u32, io: &impl SmartIo) -> DiskSmar
             model,
             protocol,
             status: SmartHealthStatus::ProtectedSkipped,
-            status_detail: "检测到 Intel RST / VMD 或 RAID 控制器，已安全跳过底层查询".to_owned(),
+            status_detail: s.smart_raid_controller_detail.to_owned(),
             remaining_life_percent: None,
             temperature_celsius: None,
             power_on_hours: None,
@@ -1073,7 +1075,7 @@ fn query_disk_smart_health_with(drive_index: u32, io: &impl SmartIo) -> DiskSmar
                 model,
                 protocol,
                 status: SmartHealthStatus::AccessDenied,
-                status_detail: "需要管理员权限才能读取 S.M.A.R.T. 健康详情".to_owned(),
+                status_detail: s.smart_admin_for_smart.to_owned(),
                 remaining_life_percent: None,
                 temperature_celsius: None,
                 power_on_hours: None,
@@ -1088,7 +1090,7 @@ fn query_disk_smart_health_with(drive_index: u32, io: &impl SmartIo) -> DiskSmar
                 drive_index,
                 model,
                 protocol,
-                "设备不支持读写句柄访问",
+                s.smart_rw_unsupported,
             );
         }
     };
@@ -1098,7 +1100,7 @@ fn query_disk_smart_health_with(drive_index: u32, io: &impl SmartIo) -> DiskSmar
             drive_index,
             model,
             protocol,
-            "无法确认磁盘处于工作状态，已跳过查询",
+            s.smart_active_state_unknown,
         );
     }
     let fallback_temp = io.temperature(&io_handle);
@@ -1137,7 +1139,7 @@ fn query_disk_smart_health_with(drive_index: u32, io: &impl SmartIo) -> DiskSmar
                     model,
                     protocol,
                     status: SmartHealthStatus::AccessDenied,
-                    status_detail: "需要管理员权限才能读取 NVMe 健康日志".to_owned(),
+                    status_detail: s.smart_admin_for_nvme.to_owned(),
                     remaining_life_percent: None,
                     temperature_celsius: fallback_temp,
                     power_on_hours: None,
@@ -1189,7 +1191,7 @@ fn query_disk_smart_health_with(drive_index: u32, io: &impl SmartIo) -> DiskSmar
             model,
             protocol,
             status,
-            status_detail: "仅支持基础健康与温度".to_owned(),
+            status_detail: s.smart_basic_health_temp_only.to_owned(),
             remaining_life_percent: None,
             temperature_celsius: fallback_temp,
             power_on_hours: None,
@@ -1200,12 +1202,7 @@ fn query_disk_smart_health_with(drive_index: u32, io: &impl SmartIo) -> DiskSmar
         };
     }
 
-    DiskSmartHealth::unavailable(
-        drive_index,
-        model,
-        protocol,
-        "当前设备或桥接芯片未暴露 S.M.A.R.T. 数据",
-    )
+    DiskSmartHealth::unavailable(drive_index, model, protocol, s.smart_bridge_no_smart)
 }
 
 #[cfg(test)]

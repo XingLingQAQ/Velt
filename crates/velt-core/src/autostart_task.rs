@@ -85,18 +85,23 @@ pub enum TaskQueryStage {
 
 impl TaskQueryStage {
     pub fn label(self) -> &'static str {
+        let s = &crate::i18n::strings().core;
         match self {
-            Self::ValidatePath => "检查程序位置",
-            Self::ReadCurrentUser => "读取当前账户",
+            Self::ValidatePath => s.autostart_stage_validate_path,
+            Self::ReadCurrentUser => s.autostart_stage_read_user,
             Self::InitializeCom | Self::CreateService | Self::ConnectService | Self::OpenFolder => {
-                "连接启动服务"
+                s.autostart_stage_connect_service
             }
-            Self::ReadTask | Self::ReadDefinition | Self::ReadBinding => "读取启动项",
-            Self::ResolvePrincipal | Self::ResolveTrigger => "确认启动账户",
-            Self::ReadConfiguration | Self::ReadEnabled => "读取启动设置",
-            Self::WriteDefinition | Self::RegisterTask | Self::SetEnabled => "保存启动设置",
-            Self::RepairSecurity => "更新访问权限",
-            Self::RemoveTask => "移除启动项",
+            Self::ReadTask | Self::ReadDefinition | Self::ReadBinding => {
+                s.autostart_stage_read_task
+            }
+            Self::ResolvePrincipal | Self::ResolveTrigger => s.autostart_stage_resolve_account,
+            Self::ReadConfiguration | Self::ReadEnabled => s.autostart_stage_read_config,
+            Self::WriteDefinition | Self::RegisterTask | Self::SetEnabled => {
+                s.autostart_stage_save_config
+            }
+            Self::RepairSecurity => s.autostart_stage_repair_security,
+            Self::RemoveTask => s.autostart_stage_remove_task,
         }
     }
 }
@@ -119,10 +124,12 @@ impl TaskQueryError {
 
 impl std::fmt::Display for TaskQueryError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let s = &crate::i18n::strings().core;
         write!(
             f,
-            "{}失败（0x{:08X}）",
+            "{}{} (0x{:08X})",
             self.stage.label(),
+            s.autostart_error_suffix,
             self.code.0 as u32
         )
     }

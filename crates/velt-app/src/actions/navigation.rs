@@ -27,9 +27,12 @@ pub(crate) fn confirm_restart_explorer(app: &mut VeltApp) {
         .as_ref()
         .map(|s| explorer_pids(&s.processes))
         .unwrap_or_default();
-    app.run_task(move || match restart_explorer(&pids) {
-        Ok(()) => "已重启资源管理器".to_owned(),
-        Err(e) => super::fmt_err("重启资源管理器失败", &e),
+    app.run_task(move || {
+        let i18n = velt_core::i18n::strings();
+        match restart_explorer(&pids) {
+            Ok(()) => i18n.app.explorer_restarted.to_owned(),
+            Err(e) => super::fmt_err(i18n.errors.restart_explorer_failed, &e),
+        }
     });
 }
 
@@ -45,14 +48,17 @@ pub(crate) fn submit_run_modal(app: &mut VeltApp) {
     }
     if !cmd.trim().is_empty() {
         let launched = app.launched_command.clone();
-        app.run_task(move || match run_new_task(&cmd, admin) {
-            Ok(()) => {
-                if let Ok(mut slot) = launched.lock() {
-                    *slot = Some(cmd.clone());
+        app.run_task(move || {
+            let i18n = velt_core::i18n::strings();
+            match run_new_task(&cmd, admin) {
+                Ok(()) => {
+                    if let Ok(mut slot) = launched.lock() {
+                        *slot = Some(cmd.clone());
+                    }
+                    super::concat_str(i18n.app.task_launched_prefix, cmd.trim(), "")
                 }
-                super::concat_str("已启动: ", cmd.trim(), "")
+                Err(e) => super::fmt_err(i18n.errors.launch_failed, &e),
             }
-            Err(e) => super::fmt_err("启动失败", &e),
         });
     }
 }
@@ -212,22 +218,23 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 st.settings.selected_net_adapter_luid = *luid;
                 st.save_settings();
             }
+            let s = &velt_core::i18n::strings().app;
             let label = if let Some(target) = *luid {
                 app.state
                     .latest
                     .as_ref()
                     .and_then(|s| s.summary.net_adapters.iter().find(|a| a.luid == target))
                     .map(|a| a.name.clone())
-                    .unwrap_or_else(|| "所选网卡".to_owned())
+                    .unwrap_or_else(|| s.selected_adapter_fallback.to_owned())
             } else {
-                "全部活动网卡".to_owned()
+                s.all_active_adapters.to_owned()
             };
             app.state.select_net_adapter(*luid);
             if let Some(collector) = &app.collector {
                 collector.set_net_adapter(*luid);
             }
             if let Some(ui) = &mut app.ui {
-                ui.show_toast(super::concat_str("网络监控已切换为: ", &label, ""));
+                ui.show_toast(super::concat_str(s.net_monitor_switched_prefix, &label, ""));
             }
             app.ensure_animating(hwnd);
         }
@@ -423,9 +430,10 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                     probe.csv = Some(csv_data);
                     return Some(DispatchFlow::Continue);
                 }
+                let s = velt_core::i18n::strings();
                 let msg = match std::fs::write(&path, csv_data.as_bytes()) {
-                    Ok(()) => super::concat_str("已导出 CSV: ", &path, ""),
-                    Err(e) => super::fmt_err("导出 CSV 失败", &e),
+                    Ok(()) => super::concat_str(s.app.csv_exported_prefix, &path, ""),
+                    Err(e) => super::fmt_err(s.errors.export_csv_failed, &e),
                 };
                 if let Some(ui) = &mut app.ui {
                     ui.show_toast(msg);

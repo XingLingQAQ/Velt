@@ -2450,3 +2450,111 @@ fn meter_fix_cold_cpu_and_nic() {
     assert_eq!(state.active_net_history().unwrap().rx.to_vec(), [0.0]);
     assert_eq!(state.net_histories[&1].rx.len(), 5);
 }
+
+#[test]
+fn english_mode_status_csv_and_anomaly_labels_have_no_cjk() {
+    struct LangGuard(velt_core::i18n::ResolvedLang);
+    impl Drop for LangGuard {
+        fn drop(&mut self) {
+            velt_core::i18n::set_current_lang(self.0);
+        }
+    }
+    let _guard = LangGuard(velt_core::i18n::current_lang());
+    velt_core::i18n::set_current_lang(velt_core::i18n::ResolvedLang::EnUs);
+
+    let has_cjk = |s: &str| s.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+
+    let mut sample = process(42, "demo.exe", 64 * 1024 * 1024, 12.5);
+    sample.is_efficiency_mode = true;
+    let row = ProcessRow::from(&sample);
+    assert_eq!(row.status_label(), Some("Efficiency Mode"));
+
+    let row_detail = format_process_row_detail(&row);
+    assert!(
+        !has_cjk(&row_detail),
+        "CJK leaked in process detail: {row_detail}"
+    );
+
+    let mut app = AppState::new();
+    app.mode = ViewMode::Pro;
+    app.apply_snapshot(Arc::new(snapshot(vec![sample])));
+    let items = app.visible_process_items();
+    let csv = export_processes_csv(
+        &items,
+        ProcessCsvColumns {
+            show_pid: true,
+            show_status: true,
+            show_gpu: true,
+            show_disk: true,
+            show_net: true,
+            show_threads: true,
+        },
+    );
+    assert!(!has_cjk(&csv), "CJK leaked in process CSV: {csv}");
+    assert!(csv.contains("Name,PID,Status,CPU,GPU,Memory"));
+
+    let svc = velt_core::ServiceInfo {
+        name: "Spooler".to_owned(),
+        display_name: "Print Spooler".to_owned(),
+        pid: Some(1234),
+        status: velt_core::ServiceStatus::Running,
+        start_type: velt_core::ServiceStartType::Auto,
+        description: "Print jobs".to_owned(),
+    };
+    let svc_csv = export_services_csv(&[&svc]);
+    assert!(!has_cjk(&svc_csv), "CJK leaked in service CSV: {svc_csv}");
+
+    let startup = velt_core::StartupItem {
+        id: "hkcu:demo".to_owned(),
+        name: "Demo".to_owned(),
+        command: "demo.exe".to_owned(),
+        source: velt_core::StartupSource::StartupFolder,
+        enabled: true,
+    };
+    let st_csv = export_startup_csv(&[startup]);
+    assert!(!has_cjk(&st_csv), "CJK leaked in startup CSV: {st_csv}");
+
+    let p = port(42, "web.exe", 8080);
+    let p_csv = export_ports_csv(&[&p]);
+    assert!(!has_cjk(&p_csv), "CJK leaked in port CSV: {p_csv}");
+
+    for kind in [
+        AnomalyKind::Memory,
+        AnomalyKind::Handles,
+        AnomalyKind::ChildProcesses,
+        AnomalyKind::Cpu,
+        AnomalyKind::Hung,
+        AnomalyKind::RuleMemory,
+    ] {
+        assert!(
+            !has_cjk(kind.label()),
+            "CJK in AnomalyKind: {}",
+            kind.label()
+        );
+        assert!(
+            !has_cjk(kind.threshold_label()),
+            "CJK in AnomalyKind threshold: {}",
+            kind.threshold_label()
+        );
+    }
+    for phase in [
+        AnomalyPhase::WarmingUp,
+        AnomalyPhase::Normal,
+        AnomalyPhase::Pending,
+        AnomalyPhase::Active,
+        AnomalyPhase::Recovering,
+    ] {
+        assert!(
+            !has_cjk(phase.label()),
+            "CJK in AnomalyPhase: {}",
+            phase.label()
+        );
+    }
+    for wk in [watch::AnomalyKind::CpuHigh, watch::AnomalyKind::MemoryTight] {
+        assert!(
+            !has_cjk(wk.label()),
+            "CJK in watch::AnomalyKind: {}",
+            wk.label()
+        );
+    }
+}

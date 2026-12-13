@@ -12,7 +12,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         if app.state.process_watch.stop_watch_by_key(key) {
             app.save_process_watch();
             if let Some(ui) = &mut app.ui {
-                ui.show_toast("已停止观察该进程");
+                ui.show_toast(velt_core::i18n::strings().app.watch_stopped_process);
             }
         }
         return Some(DispatchFlow::Continue);
@@ -24,7 +24,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 ui.watch_selected_prog = 0;
                 ui.watch_selected_run = 0;
                 ui.watch_compare_run = None;
-                ui.show_toast("已移除观察记录");
+                ui.show_toast(velt_core::i18n::strings().app.watch_removed_record);
             }
         }
         return Some(DispatchFlow::Continue);
@@ -101,9 +101,14 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             }
             if let Some(ui) = &mut app.ui {
                 ui.auto_clean_mem_threshold = val;
+                let s = &velt_core::i18n::strings().app;
                 ui.show_toast(match val {
-                    Some(t) => super::fmt_u64("已开启物理内存 ≥ ", t as u64, "% 自动清理"),
-                    None => "已关闭物理内存阈值自动清理".to_owned(),
+                    Some(t) => super::fmt_u64(
+                        s.auto_clean_threshold_on_prefix,
+                        t as u64,
+                        s.auto_clean_threshold_on_suffix,
+                    ),
+                    None => s.auto_clean_threshold_off.to_owned(),
                 });
             }
         }
@@ -116,9 +121,14 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             app.last_interval_clean = mins.map(|_| std::time::Instant::now());
             if let Some(ui) = &mut app.ui {
                 ui.auto_clean_interval_mins = mins;
+                let s = &velt_core::i18n::strings().app;
                 ui.show_toast(match mins {
-                    Some(m) => super::fmt_u64("已开启每 ", m as u64, " 分钟定时清理内存"),
-                    None => "已关闭定时自动清理".to_owned(),
+                    Some(m) => super::fmt_u64(
+                        s.auto_clean_interval_on_prefix,
+                        m as u64,
+                        s.auto_clean_interval_on_suffix,
+                    ),
+                    None => s.auto_clean_interval_off.to_owned(),
                 });
             }
         }

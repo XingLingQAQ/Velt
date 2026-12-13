@@ -4,6 +4,49 @@
 
 #[path = "../../velt-core/src/autostart_task.rs"]
 pub mod autostart_task;
+
+pub(crate) mod i18n {
+    pub(crate) struct CoreStrings {
+        pub(crate) autostart_stage_validate_path: &'static str,
+        pub(crate) autostart_stage_read_user: &'static str,
+        pub(crate) autostart_stage_connect_service: &'static str,
+        pub(crate) autostart_stage_read_task: &'static str,
+        pub(crate) autostart_stage_resolve_account: &'static str,
+        pub(crate) autostart_stage_read_config: &'static str,
+        pub(crate) autostart_stage_save_config: &'static str,
+        pub(crate) autostart_stage_repair_security: &'static str,
+        pub(crate) autostart_stage_remove_task: &'static str,
+        pub(crate) autostart_error_suffix: &'static str,
+        pub(crate) file_ops_reparse_unsupported: &'static str,
+        pub(crate) file_ops_missing_target_dir: &'static str,
+    }
+
+    pub(crate) struct Strings {
+        pub(crate) core: CoreStrings,
+    }
+
+    static SETUP_STRINGS: Strings = Strings {
+        core: CoreStrings {
+            autostart_stage_validate_path: "校验高权限自启程序路径",
+            autostart_stage_read_user: "读取高权限自启当前用户",
+            autostart_stage_connect_service: "连接任务计划服务",
+            autostart_stage_read_task: "读取高权限自启计划任务",
+            autostart_stage_resolve_account: "解析当前用户账户",
+            autostart_stage_read_config: "读取高权限自启配置",
+            autostart_stage_save_config: "保存高权限自启配置",
+            autostart_stage_repair_security: "修复高权限自启访问权限",
+            autostart_stage_remove_task: "删除高权限自启计划任务",
+            autostart_error_suffix: "失败",
+            file_ops_reparse_unsupported: "不支持操作符号链接或重解析点目录",
+            file_ops_missing_target_dir: "缺少目标目录",
+        },
+    };
+
+    #[inline]
+    pub(crate) fn strings() -> &'static Strings {
+        &SETUP_STRINGS
+    }
+}
 mod config;
 mod ops;
 mod painter;

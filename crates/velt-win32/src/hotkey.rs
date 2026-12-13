@@ -16,7 +16,8 @@ pub const HUNTER_HOTKEY_ID: i32 = 0x564E;
 pub fn release_registered_hotkey(hwnd: HWND, id: i32) -> Result<(), &'static str> {
     // SAFETY: called by the owning window thread for a tracked registration.
     unsafe {
-        UnregisterHotKey(Some(hwnd), id).map_err(|_| "未能取消原快捷键，保持原配置")
+        UnregisterHotKey(Some(hwnd), id)
+            .map_err(|_| velt_core::i18n::strings().win32.hotkey_unregister_failed)
     }
 }
 
@@ -49,10 +50,11 @@ pub fn register_free_hotkey(
                 hotkey.key() as u32,
             )
             .map_err(|error| {
+                let s = &velt_core::i18n::strings().win32;
                 if error.code() == ERROR_HOTKEY_ALREADY_REGISTERED.to_hresult() {
-                    "快捷键已被其他程序占用，请换一组"
+                    s.hotkey_already_in_use
                 } else {
-                    "无法启用快捷键，请换一组重试"
+                    s.hotkey_register_failed
                 }
             })?;
         }

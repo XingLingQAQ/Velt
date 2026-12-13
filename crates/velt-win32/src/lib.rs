@@ -320,10 +320,14 @@ pub fn set_caret_timer(hwnd: HWND, active: bool) {
 }
 
 fn dialog_failure(code: u32) -> Option<String> {
+    let s = &velt_core::i18n::strings().win32;
     match code {
         0 => None,
-        0x3003 => Some("文件名或多选路径总长度超限，请减少选择数量".into()),
-        value => Some(format!("文件对话框失败（0x{value:04X}），未执行操作")),
+        0x3003 => Some(s.dialog_buffer_too_small.into()),
+        value => Some(format!(
+            "{}{value:04X}{}",
+            s.dialog_failed_prefix, s.dialog_failed_suffix
+        )),
     }
 }
 fn report_dialog_failure() {
@@ -367,9 +371,10 @@ fn dropped_paths(
 }
 
 pub fn pick_files_dialog(hwnd: HWND) -> Vec<String> {
+    let s = &velt_core::i18n::strings().win32;
     let mut buf = vec![0u16; 32768];
-    let filter = to_wide("所有文件 (*.*)\0*.*\0");
-    let title = to_wide("选择要检查占用的文件（可多选）");
+    let filter = to_wide(s.filter_all_files);
+    let title = to_wide(s.title_pick_lock_files);
     let mut ofn = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: hwnd,
@@ -398,7 +403,7 @@ pub fn pick_files_dialog(hwnd: HWND) -> Vec<String> {
                 break;
             }
             let Ok(path) = String::from_utf16(&buf[start..idx]) else {
-                show_message_box("Velt", "无法无损读取路径，未处理任何文件", true);
+                show_message_box("Velt", s.err_lossless_path_read, true);
                 return Vec::new();
             };
             parts.push(path);
@@ -419,11 +424,10 @@ pub fn pick_files_dialog(hwnd: HWND) -> Vec<String> {
 }
 
 pub fn pick_startup_file_dialog(hwnd: HWND) -> Option<String> {
+    let s = &velt_core::i18n::strings().win32;
     let mut buf = vec![0u16; 32768];
-    let filter = to_wide(
-        "可执行与脚本文件 (*.exe;*.lnk;*.bat;*.cmd;*.vbs;*.ps1)\0*.exe;*.lnk;*.bat;*.cmd;*.vbs;*.ps1\0所有文件 (*.*)\0*.*\0",
-    );
-    let title = to_wide("选择要添加到开机启动的程序或脚本");
+    let filter = to_wide(s.filter_executables_and_scripts);
+    let title = to_wide(s.title_pick_startup_file);
     let mut ofn = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: hwnd,
@@ -441,19 +445,20 @@ pub fn pick_startup_file_dialog(hwnd: HWND) -> Option<String> {
         return None;
     }
     let Some(path) = decode_dialog_path(&buf) else {
-        show_message_box("Velt", "未能完整读取路径", true);
+        show_message_box("Velt", s.err_incomplete_path_read, true);
         return None;
     };
     (!path.is_empty()).then_some(path)
 }
 
 pub fn pick_save_csv_dialog(hwnd: HWND, default_name: &str) -> Option<String> {
+    let s = &velt_core::i18n::strings().win32;
     let mut buf = vec![0u16; 32768];
     for (dst, src) in buf.iter_mut().zip(default_name.encode_utf16()) {
         *dst = src;
     }
-    let filter = to_wide("CSV 文件 (*.csv)\0*.csv\0所有文件 (*.*)\0*.*\0");
-    let title = to_wide("导出当前页为 CSV");
+    let filter = to_wide(s.filter_csv);
+    let title = to_wide(s.title_export_csv);
     let def_ext = to_wide("csv");
     let mut ofn = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
@@ -473,19 +478,20 @@ pub fn pick_save_csv_dialog(hwnd: HWND, default_name: &str) -> Option<String> {
         return None;
     }
     let Some(path) = decode_dialog_path(&buf) else {
-        show_message_box("Velt", "未能完整读取路径", true);
+        show_message_box("Velt", s.err_incomplete_path_read, true);
         return None;
     };
     (!path.is_empty()).then_some(path)
 }
 
 pub fn pick_save_json_dialog(hwnd: HWND, default_name: &str) -> Option<String> {
+    let s = &velt_core::i18n::strings().win32;
     let mut buf = vec![0u16; 32768];
     for (dst, src) in buf.iter_mut().zip(default_name.encode_utf16()) {
         *dst = src;
     }
-    let filter = to_wide("JSON 配置文件 (*.json)\0*.json\0所有文件 (*.*)\0*.*\0");
-    let title = to_wide("导出 Velt 配置文件");
+    let filter = to_wide(s.filter_json_config);
+    let title = to_wide(s.title_export_config);
     let def_ext = to_wide("json");
     let mut ofn = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
@@ -505,16 +511,17 @@ pub fn pick_save_json_dialog(hwnd: HWND, default_name: &str) -> Option<String> {
         return None;
     }
     let Some(path) = decode_dialog_path(&buf) else {
-        show_message_box("Velt", "未能完整读取路径", true);
+        show_message_box("Velt", s.err_incomplete_path_read, true);
         return None;
     };
     (!path.is_empty()).then_some(path)
 }
 
 pub fn pick_open_json_dialog(hwnd: HWND) -> Option<String> {
+    let s = &velt_core::i18n::strings().win32;
     let mut buf = vec![0u16; 32768];
-    let filter = to_wide("JSON 配置文件 (*.json)\0*.json\0所有文件 (*.*)\0*.*\0");
-    let title = to_wide("导入 Velt 配置文件");
+    let filter = to_wide(s.filter_json_config);
+    let title = to_wide(s.title_import_config);
     let mut ofn = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: hwnd,
@@ -532,7 +539,7 @@ pub fn pick_open_json_dialog(hwnd: HWND) -> Option<String> {
         return None;
     }
     let Some(path) = decode_dialog_path(&buf) else {
-        show_message_box("Velt", "未能完整读取路径", true);
+        show_message_box("Velt", s.err_incomplete_path_read, true);
         return None;
     };
     (!path.is_empty()).then_some(path)
@@ -550,7 +557,8 @@ pub fn pick_folder_dialog(hwnd: HWND) -> Option<String> {
             dialog
                 .SetOptions(opts | FOS_PICKFOLDERS | FOS_PATHMUSTEXIST)
                 .ok()?;
-            dialog.SetTitle(w!("选择要检查占用的文件夹")).ok()?;
+            let title = to_wide(velt_core::i18n::strings().win32.title_pick_lock_folder);
+            dialog.SetTitle(PCWSTR(title.as_ptr())).ok()?;
             if dialog.Show(Some(hwnd)).is_err() {
                 return None;
             }
@@ -840,7 +848,12 @@ pub fn show_tray_notification(hwnd: HWND, message: &str) {
         dwInfoFlags: NIIF_INFO | NIIF_NOSOUND,
         ..Default::default()
     };
-    for (dst, src) in data.szInfoTitle.iter_mut().zip("内存清理".encode_utf16()) {
+    for (dst, src) in data.szInfoTitle.iter_mut().zip(
+        velt_core::i18n::strings()
+            .win32
+            .balloon_title_memory_clean
+            .encode_utf16(),
+    ) {
         *dst = src;
     }
     for (dst, src) in data.szInfo[..255].iter_mut().zip(message.encode_utf16()) {
@@ -1111,7 +1124,10 @@ pub fn acquire_single_instance_checked() -> Result<Option<SingleInstanceGuard>, 
             .map_err(|error| error.to_string())?;
         let status = GetLastError();
         if handle.is_invalid() {
-            return Err("单实例锁句柄无效".into());
+            return Err(velt_core::i18n::strings()
+                .win32
+                .err_invalid_single_instance_lock
+                .into());
         }
         let owned = OwnedHandle::from_raw_handle(handle.0);
         if status == ERROR_ALREADY_EXISTS {
@@ -1474,10 +1490,11 @@ fn add_tray_icon(hwnd: HWND) -> bool {
             hIcon: icon,
             ..Default::default()
         };
-        let tip_w = w!("Velt 任务管理器");
-        let tip = tip_w.as_wide();
-        let copy_len = tip.len().min(nid.szTip.len().saturating_sub(1));
-        nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
+        let tip = velt_core::i18n::strings().win32.tray_tooltip;
+        let max_len = nid.szTip.len().saturating_sub(1);
+        for (dst, src) in nid.szTip[..max_len].iter_mut().zip(tip.encode_utf16()) {
+            *dst = src;
+        }
         Shell_NotifyIconW(NIM_ADD, &nid).as_bool()
     }
 }
@@ -1733,6 +1750,37 @@ mod anomaly_tip_tests {
                 .ends_with("0 个异常进程")
         );
     }
+
+    #[test]
+    fn tooltip_in_english_mode_has_no_cjk_characters() {
+        struct LangGuard(velt_core::i18n::ResolvedLang);
+        impl Drop for LangGuard {
+            fn drop(&mut self) {
+                velt_core::i18n::set_current_lang(self.0);
+            }
+        }
+        let _guard = LangGuard(velt_core::i18n::current_lang());
+        velt_core::i18n::set_current_lang(velt_core::i18n::ResolvedLang::EnUs);
+
+        let mut buffer = [0u16; 128];
+        super::write_tray_tip(&mut buffer, Some(42.0), 60.0, 3);
+        let end = buffer.iter().position(|u| *u == 0).unwrap();
+        let text = String::from_utf16(&buffer[..end]).unwrap();
+        assert!(text.contains("CPU 42%"));
+        assert!(text.contains("Mem 60%"));
+        assert!(text.contains("3 anomalies"));
+        assert!(!text.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)));
+
+        super::write_tray_tip(&mut buffer, None, 0.0, 0);
+        let end = buffer.iter().position(|u| *u == 0).unwrap();
+        let pending = String::from_utf16(&buffer[..end]).unwrap();
+        assert!(pending.contains("CPU Sampling..."));
+        assert!(
+            !pending
+                .chars()
+                .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+        );
+    }
 }
 
 fn write_tray_tip(out: &mut [u16; 128], cpu: Option<f32>, mem: f32, anomalies: usize) {
@@ -1754,16 +1802,19 @@ fn write_tray_tip(out: &mut [u16; 128], cpu: Option<f32>, mem: f32, anomalies: u
             Ok(())
         }
     }
+    let w = &velt_core::i18n::strings().win32;
     let mut writer = Tip { out, len: 0 };
     let _ = write!(writer, "Velt · CPU ");
     if let Some(value) = cpu {
         let _ = write!(writer, "{:.0}%", Fixed::new(value));
     } else {
-        let _ = writer.write_str("待采样");
+        let _ = writer.write_str(w.tray_tooltip_pending);
     }
     let _ = write!(
         writer,
-        " · 内存 {mem:.0}% · {anomalies} 个异常进程",
+        "{}{mem:.0}% · {anomalies}{}",
+        w.tray_tooltip_mem_prefix,
+        w.tray_tooltip_anomalies_suffix,
         mem = Fixed::new(mem)
     );
 }
@@ -2605,7 +2656,11 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             if let Some(paths) = paths {
                 state.with_handler(hwnd, |handler| handler.on_files_dropped(hwnd, paths));
             } else {
-                show_message_box("Velt", "无法完整读取拖入路径，未处理任何文件", true);
+                show_message_box(
+                    "Velt",
+                    velt_core::i18n::strings().win32.err_drop_paths_incomplete,
+                    true,
+                );
             }
             LRESULT(0)
         }

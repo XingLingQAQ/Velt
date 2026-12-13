@@ -498,16 +498,17 @@ impl ProcessWatchStore {
     }
 
     pub fn load_from_path(path: &Path) -> Self {
+        let s = &velt_core::i18n::strings().state;
         let file = match std::fs::File::open(path) {
             Ok(file) => file,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Self::new(),
-            Err(_) => return Self::read_only("观察文件无法打开"),
+            Err(_) => return Self::read_only(s.watch_file_open_failed),
         };
         let Ok(meta) = file.metadata() else {
-            return Self::read_only("无法读取观察文件信息");
+            return Self::read_only(s.watch_file_meta_failed);
         };
         if !meta.is_file() || meta.len() > MAX_WATCH_FILE_BYTES {
-            return Self::read_only("观察文件类型或大小异常");
+            return Self::read_only(s.watch_file_invalid_type_or_size);
         }
         let mut bytes = Vec::new();
         if file
@@ -516,9 +517,10 @@ impl ProcessWatchStore {
             .is_err()
             || bytes.len() as u64 != meta.len()
         {
-            return Self::read_only("观察文件未能完整读取");
+            return Self::read_only(s.watch_file_incomplete_read);
         }
-        Self::decode(&bytes).unwrap_or_else(|_| Self::read_only("观察文件损坏或版本不支持"))
+        Self::decode(&bytes)
+            .unwrap_or_else(|_| Self::read_only(s.watch_file_corrupt_or_unsupported))
     }
 
     pub fn save_to_path(&self, path: &Path) -> io::Result<()> {
@@ -966,10 +968,11 @@ pub enum AnomalyKind {
 }
 
 impl AnomalyKind {
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
+        let s = &velt_core::i18n::strings().state;
         match self {
-            Self::CpuHigh => "CPU 持续高负载",
-            Self::MemoryTight => "内存紧张",
+            Self::CpuHigh => s.watch_reason_cpu_high,
+            Self::MemoryTight => s.watch_reason_memory_tight,
         }
     }
 }

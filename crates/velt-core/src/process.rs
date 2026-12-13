@@ -111,12 +111,13 @@ impl IoPriority {
         }
     }
 
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
+        let s = &crate::i18n::strings().core;
         match self {
-            Self::VeryLow => "极低",
-            Self::Low => "低",
-            Self::Normal => "正常",
-            Self::High => "高",
+            Self::VeryLow => s.io_prio_very_low,
+            Self::Low => s.io_prio_low,
+            Self::Normal => s.io_prio_normal,
+            Self::High => s.io_prio_high,
         }
     }
 }
@@ -1304,25 +1305,26 @@ pub fn classify_subprocess_role(cmd_line: &str) -> Option<&'static str> {
         .split(|c: char| c.is_whitespace() || c == '"' || c == '\'')
         .next()
         .unwrap_or("");
+    let s = &crate::i18n::strings().core;
     match proc_type {
-        "gpu-process" => Some("GPU 进程"),
-        "renderer" => Some("渲染进程"),
+        "gpu-process" => Some(s.role_gpu_process),
+        "renderer" => Some(s.role_renderer),
         "utility" => {
             if lower.contains("network.mojom.networkservice") {
-                Some("网络服务")
+                Some(s.role_network_service)
             } else if lower.contains("audio.mojom.audioservice") {
-                Some("音频服务")
+                Some(s.role_audio_service)
             } else if lower.contains("storage.mojom.storageservice") {
-                Some("存储服务")
+                Some(s.role_storage_service)
             } else {
-                Some("实用工具")
+                Some(s.role_utility)
             }
         }
-        "crashpad-handler" => Some("崩溃报告"),
-        "ppapi" => Some("插件进程"),
-        "extension" => Some("扩展程序"),
-        "zygote" => Some("Zygote 进程"),
-        "broker" => Some("代理进程"),
+        "crashpad-handler" => Some(s.role_crashpad),
+        "ppapi" => Some(s.role_plugin),
+        "extension" => Some(s.role_extension),
+        "zygote" => Some(s.role_zygote),
+        "broker" => Some(s.role_broker),
         _ => None,
     }
 }
@@ -1498,14 +1500,15 @@ fn query_token_info(
         if count > 0 {
             // SAFETY: count - 1 is within subauthority bounds.
             let rid = unsafe { *GetSidSubAuthority(label.Label.Sid, count - 1) };
+            let s = &crate::i18n::strings().core;
             if rid >= 0x4000 {
-                "系统".to_owned()
+                s.integrity_system.to_owned()
             } else if rid >= 0x3000 {
-                "高".to_owned()
+                s.integrity_high.to_owned()
             } else if rid >= 0x2000 {
-                "中".to_owned()
+                s.integrity_medium.to_owned()
             } else {
-                "低".to_owned()
+                s.integrity_low.to_owned()
             }
         } else {
             String::new()
@@ -1713,7 +1716,13 @@ pub(crate) fn select_best_window_title(candidates: &[(i32, String)]) -> String {
         }
     }
     if distinct_main > 1 && !best_title.is_empty() {
-        format!("{best_title} (+{} 窗口)", distinct_main - 1)
+        let s = &crate::i18n::strings().core;
+        format!(
+            "{best_title}{}{}{}",
+            s.extra_windows_prefix,
+            distinct_main - 1,
+            s.extra_windows_suffix
+        )
     } else {
         best_title
     }

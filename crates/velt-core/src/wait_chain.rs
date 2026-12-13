@@ -271,20 +271,38 @@ fn wait_summary(
     failed: usize,
     skipped: usize,
 ) -> String {
+    let s = &crate::i18n::strings().core;
     if deadlock {
         return format!(
-            "检测到死锁环 · {nodes} 个等待节点 · {queried} 个线程已检查，{failed} 个失败，{skipped} 个未检查"
+            "{}{nodes}{}{queried}{}{failed}{}{skipped}{}",
+            s.wait_deadlock_prefix,
+            s.wait_deadlock_nodes_mid,
+            s.wait_deadlock_queried_mid,
+            s.wait_deadlock_failed_mid,
+            s.wait_deadlock_skipped_suffix
         );
     }
     if queried == 0 {
-        return format!("无法判断是否存在死锁 · {failed} 个线程查询失败，{skipped} 个未检查");
+        return format!(
+            "{}{failed}{}{skipped}{}",
+            s.wait_indeterminate_prefix,
+            s.wait_indeterminate_failed_mid,
+            s.wait_indeterminate_skipped_suffix
+        );
     }
     if failed + skipped > 0 {
         return format!(
-            "已检查的 {queried} 个线程中未发现死锁 · {failed} 个查询失败，{skipped} 个未检查"
+            "{}{queried}{}{failed}{}{skipped}{}",
+            s.wait_partial_prefix,
+            s.wait_partial_queried_mid,
+            s.wait_partial_failed_mid,
+            s.wait_partial_skipped_suffix
         );
     }
-    format!("已检查 {queried} 个线程，未发现死锁 · {nodes} 个等待节点")
+    format!(
+        "{}{queried}{}{nodes}{}",
+        s.wait_clean_prefix, s.wait_clean_queried_mid, s.wait_clean_nodes_suffix
+    )
 }
 
 #[cfg(test)]

@@ -34,7 +34,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 .unwrap_or_default();
             if path.trim().is_empty() {
                 if let Some(ui) = &mut app.ui {
-                    ui.show_toast("请输入或拖入文件/目录路径");
+                    ui.show_toast(velt_core::i18n::strings().app.hunter_input_prompt);
                 }
             } else {
                 app.inspect_file_locks(&path);
@@ -70,7 +70,12 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 ui.clear_text_focus();
                 ui.reset_scroll();
                 let cnt = ui.hunter_filtered_ports(&app.state).len();
-                ui.show_toast(super::fmt_u64("匹配到 ", cnt as u64, " 个端口"));
+                let s = &velt_core::i18n::strings().app;
+                ui.show_toast(super::fmt_u64(
+                    s.port_matched_prefix,
+                    cnt as u64,
+                    s.port_matched_suffix,
+                ));
             }
         }
         UiAction::SelectQuickPort(port) => {
@@ -119,16 +124,17 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 Some(addr) => {
                     let ok = app.write_input_clipboard(hwnd, &addr);
                     if let Some(ui) = &mut app.ui {
+                        let i18n = velt_core::i18n::strings();
                         ui.show_toast(if ok {
-                            super::concat_str("已复制端口地址 ", &addr, "")
+                            super::concat_str(i18n.app.copied_port_addr_prefix, &addr, "")
                         } else {
-                            "复制失败".to_owned()
+                            i18n.common.copy_failed.to_owned()
                         });
                     }
                 }
                 None => {
                     if let Some(ui) = &mut app.ui {
-                        ui.show_toast("未找到目标端口条目（列表已更新）");
+                        ui.show_toast(velt_core::i18n::strings().app.port_entry_not_found);
                     }
                 }
             }
@@ -136,14 +142,18 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         UiAction::LocatePortPid(pid, created) => {
             if !app.state.is_process_live((*pid, *created)) {
                 if let Some(ui) = &mut app.ui {
-                    ui.show_toast("目标实例已退出，请刷新端口列表");
+                    ui.show_toast(
+                        velt_core::i18n::strings()
+                            .app
+                            .target_instance_exited_refresh_ports,
+                    );
                 }
                 return Some(DispatchFlow::Continue);
             }
             app.state.mode = ViewMode::Pro;
             if !app.state.reveal_process(*pid) {
                 if let Some(ui) = &mut app.ui {
-                    ui.show_toast("目标进程当前不可见");
+                    ui.show_toast(velt_core::i18n::strings().app.target_process_not_visible);
                 }
                 return Some(DispatchFlow::Continue);
             }
@@ -151,7 +161,11 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 ui.drawer_open = true;
                 ui.set_active_tab(ActiveTab::Processes);
                 ui.scroll_to_pid(&app.state, *pid);
-                ui.show_toast(super::fmt_u64("已定位 PID ", *pid as u64, ""));
+                ui.show_toast(super::fmt_u64(
+                    velt_core::i18n::strings().app.located_pid_prefix,
+                    *pid as u64,
+                    "",
+                ));
             }
             app.refresh_selected_detail();
         }
@@ -162,7 +176,11 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             // A listener lacks the remote endpoint and a stable connection
             // identity. Never interpret it as approval to drop all sessions.
             if let Some(ui) = &mut app.ui {
-                ui.show_toast("监听端口无法唯一标识 TCP 会话，未断开任何连接");
+                ui.show_toast(
+                    velt_core::i18n::strings()
+                        .app
+                        .listening_port_cannot_disconnect,
+                );
             }
         }
         UiAction::CopyHunterPortName(key) => {
@@ -182,16 +200,17 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 Some(name) => {
                     let ok = app.write_input_clipboard(hwnd, &name);
                     if let Some(ui) = &mut app.ui {
+                        let i18n = velt_core::i18n::strings();
                         ui.show_toast(if ok {
-                            super::concat_str("已复制名称 ", &name, "")
+                            velt_core::i18n::fmt1(i18n.common.copy_name_fmt, &name)
                         } else {
-                            "复制失败".to_owned()
+                            i18n.common.copy_failed.to_owned()
                         });
                     }
                 }
                 None => {
                     if let Some(ui) = &mut app.ui {
-                        ui.show_toast("未找到目标端口条目（列表已更新）");
+                        ui.show_toast(velt_core::i18n::strings().app.port_entry_not_found);
                     }
                 }
             }
@@ -207,16 +226,17 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 Some(text) => {
                     let ok = app.write_input_clipboard(hwnd, &text);
                     if let Some(ui) = &mut app.ui {
+                        let i18n = velt_core::i18n::strings();
                         ui.show_toast(if ok {
-                            "已复制端口整行详情"
+                            i18n.app.copied_port_row
                         } else {
-                            "复制失败"
+                            i18n.common.copy_failed
                         });
                     }
                 }
                 None => {
                     if let Some(ui) = &mut app.ui {
-                        ui.show_toast("未找到目标端口条目（列表已更新）");
+                        ui.show_toast(velt_core::i18n::strings().app.port_entry_not_found);
                     }
                 }
             }
