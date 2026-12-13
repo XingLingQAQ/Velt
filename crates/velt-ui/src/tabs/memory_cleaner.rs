@@ -12,14 +12,15 @@ impl VeltUi {
         let mut text = std::mem::take(&mut self.fmt_buf);
         text.clear();
         if let Some(hotkey) = self.memory_clean_hotkey {
-            let _ = write!(text, "快捷键 {hotkey}");
+            let _ = write!(
+                text,
+                "{}{hotkey}",
+                velt_core::i18n::strings().ui_memory.hotkey_prefix
+            );
         }
-        let body = self.draw_page_header(
-            r,
-            "内存清理",
-            "查看内存分布、选择清理项目并设置自动清理",
-            &text,
-        );
+        let ms = &velt_core::i18n::strings().ui_memory;
+        let is_en = velt_core::i18n::current_lang() == velt_core::i18n::ResolvedLang::EnUs;
+        let body = self.draw_page_header(r, ms.title, ms.subtitle, &text);
         self.list_scroll.viewport = body;
         let log_rows = self.mem_clean_logs.len().max(1);
         let log_card_h = (log_rows as f32 * 40.0 + 8.0).max(56.0);
@@ -71,7 +72,7 @@ impl VeltUi {
         // Col 1: Physical Memory
         let c1 = Rect::new(px + 16.0, y + 14.0, col_w - 12.0, 92.0);
         self.painter.draw_text(
-            "物理内存 (Physical)",
+            ms.card_physical,
             Rect::new(c1.x, c1.y, c1.w, 16.0),
             FontStyle::Small,
             TextAlign::Left,
@@ -89,11 +90,11 @@ impl VeltUi {
         );
         self.draw_clean_progress_bar(c1.x, c1.y + 52.0, c1.w, 5.0, phys_pct);
         text.clear();
-        text.push_str("已用 ");
+        text.push_str(ms.used_prefix);
         write_freed_bytes(&mut text, ov.phys_used_bytes);
         text.push_str(" / ");
         write_freed_bytes(&mut text, ov.phys_total_bytes);
-        text.push_str(" · 可用 ");
+        text.push_str(ms.avail_mid);
         write_freed_bytes(&mut text, ov.phys_avail_bytes);
         self.painter.draw_text(
             &text,
@@ -114,7 +115,7 @@ impl VeltUi {
             &t.border,
         );
         self.painter.draw_text(
-            "提交内存 (Commit / Page)",
+            ms.card_commit,
             Rect::new(c2.x, c2.y, c2.w, 16.0),
             FontStyle::Small,
             TextAlign::Left,
@@ -132,7 +133,7 @@ impl VeltUi {
         );
         self.draw_clean_progress_bar(c2.x, c2.y + 52.0, c2.w, 5.0, commit_pct);
         text.clear();
-        text.push_str("已提交 ");
+        text.push_str(ms.committed_prefix);
         write_freed_bytes(&mut text, ov.commit_total_bytes);
         text.push_str(" / ");
         write_freed_bytes(&mut text, ov.commit_limit_bytes);
@@ -155,14 +156,14 @@ impl VeltUi {
             &t.border,
         );
         self.painter.draw_text(
-            "系统缓存与内核池",
+            ms.card_cache_pool,
             Rect::new(c3.x, c3.y, c3.w, 16.0),
             FontStyle::Small,
             TextAlign::Left,
             &t.text_3,
         );
         text.clear();
-        text.push_str("文件缓存 ");
+        text.push_str(ms.file_cache_prefix);
         write_freed_bytes(&mut text, ov.system_cache_bytes);
         self.painter.draw_text(
             &text,
@@ -172,7 +173,7 @@ impl VeltUi {
             &t.text_1,
         );
         text.clear();
-        text.push_str("分页内核池 ");
+        text.push_str(ms.paged_pool_prefix);
         write_freed_bytes(&mut text, ov.kernel_paged_bytes);
         self.painter.draw_text(
             &text,
@@ -182,7 +183,7 @@ impl VeltUi {
             &t.text_2,
         );
         text.clear();
-        text.push_str("非分页池 ");
+        text.push_str(ms.nonpaged_pool_prefix);
         write_freed_bytes(&mut text, ov.kernel_nonpaged_bytes);
         self.painter.draw_text(
             &text,
@@ -199,7 +200,7 @@ impl VeltUi {
         let btn_y = bar_y + 12.0;
         self.draw_primary_btn(
             Rect::new(px + 16.0, btn_y, 112.0, 30.0),
-            "立即清理内存",
+            ms.btn_clean_now,
             UiAction::CleanMemoryCustom,
         );
         let gentle_on = self.mem_targets == MemoryCleanTargets::gentle();
@@ -215,13 +216,13 @@ impl VeltUi {
             };
 
         text.clear();
-        text.push_str("上次释放 ");
+        text.push_str(ms.last_freed_prefix);
         if let Some(bytes) = self.mem_last_freed_bytes {
             write_freed_bytes(&mut text, bytes);
         } else {
             text.push('—');
         }
-        text.push_str(" · 会话累计 ");
+        text.push_str(ms.session_total_mid);
         write_freed_bytes(&mut text, self.mem_session_freed_bytes);
         self.painter.draw_text(
             &text,
@@ -234,31 +235,31 @@ impl VeltUi {
 
         // 6-item Checkable Clean Region Matrix (2-column grid) + right-aligned presets
         self.painter.draw_text(
-            "选择清理项目（自动保存）",
-            Rect::new(px, y + 4.0, (pw - 240.0).max(120.0), 18.0),
+            ms.section_targets,
+            Rect::new(px, y + 4.0, (pw - 280.0).max(120.0), 18.0),
             FontStyle::Small,
             TextAlign::Left,
             &t.text_3,
         );
-        let preset_w = 70.0;
+        let preset_w = if is_en { 84.0 } else { 70.0 };
         let preset_x = px + pw - (preset_w * 3.0 + 12.0);
         self.draw_outline_btn(
             Rect::new(preset_x, y, preset_w, 24.0),
-            "温和推荐",
+            ms.preset_gentle,
             gentle_on,
             false,
             UiAction::ApplyMemPreset(0),
         );
         self.draw_outline_btn(
             Rect::new(preset_x + preset_w + 6.0, y, preset_w, 24.0),
-            "深度全清",
+            ms.preset_deep,
             deep_on,
             false,
             UiAction::ApplyMemPreset(1),
         );
         self.draw_outline_btn(
             Rect::new(preset_x + (preset_w + 6.0) * 2.0, y, preset_w, 24.0),
-            "仅工作集",
+            ms.preset_ws_only,
             ws_only,
             false,
             UiAction::ApplyMemPreset(2),
@@ -268,49 +269,49 @@ impl VeltUi {
         let targets = [
             (
                 0usize,
-                "进程工作集 (Working Sets)",
-                "收缩进程闲置物理页，立竿见影",
-                "安全",
+                ms.target_ws_title,
+                ms.target_ws_desc,
+                ms.badge_safe,
                 false,
                 self.mem_targets.working_sets,
             ),
             (
                 1,
-                "低优先级备用列表 (Standby · Low)",
-                "释放低优先级系统缓存页，几乎无感",
-                "安全",
+                ms.target_low_standby_title,
+                ms.target_low_standby_desc,
+                ms.badge_safe,
                 false,
                 self.mem_targets.low_priority_standby,
             ),
             (
                 2,
-                "全量备用列表 (Standby · Full)",
-                "强力释放全部备用缓存，冷启动略慢",
-                "强力",
+                ms.target_full_standby_title,
+                ms.target_full_standby_desc,
+                ms.badge_aggressive,
                 true,
                 self.mem_targets.standby_list,
             ),
             (
                 5,
-                "物理页合并去重 (Combine Lists)",
-                "合并相同只读物理页降低实际占用",
-                "安全",
+                ms.target_combine_title,
+                ms.target_combine_desc,
+                ms.badge_safe,
                 false,
                 self.mem_targets.combine_pages,
             ),
             (
                 3,
-                "系统文件缓存 (System File Cache)",
-                "清空 Windows 系统文件读写缓存",
-                "强力",
+                ms.target_file_cache_title,
+                ms.target_file_cache_desc,
+                ms.badge_aggressive,
                 true,
                 self.mem_targets.system_file_cache,
             ),
             (
                 4,
-                "已修改页面落盘 (Modified List)",
-                "将未落盘脏页写入页面文件后释放",
-                "强力",
+                ms.target_modified_title,
+                ms.target_modified_desc,
+                ms.badge_aggressive,
                 true,
                 self.mem_targets.modified_page_list,
             ),
@@ -383,7 +384,7 @@ impl VeltUi {
 
         // Auto-Clean Policy Card
         self.painter.draw_text(
-            "自动清理",
+            ms.section_auto,
             Rect::new(px, y, pw, 16.0),
             FontStyle::Small,
             TextAlign::Left,
@@ -397,21 +398,21 @@ impl VeltUi {
 
         // Row 1: Threshold
         self.painter.draw_text(
-            "物理内存超阈值自动清理",
+            ms.auto_threshold_title,
             Rect::new(px + 16.0, y + 10.0, pw - 310.0, 18.0),
             FontStyle::BodyMedium,
             TextAlign::Left,
             &t.text_1,
         );
         self.painter.draw_text(
-            "达到设定占用后自动清理，至少间隔 5 分钟",
+            ms.auto_threshold_desc,
             Rect::new(px + 16.0, y + 30.0, pw - 310.0, 16.0),
             FontStyle::Small,
             TextAlign::Left,
             &t.text_3,
         );
         let thresh_opts: [(Option<u8>, &str); 5] = [
-            (None, "关闭"),
+            (None, ms.opt_off),
             (Some(75), "75%"),
             (Some(80), "80%"),
             (Some(85), "85%"),
@@ -435,24 +436,24 @@ impl VeltUi {
 
         // Row 2: Interval
         self.painter.draw_text(
-            "定时周期自动清理",
+            ms.auto_interval_title,
             Rect::new(px + 16.0, y + 68.0, pw - 290.0, 18.0),
             FontStyle::BodyMedium,
             TextAlign::Left,
             &t.text_1,
         );
         self.painter.draw_text(
-            "按固定周期在后台自动按当前勾选区域清理内存",
+            ms.auto_interval_desc,
             Rect::new(px + 16.0, y + 88.0, pw - 290.0, 16.0),
             FontStyle::Small,
             TextAlign::Left,
             &t.text_3,
         );
         let int_opts: [(Option<u16>, &str); 4] = [
-            (None, "关闭"),
-            (Some(15), "15 分钟"),
-            (Some(30), "30 分钟"),
-            (Some(60), "60 分钟"),
+            (None, ms.opt_off),
+            (Some(15), ms.opt_15m),
+            (Some(30), ms.opt_30m),
+            (Some(60), ms.opt_60m),
         ];
         let ib_w = 60.0;
         let mut ibx = px + pw - 16.0 - (4.0 * ib_w + 3.0 * tb_gap);
@@ -470,7 +471,7 @@ impl VeltUi {
 
         // Clean Logs Card
         self.painter.draw_text(
-            "最近清理记录",
+            ms.section_recent,
             Rect::new(px, y, pw, 16.0),
             FontStyle::Small,
             TextAlign::Left,
@@ -484,14 +485,7 @@ impl VeltUi {
         widgets::draw_card_frame(&self.painter, log_card, 10.0, t.panel, t.border);
 
         if self.mem_clean_logs.is_empty() {
-            widgets::draw_empty_state(
-                &self.painter,
-                &t,
-                log_card,
-                "暂无清理记录 · 点击上方「立即清理内存」开始首次记录",
-                None,
-                None,
-            );
+            widgets::draw_empty_state(&self.painter, &t, log_card, ms.empty_history, None, None);
         } else {
             for (idx, entry) in self.mem_clean_logs.iter().enumerate() {
                 let ry = y + 4.0 + idx as f32 * 40.0;
@@ -529,10 +523,10 @@ impl VeltUi {
                     format_args!("{}% → {}% · ", entry.before_pct, entry.after_pct),
                 );
                 if entry.freed_bytes > 0 {
-                    text.push_str("释放 ");
+                    text.push_str(ms.freed_prefix);
                     write_freed_bytes(&mut text, entry.freed_bytes);
                 } else {
-                    text.push_str("已整理");
+                    text.push_str(ms.trimmed_label);
                 }
                 self.painter.draw_text(
                     &text,

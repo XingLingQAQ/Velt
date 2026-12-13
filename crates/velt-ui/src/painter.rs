@@ -57,9 +57,10 @@ pub enum RenderBackend {
 
 impl RenderBackend {
     pub fn label(self) -> &'static str {
+        let s = &velt_core::i18n::strings().ui_theme;
         match self {
-            Self::Hardware => "硬件加速",
-            Self::Software => "软件渲染",
+            Self::Hardware => s.render_hardware,
+            Self::Software => s.render_software,
         }
     }
 }

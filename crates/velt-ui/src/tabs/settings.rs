@@ -54,25 +54,35 @@ fn isolated_network_preview_uses_readiness_not_placeholders() -> windows_core::R
     Ok(())
 }
 
-pub(crate) const SETTINGS_CATEGORIES: [&str; 6] = [
-    "外观与排版",
-    "桌面浮窗",
-    "状态栏与托盘",
-    "监控与自动化",
-    "快捷键与交互",
-    "系统与配置",
-];
+pub(crate) const SETTINGS_CATEGORY_COUNT: usize = 6;
 
-const CATEGORY_SUBTITLES: [&str; 6] = [
-    "主题色彩、字号缩放、密度与容量单位制",
-    "独立桌面悬浮仪表 · 四套形态、材质与实时预览",
-    "独立任务栏常驻状态栏排版与系统托盘动态图标",
-    "场景方案预设、告警阈值、全屏避让与看门狗规则",
-    "全局热键录制、窗口行为与表格防跳动设置",
-    "运行权限、开机自启、默认任务管理器、配置备份与版本更新",
-];
+pub(crate) fn settings_categories() -> [&'static str; SETTINGS_CATEGORY_COUNT] {
+    let s = &velt_core::i18n::strings().ui_settings;
+    [
+        s.cat_appearance,
+        s.cat_floating_pill,
+        s.cat_taskbar_tray,
+        s.cat_monitoring,
+        s.cat_hotkeys,
+        s.cat_system,
+    ]
+}
 
-pub(crate) const ELEVATE_LABEL: &str = "以管理员身份重启 Velt";
+fn settings_category_subtitles() -> [&'static str; SETTINGS_CATEGORY_COUNT] {
+    let s = &velt_core::i18n::strings().ui_settings;
+    [
+        s.sub_appearance,
+        s.sub_floating_pill,
+        s.sub_taskbar_tray,
+        s.sub_monitoring,
+        s.sub_hotkeys,
+        s.sub_system,
+    ]
+}
+
+pub(crate) fn elevate_label() -> &'static str {
+    velt_core::i18n::strings().ui_settings.elevate_label
+}
 const SIDEBAR_W: f32 = 196.0;
 const GROUP_GAP: f32 = 22.0;
 const CARD_RADIUS: f32 = 10.0;
@@ -102,7 +112,8 @@ impl VeltUi {
     #[inline(never)]
     pub(crate) fn draw_settings_tab(&mut self, r: Rect, state: &AppState) {
         let t = self.theme;
-        let active = self.settings_category.min(SETTINGS_CATEGORIES.len() - 1);
+        let ss = &velt_core::i18n::strings().ui_settings;
+        let active = self.settings_category.min(SETTINGS_CATEGORY_COUNT - 1);
         let wide = r.w >= 720.0;
 
         let content_area = if wide {
@@ -147,14 +158,14 @@ impl VeltUi {
             );
             self.draw_system_icon_btn(
                 Rect::new(button_x, button_y, 74.0, 30.0),
-                "重试",
+                ss.btn_retry,
                 2,
                 false,
                 UiAction::RetrySettingsSave,
             );
             self.draw_system_icon_btn(
                 Rect::new(button_x + 82.0, button_y, 74.0, 30.0),
-                "导出",
+                ss.btn_export,
                 0,
                 false,
                 UiAction::ExportSettingsJson,
@@ -199,7 +210,12 @@ impl VeltUi {
             if searching {
                 let mut buf = std::mem::take(&mut self.label_buf);
                 buf.clear();
-                let _ = write!(&mut buf, "搜索结果 · \"{}\"", self.settings_search.trim());
+                let _ = write!(
+                    &mut buf,
+                    "{}{}\"",
+                    ss.search_results_prefix,
+                    self.settings_search.trim()
+                );
                 self.painter.draw_text(
                     &buf,
                     Rect::new(page.x, page.y, page.w, 26.0),
@@ -209,22 +225,24 @@ impl VeltUi {
                 );
                 self.label_buf = buf;
                 self.painter.draw_text(
-                    "实时过滤全部 6 个设置分类中的匹配分组",
+                    ss.search_results_sub,
                     Rect::new(page.x, page.y + 28.0, page.w, 18.0),
                     FontStyle::Small,
                     TextAlign::Left,
                     &t.text_3,
                 );
             } else {
+                let categories = settings_categories();
+                let subtitles = settings_category_subtitles();
                 self.painter.draw_text(
-                    SETTINGS_CATEGORIES[active],
+                    categories[active],
                     Rect::new(page.x, page.y, page.w, 26.0),
                     FontStyle::Brand,
                     TextAlign::Left,
                     &t.text_1,
                 );
                 self.painter.draw_text(
-                    CATEGORY_SUBTITLES[active],
+                    subtitles[active],
                     Rect::new(page.x, page.y + 28.0, page.w, 18.0),
                     FontStyle::Small,
                     TextAlign::Left,
@@ -298,6 +316,7 @@ impl VeltUi {
             &t.border,
         );
 
+        let ss = &velt_core::i18n::strings().ui_settings;
         // Search box at top of left sidebar
         let search_r = Rect::new(side.x + 12.0, side.y + 14.0, side.w - 24.0, 30.0);
         let search_focused = self.is_input_focused(FocusedInput::SettingsSearch);
@@ -305,7 +324,7 @@ impl VeltUi {
         self.draw_text_input(TextInputSpec {
             rect: search_r,
             text: &query,
-            placeholder: "搜索设置项...",
+            placeholder: ss.search_placeholder,
             font: FontStyle::Small,
             radius: 7.0,
             bg: t.panel,
@@ -332,7 +351,7 @@ impl VeltUi {
         // 6 navigation items
         let mut ny = search_r.y + search_r.h + 14.0;
         let searching = !self.settings_search.trim().is_empty();
-        for (idx, label) in SETTINGS_CATEGORIES.iter().enumerate() {
+        for (idx, label) in settings_categories().iter().enumerate() {
             let item_r = Rect::new(side.x + 10.0, ny, side.w - 20.0, 34.0);
             let is_active = !searching && idx == active;
             let hovered =
@@ -382,7 +401,7 @@ impl VeltUi {
                 self.painter.fill_rounded_rect(badge, 4.0, &t.panel);
                 self.painter.stroke_rounded_rect(badge, 4.0, 1.0, &t.border);
                 self.painter.draw_text(
-                    "已开",
+                    ss.badge_on,
                     badge,
                     FontStyle::Small,
                     TextAlign::Center,
@@ -397,6 +416,7 @@ impl VeltUi {
 
     fn draw_settings_compact_nav(&mut self, strip: Rect, active: usize) {
         let t = self.theme;
+        let ss = &velt_core::i18n::strings().ui_settings;
         self.painter.fill_rect(strip, &t.surface);
         let search_r = Rect::new(strip.x + 12.0, strip.y + 6.0, strip.w - 24.0, 26.0);
         let search_focused = self.is_input_focused(FocusedInput::SettingsSearch);
@@ -404,7 +424,7 @@ impl VeltUi {
         self.draw_text_input(TextInputSpec {
             rect: search_r,
             text: &query,
-            placeholder: "搜索设置项...",
+            placeholder: ss.search_placeholder,
             font: FontStyle::Small,
             radius: 6.0,
             bg: t.panel,
@@ -426,7 +446,14 @@ impl VeltUi {
         let gap = 4.0;
         let avail_w = (strip.w - 24.0 - gap * 5.0).max(60.0);
         let tab_w = (avail_w / 6.0).floor();
-        let short_labels = ["外观", "浮窗", "状态栏", "监控", "快捷键", "系统"];
+        let short_labels = [
+            ss.cat_short_appearance,
+            ss.cat_short_pill,
+            ss.cat_short_taskbar,
+            ss.cat_short_monitoring,
+            ss.cat_short_hotkeys,
+            ss.cat_short_system,
+        ];
         for (idx, label) in short_labels.iter().enumerate() {
             let tr = Rect::new(
                 strip.x + 12.0 + idx as f32 * (tab_w + gap),
@@ -782,7 +809,7 @@ impl VeltUi {
                 &self.painter,
                 &self.theme,
                 empty_r,
-                "未找到匹配的设置项，请尝试其他关键词",
+                velt_core::i18n::strings().ui_settings.search_empty,
                 None,
                 None,
             );
@@ -842,7 +869,8 @@ impl VeltUi {
     }
 
     fn draw_appearance_theme_group(&mut self, page: &mut Rect) {
-        self.draw_group_header(page, "主题外观", None);
+        let ss = &velt_core::i18n::strings().ui_settings;
+        self.draw_group_header(page, ss.group_theme, None);
         let t = self.theme;
         let cols = if page.w >= 540.0 { 3 } else { 1 };
         let gap = 12.0;
@@ -854,22 +882,22 @@ impl VeltUi {
         let card_h = 136.0;
         let cards = [
             (
-                "陶瓷浅色",
-                "清爽纯白 · 适合日常办公",
+                ss.theme_light_title,
+                ss.theme_light_desc,
                 !self.theme_follow_system && t.mode == ThemeMode::Light,
                 UiAction::SetThemeDark(false),
                 0u8,
             ),
             (
-                "深碳暗色",
-                "低眩光深灰 · 护眼专注",
+                ss.theme_dark_title,
+                ss.theme_dark_desc,
                 !self.theme_follow_system && t.mode == ThemeMode::Dark,
                 UiAction::SetThemeDark(true),
                 1u8,
             ),
             (
-                "跟随系统",
-                "自动同步 Windows 浅色/深色主题",
+                ss.theme_system_title,
+                ss.theme_system_desc,
                 self.theme_follow_system,
                 UiAction::SetThemeFollowSystem,
                 2u8,
@@ -1137,32 +1165,51 @@ impl VeltUi {
     }
 
     fn draw_appearance_accent_group(&mut self, page: &mut Rect) {
-        self.draw_group_header(
-            page,
-            "主题强调色",
-            Some("应用于焦点控件、图表线条与活动指示"),
-        );
+        let i18n = velt_core::i18n::strings();
+        let ss = &i18n.ui_settings;
+        let st = &i18n.ui_theme;
+        self.draw_group_header(page, ss.group_accent, Some(ss.group_accent_hint));
         let t = self.theme;
         let mut custom_buf = std::mem::take(&mut self.label_buf);
         custom_buf.clear();
         if let Some(hex) = self.custom_accent_hex {
-            let _ = write!(&mut custom_buf, "自定义 #{hex:06X}");
+            let _ = write!(&mut custom_buf, "{}{hex:06X}", ss.accent_custom_prefix);
         } else {
-            custom_buf.push_str("自定义 #0F766E");
+            custom_buf.push_str(ss.accent_custom_default);
         }
 
         let pill_specs: [(&str, AccentColor, D2D1_COLOR_F, f32); 7] = [
-            ("纯黑白", AccentColor::Mono, t.ink, 74.0),
+            (st.accent_mono, AccentColor::Mono, t.ink, 74.0),
             (
-                "多色分指标",
+                ss.accent_multi_label,
                 AccentColor::Multi,
                 rgb(0x25, 0x63, 0xEB),
                 96.0,
             ),
-            ("电光蓝", AccentColor::Cobalt, rgb(0x25, 0x63, 0xEB), 74.0),
-            ("翡翠绿", AccentColor::Emerald, rgb(0x05, 0x96, 0x69), 74.0),
-            ("博朗朱橙", AccentColor::Orange, rgb(0xEA, 0x58, 0x0C), 86.0),
-            ("极光紫", AccentColor::Violet, rgb(0x7C, 0x3A, 0xED), 74.0),
+            (
+                st.accent_cobalt,
+                AccentColor::Cobalt,
+                rgb(0x25, 0x63, 0xEB),
+                78.0,
+            ),
+            (
+                st.accent_emerald,
+                AccentColor::Emerald,
+                rgb(0x05, 0x96, 0x69),
+                82.0,
+            ),
+            (
+                st.accent_orange,
+                AccentColor::Orange,
+                rgb(0xEA, 0x58, 0x0C),
+                92.0,
+            ),
+            (
+                st.accent_violet,
+                AccentColor::Violet,
+                rgb(0x7C, 0x3A, 0xED),
+                78.0,
+            ),
             (
                 custom_buf.as_str(),
                 AccentColor::Custom,
@@ -1280,7 +1327,7 @@ impl VeltUi {
                 &t.border,
             );
             self.painter.draw_text(
-                "自定义 HEX 颜色",
+                ss.custom_hex_label,
                 Rect::new(card.x + ROW_PAD_X, cy + 4.0, 140.0, 28.0),
                 FontStyle::Small,
                 TextAlign::Left,
@@ -1308,17 +1355,24 @@ impl VeltUi {
                 clear_action: None,
             });
             self.custom_accent_input = hex_txt;
-            self.draw_outline_btn(btn_r, "应用", true, false, UiAction::ApplyCustomAccent);
+            self.draw_outline_btn(
+                btn_r,
+                ss.btn_apply,
+                true,
+                false,
+                UiAction::ApplyCustomAccent,
+            );
         }
 
         page.y += card_h + GROUP_GAP;
     }
 
     fn draw_appearance_typography_group(&mut self, page: &mut Rect) {
-        self.draw_group_header(page, "排版密度与计量单位", None);
+        let ss = &velt_core::i18n::strings().ui_settings;
+        self.draw_group_header(page, ss.group_typography, None);
         let h1 = Self::grouped_row_height(page.w, 174.0);
-        let h2 = Self::grouped_row_height(page.w, 174.0);
-        let h3 = Self::grouped_row_height(page.w, 246.0);
+        let h2 = Self::grouped_row_height(page.w, 196.0);
+        let h3 = Self::grouped_row_height(page.w, 264.0);
         let card = self.draw_grouped_card_shell(page.x, page.y, page.w, h1 + h2 + h3);
 
         let mut ry = card.y;
@@ -1328,8 +1382,8 @@ impl VeltUi {
             card.w,
             h1,
             false,
-            "界面文字缩放",
-            "全局微调文字尺寸以适配高分屏或笔记本小屏",
+            ss.row_font_scale_title,
+            ss.row_font_scale_desc,
             (174.0, 30.0),
         );
         self.draw_segmented_control(
@@ -1360,24 +1414,36 @@ impl VeltUi {
             card.w,
             h2,
             true,
-            "表格行密度",
-            "控制进程、服务与端口列表的垂直留白与信息容量",
-            (174.0, 30.0),
+            ss.row_density_title,
+            ss.row_density_desc,
+            (196.0, 30.0),
         );
         self.draw_segmented_control(
             c2,
             &[
-                ("紧凑", self.row_density == 0, UiAction::SetRowDensity(0)),
-                ("标准", self.row_density == 1, UiAction::SetRowDensity(1)),
-                ("宽松", self.row_density == 2, UiAction::SetRowDensity(2)),
+                (
+                    ss.density_compact,
+                    self.row_density == 0,
+                    UiAction::SetRowDensity(0),
+                ),
+                (
+                    ss.density_standard,
+                    self.row_density == 1,
+                    UiAction::SetRowDensity(1),
+                ),
+                (
+                    ss.density_comfortable,
+                    self.row_density == 2,
+                    UiAction::SetRowDensity(2),
+                ),
             ],
         );
         ry += h2;
 
         let unit_desc = match self.byte_unit {
-            ByteUnit::Legacy => "实时作用于全部页面 · 1024 MB 当前显示为 1.00 GB",
-            ByteUnit::BinaryIec => "实时作用于全部页面 · 1024 MiB 当前显示为 1.00 GiB",
-            ByteUnit::DecimalSi => "实时作用于全部页面 · 1024 MB 当前显示为 1.02 GB",
+            ByteUnit::Legacy => ss.unit_desc_legacy,
+            ByteUnit::BinaryIec => ss.unit_desc_iec,
+            ByteUnit::DecimalSi => ss.unit_desc_si,
         };
         let c3 = self.draw_grouped_row(
             card.x,
@@ -1385,25 +1451,25 @@ impl VeltUi {
             card.w,
             h3,
             true,
-            "容量与速率单位制",
+            ss.row_byte_unit_title,
             unit_desc,
-            (246.0, 30.0),
+            (264.0, 30.0),
         );
         self.draw_segmented_control(
             c3,
             &[
                 (
-                    "传统 KB",
+                    ss.unit_legacy,
                     self.byte_unit == ByteUnit::Legacy,
                     UiAction::SetByteUnit(ByteUnit::Legacy),
                 ),
                 (
-                    "二进制 KiB",
+                    ss.unit_iec,
                     self.byte_unit == ByteUnit::BinaryIec,
                     UiAction::SetByteUnit(ByteUnit::BinaryIec),
                 ),
                 (
-                    "十进制 kB",
+                    ss.unit_si,
                     self.byte_unit == ByteUnit::DecimalSi,
                     UiAction::SetByteUnit(ByteUnit::DecimalSi),
                 ),
@@ -1432,26 +1498,27 @@ impl VeltUi {
         let card_h = hdr_h + stage_h + 14.0;
         let card = self.draw_grouped_card_shell(page.x, page.y, page.w, card_h);
 
+        let ss = &velt_core::i18n::strings().ui_settings;
         // Card header row
         self.painter.draw_text(
-            "实时样式预览台",
-            Rect::new(card.x + ROW_PAD_X, card.y + 12.0, 120.0, 22.0),
+            ss.pill_preview_title,
+            Rect::new(card.x + ROW_PAD_X, card.y + 12.0, 132.0, 22.0),
             FontStyle::BodyMedium,
             TextAlign::Left,
             &t.text_1,
         );
         if page.w >= 460.0 {
             self.painter.draw_text(
-                "· 独立于任务栏状态栏",
-                Rect::new(card.x + ROW_PAD_X + 104.0, card.y + 13.0, 180.0, 20.0),
+                ss.pill_preview_sub,
+                Rect::new(card.x + ROW_PAD_X + 128.0, card.y + 13.0, 180.0, 20.0),
                 FontStyle::Small,
                 TextAlign::Left,
                 &t.text_3,
             );
         }
 
-        let toggle_w = 132.0;
-        let wall_w = 136.0;
+        let toggle_w = 148.0;
+        let wall_w = 148.0;
         let (wall_r, toggle_r) = if stacked_hdr {
             (
                 Rect::new(card.x + ROW_PAD_X, card.y + 38.0, wall_w, 26.0),
@@ -1482,12 +1549,12 @@ impl VeltUi {
             wall_r,
             &[
                 (
-                    "浅色壁纸",
+                    ss.preview_light_bg,
                     !self.pill_preview_dark,
                     UiAction::SetPillPreviewDark(false),
                 ),
                 (
-                    "深色壁纸",
+                    ss.preview_dark_bg,
                     self.pill_preview_dark,
                     UiAction::SetPillPreviewDark(true),
                 ),
@@ -1505,9 +1572,9 @@ impl VeltUi {
         }
         self.painter.draw_text(
             if pill_on {
-                "桌面显示中 · 隐藏"
+                ss.pill_btn_hide
             } else {
-                "点击在桌面显示"
+                ss.pill_btn_show
             },
             toggle_r,
             FontStyle::Small,
@@ -1662,17 +1729,20 @@ impl VeltUi {
     }
 
     fn draw_floating_style_cards(&mut self, page: &mut Rect) {
-        self.draw_group_header(page, "浮窗外观形态", None);
+        let i18n = velt_core::i18n::strings();
+        let ss = &i18n.ui_settings;
+        let sp = &i18n.ui_pill;
+        self.draw_group_header(page, ss.group_pill_style, None);
         let t = self.theme;
         let cols = if page.w >= 560.0 { 4 } else { 2 };
         let gap = 10.0;
         let card_w = ((page.w - gap * (cols - 1) as f32) / cols as f32).floor();
         let card_h = 116.0;
         let styles = [
-            (0u8, "灵动胶囊", "单行流线胶囊 · 内嵌微进度条"),
-            (1u8, "精工面板", "双区波形 + 内存环 + 网速底栏"),
-            (2u8, "极简微条", "超薄边缘微条 · 底边能量光带"),
-            (3u8, "环形仪表", "240° 双环刻度仪表盘"),
+            (0u8, sp.style_compact, ss.pill_desc_compact),
+            (1u8, sp.style_card, ss.pill_desc_card),
+            (2u8, sp.style_micro, ss.pill_desc_micro),
+            (3u8, sp.style_ring, ss.pill_desc_ring),
         ];
 
         for (i, (id, title, desc)) in styles.iter().enumerate() {
@@ -1847,7 +1917,8 @@ impl VeltUi {
     }
 
     fn draw_floating_material_metrics_card(&mut self, page: &mut Rect) {
-        self.draw_group_header(page, "材质与显示内容", None);
+        let ss = &velt_core::i18n::strings().ui_settings;
+        self.draw_group_header(page, ss.group_pill_surface, None);
         let t = self.theme;
         let h1 = Self::grouped_row_height(page.w, 240.0);
         let h2 = Self::grouped_row_height(page.w, 224.0);
@@ -1862,25 +1933,25 @@ impl VeltUi {
             card.w,
             h1,
             false,
-            "表面材质",
-            "自定义浮窗容器背景质感与通透度",
+            ss.row_surface_title,
+            ss.row_surface_desc,
             (240.0, 30.0),
         );
         self.draw_segmented_control(
             c1,
             &[
                 (
-                    "跟随主题",
+                    ss.surface_theme,
                     self.floating_pill_surface == PillSurface::FollowTheme,
                     UiAction::SetFloatingPillSurface(PillSurface::FollowTheme),
                 ),
                 (
-                    "磨砂通透",
+                    ss.surface_frosted,
                     self.floating_pill_surface == PillSurface::Frosted,
                     UiAction::SetFloatingPillSurface(PillSurface::Frosted),
                 ),
                 (
-                    "极夜碳黑",
+                    ss.surface_obsidian,
                     self.floating_pill_surface == PillSurface::CarbonDark,
                     UiAction::SetFloatingPillSurface(PillSurface::CarbonDark),
                 ),
@@ -1895,8 +1966,8 @@ impl VeltUi {
             card.w,
             h2,
             true,
-            "浮窗不透明度",
-            "调节悬浮窗在桌面上的视觉权重（40% - 100%）",
+            ss.row_opacity_title,
+            ss.row_opacity_desc,
             (224.0, 28.0),
         );
         let pct_w = 40.0;
@@ -1946,7 +2017,7 @@ impl VeltUi {
             &t.border,
         );
         self.painter.draw_text(
-            "浮窗展示指标",
+            ss.row_pill_metrics_title,
             Rect::new(
                 card.x + ROW_PAD_X,
                 ry + 12.0,
@@ -1965,16 +2036,16 @@ impl VeltUi {
                 52.0,
             ),
             (
-                "内存",
+                ss.metric_mem,
                 self.floating_pill_metrics.has(METRIC_MEM),
                 UiAction::ToggleFloatingPillMetric(METRIC_MEM),
-                52.0,
+                64.0,
             ),
             (
-                "网速",
+                ss.metric_net,
                 self.floating_pill_metrics.has(METRIC_NET),
                 UiAction::ToggleFloatingPillMetric(METRIC_NET),
-                52.0,
+                64.0,
             ),
             (
                 "GPU",
@@ -1989,16 +2060,16 @@ impl VeltUi {
                 52.0,
             ),
             (
-                "温度",
+                ss.metric_temp,
                 self.floating_pill_metrics.has(METRIC_TEMP),
                 UiAction::ToggleFloatingPillMetric(METRIC_TEMP),
-                52.0,
+                58.0,
             ),
             (
-                "波形与进度条",
+                ss.metric_bars,
                 self.floating_pill_show_bars,
                 UiAction::ToggleFloatingPillShowBars,
-                96.0,
+                108.0,
             ),
         ];
         self.draw_chip_row(
@@ -2012,8 +2083,9 @@ impl VeltUi {
     }
 
     fn draw_floating_interaction_card(&mut self, page: &mut Rect) {
-        self.draw_group_header(page, "交互与防误触", None);
-        let h1 = Self::grouped_row_height(page.w, 240.0);
+        let ss = &velt_core::i18n::strings().ui_settings;
+        self.draw_group_header(page, ss.group_pill_interact, None);
+        let h1 = Self::grouped_row_height(page.w, 264.0);
         let h2 = Self::grouped_row_height(page.w, 34.0);
         let h3 = Self::grouped_row_height(page.w, 34.0);
         let h4 = Self::grouped_row_height(page.w, 34.0);
@@ -2026,25 +2098,25 @@ impl VeltUi {
             card.w,
             h1,
             false,
-            "双击浮窗执行动作",
-            "自定义双击桌面浮窗时的快捷响应",
-            (240.0, 30.0),
+            ss.row_dblclick_title,
+            ss.row_dblclick_desc,
+            (264.0, 30.0),
         );
         self.draw_segmented_control(
             c1,
             &[
                 (
-                    "打开主窗口",
+                    ss.dbl_open_main,
                     self.floating_pill_dblclick == PillDoubleClickAction::OpenMain,
                     UiAction::SetFloatingPillDblClick(PillDoubleClickAction::OpenMain),
                 ),
                 (
-                    "一键清理",
+                    ss.dbl_clean_mem,
                     self.floating_pill_dblclick == PillDoubleClickAction::CleanMemory,
                     UiAction::SetFloatingPillDblClick(PillDoubleClickAction::CleanMemory),
                 ),
                 (
-                    "切换样式",
+                    ss.dbl_cycle_style,
                     self.floating_pill_dblclick == PillDoubleClickAction::CycleStyle,
                     UiAction::SetFloatingPillDblClick(PillDoubleClickAction::CycleStyle),
                 ),
@@ -2058,8 +2130,8 @@ impl VeltUi {
             card.w,
             h2,
             true,
-            "锁定浮窗位置",
-            "禁止鼠标拖动浮窗，避免日常操作误移位",
+            ss.row_lock_pos_title,
+            ss.row_lock_pos_desc,
             (32.0, 18.0),
         );
         self.draw_pill_switch(
@@ -2075,8 +2147,8 @@ impl VeltUi {
             card.w,
             h3,
             true,
-            "屏幕边缘磁吸贴边",
-            "拖动靠近显示器四边时自动吸附对齐",
+            ss.row_snap_edge_title,
+            ss.row_snap_edge_desc,
             (32.0, 18.0),
         );
         self.draw_pill_switch(
@@ -2092,8 +2164,8 @@ impl VeltUi {
             card.w,
             h4,
             true,
-            "鼠标穿透模式",
-            "点击直接穿透到下方窗口；按住 Alt 键可临时拖动或操作",
+            ss.row_click_through_title,
+            ss.row_click_through_desc,
             (32.0, 18.0),
         );
         self.draw_pill_switch(
@@ -2165,11 +2237,8 @@ impl VeltUi {
     // =========================================================================
 
     fn draw_taskbar_tray_page(&mut self, page: &mut Rect, state: &AppState) {
-        self.draw_group_header(
-            page,
-            "任务栏状态栏",
-            Some("与桌面浮窗完全解耦 · 可独立开启或同时使用"),
-        );
+        let ss = &velt_core::i18n::strings().ui_settings;
+        self.draw_group_header(page, ss.group_taskbar, Some(ss.group_taskbar_hint));
         let t = self.theme;
         let h1 = Self::grouped_row_height(page.w, 34.0);
         let h2 = Self::grouped_row_height(page.w, 240.0);
@@ -2185,8 +2254,8 @@ impl VeltUi {
             card.w,
             h1,
             false,
-            "启用任务栏状态栏",
-            "在 Windows 任务栏空闲区域常驻轻量硬件读数",
+            ss.row_taskbar_enable_title,
+            ss.row_taskbar_enable_desc,
             (32.0, 18.0),
         );
         self.draw_pill_switch(
@@ -2202,25 +2271,25 @@ impl VeltUi {
             card.w,
             h2,
             true,
-            "排版模式",
-            "控制任务栏状态栏的信息密度与分区排布",
+            ss.row_taskbar_layout_title,
+            ss.row_taskbar_layout_desc,
             (240.0, 30.0),
         );
         self.draw_segmented_control(
             c2,
             &[
                 (
-                    "紧凑单行",
+                    ss.layout_single,
                     self.taskbar_layout_mode == TaskbarLayoutMode::CompactSingle,
                     UiAction::SetTaskbarLayoutMode(TaskbarLayoutMode::CompactSingle),
                 ),
                 (
-                    "双行微排",
+                    ss.layout_double,
                     self.taskbar_layout_mode == TaskbarLayoutMode::DualRow,
                     UiAction::SetTaskbarLayoutMode(TaskbarLayoutMode::DualRow),
                 ),
                 (
-                    "分区双段",
+                    ss.layout_split,
                     self.taskbar_layout_mode == TaskbarLayoutMode::SplitDual,
                     UiAction::SetTaskbarLayoutMode(TaskbarLayoutMode::SplitDual),
                 ),
@@ -2234,25 +2303,25 @@ impl VeltUi {
             card.w,
             h3,
             true,
-            "停靠对齐方式",
-            "选择状态栏在任务栏中的优先停靠位置",
+            ss.row_taskbar_dock_title,
+            ss.row_taskbar_dock_desc,
             (174.0, 30.0),
         );
         self.draw_segmented_control(
             c3,
             &[
                 (
-                    "靠左",
+                    ss.dock_left,
                     self.taskbar_display_side == 0,
                     UiAction::SetTaskbarDisplaySide(0),
                 ),
                 (
-                    "居中",
+                    ss.dock_center,
                     self.taskbar_display_side == 1,
                     UiAction::SetTaskbarDisplaySide(1),
                 ),
                 (
-                    "靠右",
+                    ss.dock_right,
                     self.taskbar_display_side == 2,
                     UiAction::SetTaskbarDisplaySide(2),
                 ),
@@ -2270,7 +2339,7 @@ impl VeltUi {
             &t.border,
         );
         self.painter.draw_text(
-            "状态栏独立指标",
+            ss.row_taskbar_metrics_title,
             Rect::new(
                 card.x + ROW_PAD_X,
                 ry + 12.0,
@@ -2292,13 +2361,22 @@ impl VeltUi {
         }
         let cpu_end = buf.len();
         let mem_start = buf.len();
-        let _ = write!(&mut buf, "内存 {:.0}%", metrics.mem_pct);
+        let _ = write!(
+            &mut buf,
+            "{} {:.0}%",
+            ss.taskbar_mem_prefix, metrics.mem_pct
+        );
         let mem_end = buf.len();
         let gpu_start = buf.len();
         let _ = write!(&mut buf, "GPU {:.0}%", metrics.gpu_pct.unwrap_or(0.0));
         let gpu_end = buf.len();
         let disk_start = buf.len();
-        let _ = write!(&mut buf, "磁盘 {:.0}%", metrics.disk_pct.unwrap_or(0.0));
+        let _ = write!(
+            &mut buf,
+            "{} {:.0}%",
+            ss.taskbar_disk_prefix,
+            metrics.disk_pct.unwrap_or(0.0)
+        );
         let disk_end = buf.len();
 
         let tb_chips: [(&str, bool, UiAction, f32); 5] = [
@@ -2315,10 +2393,10 @@ impl VeltUi {
                 82.0,
             ),
             (
-                "实时网速",
+                ss.taskbar_live_net,
                 self.taskbar_display_metrics.has(METRIC_NET),
                 UiAction::ToggleTaskbarDisplayMetric(METRIC_NET),
-                76.0,
+                86.0,
             ),
             (
                 &buf[gpu_start..gpu_end],
@@ -2348,8 +2426,8 @@ impl VeltUi {
             card.w,
             h5,
             true,
-            "在状态栏右侧显示托盘图标预览",
-            "在任务栏状态栏末端附带微型动态指标图标",
+            ss.row_taskbar_tray_preview_title,
+            ss.row_taskbar_tray_preview_desc,
             (32.0, 18.0),
         );
         self.draw_pill_switch(
@@ -2360,16 +2438,20 @@ impl VeltUi {
         page.y += h1 + h2 + h3 + h4 + h5 + GROUP_GAP;
 
         // System tray dynamic icon 4 cards
-        self.draw_group_header(page, "系统托盘动态图标", Some("Windows 通知区域实时渲染"));
+        self.draw_group_header(page, ss.group_tray_icon, Some(ss.group_tray_icon_hint));
         let cols = if page.w >= 540.0 { 4 } else { 2 };
         let gap = 10.0;
         let card_w = ((page.w - gap * (cols - 1) as f32) / cols as f32).floor();
         let card_h = 84.0;
         let tray_styles = [
-            (TrayIconStyle::AppIcon, "应用图标", "经典品牌微标"),
-            (TrayIconStyle::Sparkline, "实时走势", "CPU 曲线微图"),
-            (TrayIconStyle::Bar, "占比柱", "CPU / 内存双柱"),
-            (TrayIconStyle::Number, "数字", "CPU 百分比读数"),
+            (TrayIconStyle::AppIcon, ss.tray_app_title, ss.tray_app_desc),
+            (
+                TrayIconStyle::Sparkline,
+                ss.tray_spark_title,
+                ss.tray_spark_desc,
+            ),
+            (TrayIconStyle::Bar, ss.tray_bar_title, ss.tray_bar_desc),
+            (TrayIconStyle::Number, ss.tray_num_title, ss.tray_num_desc),
         ];
         for (i, (style, title, desc)) in tray_styles.iter().enumerate() {
             let col = i % cols;
@@ -2494,11 +2576,8 @@ impl VeltUi {
     }
 
     fn draw_monitoring_presets(&mut self, page: &mut Rect) {
-        self.draw_group_header(
-            page,
-            "场景方案一键配置",
-            Some("保留当前主题配色，仅调整采样与避让策略"),
-        );
+        let ss = &velt_core::i18n::strings().ui_settings;
+        self.draw_group_header(page, ss.group_presets, Some(ss.group_presets_hint));
         let t = self.theme;
         let cols = if page.w >= 540.0 { 3 } else { 1 };
         let gap = 10.0;
@@ -2518,9 +2597,9 @@ impl VeltUi {
             None
         };
         let presets = [
-            (0u8, "平衡办公", "1.0s 节拍 · 85% 告警 · 全屏自动避让"),
-            (1u8, "开发者深度监控", "0.5s 高频 · 70% 敏感告警 · 保持常显"),
-            (2u8, "游戏免打扰", "2.0s 节能 · 全屏隐藏浮窗并静默提醒"),
+            (0u8, ss.preset_balanced_title, ss.preset_balanced_desc),
+            (1u8, ss.preset_dev_title, ss.preset_dev_desc),
+            (2u8, ss.preset_game_title, ss.preset_game_desc),
         ];
 
         for (i, (id, title, desc)) in presets.iter().enumerate() {
@@ -2627,7 +2706,8 @@ impl VeltUi {
     }
 
     fn draw_monitoring_sampling_card(&mut self, page: &mut Rect) {
-        self.draw_group_header(page, "采样引擎与告警红线", None);
+        let ss = &velt_core::i18n::strings().ui_settings;
+        self.draw_group_header(page, ss.group_sampling, None);
         let h1 = Self::grouped_row_height(page.w, 192.0);
         let h2 = Self::grouped_row_height(page.w, 34.0);
         let h3 = Self::grouped_row_height(page.w, 34.0);
@@ -2642,25 +2722,25 @@ impl VeltUi {
             card.w,
             h1,
             false,
-            "遥测刷新节拍",
-            "控制主界面、图表与浮窗的数据采集频率",
+            ss.row_interval_title,
+            ss.row_interval_desc,
             (192.0, 30.0),
         );
         self.draw_segmented_control(
             c1,
             &[
                 (
-                    "0.5 秒",
+                    ss.interval_05s,
                     self.sample_interval_ms == 500,
                     UiAction::SetSampleInterval(500),
                 ),
                 (
-                    "1.0 秒",
+                    ss.interval_10s,
                     self.sample_interval_ms == 1000,
                     UiAction::SetSampleInterval(1000),
                 ),
                 (
-                    "2.0 秒",
+                    ss.interval_20s,
                     self.sample_interval_ms == 2000,
                     UiAction::SetSampleInterval(2000),
                 ),
@@ -2674,8 +2754,8 @@ impl VeltUi {
             card.w,
             h2,
             true,
-            "CPU 口径计入频率变化 (Processor Utility)",
-            "与 Windows 任务管理器保持一致的动态睿频占用率计算",
+            ss.row_cpu_utility_title,
+            ss.row_cpu_utility_desc,
             (32.0, 18.0),
         );
         self.draw_pill_switch(c2, self.cpu_use_utility, UiAction::ToggleCpuUseUtility);
@@ -2687,8 +2767,8 @@ impl VeltUi {
             card.w,
             h3,
             true,
-            "实时资源异常检测",
-            "后台识别内存持续泄漏、句柄暴涨与无响应进程",
+            ss.row_leak_title,
+            ss.row_leak_desc,
             (32.0, 18.0),
         );
         self.draw_pill_switch(
@@ -2704,8 +2784,8 @@ impl VeltUi {
             card.w,
             h4,
             true,
-            "CPU 持续高负载告警阈值",
-            "单进程或整机持续高于阈值时触发高亮提醒",
+            ss.row_cpu_alert_title,
+            ss.row_cpu_alert_desc,
             (174.0, 30.0),
         );
         self.draw_segmented_control(
@@ -2736,8 +2816,8 @@ impl VeltUi {
             card.w,
             h5,
             true,
-            "物理内存占用告警阈值",
-            "物理内存占用突破红线时触发状态警示",
+            ss.row_mem_alert_title,
+            ss.row_mem_alert_desc,
             (174.0, 30.0),
         );
         self.draw_segmented_control(
@@ -2765,11 +2845,8 @@ impl VeltUi {
     }
 
     fn draw_monitoring_fullscreen_card(&mut self, page: &mut Rect) {
-        self.draw_group_header(
-            page,
-            "全屏与游戏自动避让",
-            Some("检测到独占/无边框全屏应用时自动生效"),
-        );
+        let ss = &velt_core::i18n::strings().ui_settings;
+        self.draw_group_header(page, ss.group_fullscreen, Some(ss.group_fullscreen_hint));
         let h1 = Self::grouped_row_height(page.w, 34.0);
         let h2 = Self::grouped_row_height(page.w, 34.0);
         let h3 = Self::grouped_row_height(page.w, 34.0);
@@ -2782,8 +2859,8 @@ impl VeltUi {
             card.w,
             h1,
             false,
-            "全屏时自动隐藏桌面浮窗",
-            "避免游戏或全屏播放视频时遮挡画面",
+            ss.row_fs_hide_pill_title,
+            ss.row_fs_hide_pill_desc,
             (32.0, 18.0),
         );
         self.draw_pill_switch(
@@ -2799,8 +2876,8 @@ impl VeltUi {
             card.w,
             h2,
             true,
-            "全屏时自动降频采样",
-            "全屏期间自动将采样节拍降至 2.0 秒以减少 CPU 唤醒",
+            ss.row_fs_throttle_title,
+            ss.row_fs_throttle_desc,
             (32.0, 18.0),
         );
         self.draw_pill_switch(
@@ -2816,8 +2893,8 @@ impl VeltUi {
             card.w,
             h3,
             true,
-            "全屏时静默非紧急异常提醒",
-            "全屏期间暂不弹出非紧急进程异常通知卡片",
+            ss.row_fs_silence_title,
+            ss.row_fs_silence_desc,
             (32.0, 18.0),
         );
         self.draw_pill_switch(
@@ -2831,12 +2908,13 @@ impl VeltUi {
 
     #[inline(never)]
     fn draw_watchdog_rules_card(&mut self, page: &mut Rect) {
+        let ss = &velt_core::i18n::strings().ui_settings;
         let t = self.theme;
         let active_count = self.rules.iter().filter(|r| r.enabled).count();
         let mut hint_buf = std::mem::take(&mut self.label_buf);
         hint_buf.clear();
-        let _ = write!(&mut hint_buf, "{active_count} 条生效中");
-        self.draw_group_header(page, "进程看门狗规则 (Watchdog)", Some(&hint_buf));
+        let _ = write!(&mut hint_buf, "{active_count}{}", ss.watchdog_active_suffix);
+        self.draw_group_header(page, ss.group_watchdog, Some(&hint_buf));
         self.label_buf = hint_buf;
 
         let (px, y, pw) = (page.x, page.y, page.w);
@@ -2851,8 +2929,8 @@ impl VeltUi {
         self.draw_grouped_card_shell(px, y, pw, card_h);
 
         let add_bar = Rect::new(px, y, pw, add_bar_h);
-        let act_w = 156.0;
-        let add_w = 92.0;
+        let act_w = 164.0;
+        let add_w = 96.0;
         let inp_r = if add_bar_stacked {
             Rect::new(
                 add_bar.x + ROW_PAD_X,
@@ -2873,7 +2951,7 @@ impl VeltUi {
         self.draw_text_input(TextInputSpec {
             rect: inp_r,
             text: &rule_txt,
-            placeholder: "进程名，例如 chrome.exe",
+            placeholder: ss.rule_proc_placeholder,
             font: FontStyle::SmallMono,
             radius: 7.0,
             bg: t.subtle,
@@ -2888,9 +2966,9 @@ impl VeltUi {
         self.rule_input = rule_txt;
 
         let act_label = match self.rule_action_idx % 3 {
-            0 => "开启 EcoQoS 效率模式",
-            1 => "优先级: 低于正常",
-            _ => "内存超限告警",
+            0 => ss.rule_action_eco,
+            1 => ss.rule_action_below,
+            _ => ss.rule_action_mem_alert,
         };
         let (act_btn, add_btn) = if add_bar_stacked {
             let ab = Rect::new(add_bar.x + ROW_PAD_X, add_bar.y + 50.0, act_w, 30.0);
@@ -2934,10 +3012,10 @@ impl VeltUi {
         self.painter
             .draw_line(chx, chy + 3.5, chx + 3.5, chy, 1.3, &t.text_3);
         self.push_hit(act_btn, UiAction::CycleRuleAction);
-        // Solid dark "+ 添加规则" button
+        // Solid dark "+ Add rule" button
         self.painter.fill_rounded_rect(add_btn, 7.0, &t.ink);
         self.painter.draw_text(
-            "+ 添加规则",
+            ss.btn_add_rule,
             add_btn,
             FontStyle::Small,
             TextAlign::Center,
@@ -2946,12 +3024,12 @@ impl VeltUi {
         self.push_hit(add_btn, UiAction::AddRule);
 
         if memory_rule {
-            let input_w = (pw - 140.0).min(160.0);
+            let input_w = (pw - 160.0).min(160.0);
             let input = Rect::new(px + pw - ROW_PAD_X - input_w, y + base_bar_h, input_w, 30.0);
             let focused = self.is_input_focused(FocusedInput::RuleMemory);
             self.painter.draw_text(
-                "内存阈值 (MB)",
-                Rect::new(px + ROW_PAD_X, input.y, 104.0, 30.0),
+                ss.rule_mem_threshold_label,
+                Rect::new(px + ROW_PAD_X, input.y, 136.0, 30.0),
                 FontStyle::Small,
                 TextAlign::Left,
                 &t.text_2,
@@ -2960,7 +3038,7 @@ impl VeltUi {
             self.draw_text_input(TextInputSpec {
                 rect: input,
                 text: &rule_mem_txt,
-                placeholder: "例如 2048",
+                placeholder: ss.rule_mem_placeholder,
                 font: FontStyle::SmallMono,
                 radius: 7.0,
                 bg: t.subtle,
@@ -2991,7 +3069,7 @@ impl VeltUi {
                 &self.painter,
                 &t,
                 Rect::new(px, ry, pw, row_h),
-                "暂无看门狗规则，添加后自动对匹配进程生效",
+                ss.watchdog_empty,
                 None,
                 None,
             );
@@ -3028,11 +3106,7 @@ impl VeltUi {
                     match rule.action {
                         RuleAction::EcoQoS(on) => {
                             label_buf.clear();
-                            label_buf.push_str(if on {
-                                "开启 EcoQoS 效率模式"
-                            } else {
-                                "关闭 EcoQoS 效率模式"
-                            });
+                            label_buf.push_str(if on { ss.rule_eco_on } else { ss.rule_eco_off });
                         }
                         action => action.write_label(&mut label_buf),
                     }
@@ -3071,7 +3145,8 @@ impl VeltUi {
 
     #[inline(never)]
     fn draw_ignored_process_settings(&mut self, page: &mut Rect) {
-        self.draw_group_header(page, "已忽略的异常进程", None);
+        let ss = &velt_core::i18n::strings().ui_settings;
+        self.draw_group_header(page, ss.group_ignored, None);
         let t = self.theme;
         let row_h = 44.0;
         let hdr_h = 46.0;
@@ -3079,7 +3154,7 @@ impl VeltUi {
         let card = self.draw_grouped_card_shell(page.x, page.y, page.w, card_h);
 
         self.painter.draw_text(
-            "这些进程不会再触发异常检测告警",
+            ss.ignored_desc,
             Rect::new(card.x + ROW_PAD_X, card.y, card.w - 130.0, hdr_h),
             FontStyle::Small,
             TextAlign::Left,
@@ -3087,7 +3162,7 @@ impl VeltUi {
         );
         self.draw_outline_btn(
             Rect::new(card.x + card.w - ROW_PAD_X - 88.0, card.y + 9.0, 88.0, 28.0),
-            "恢复全部",
+            ss.btn_restore_all,
             false,
             false,
             UiAction::RestoreAllLeakIgnored,
@@ -3118,7 +3193,7 @@ impl VeltUi {
                 );
                 self.draw_outline_btn(
                     Rect::new(card.x + card.w - ROW_PAD_X - 64.0, ry + 8.0, 64.0, 28.0),
-                    "恢复",
+                    ss.btn_restore,
                     false,
                     false,
                     UiAction::RestoreLeakIgnored(idx),
@@ -3134,11 +3209,8 @@ impl VeltUi {
     // =========================================================================
 
     fn draw_hotkeys_interaction_page(&mut self, page: &mut Rect) {
-        self.draw_group_header(
-            page,
-            "全局快捷键",
-            Some("点击按键框即可录制新组合键，按 Esc 取消"),
-        );
+        let ss = &velt_core::i18n::strings().ui_settings;
+        self.draw_group_header(page, ss.group_hotkeys, Some(ss.group_hotkeys_hint));
         let ctrl_w = 212.0;
         let h_row = Self::grouped_row_height(page.w, ctrl_w);
         let card = self.draw_grouped_card_shell(page.x, page.y, page.w, h_row * 4.0);
@@ -3146,26 +3218,26 @@ impl VeltUi {
         let slots = [
             (
                 0u8,
-                "唤起 / 隐藏主窗口",
-                "在任意应用界面快速显示或收起 Velt 主窗口",
+                ss.hk_toggle_win_title,
+                ss.hk_toggle_win_desc,
                 self.toggle_window_hotkey,
             ),
             (
                 1u8,
-                "显示 / 隐藏桌面浮窗",
-                "一键切换桌面悬浮仪表的显示状态",
+                ss.hk_toggle_pill_title,
+                ss.hk_toggle_pill_desc,
                 self.toggle_pill_hotkey,
             ),
             (
                 2u8,
-                "全局一键清理内存",
-                "在后台立即执行当前配置的内存释放策略",
+                ss.hk_clean_mem_title,
+                ss.hk_clean_mem_desc,
                 self.memory_clean_hotkey,
             ),
             (
                 3u8,
-                "启动窗口进程探测器",
-                "激活准星拖拽以定位任意桌面窗口所属进程",
+                ss.hk_hunter_title,
+                ss.hk_hunter_desc,
                 self.hunter_hotkey,
             ),
         ];
@@ -3190,11 +3262,11 @@ impl VeltUi {
             let mut buf = std::mem::take(&mut self.label_buf);
             buf.clear();
             if recording {
-                buf.push_str("请按组合键...");
+                buf.push_str(ss.hk_recording);
             } else if let Some(hk) = hotkey {
                 let _ = write!(&mut buf, "{hk}");
             } else {
-                buf.push_str("未设置");
+                buf.push_str(ss.hk_unset);
             }
             let t = self.theme;
             self.painter.fill_rounded_rect(
@@ -3225,7 +3297,7 @@ impl VeltUi {
             self.push_hit(key_r, UiAction::RecordGlobalHotkey(*slot));
             self.draw_outline_btn(
                 clr_r,
-                "清除",
+                ss.btn_clear,
                 false,
                 false,
                 UiAction::ClearGlobalHotkey(*slot),
@@ -3234,9 +3306,9 @@ impl VeltUi {
         page.y += h_row * 4.0 + GROUP_GAP;
 
         // Main window & table interaction card
-        self.draw_group_header(page, "主窗口与表格交互", None);
-        let i1 = Self::grouped_row_height(page.w, 128.0);
-        let i2 = Self::grouped_row_height(page.w, 198.0);
+        self.draw_group_header(page, ss.group_window_behavior, None);
+        let i1 = Self::grouped_row_height(page.w, 136.0);
+        let i2 = Self::grouped_row_height(page.w, 212.0);
         let i3 = Self::grouped_row_height(page.w, 34.0);
         let i4 = Self::grouped_row_height(page.w, 34.0);
         let card2 = self.draw_grouped_card_shell(page.x, page.y, page.w, i1 + i2 + i3 + i4);
@@ -3248,19 +3320,19 @@ impl VeltUi {
             card2.w,
             i1,
             false,
-            "默认启动视图",
-            "打开主窗口时默认展示的功能标签页",
-            (128.0, 30.0),
+            ss.row_default_tab_title,
+            ss.row_default_tab_desc,
+            (136.0, 30.0),
         );
         let tab_label = match self.default_tab {
-            0 => "进程 ▾",
-            1 => "性能 ▾",
-            2 => "历史记录 ▾",
-            3 => "网络 ▾",
-            4 => "服务 ▾",
-            5 => "启动项 ▾",
-            6 => "内存清理 ▾",
-            _ => "用户 ▾",
+            0 => ss.default_tab_proc,
+            1 => ss.default_tab_perf,
+            2 => ss.default_tab_hist,
+            3 => ss.default_tab_net,
+            4 => ss.default_tab_svc,
+            5 => ss.default_tab_startup,
+            6 => ss.default_tab_mem,
+            _ => ss.default_tab_users,
         };
         self.draw_outline_btn(c1, tab_label, false, false, UiAction::CycleDefaultTab);
         ry += i1;
@@ -3271,25 +3343,25 @@ impl VeltUi {
             card2.w,
             i2,
             true,
-            "点击关闭按钮时",
-            "控制点击主窗口右上角关闭图标的行为",
-            (198.0, 30.0),
+            ss.row_close_behavior_title,
+            ss.row_close_behavior_desc,
+            (212.0, 30.0),
         );
         self.draw_segmented_control(
             c2,
             &[
                 (
-                    "留在托盘",
+                    ss.close_tray,
                     self.close_behavior == CloseBehavior::MinimizeToTray,
                     UiAction::SetCloseBehavior(CloseBehavior::MinimizeToTray),
                 ),
                 (
-                    "退出",
+                    ss.close_exit,
                     self.close_behavior == CloseBehavior::Exit,
                     UiAction::SetCloseBehavior(CloseBehavior::Exit),
                 ),
                 (
-                    "询问",
+                    ss.close_ask,
                     self.close_behavior == CloseBehavior::Ask,
                     UiAction::SetCloseBehavior(CloseBehavior::Ask),
                 ),
@@ -3303,8 +3375,8 @@ impl VeltUi {
             card2.w,
             i3,
             true,
-            "主窗口始终置顶",
-            "保持 Velt 窗口悬浮于其他常规应用之上",
+            ss.row_always_on_top_title,
+            ss.row_always_on_top_desc,
             (32.0, 18.0),
         );
         self.draw_pill_switch(c3, self.always_on_top, UiAction::ToggleAlwaysOnTop);
@@ -3316,8 +3388,8 @@ impl VeltUi {
             card2.w,
             i4,
             true,
-            "悬停列表时冻结排序跳动",
-            "鼠标停留在进程表格上时锁定行顺序，防止误点",
+            ss.row_hover_pause_title,
+            ss.row_hover_pause_desc,
             (32.0, 18.0),
         );
         self.draw_pill_switch(c4, self.hover_pause_sort, UiAction::ToggleHoverPauseSort);
@@ -3394,12 +3466,14 @@ impl VeltUi {
     }
 
     fn draw_system_config_page(&mut self, page: &mut Rect, _state: &AppState) {
+        let i18n = velt_core::i18n::strings();
+        let ss = &i18n.ui_settings;
         let t = self.theme;
         // The current token and the persistent launch policy are independent.
-        self.draw_group_header(page, "运行权限与 Windows 集成", None);
-        let action_width = if self.is_elevated { 0.0 } else { 182.0 };
+        self.draw_group_header(page, ss.group_system_integration, None);
+        let action_width = if self.is_elevated { 0.0 } else { 196.0 };
         let permission_h = Self::grouped_row_height(page.w, action_width);
-        let default_h = Self::grouped_row_height(page.w, 182.0);
+        let default_h = Self::grouped_row_height(page.w, 196.0);
         let h1 = Self::grouped_row_height(page.w, 258.0);
         let h2 = Self::grouped_row_height(page.w, 34.0);
         let h3 = Self::grouped_row_height(page.w, 34.0);
@@ -3417,11 +3491,11 @@ impl VeltUi {
             card1.w,
             permission_h,
             false,
-            "运行权限",
+            ss.row_perm_title,
             if self.is_elevated {
-                "当前：管理员"
+                ss.perm_current_admin
             } else {
-                "当前：普通用户"
+                ss.perm_current_standard
             },
             (action_width, 30.0),
         );
@@ -3435,7 +3509,7 @@ impl VeltUi {
         if !self.is_elevated {
             self.draw_outline_btn(
                 control,
-                ELEVATE_LABEL,
+                elevate_label(),
                 false,
                 false,
                 UiAction::RequestElevation,
@@ -3463,23 +3537,23 @@ impl VeltUi {
             default_h,
             true,
             if self.default_permission_pending {
-                "默认运行权限（未保存）"
+                ss.row_default_perm_unsaved
             } else {
-                "默认运行权限"
+                ss.row_default_perm_title
             },
-            "下次手动启动，管理员需 Windows 确认",
-            (182.0, 30.0),
+            ss.row_default_perm_desc,
+            (196.0, 30.0),
         );
         self.draw_segmented_control(
             default_control,
             &[
                 (
-                    "普通用户",
+                    ss.perm_standard,
                     !self.default_run_as_admin,
                     UiAction::SetDefaultRunAsAdmin(false),
                 ),
                 (
-                    "管理员",
+                    ss.perm_admin,
                     self.default_run_as_admin,
                     UiAction::SetDefaultRunAsAdmin(true),
                 ),
@@ -3494,9 +3568,9 @@ impl VeltUi {
             0u8
         };
         let auto_desc = match &self.elevated_autostart {
-            AutostartState::Foreign => "另一位置或账户正在使用高权限自启，请先在那里关闭",
-            AutostartState::InvalidConfiguration => "高权限自启配置异常，点击修复或重新切换",
-            _ => "登录后静默启动至系统托盘；管理员模式通过计划任务免 UAC",
+            AutostartState::Foreign => ss.autostart_foreign,
+            AutostartState::InvalidConfiguration => ss.autostart_invalid,
+            _ => ss.autostart_desc,
         };
         let c1 = self.draw_grouped_row(
             card1.x,
@@ -3504,7 +3578,7 @@ impl VeltUi {
             card1.w,
             h1,
             true,
-            "开机自启动策略",
+            ss.row_autostart_title,
             auto_desc,
             (258.0, 30.0),
         );
@@ -3512,17 +3586,17 @@ impl VeltUi {
             c1,
             &[
                 (
-                    "关闭",
+                    ss.autostart_off,
                     auto_strategy == 0,
                     UiAction::SetAutostartStrategy(0),
                 ),
                 (
-                    "标准自启",
+                    ss.autostart_standard,
                     auto_strategy == 1,
                     UiAction::SetAutostartStrategy(1),
                 ),
                 (
-                    "管理员免 UAC",
+                    ss.autostart_admin,
                     auto_strategy == 2,
                     UiAction::SetAutostartStrategy(2),
                 ),
@@ -3536,8 +3610,8 @@ impl VeltUi {
             card1.w,
             h2,
             true,
-            "设为默认任务管理器 (IFEO)",
-            "通过 Ctrl+Shift+Esc 或右键任务栏时直接唤起 Velt",
+            ss.row_ifeo_title,
+            ss.row_ifeo_desc,
             (32.0, 18.0),
         );
         self.draw_pill_switch(c2, self.ifeo_enabled, UiAction::ToggleIfeo);
@@ -3549,8 +3623,8 @@ impl VeltUi {
             card1.w,
             h3,
             true,
-            "Direct2D 硬件加速渲染",
-            "使用 GPU 合成高帧率图表与平滑滚动（关闭后回退软件渲染）",
+            ss.row_hw_accel_title,
+            ss.row_hw_accel_desc,
             (32.0, 18.0),
         );
         self.draw_pill_switch(
@@ -3561,9 +3635,9 @@ impl VeltUi {
         page.y += permission_h + default_h + h1 + h2 + h3 + GROUP_GAP;
 
         // Group 2: Backup, migration & reset
-        self.draw_group_header(page, "配置备份、迁移与重置", None);
-        let b1 = Self::grouped_row_height(page.w, 200.0);
-        let b2 = Self::grouped_row_height(page.w, 96.0);
+        self.draw_group_header(page, ss.group_backup, None);
+        let b1 = Self::grouped_row_height(page.w, 212.0);
+        let b2 = Self::grouped_row_height(page.w, 112.0);
         let card2 = self.draw_grouped_card_shell(page.x, page.y, page.w, b1 + b2);
 
         let mut ry2 = card2.y;
@@ -3573,20 +3647,20 @@ impl VeltUi {
             card2.w,
             b1,
             false,
-            "导出与导入配置",
-            "将全部偏好、浮窗形态与状态栏设置备份为 JSON 文件",
-            (200.0, 30.0),
+            ss.row_export_import_title,
+            ss.row_export_import_desc,
+            (212.0, 30.0),
         );
         self.draw_system_icon_btn(
-            Rect::new(bc1.x, bc1.y, 96.0, 30.0),
-            "导出 JSON",
+            Rect::new(bc1.x, bc1.y, 102.0, 30.0),
+            ss.btn_export_json,
             0,
             false,
             UiAction::ExportSettingsJson,
         );
         self.draw_system_icon_btn(
-            Rect::new(bc1.x + 104.0, bc1.y, 96.0, 30.0),
-            "导入配置",
+            Rect::new(bc1.x + 110.0, bc1.y, 102.0, 30.0),
+            ss.btn_import_json,
             1,
             false,
             UiAction::ImportSettingsJson,
@@ -3599,27 +3673,33 @@ impl VeltUi {
             card2.w,
             b2,
             true,
-            "恢复出厂默认设置",
-            "重置全部偏好、浮窗形态与状态栏配置，不影响已创建的看门狗规则",
-            (96.0, 30.0),
+            ss.row_reset_title,
+            ss.row_reset_desc,
+            (112.0, 30.0),
         );
-        self.draw_system_icon_btn(bc2, "恢复默认", 2, true, UiAction::ResetSettingsDefault);
+        self.draw_system_icon_btn(
+            bc2,
+            i18n.ui_modals.btn_reset_default,
+            2,
+            true,
+            UiAction::ResetSettingsDefault,
+        );
         page.y += b1 + b2 + GROUP_GAP;
 
         // Group 3: Version & Update Center
         let mut fmt_buf = std::mem::take(&mut self.fmt_buf);
         fmt_buf.clear();
         let last_check_hint = if let Some(ts) = self.last_update_check {
-            fmt_buf.push_str("上次检查 ");
+            fmt_buf.push_str(ss.last_check_prefix);
             let mut hms_buf = std::mem::take(&mut self.label_buf);
             let hms = velt_core::format_unix_local_hms_into(&mut hms_buf, ts);
             fmt_buf.push_str(hms);
             self.label_buf = hms_buf;
             fmt_buf.as_str()
         } else {
-            "尚未检查"
+            ss.last_check_never
         };
-        self.draw_group_header(page, "版本与更新中心", Some(last_check_hint));
+        self.draw_group_header(page, ss.group_updates, Some(last_check_hint));
         self.fmt_buf = fmt_buf;
 
         let is_avail = matches!(self.update_status, UpdateStatus::Available { .. });
@@ -3637,7 +3717,7 @@ impl VeltUi {
         let badge = Rect::new(card3.x + 16.0, card3.y + (hero_h - 40.0) * 0.5, 40.0, 40.0);
         self.draw_velt_four_bar_badge(badge);
 
-        let btn_w = 104.0_f32;
+        let btn_w = 116.0_f32;
         let btn_h = 32.0_f32;
         let btn_r = Rect::new(
             card3.x + card3.w - 16.0 - btn_w,
@@ -3655,8 +3735,8 @@ impl VeltUi {
             UpdateStatus::Available {
                 prerelease: Some(true),
                 ..
-            } => "测试版通道",
-            _ => "稳定版通道",
+            } => ss.channel_beta,
+            _ => ss.channel_stable,
         };
         let _ = write!(
             &mut fmt_buf,
@@ -3674,17 +3754,17 @@ impl VeltUi {
         let (sub_color, btn_kind) = match &self.update_status {
             UpdateStatus::Idle => {
                 label_buf.clear();
-                label_buf.push_str("点击右侧按钮检查最新版本");
+                label_buf.push_str(ss.update_idle_desc);
                 (t.text_2, 0u8)
             }
             UpdateStatus::Checking => {
                 label_buf.clear();
-                label_buf.push_str("正在检查更新…");
+                label_buf.push_str(ss.update_checking_desc);
                 (t.text_2, 1u8)
             }
             UpdateStatus::UpToDate { .. } => {
                 label_buf.clear();
-                label_buf.push_str("当前已是最新版本");
+                label_buf.push_str(ss.update_up_to_date_desc);
                 (t.text_2, 0u8)
             }
             UpdateStatus::Available {
@@ -3694,7 +3774,7 @@ impl VeltUi {
                 ..
             } => {
                 label_buf.clear();
-                let _ = write!(&mut label_buf, "发现新版本 {latest_tag}");
+                let _ = write!(&mut label_buf, "{}{latest_tag}", ss.update_found_prefix);
                 let date_str = published_at
                     .as_deref()
                     .and_then(|s| s.get(..10))
@@ -3719,17 +3799,25 @@ impl VeltUi {
             }
             UpdateStatus::Downloading { latest_tag } => {
                 label_buf.clear();
-                let _ = write!(&mut label_buf, "正在下载 {latest_tag}…");
+                let _ = write!(
+                    &mut label_buf,
+                    "{}{latest_tag}…",
+                    ss.update_downloading_prefix
+                );
                 (t.accent, 2u8)
             }
             UpdateStatus::ReadyToRestart { latest_tag } => {
                 label_buf.clear();
-                let _ = write!(&mut label_buf, "请核验 {latest_tag} 后手动安装");
+                let _ = write!(
+                    &mut label_buf,
+                    "{}{latest_tag}{}",
+                    ss.update_ready_prefix, ss.update_ready_suffix
+                );
                 (t.accent, 3u8)
             }
             UpdateStatus::Error(err) => {
                 label_buf.clear();
-                let _ = write!(&mut label_buf, "检查更新失败：{err}");
+                let _ = write!(&mut label_buf, "{}{err}", ss.update_failed_prefix);
                 (t.danger, 0u8)
             }
         };
@@ -3746,7 +3834,7 @@ impl VeltUi {
                 self.painter.fill_rounded_rect(btn_r, 7.0, &t.subtle);
                 self.painter.stroke_rounded_rect(btn_r, 7.0, 1.0, &t.border);
                 self.painter.draw_text(
-                    "检查中…",
+                    ss.btn_checking,
                     btn_r,
                     FontStyle::Small,
                     TextAlign::Center,
@@ -3757,7 +3845,7 @@ impl VeltUi {
                 self.painter.fill_rounded_rect(btn_r, 7.0, &t.subtle);
                 self.painter.stroke_rounded_rect(btn_r, 7.0, 1.0, &t.border);
                 self.painter.draw_text(
-                    "下载中…",
+                    i18n.ui_nav.update_btn_downloading,
                     btn_r,
                     FontStyle::Small,
                     TextAlign::Center,
@@ -3767,7 +3855,7 @@ impl VeltUi {
             3 => {
                 self.painter.fill_rounded_rect(btn_r, 7.0, &t.accent_soft);
                 self.painter.draw_text(
-                    "手动安装",
+                    i18n.ui_nav.update_btn_manual_install,
                     btn_r,
                     FontStyle::Small,
                     TextAlign::Center,
@@ -3781,7 +3869,7 @@ impl VeltUi {
                 self.painter.fill_rounded_rect(btn_r, 7.0, &bg);
                 self.draw_download_icon(btn_r.x + 12.0, btn_r.y + btn_r.h * 0.5, &t.ink_inv);
                 self.painter.draw_text(
-                    "发布页",
+                    i18n.ui_nav.update_btn_release_page,
                     Rect::new(btn_r.x + 24.0, btn_r.y, btn_r.w - 30.0, btn_r.h),
                     FontStyle::Small,
                     TextAlign::Center,
@@ -3790,7 +3878,13 @@ impl VeltUi {
                 self.push_hit(btn_r, UiAction::OpenReleasePage);
             }
             _ => {
-                self.draw_system_icon_btn(btn_r, "检查更新", 3, false, UiAction::CheckForUpdates);
+                self.draw_system_icon_btn(
+                    btn_r,
+                    ss.btn_check_update,
+                    3,
+                    false,
+                    UiAction::CheckForUpdates,
+                );
             }
         }
 
@@ -3825,9 +3919,9 @@ impl VeltUi {
             }
             label_buf.clear();
             if skipped {
-                let _ = write!(&mut label_buf, "已跳过 {latest_tag}");
+                let _ = write!(&mut label_buf, "{}{latest_tag}", ss.skipped_prefix);
             } else {
-                let _ = write!(&mut label_buf, "跳过 {latest_tag}");
+                let _ = write!(&mut label_buf, "{}{latest_tag}", ss.skip_prefix);
             }
             self.painter.draw_text(
                 &fmt_buf,
@@ -3837,9 +3931,9 @@ impl VeltUi {
                 &t.text_2,
             );
 
-            // Bottom action row: left [📄 查看完整更新日志], right 跳过 v0.2.y / 已跳过 v0.2.y
+            // Bottom action row: left [📄 View full changelog], right Skip v0.2.y / Skipped v0.2.y
             let action_y = ry3 + 38.0;
-            let log_r = Rect::new(card3.x + 16.0, action_y, 146.0, 28.0);
+            let log_r = Rect::new(card3.x + 16.0, action_y, 156.0, 28.0);
             let log_hov =
                 !self.any_overlay_open() && log_r.contains(self.hover_pos.0, self.hover_pos.1);
             self.painter.fill_rounded_rect(
@@ -3855,7 +3949,7 @@ impl VeltUi {
             );
             self.draw_doc_icon(log_r.x + 10.0, log_r.y + log_r.h * 0.5, &t.text_2);
             self.painter.draw_text(
-                "查看完整更新日志",
+                ss.btn_full_changelog,
                 Rect::new(log_r.x + 24.0, log_r.y, log_r.w - 30.0, log_r.h),
                 FontStyle::Small,
                 TextAlign::Center,
@@ -3900,16 +3994,20 @@ impl VeltUi {
             card3.w,
             u1,
             true,
-            "更新策略",
-            "检查并提示，需手动核验和安装",
+            ss.row_update_strategy_title,
+            ss.row_update_strategy_desc,
             (224.0, 30.0),
         );
         self.draw_segmented_control(
             uc1,
             &[
-                ("启动时检查", check_at_start, UiAction::SetUpdateStrategy(0)),
                 (
-                    "仅手动检查",
+                    ss.update_strat_startup,
+                    check_at_start,
+                    UiAction::SetUpdateStrategy(0),
+                ),
+                (
+                    ss.update_strat_manual,
                     !check_at_start,
                     UiAction::SetUpdateStrategy(2),
                 ),

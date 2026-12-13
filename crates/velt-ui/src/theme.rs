@@ -43,15 +43,16 @@ impl AccentColor {
         }
     }
 
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
+        let s = &velt_core::i18n::strings().ui_theme;
         match self {
-            Self::Mono => "纯黑白",
-            Self::Cobalt => "电光蓝",
-            Self::Emerald => "翡翠绿",
-            Self::Orange => "博朗朱橙",
-            Self::Multi => "多色",
-            Self::Violet => "极光紫",
-            Self::Custom => "自定义",
+            Self::Mono => s.accent_mono,
+            Self::Cobalt => s.accent_cobalt,
+            Self::Emerald => s.accent_emerald,
+            Self::Orange => s.accent_orange,
+            Self::Multi => s.accent_multi,
+            Self::Violet => s.accent_violet,
+            Self::Custom => s.accent_custom,
         }
     }
 }

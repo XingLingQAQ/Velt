@@ -336,8 +336,9 @@ impl VeltUi {
         );
         let x = card.x + MESSAGE_MODAL_PAD_X;
         let w = card.w - MESSAGE_MODAL_PAD_X * 2.0;
+        let ms = &velt_core::i18n::strings().ui_modals;
         self.painter.draw_text(
-            "最近消息",
+            ms.recent_msg_title,
             Rect::new(x, card.y + 16., w, 24.),
             FontStyle::Brand,
             TextAlign::Left,
@@ -366,9 +367,9 @@ impl VeltUi {
             &t.text_2,
         );
         let (status, status_color) = match self.overlay.copy_status {
-            Some(true) => ("已复制完整内容", &t.success),
-            Some(false) => ("复制失败，请重试", &t.danger),
-            None => ("Ctrl+C 复制全文", &t.text_2),
+            Some(true) => (ms.recent_msg_copied, &t.success),
+            Some(false) => (ms.recent_msg_copy_failed, &t.danger),
+            None => (ms.recent_msg_copy_hint, &t.text_2),
         };
         self.painter.draw_text(
             status,
@@ -385,7 +386,7 @@ impl VeltUi {
         );
         self.draw_outline_btn_inner(
             close,
-            "关闭 · Esc",
+            ms.recent_msg_close_hint,
             false,
             false,
             UiAction::ToggleMessageDetails,
@@ -444,15 +445,20 @@ pub(crate) fn format_message_meta(
     page_num: usize,
     total_pages: usize,
 ) -> &str {
+    let ms = &velt_core::i18n::strings().ui_modals;
     if total_pages > 1 {
         format_text(
             buf,
             format_args!(
-                "← → 消息 {msg_num}/{msg_total}     PgUp/PgDn 页 {page_num}/{total_pages}"
+                "{}{msg_num}/{msg_total}{}{page_num}/{total_pages}",
+                ms.recent_msg_pager_msg, ms.recent_msg_pager_page
             ),
         )
     } else {
-        format_text(buf, format_args!("← → 消息 {msg_num}/{msg_total}"))
+        format_text(
+            buf,
+            format_args!("{}{msg_num}/{msg_total}", ms.recent_msg_pager_msg),
+        )
     }
 }
 

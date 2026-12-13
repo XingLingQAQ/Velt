@@ -99,12 +99,13 @@ impl PillStyle {
         }
     }
 
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
+        let s = &velt_core::i18n::strings().ui_pill;
         match self {
-            Self::Compact => "灵动胶囊",
-            Self::Card => "精工面板",
-            Self::Micro => "极简微条",
-            Self::Ring => "环形仪表",
+            Self::Compact => s.style_compact,
+            Self::Card => s.style_card,
+            Self::Micro => s.style_micro,
+            Self::Ring => s.style_ring,
         }
     }
 }
@@ -832,7 +833,7 @@ pub fn draw_floating_pill_widget(
                 painter.stroke_rounded_rect(btn_r, 6.0, 1.0, &t.border_strong);
             }
             painter.draw_text(
-                "✦ 清理内存",
+                velt_core::i18n::strings().ui_pill.clean_memory_btn,
                 btn_r,
                 FontStyle::Small,
                 TextAlign::Center,
@@ -869,7 +870,7 @@ pub fn draw_floating_pill_widget(
             }
 
             painter.draw_text(
-                "内存",
+                velt_core::i18n::strings().ui_pill.mem_short,
                 Rect::new(mem_pod.x + 10.0, mem_pod.y + 7.0, 44.0, 15.0),
                 FontStyle::Small,
                 TextAlign::Left,
@@ -1088,8 +1089,8 @@ pub fn draw_floating_pill_widget(
         PillStyle::Ring => {
             draw_grip_dots(painter, ox + 12.0, oy + 17.0, &t.text_3);
             painter.draw_text(
-                "Velt 仪表",
-                Rect::new(ox + 21.0, oy + 8.0, 74.0, 18.0),
+                velt_core::i18n::strings().ui_pill.brand_gauge,
+                Rect::new(ox + 21.0, oy + 8.0, 88.0, 18.0),
                 FontStyle::Small,
                 TextAlign::Left,
                 &t.text_1,
@@ -1158,7 +1159,7 @@ pub fn draw_floating_pill_widget(
                 &t.text_1,
             );
             painter.draw_text(
-                "内存",
+                velt_core::i18n::strings().ui_pill.mem_short,
                 Rect::new(right_cx - 20.0, cy + 5.0, 40.0, 14.0),
                 FontStyle::Small,
                 TextAlign::Center,

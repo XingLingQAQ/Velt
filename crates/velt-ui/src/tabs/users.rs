@@ -172,19 +172,16 @@ impl VeltUi {
         let rows = std::mem::take(&mut self.cached_users);
         let flat = std::mem::take(&mut self.users_flat_rows);
         let mut label_buf = std::mem::take(&mut self.label_buf);
+        let us = &velt_core::i18n::strings().ui_users;
+        let is_en = velt_core::i18n::current_lang() == velt_core::i18n::ResolvedLang::EnUs;
         let right_meta = format_text(
             &mut label_buf,
-            format_args!("WTS API · {} 个会话", rows.len()),
+            format_args!("WTS API · {} {}", rows.len(), us.sessions_suffix),
         );
-        let body = self.draw_page_header(
-            r,
-            "用户与会话",
-            "管理本机 Console 与 RDP 远程桌面会话的资源占用",
-            right_meta,
-        );
+        let body = self.draw_page_header(r, us.title, us.subtitle, right_meta);
 
         let hdr = Rect::new(body.x + 20.0, body.y + 4.0, body.w - 40.0, COLHDR_H - 4.0);
-        let act_w = 96.0;
+        let act_w = if is_en { 148.0 } else { 96.0 };
         let [user_w, sess_w, st_w, cpu_w, mem_w] = crate::shell_layout::table_columns(
             hdr.w,
             [140., 108., 94., 82., 102.],
@@ -199,19 +196,19 @@ impl VeltUi {
             hdr,
             &[
                 StaticCol {
-                    label: "用户",
+                    label: us.col_user,
                     width: user_w,
                     align: TextAlign::Left,
                     mono: false,
                 },
                 StaticCol {
-                    label: "会话",
+                    label: us.col_session,
                     width: sess_w,
                     align: TextAlign::Center,
                     mono: false,
                 },
                 StaticCol {
-                    label: "状态",
+                    label: us.col_status,
                     width: st_w,
                     align: TextAlign::Center,
                     mono: false,
@@ -223,13 +220,13 @@ impl VeltUi {
                     mono: false,
                 },
                 StaticCol {
-                    label: "内存",
+                    label: us.col_memory,
                     width: mem_w,
                     align: TextAlign::Right,
                     mono: false,
                 },
                 StaticCol {
-                    label: "操作",
+                    label: us.col_actions,
                     width: act_w,
                     align: TextAlign::Center,
                     mono: false,
@@ -309,8 +306,10 @@ impl VeltUi {
                     let cnt_x = uname_x + uname_w + 8.0;
                     let cnt_w = (rr.x + 10.0 + user_w - cnt_x - 4.0).max(0.0);
                     if cnt_w >= 40.0 {
-                        let cnt_str =
-                            format_text(&mut label_buf, format_args!("({} 进程)", u.process_count));
+                        let cnt_str = format_text(
+                            &mut label_buf,
+                            format_args!("({} {})", u.process_count, us.proc_count_suffix),
+                        );
                         self.painter.draw_text(
                             cnt_str,
                             Rect::new(cnt_x, rr.y, cnt_w, rr.h),
@@ -336,12 +335,12 @@ impl VeltUi {
                     vx += sess_w;
 
                     let (st_label, st_col) = match u.state {
-                        SessionState::Active => ("活跃", t.success),
-                        SessionState::Connected => ("已连接", t.text_2),
-                        SessionState::Disconnected => ("已断开", t.text_3),
-                        SessionState::Idle => ("空闲", t.text_3),
-                        SessionState::Listen => ("监听", t.text_3),
-                        SessionState::Other(_) => ("其他", t.text_3),
+                        SessionState::Active => (us.state_active, t.success),
+                        SessionState::Connected => (us.state_connected, t.text_2),
+                        SessionState::Disconnected => (us.state_disconnected, t.text_3),
+                        SessionState::Idle => (us.state_idle, t.text_3),
+                        SessionState::Listen => (us.state_listen, t.text_3),
+                        SessionState::Other(_) => (us.state_other, t.text_3),
                     };
                     self.painter.draw_text(
                         st_label,
@@ -373,16 +372,16 @@ impl VeltUi {
                     );
                     vx += mem_w;
 
-                    const ACTIONS: [InlineAction<'static>; 2] = [
+                    let actions: [InlineAction<'static>; 2] = [
                         InlineAction {
-                            label: "断开",
-                            width: 34.0,
+                            label: us.btn_disconnect,
+                            width: if is_en { 68.0 } else { 34.0 },
                             danger: false,
                             enabled: true,
                         },
                         InlineAction {
-                            label: "注销",
-                            width: 34.0,
+                            label: us.btn_logoff,
+                            width: if is_en { 58.0 } else { 34.0 },
                             danger: true,
                             enabled: true,
                         },
@@ -396,7 +395,7 @@ impl VeltUi {
                         act_w,
                         rr,
                         6.0,
-                        &ACTIONS,
+                        &actions,
                         &mut |i| {
                             Some(if i == 0 {
                                 UiAction::DisconnectSession(session_id)

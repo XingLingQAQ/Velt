@@ -5,28 +5,32 @@ use crate::theme::{MetricKind, ThemeMode};
 use crate::*;
 use velt_state::AppState;
 
-const GPU_HISTORY_LABEL: &str = "60 秒内 GPU 最忙引擎利用率";
+fn gpu_history_label() -> &'static str {
+    velt_core::i18n::strings().ui_performance.gpu_history_label
+}
 
 fn port_metric(status: velt_core::SampleStatus, count: usize) -> String {
+    let p = &velt_core::i18n::strings().ui_performance;
     match status {
-        velt_core::SampleStatus::Ready => fmt_count(count, " 个"),
-        velt_core::SampleStatus::NotRequested => "未采集".to_owned(),
-        velt_core::SampleStatus::Unavailable => "采集失败".to_owned(),
+        velt_core::SampleStatus::Ready => fmt_count(count, p.ports_count_suffix),
+        velt_core::SampleStatus::NotRequested => p.not_sampled.to_owned(),
+        velt_core::SampleStatus::Unavailable => p.sample_failed.to_owned(),
     }
 }
 
 fn missing_network(state: &AppState) -> Option<&'static str> {
     use velt_core::NetworkAvailability::*;
+    let p = &velt_core::i18n::strings().ui_performance;
     let Some(snapshot) = &state.latest else {
-        return Some("待采样");
+        return Some(p.pending_sample);
     };
     match snapshot
         .summary
         .network_availability_for(state.selected_net_adapter)
     {
-        Unavailable => Some("采集失败"),
-        WarmingUp => Some("待采样"),
-        Disconnected => Some("已断开"),
+        Unavailable => Some(p.sample_failed),
+        WarmingUp => Some(p.pending_sample),
+        Disconnected => Some(p.disconnected),
         Ready => None,
     }
 }
@@ -34,10 +38,11 @@ fn missing_network(state: &AppState) -> Option<&'static str> {
 #[test]
 fn telemetry_review_distinguishes_port_zero_and_missing() {
     use velt_core::SampleStatus::*;
-    assert_eq!(port_metric(Ready, 0), "0 个");
-    assert_eq!(port_metric(NotRequested, 0), "未采集");
-    assert_eq!(port_metric(Unavailable, 0), "采集失败");
-    assert!(GPU_HISTORY_LABEL.contains("最忙引擎"));
+    let p = &velt_core::i18n::strings().ui_performance;
+    assert_eq!(port_metric(Ready, 0), format!("0{}", p.ports_count_suffix));
+    assert_eq!(port_metric(NotRequested, 0), p.not_sampled);
+    assert_eq!(port_metric(Unavailable, 0), p.sample_failed);
+    assert!(!gpu_history_label().is_empty());
 }
 
 fn write_compressed_memory_value(
@@ -51,7 +56,7 @@ fn write_compressed_memory_value(
     } else if let Some(bytes) = compressed_bytes {
         write_mem_unit(out, bytes, byte_unit);
     } else {
-        out.push_str("未启用");
+        out.push_str(velt_core::i18n::strings().ui_performance.disabled);
     }
 }
 
@@ -339,13 +344,18 @@ impl VeltUi {
             self.selected_cpu_core.min(cores.len() - 1)
         };
         let hdr_left = if cores.is_empty() {
-            "逻辑处理器 · 待采样"
+            velt_core::i18n::strings()
+                .ui_performance
+                .logical_cpu_pending
         } else {
             format_text(
                 &mut self.fmt_buf,
                 format_args!(
-                    "{} 逻辑处理器实时负载矩阵（点击任意核心查看详情）",
-                    cores.len()
+                    "{}{}",
+                    cores.len(),
+                    velt_core::i18n::strings()
+                        .ui_performance
+                        .logical_cpu_matrix_suffix
                 ),
             )
         };
@@ -364,7 +374,13 @@ impl VeltUi {
         if !cores.is_empty() {
             let sel_txt = format_text(
                 &mut self.fmt_buf,
-                format_args!("已选中 CPU {sel} · {:.0}%", Fixed::new(cores[sel].latest())),
+                format_args!(
+                    "{} {sel} · {:.0}%",
+                    velt_core::i18n::strings()
+                        .ui_performance
+                        .selected_cpu_prefix,
+                    Fixed::new(cores[sel].latest())
+                ),
             );
             self.painter.draw_text(
                 sel_txt,
@@ -470,7 +486,7 @@ impl VeltUi {
         }
         if cores.is_empty() {
             self.painter.draw_text(
-                "等待处理器采样…",
+                velt_core::i18n::strings().ui_performance.waiting_cpu_sample,
                 chart,
                 FontStyle::Small,
                 TextAlign::Center,
@@ -519,26 +535,43 @@ impl VeltUi {
                         s.memory_used_bytes as f64 / s.memory_total_bytes as f64 * 100.0
                     };
                     let gpu_v = if s.telemetry_pending {
-                        "待采样".to_owned()
+                        velt_core::i18n::strings()
+                            .ui_performance
+                            .pending_sample
+                            .to_owned()
                     } else if s.gpu_name.is_empty() {
                         "—".to_owned()
                     } else {
                         fmt_pct0(s.gpu_utilization_percent as f64)
                     };
                     let gpu_sub = if s.telemetry_pending {
-                        "初始化中".to_owned()
+                        velt_core::i18n::strings()
+                            .ui_performance
+                            .initializing
+                            .to_owned()
                     } else if s.gpu_name.is_empty() {
-                        "无独立 GPU".to_owned()
+                        velt_core::i18n::strings()
+                            .ui_performance
+                            .no_discrete_gpu
+                            .to_owned()
                     } else {
                         s.gpu_name.clone()
                     };
                     (
-                        s.cpu_rate()
-                            .map_or_else(|| "待采样".to_owned(), |cpu| fmt_pct0(cpu as f64)),
+                        s.cpu_rate().map_or_else(
+                            || {
+                                velt_core::i18n::strings()
+                                    .ui_performance
+                                    .pending_sample
+                                    .to_owned()
+                            },
+                            |cpu| fmt_pct0(cpu as f64),
+                        ),
                         format!(
-                            "{:.2} GHz · {} 核",
+                            "{:.2} GHz · {}{}",
                             Fixed::new(s.cpu_mhz as f64 / 1000.0),
-                            s.logical_cpus
+                            s.logical_cpus,
+                            velt_core::i18n::strings().ui_performance.cores_suffix
                         ),
                         fmt_pct0(mem_pct),
                         fmt_mem_pair(s.memory_used_bytes, s.memory_total_bytes, self.byte_unit),
@@ -562,9 +595,15 @@ impl VeltUi {
                         if let Some(adapter) = state.active_net_adapter() {
                             adapter.name.clone()
                         } else if state.selected_net_adapter.is_some() {
-                            "所选网卡已断开".to_owned()
+                            velt_core::i18n::strings()
+                                .ui_performance
+                                .net_selected_disconnected
+                                .to_owned()
                         } else {
-                            "全部活动网卡".to_owned()
+                            velt_core::i18n::strings()
+                                .ui_performance
+                                .net_all_active
+                                .to_owned()
                         },
                         gpu_v,
                         gpu_sub,
@@ -583,18 +622,19 @@ impl VeltUi {
                     )
                 };
 
+            let p = &velt_core::i18n::strings().ui_performance;
             let hist_sub = if self.history_points.is_empty() {
-                "每 60s 记录".to_owned()
+                p.history_every_60s.to_owned()
             } else {
-                fmt_count(self.history_points.len(), " 条记录")
+                fmt_count(self.history_points.len(), p.history_points_suffix)
             };
             let hist_card = (
                 PerfMetric::History,
-                "历史记录",
+                p.nav_history,
                 if self.history_window_7d {
-                    "7 天".to_owned()
+                    velt_core::i18n::strings().ui_history.win_7d.to_owned()
                 } else {
-                    "24 小时".to_owned()
+                    velt_core::i18n::strings().ui_history.win_24h.to_owned()
                 },
                 hist_sub,
             );
@@ -615,9 +655,14 @@ impl VeltUi {
             self.perf_cards = Some((
                 [
                     (PerfMetric::Cpu, "CPU", cpu_v, cpu_sub),
-                    (PerfMetric::Memory, "内存", mem_v, mem_sub),
-                    (PerfMetric::Disk, "磁盘", dsk_v, "物理磁盘总吞吐".to_owned()),
-                    (PerfMetric::Network, "网络", net_v, net_sub),
+                    (PerfMetric::Memory, p.nav_memory, mem_v, mem_sub),
+                    (
+                        PerfMetric::Disk,
+                        p.nav_disk,
+                        dsk_v,
+                        p.disk_total_sub.to_owned(),
+                    ),
+                    (PerfMetric::Network, p.nav_network, net_v, net_sub),
                     (PerfMetric::Gpu, "GPU", gpu_v, gpu_sub),
                     sixth_card,
                     hist_card,
@@ -631,7 +676,7 @@ impl VeltUi {
         if !self.perf_compact {
             let mut spark_buf = [0.0f32; 60];
             self.painter.draw_text(
-                "硬件资源",
+                velt_core::i18n::strings().ui_performance.section_hardware,
                 Rect::new(left_r.x + 16.0, left_r.y + 10.0, left_w - 32.0, 14.0),
                 FontStyle::Small,
                 TextAlign::Left,
@@ -662,7 +707,7 @@ impl VeltUi {
                         &t.border,
                     );
                     self.painter.draw_text(
-                        "历史记录",
+                        velt_core::i18n::strings().ui_performance.nav_history,
                         Rect::new(left_r.x + 16.0, cy + 8.0, left_w - 32.0, 14.0),
                         FontStyle::Small,
                         TextAlign::Left,
@@ -821,31 +866,61 @@ impl VeltUi {
                         .map(|x| {
                             let count = (x.logical_cpus as usize).max(x.per_core_cpu.len());
                             if count > 0 {
-                                format!("{} · {count} 逻辑核心", x.cpu_name)
+                                format!(
+                                    "{} · {count}{}",
+                                    x.cpu_name,
+                                    velt_core::i18n::strings()
+                                        .ui_performance
+                                        .logical_cores_suffix
+                                )
                             } else {
                                 x.cpu_name.clone()
                             }
                         })
-                        .unwrap_or_else(|| "正在采集处理器信息...".to_owned());
+                        .unwrap_or_else(|| {
+                            velt_core::i18n::strings()
+                                .ui_performance
+                                .collecting_cpu_info
+                                .to_owned()
+                        });
                     let big = s
                         .and_then(|x| x.cpu_rate())
                         .map(|cpu| fmt_pct1(cpu as f64))
-                        .unwrap_or_else(|| "待采样".to_owned());
+                        .unwrap_or_else(|| {
+                            velt_core::i18n::strings()
+                                .ui_performance
+                                .pending_sample
+                                .to_owned()
+                        });
                     let stats = if let Some(x) = s {
                         [
                             (
-                                "当前估算频率",
+                                velt_core::i18n::strings().ui_performance.stat_est_freq,
                                 format!("{:.2} GHz", Fixed::new(x.cpu_mhz as f64 / 1000.0)),
                             ),
                             (
-                                "进程 / 线程",
+                                velt_core::i18n::strings().ui_performance.stat_procs_threads,
                                 format!("{} / {}", x.process_count, x.thread_count),
                             ),
-                            ("句柄总数", fmt_count(x.handle_count as usize, "")),
-                            ("正常运行时间", format_uptime(x.uptime_secs)),
+                            (
+                                velt_core::i18n::strings().ui_performance.stat_handles,
+                                fmt_count(x.handle_count as usize, ""),
+                            ),
+                            (
+                                velt_core::i18n::strings().ui_performance.stat_uptime,
+                                format_uptime(x.uptime_secs),
+                            ),
                         ]
                     } else {
-                        empty_stats(["当前估算频率", "进程 / 线程", "句柄总数", "正常运行时间"])
+                        {
+                            let p = &velt_core::i18n::strings().ui_performance;
+                            empty_stats([
+                                p.stat_est_freq,
+                                p.stat_procs_threads,
+                                p.stat_handles,
+                                p.stat_uptime,
+                            ])
+                        }
                     };
                     (title, big, vals, 100.0, stats)
                 }
@@ -855,13 +930,19 @@ impl VeltUi {
                     let title = s
                         .map(|x| {
                             format!(
-                                "内存 · {:.2} GB",
+                                "{}{:.2} GB",
+                                velt_core::i18n::strings().ui_performance.mem_header_prefix,
                                 Fixed::new(
                                     x.memory_total_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
                                 )
                             )
                         })
-                        .unwrap_or_else(|| "内存".to_owned());
+                        .unwrap_or_else(|| {
+                            velt_core::i18n::strings()
+                                .ui_performance
+                                .nav_memory
+                                .to_owned()
+                        });
                     let big = fmt_pct1(state.mem_history.latest() as f64);
                     let pool_str = if self.memory_overview.kernel_paged_bytes > 0
                         || self.memory_overview.kernel_nonpaged_bytes > 0
@@ -877,28 +958,39 @@ impl VeltUi {
                     let stats = if let Some(x) = s {
                         [
                             (
-                                "使用中",
+                                velt_core::i18n::strings().ui_performance.stat_in_use,
                                 format_mem_unit(x.memory_used_bytes, self.byte_unit),
                             ),
                             (
-                                "可用内存",
+                                velt_core::i18n::strings().ui_performance.stat_available,
                                 format_mem_unit(
                                     x.memory_total_bytes.saturating_sub(x.memory_used_bytes),
                                     self.byte_unit,
                                 ),
                             ),
                             (
-                                "已提交",
+                                velt_core::i18n::strings().ui_performance.stat_committed,
                                 fmt_mem_pair(
                                     x.memory_committed_bytes,
                                     x.memory_commit_limit_bytes,
                                     self.byte_unit,
                                 ),
                             ),
-                            ("分页 / 非分页池", pool_str),
+                            (
+                                velt_core::i18n::strings().ui_performance.stat_pools,
+                                pool_str,
+                            ),
                         ]
                     } else {
-                        empty_stats(["使用中", "可用内存", "已提交", "分页 / 非分页池"])
+                        {
+                            let p = &velt_core::i18n::strings().ui_performance;
+                            empty_stats([
+                                p.stat_in_use,
+                                p.stat_available,
+                                p.stat_committed,
+                                p.stat_pools,
+                            ])
+                        }
                     };
                     (title, big, vals, 100.0, stats)
                 }
@@ -922,14 +1014,20 @@ impl VeltUi {
                         "—".to_owned()
                     };
                     let title = if let Some(d) = active_disk {
-                        fmt_prefixed("物理磁盘 · ", &d.instance)
+                        fmt_prefixed(
+                            velt_core::i18n::strings().ui_performance.disk_header_prefix,
+                            &d.instance,
+                        )
                     } else {
-                        "物理磁盘 · 全部磁盘总吞吐".to_owned()
+                        velt_core::i18n::strings()
+                            .ui_performance
+                            .disk_header_all
+                            .to_owned()
                     };
                     let stats = if let Some(d) = active_disk {
                         [
                             (
-                                "活动时间",
+                                velt_core::i18n::strings().ui_performance.stat_active_time,
                                 if d.active_available {
                                     fmt_pct1(d.active_percent as f64)
                                 } else {
@@ -937,7 +1035,7 @@ impl VeltUi {
                                 },
                             ),
                             (
-                                "读取速率",
+                                velt_core::i18n::strings().ui_performance.stat_read_speed,
                                 if d.throughput_available {
                                     format_rate_unit(d.read_bytes_per_sec, self.byte_unit)
                                 } else {
@@ -945,14 +1043,17 @@ impl VeltUi {
                                 },
                             ),
                             (
-                                "写入速率",
+                                velt_core::i18n::strings().ui_performance.stat_write_speed,
                                 if d.throughput_available {
                                     format_rate_unit(d.write_bytes_per_sec, self.byte_unit)
                                 } else {
                                     "—".to_owned()
                                 },
                             ),
-                            ("总吞吐", big.clone()),
+                            (
+                                velt_core::i18n::strings().ui_performance.stat_total_io,
+                                big.clone(),
+                            ),
                         ]
                     } else if let Some(x) = s {
                         let (read_sum, write_sum) = x.disks.iter().fold((0u64, 0u64), |acc, d| {
@@ -973,19 +1074,36 @@ impl VeltUi {
                         };
                         [
                             (
-                                "活动时间",
+                                velt_core::i18n::strings().ui_performance.stat_active_time,
                                 if !x.disk_active_available {
                                     "—".to_owned()
                                 } else {
                                     fmt_pct1(x.disk_active_percent as f64)
                                 },
                             ),
-                            ("读取速率", read_str),
-                            ("写入速率", write_str),
-                            ("总吞吐", big.clone()),
+                            (
+                                velt_core::i18n::strings().ui_performance.stat_read_speed,
+                                read_str,
+                            ),
+                            (
+                                velt_core::i18n::strings().ui_performance.stat_write_speed,
+                                write_str,
+                            ),
+                            (
+                                velt_core::i18n::strings().ui_performance.stat_total_io,
+                                big.clone(),
+                            ),
                         ]
                     } else {
-                        empty_stats(["活动时间", "读取速率", "写入速率", "总吞吐"])
+                        {
+                            let p = &velt_core::i18n::strings().ui_performance;
+                            empty_stats([
+                                p.stat_active_time,
+                                p.stat_read_speed,
+                                p.stat_write_speed,
+                                p.stat_total_io,
+                            ])
+                        }
                     };
                     (title, big, vals, (peak * 1.2).max(4.0), stats)
                 }
@@ -998,11 +1116,20 @@ impl VeltUi {
                     let s = state.latest.as_ref().map(|x| &x.summary);
                     let adapter = state.active_net_adapter();
                     let title = if let Some(a) = adapter {
-                        fmt_prefixed("网络 · ", &a.name)
+                        fmt_prefixed(
+                            velt_core::i18n::strings().ui_performance.net_header_prefix,
+                            &a.name,
+                        )
                     } else if state.selected_net_adapter.is_some() {
-                        "网络 · 所选网卡已断开".to_owned()
+                        velt_core::i18n::strings()
+                            .ui_performance
+                            .net_header_disconnected
+                            .to_owned()
                     } else {
-                        "网络 · 全部活动适配器".to_owned()
+                        velt_core::i18n::strings()
+                            .ui_performance
+                            .net_header_all
+                            .to_owned()
                     };
                     let rx_latest = history.map_or(0.0, |h| h.rx.latest());
                     let tx_latest = history.map_or(0.0, |h| h.tx.latest());
@@ -1018,27 +1145,40 @@ impl VeltUi {
                             .unwrap_or(x.net_link_speed_bps);
                         [
                             (
-                                "下载速率 (↓)",
+                                velt_core::i18n::strings().ui_performance.stat_download,
                                 missing.map_or_else(
                                     || format_rate_mbps(rx_latest as f64, self.byte_unit, 2),
                                     str::to_owned,
                                 ),
                             ),
                             (
-                                "上传速率 (↑)",
+                                velt_core::i18n::strings().ui_performance.stat_upload,
                                 missing.map_or_else(
                                     || format_rate_mbps(tx_latest as f64, self.byte_unit, 2),
                                     str::to_owned,
                                 ),
                             ),
                             (
-                                "链接速度",
+                                velt_core::i18n::strings().ui_performance.stat_link_speed,
                                 missing.map_or_else(|| format_link_speed(link_bps), str::to_owned),
                             ),
-                            ("本机监听端点", port_metric(x.port_status, port_cnt)),
+                            (
+                                velt_core::i18n::strings()
+                                    .ui_performance
+                                    .stat_listening_ports,
+                                port_metric(x.port_status, port_cnt),
+                            ),
                         ]
                     } else {
-                        empty_stats(["下载速率 (↓)", "上传速率 (↑)", "链接速度", "本机监听端点"])
+                        {
+                            let p = &velt_core::i18n::strings().ui_performance;
+                            empty_stats([
+                                p.stat_download,
+                                p.stat_upload,
+                                p.stat_link_speed,
+                                p.stat_listening_ports,
+                            ])
+                        }
                     };
                     (title, big, vals, network_chart_max(peak), stats)
                 }
@@ -1058,10 +1198,16 @@ impl VeltUi {
                     {
                         fmt_prefixed("GPU 0 · ", &x.gpu_name)
                     } else {
-                        "GPU · 未检测到独立适配器".to_owned()
+                        velt_core::i18n::strings()
+                            .ui_performance
+                            .gpu_none_detected
+                            .to_owned()
                     };
                     let big = if s.is_some_and(|x| x.telemetry_pending) {
-                        "待采样".to_owned()
+                        velt_core::i18n::strings()
+                            .ui_performance
+                            .pending_sample
+                            .to_owned()
                     } else if let Some(g) = active_gpu {
                         fmt_pct1(g.utilization_percent as f64)
                     } else if let Some(x) = s
@@ -1092,10 +1238,24 @@ impl VeltUi {
                             .max(g.engine_video_encode)
                             .max(g.engine_video_decode);
                         [
-                            ("专用显存", vram_str),
-                            ("共享显存", shared_str),
-                            ("核心温度", temp_str),
-                            ("引擎峰值", fmt_pct1(engine_peak as f64)),
+                            (
+                                velt_core::i18n::strings()
+                                    .ui_performance
+                                    .stat_dedicated_vram,
+                                vram_str,
+                            ),
+                            (
+                                velt_core::i18n::strings().ui_performance.stat_shared_vram,
+                                shared_str,
+                            ),
+                            (
+                                velt_core::i18n::strings().ui_performance.stat_core_temp,
+                                temp_str,
+                            ),
+                            (
+                                velt_core::i18n::strings().ui_performance.stat_engine_peak,
+                                fmt_pct1(engine_peak as f64),
+                            ),
                         ]
                     } else if let Some(x) = s {
                         let vram_str = if x.gpu_vram_total_bytes > 0 {
@@ -1108,16 +1268,35 @@ impl VeltUi {
                             "—".to_owned()
                         };
                         [
-                            ("专用显存", vram_str),
                             (
-                                "共享显存",
+                                velt_core::i18n::strings()
+                                    .ui_performance
+                                    .stat_dedicated_vram,
+                                vram_str,
+                            ),
+                            (
+                                velt_core::i18n::strings().ui_performance.stat_shared_vram,
                                 format_mem_unit(x.gpu_shared_vram_used_bytes, self.byte_unit),
                             ),
-                            ("核心温度", "—".to_owned()),
-                            ("引擎峰值", big.clone()),
+                            (
+                                velt_core::i18n::strings().ui_performance.stat_core_temp,
+                                "—".to_owned(),
+                            ),
+                            (
+                                velt_core::i18n::strings().ui_performance.stat_engine_peak,
+                                big.clone(),
+                            ),
                         ]
                     } else {
-                        empty_stats(["专用显存", "共享显存", "核心温度", "引擎峰值"])
+                        {
+                            let p = &velt_core::i18n::strings().ui_performance;
+                            empty_stats([
+                                p.stat_dedicated_vram,
+                                p.stat_shared_vram,
+                                p.stat_core_temp,
+                                p.stat_engine_peak,
+                            ])
+                        }
                     };
                     (title, big, vals, 100.0, stats)
                 }
@@ -1140,10 +1319,27 @@ impl VeltUi {
                         vals.iter().sum::<f32>() / vals.len() as f32
                     };
                     let stats = [
-                        ("当前利用率", fmt_pct1(util as f64)),
-                        ("60s 峰值", fmt_pct1(peak as f64)),
-                        ("60s 均值", fmt_pct1(avg as f64)),
-                        ("设备数量", fmt_count(npu_count, " 个")),
+                        (
+                            velt_core::i18n::strings().ui_performance.stat_current_util,
+                            fmt_pct1(util as f64),
+                        ),
+                        (
+                            velt_core::i18n::strings().ui_performance.stat_peak_60s,
+                            fmt_pct1(peak as f64),
+                        ),
+                        (
+                            velt_core::i18n::strings().ui_performance.stat_avg_60s,
+                            fmt_pct1(avg as f64),
+                        ),
+                        (
+                            velt_core::i18n::strings().ui_performance.stat_device_count,
+                            fmt_count(
+                                npu_count,
+                                velt_core::i18n::strings()
+                                    .ui_performance
+                                    .devices_count_suffix,
+                            ),
+                        ),
                     ];
                     (title, big, vals, 100.0, stats)
                 }
@@ -1172,7 +1368,7 @@ impl VeltUi {
             self.draw_perf_heading(
                 Rect::new(px, right_r.y, pw, 64.0),
                 &title,
-                "最近 60 秒",
+                velt_core::i18n::strings().ui_performance.last_60s,
                 &big_val,
                 144.0,
             );
@@ -1190,7 +1386,10 @@ impl VeltUi {
                     let mut sub_buf = std::mem::take(&mut self.label_buf);
                     let cpu_sub = format_text(
                         &mut sub_buf,
-                        format_args!("{logical} 逻辑处理器 · 60 秒实时采样 · 计入睿频频率缩放"),
+                        format_args!(
+                            "{logical}{}",
+                            velt_core::i18n::strings().ui_performance.cpu_sub_suffix
+                        ),
                     );
                     self.draw_perf_heading(
                         Rect::new(px, right_r.y, pw, 64.0),
@@ -1200,17 +1399,22 @@ impl VeltUi {
                         120.0,
                     );
                     self.label_buf = sub_buf;
+                    let p = &velt_core::i18n::strings().ui_performance;
+                    let is_en =
+                        velt_core::i18n::current_lang() == velt_core::i18n::ResolvedLang::EnUs;
                     let seg1_w = 82.0;
-                    let seg2_w = 112.0;
+                    let seg2_w = if is_en { 132.0 } else { 112.0 };
                     let track_w = seg1_w + seg2_w + 8.0;
                     let track_r = Rect::new(px, right_r.y + 74.0, track_w, 28.0);
                     let mut seg_buf = std::mem::take(&mut self.fmt_buf);
-                    let seg2_lbl =
-                        format_text(&mut seg_buf, format_args!("逻辑处理器 ({logical})"));
+                    let seg2_lbl = format_text(
+                        &mut seg_buf,
+                        format_args!("{} ({logical})", p.seg_logical_cpu_prefix),
+                    );
                     self.draw_segmented_two(
                         track_r,
                         seg1_w,
-                        "总体利用率",
+                        p.seg_overall_util,
                         seg2_lbl,
                         !self.cpu_grid_mode,
                         self.cpu_seg_x,
@@ -1224,7 +1428,12 @@ impl VeltUi {
                         let ghz = s.map_or(0.0, |x| x.cpu_mhz as f64 / 1000.0);
                         let meta_txt = format_text(
                             &mut self.fmt_buf,
-                            format_args!("估算 {:.2} GHz · {}", Fixed::new(ghz), cpu_isa_label()),
+                            format_args!(
+                                "{}{:.2} GHz · {}",
+                                velt_core::i18n::strings().ui_performance.est_freq_prefix,
+                                Fixed::new(ghz),
+                                cpu_isa_label()
+                            ),
                         );
                         self.painter.draw_text(
                             meta_txt,
@@ -1240,9 +1449,10 @@ impl VeltUi {
                     let s = state.latest.as_ref().map(|x| &x.summary);
                     let commit_lim = s.map_or(0, |x| x.memory_commit_limit_bytes);
                     self.label_buf.clear();
-                    self.label_buf.push_str("60 秒物理内存实时采样");
+                    let p = &velt_core::i18n::strings().ui_performance;
+                    self.label_buf.push_str(p.mem_sub_base);
                     if commit_lim > 0 {
-                        self.label_buf.push_str(" · 提交上限 ");
+                        self.label_buf.push_str(p.mem_sub_commit_limit);
                         write_mem_unit(&mut self.label_buf, commit_lim, self.byte_unit);
                     }
                     self.draw_perf_heading(
@@ -1258,12 +1468,15 @@ impl VeltUi {
                     self.draw_perf_heading(
                         Rect::new(px, right_r.y, pw, 64.0),
                         &title,
-                        "支持多盘独立吞吐与 SMART 健康诊断",
+                        velt_core::i18n::strings().ui_performance.disk_sub,
                         &big_val,
                         136.0,
                     );
                     let bar_y = right_r.y + 74.0;
-                    let seg_w = 78.0;
+                    let p = &velt_core::i18n::strings().ui_performance;
+                    let is_en =
+                        velt_core::i18n::current_lang() == velt_core::i18n::ResolvedLang::EnUs;
+                    let seg_w = if is_en { 94.0 } else { 78.0 };
                     let track_w = seg_w * 2.0 + 4.0;
                     let track_r = Rect::new((px + pw - track_w).round(), bar_y, track_w, 28.0);
 
@@ -1273,7 +1486,7 @@ impl VeltUi {
                     let all_r = Rect::new(pill_x, bar_y, 76.0, 28.0);
                     self.draw_selector_pill(
                         all_r,
-                        "全部磁盘",
+                        p.all_disks,
                         state.selected_disk_instance.is_none(),
                         UiAction::SelectDisk(None),
                     );
@@ -1283,7 +1496,7 @@ impl VeltUi {
                         for (idx, disk) in snap.summary.disks.iter().take(4).enumerate() {
                             let lbl = format_text(
                                 &mut pbuf,
-                                format_args!("磁盘 {idx} ({})", disk.instance),
+                                format_args!("{}{idx} ({})", p.disk_item_prefix, disk.instance),
                             );
                             let active = state.selected_disk_instance.as_deref()
                                 == Some(disk.instance.as_str());
@@ -1304,9 +1517,10 @@ impl VeltUi {
                     }
 
                     widgets::draw_card_frame(&self.painter, track_r, 8.0, t.subtle, t.border);
-                    for (idx, (label, is_smart)) in [("实时吞吐", false), ("SMART 健康", true)]
-                        .iter()
-                        .enumerate()
+                    for (idx, (label, is_smart)) in
+                        [(p.seg_live_io, false), (p.seg_smart_health, true)]
+                            .iter()
+                            .enumerate()
                     {
                         let sr = Rect::new(
                             track_r.x + 2.0 + idx as f32 * seg_w,
@@ -1334,9 +1548,9 @@ impl VeltUi {
                             self.draw_outline_btn(
                                 btn_r,
                                 if self.disk_smart_loading {
-                                    "读取中..."
+                                    p.btn_reading
                                 } else {
-                                    "重新读取"
+                                    p.btn_refresh_smart
                                 },
                                 false,
                                 self.disk_smart_loading,
@@ -1363,10 +1577,11 @@ impl VeltUi {
                     if let Some(reason) = missing_network(state) {
                         self.label_buf.push_str(reason);
                     } else {
-                        self.label_buf.push_str("链接速度 ");
+                        let p = &velt_core::i18n::strings().ui_performance;
+                        self.label_buf.push_str(p.link_speed_prefix);
                         let ltxt = format_link_speed_into(&mut self.fmt_buf, link_bps);
                         self.label_buf.push_str(ltxt);
-                        let _ = write!(self.label_buf, " · {cnt} 个活动适配器");
+                        let _ = write!(self.label_buf, " · {cnt}{}", p.active_adapters_suffix);
                     }
                     self.draw_perf_heading(
                         Rect::new(px, right_r.y, pw, 64.0),
@@ -1376,22 +1591,32 @@ impl VeltUi {
                         136.0,
                     );
                     let bar_y = right_r.y + 74.0;
-                    let dns_w = 80.0;
+                    let p = &velt_core::i18n::strings().ui_performance;
+                    let is_en =
+                        velt_core::i18n::current_lang() == velt_core::i18n::ResolvedLang::EnUs;
+                    let dns_w = if is_en { 88.0 } else { 80.0 };
                     let dns_r = Rect::new((px + pw - dns_w).round(), bar_y, dns_w, 28.0);
-                    self.draw_outline_btn(dns_r, "刷新 DNS", false, false, UiAction::FlushDnsCache);
+                    self.draw_outline_btn(
+                        dns_r,
+                        velt_core::i18n::strings().ui_hunter.btn_flush_dns,
+                        false,
+                        false,
+                        UiAction::FlushDnsCache,
+                    );
 
                     let mut pill_x = px;
                     let pill_limit = dns_r.x - 10.0;
                     self.list_scroll.viewport =
                         Rect::new(px, bar_y, (pill_limit - px).max(0.0), 28.0);
-                    let all_r = Rect::new(pill_x, bar_y, 76.0, 28.0);
+                    let all_w = if is_en { 96.0 } else { 76.0 };
+                    let all_r = Rect::new(pill_x, bar_y, all_w, 28.0);
                     self.draw_selector_pill(
                         all_r,
-                        "全部网卡",
+                        p.all_adapters,
                         state.selected_net_adapter.is_none(),
                         UiAction::SelectNetAdapter(None),
                     );
-                    pill_x += 82.0;
+                    pill_x += all_w + 6.0;
                     if let Some(x) = s {
                         for a in x.net_adapters.iter().take(4) {
                             let active = state.selected_net_adapter == Some(a.luid);
@@ -1415,7 +1640,7 @@ impl VeltUi {
                     self.draw_perf_heading(
                         Rect::new(px, right_r.y, pw, 64.0),
                         &title,
-                        "DXGI 1.6 + PDH 引擎采样 · 3D / Copy / Video Decode / DirectX 12",
+                        velt_core::i18n::strings().ui_performance.gpu_sub,
                         &big_val,
                         120.0,
                     );
@@ -1455,7 +1680,7 @@ impl VeltUi {
                     self.draw_perf_heading(
                         Rect::new(px, right_r.y, pw, 64.0),
                         &title,
-                        "最近 60 秒 · 每秒刷新",
+                        velt_core::i18n::strings().ui_performance.last_60s_per_sec,
                         &big_val,
                         134.0,
                     );
@@ -1519,13 +1744,20 @@ impl VeltUi {
                 let overlay_open = self.any_overlay_open();
                 let mut rbuf = std::mem::take(&mut self.fmt_buf);
                 let (left_lbl, right_lbl) = match self.active_metric {
-                    PerfMetric::Cpu => ("60 秒内总体利用率（虚线为内核态时间）", "最大 100%"),
-                    PerfMetric::Memory => ("60 秒内物理内存使用率", "最大 100%"),
+                    PerfMetric::Cpu => {
+                        let p = &velt_core::i18n::strings().ui_performance;
+                        (p.chart_cpu_title, p.chart_max_100)
+                    }
+                    PerfMetric::Memory => {
+                        let p = &velt_core::i18n::strings().ui_performance;
+                        (p.chart_mem_title, p.chart_max_100)
+                    }
                     PerfMetric::Disk => {
                         let peak_str = format_text(
                             &mut rbuf,
                             format_args!(
-                                "峰值 {}",
+                                "{}{}",
+                                velt_core::i18n::strings().ui_performance.chart_peak_prefix,
                                 format_rate_mbps_into(
                                     &mut self.label_buf,
                                     max_val as f64,
@@ -1534,7 +1766,10 @@ impl VeltUi {
                                 )
                             ),
                         );
-                        ("60 秒内读写总吞吐", peak_str)
+                        (
+                            velt_core::i18n::strings().ui_performance.chart_disk_title,
+                            peak_str,
+                        )
                     }
                     PerfMetric::Network => {
                         let history = state.active_net_history();
@@ -1559,10 +1794,18 @@ impl VeltUi {
                                 1,
                             ));
                         }
-                        ("60 秒内实时吞吐（实线下载↓ · 虚线上传↑）", rbuf.as_str())
+                        (
+                            velt_core::i18n::strings().ui_performance.chart_net_title,
+                            rbuf.as_str(),
+                        )
                     }
-                    PerfMetric::Gpu => (GPU_HISTORY_LABEL, "100%"),
-                    _ => ("最近 60 秒利用率", "100%"),
+                    PerfMetric::Gpu => (gpu_history_label(), "100%"),
+                    _ => (
+                        velt_core::i18n::strings()
+                            .ui_performance
+                            .chart_default_title,
+                        "100%",
+                    ),
                 };
                 self.painter.draw_text(
                     left_lbl,
@@ -1720,16 +1963,17 @@ impl VeltUi {
             let comp =
                 compute_memory_composition(total_b, used_b, compressed_b.unwrap_or(0), cache_b);
             self.painter.draw_text(
-                "内存组成 (Memory Composition)",
+                velt_core::i18n::strings().ui_performance.mem_comp_title,
                 Rect::new(comp_r.x + 14.0, comp_r.y + 10.0, 220.0, 18.0),
                 FontStyle::Small,
                 TextAlign::Left,
                 &t.text_1,
             );
             self.fmt_buf.clear();
-            self.fmt_buf.push_str("使用中 ");
+            let p = &velt_core::i18n::strings().ui_performance;
+            self.fmt_buf.push_str(p.mem_comp_in_use);
             write_mem_unit(&mut self.fmt_buf, used_b, self.byte_unit);
-            self.fmt_buf.push_str(" · 可用 ");
+            self.fmt_buf.push_str(p.mem_comp_avail);
             write_mem_unit(&mut self.fmt_buf, comp.avail_bytes, self.byte_unit);
             self.painter.draw_text(
                 &self.fmt_buf,
@@ -1789,15 +2033,30 @@ impl VeltUi {
             // Legend row below bar
             let free_b = comp.avail_bytes.saturating_sub(comp.cache_bytes);
             let legend_items = [
-                ("活跃使用", Some(comp.active_used_bytes), false, mem_col),
                 (
-                    "已压缩",
+                    velt_core::i18n::strings().ui_performance.mem_seg_active,
+                    Some(comp.active_used_bytes),
+                    false,
+                    mem_col,
+                ),
+                (
+                    velt_core::i18n::strings().ui_performance.mem_seg_compressed,
                     compressed_b.map(|_| comp.compressed_bytes),
                     true,
                     t.amber,
                 ),
-                ("备用列表缓存", Some(comp.cache_bytes), false, cache_col),
-                ("完全空闲", Some(free_b), false, t.border_strong),
+                (
+                    velt_core::i18n::strings().ui_performance.mem_seg_standby,
+                    Some(comp.cache_bytes),
+                    false,
+                    cache_col,
+                ),
+                (
+                    velt_core::i18n::strings().ui_performance.mem_seg_free,
+                    Some(free_b),
+                    false,
+                    t.border_strong,
+                ),
             ];
             let mut lx = comp_r.x + 14.0;
             let ly = comp_r.y + 52.0;
@@ -1865,13 +2124,17 @@ impl VeltUi {
                     format_args!("{:.1}% / {:.1}%", Fixed::new(k_pct), Fixed::new(u_pct)),
                 )
             } else {
-                "待采样"
+                velt_core::i18n::strings().ui_performance.pending_sample
             };
-            let core_txt = format_text(&mut self.label_buf, format_args!("{logical} 逻辑处理器"));
+            let p = &velt_core::i18n::strings().ui_performance;
+            let core_txt = format_text(
+                &mut self.label_buf,
+                format_args!("{logical}{}", p.logical_proc_suffix),
+            );
             for (i, (k, v)) in [
-                ("内核态 / 用户态", ku_txt),
-                ("处理器拓扑", core_txt),
-                ("指令集架构", cpu_isa_label()),
+                (p.kv_kernel_user, ku_txt),
+                (p.kv_topology, core_txt),
+                (p.kv_isa, cpu_isa_label()),
             ]
             .into_iter()
             .enumerate()
@@ -1914,9 +2177,11 @@ impl VeltUi {
             widgets::draw_card_frame(&self.painter, tip_r, 8.0, t.surface, t.border_strong);
             self.fmt_buf.clear();
             self.fmt_buf.push_str(if compressed_b.is_some() {
-                "使用中(未压缩): "
+                velt_core::i18n::strings()
+                    .ui_performance
+                    .mem_in_use_uncompressed
             } else {
-                "使用中: "
+                velt_core::i18n::strings().ui_performance.mem_in_use_colon
             });
             write_mem_unit(&mut self.fmt_buf, comp.active_used_bytes, self.byte_unit);
             self.painter.draw_text(
@@ -1927,16 +2192,22 @@ impl VeltUi {
                 &t.text_1,
             );
             self.fmt_buf.clear();
-            self.fmt_buf.push_str("已压缩内存: ");
+            self.fmt_buf.push_str(
+                velt_core::i18n::strings()
+                    .ui_performance
+                    .mem_compressed_colon,
+            );
             write_compressed_memory_value(
                 &mut self.fmt_buf,
                 telemetry_pending,
                 compressed_b.map(|_| comp.compressed_bytes),
                 self.byte_unit,
             );
-            self.fmt_buf.push_str(" · 系统缓存: ");
+            self.fmt_buf
+                .push_str(velt_core::i18n::strings().ui_performance.mem_sys_cache_mid);
             write_mem_unit(&mut self.fmt_buf, comp.cache_bytes, self.byte_unit);
-            self.fmt_buf.push_str(" · 可用: ");
+            self.fmt_buf
+                .push_str(velt_core::i18n::strings().ui_performance.mem_avail_mid);
             write_mem_unit(&mut self.fmt_buf, comp.avail_bytes, self.byte_unit);
             self.painter.draw_text(
                 &self.fmt_buf,
@@ -1946,7 +2217,7 @@ impl VeltUi {
                 &t.text_2,
             );
             self.painter.draw_text(
-                "物理内存 = 使用中（含已压缩）+ 可用；系统缓存与两者重叠，不单独占一段",
+                velt_core::i18n::strings().ui_performance.mem_formula_note,
                 Rect::new(tip_r.x + 12.0, tip_r.y + 52.0, tip_r.w - 24.0, 20.0),
                 FontStyle::Small,
                 TextAlign::Left,
@@ -1975,7 +2246,7 @@ impl VeltUi {
             let summary_r = Rect::new(r.x, r.y, r.w, 92.0);
             widgets::draw_card_frame(&self.painter, summary_r, 12.0, t.panel, t.border);
             self.painter.draw_text(
-                "正在按需读取磁盘 S.M.A.R.T. 健康信息...",
+                velt_core::i18n::strings().ui_performance.smart_loading,
                 summary_r,
                 FontStyle::Body,
                 TextAlign::Center,
@@ -1988,7 +2259,7 @@ impl VeltUi {
             let summary_r = Rect::new(r.x, r.y, r.w, 92.0);
             widgets::draw_card_frame(&self.painter, summary_r, 12.0, t.panel, t.border);
             self.painter.draw_text(
-                "点击「重新读取」获取当前磁盘 S.M.A.R.T. 健康详情（按需单次读取，不唤醒休眠磁盘）",
+                velt_core::i18n::strings().ui_performance.smart_empty_hint,
                 summary_r,
                 FontStyle::Small,
                 TextAlign::Center,
@@ -2109,7 +2380,13 @@ impl VeltUi {
         );
 
         if let Some(life) = remaining_life_percent {
-            let life_txt = format_text(&mut self.fmt_buf, format_args!("剩余寿命 {life}%"));
+            let life_txt = format_text(
+                &mut self.fmt_buf,
+                format_args!(
+                    "{}{life}%",
+                    velt_core::i18n::strings().ui_performance.smart_life_prefix
+                ),
+            );
             self.painter.draw_text(
                 life_txt,
                 Rect::new(summary_r.x + 16.0, summary_r.y + 42.0, 120.0, 16.0),
@@ -2178,12 +2455,12 @@ impl VeltUi {
             widgets::draw_card_frame(&self.painter, cr, 9.0, t.panel, t.border);
 
             let label = match idx {
-                0 => "健康状态",
-                1 => "当前温度",
-                2 => "剩余寿命",
-                3 => "通电时间 / 次数",
-                4 => "累计读取 / 写入",
-                _ => "媒体错误 / 协议",
+                0 => velt_core::i18n::strings().ui_performance.smart_stat_health,
+                1 => velt_core::i18n::strings().ui_performance.smart_stat_temp,
+                2 => velt_core::i18n::strings().ui_performance.smart_stat_life,
+                3 => velt_core::i18n::strings().ui_performance.smart_stat_power,
+                4 => velt_core::i18n::strings().ui_performance.smart_stat_rw,
+                _ => velt_core::i18n::strings().ui_performance.smart_stat_errors,
             };
             self.painter.draw_text(
                 label,
@@ -2211,10 +2488,29 @@ impl VeltUi {
                 }
                 3 => match (power_on_hours, power_cycles) {
                     (Some(h), Some(c)) => {
-                        format_text(&mut self.fmt_buf, format_args!("{h} 小时 · {c} 次"))
+                        let p = &velt_core::i18n::strings().ui_performance;
+                        format_text(
+                            &mut self.fmt_buf,
+                            format_args!(
+                                "{h}{} · {c}{}",
+                                p.smart_hours_suffix, p.smart_count_suffix
+                            ),
+                        )
                     }
-                    (Some(h), None) => format_text(&mut self.fmt_buf, format_args!("{h} 小时")),
-                    (None, Some(c)) => format_text(&mut self.fmt_buf, format_args!("{c} 次")),
+                    (Some(h), None) => format_text(
+                        &mut self.fmt_buf,
+                        format_args!(
+                            "{h}{}",
+                            velt_core::i18n::strings().ui_performance.smart_hours_suffix
+                        ),
+                    ),
+                    (None, Some(c)) => format_text(
+                        &mut self.fmt_buf,
+                        format_args!(
+                            "{c}{}",
+                            velt_core::i18n::strings().ui_performance.smart_count_suffix
+                        ),
+                    ),
                     (None, None) => "—",
                 },
                 4 => {
@@ -2226,11 +2522,15 @@ impl VeltUi {
                             write_mem_unit(&mut self.fmt_buf, wb, self.byte_unit);
                         }
                         (Some(rb), None) => {
-                            self.fmt_buf.push_str("读 ");
+                            self.fmt_buf.push_str(
+                                velt_core::i18n::strings().ui_performance.smart_read_prefix,
+                            );
                             write_mem_unit(&mut self.fmt_buf, rb, self.byte_unit);
                         }
                         (None, Some(wb)) => {
-                            self.fmt_buf.push_str("写 ");
+                            self.fmt_buf.push_str(
+                                velt_core::i18n::strings().ui_performance.smart_write_prefix,
+                            );
                             write_mem_unit(&mut self.fmt_buf, wb, self.byte_unit);
                         }
                         (None, None) => self.fmt_buf.push('—'),
@@ -2241,7 +2541,13 @@ impl VeltUi {
                     if let Some(errs) = media_errors {
                         format_text(
                             &mut self.fmt_buf,
-                            format_args!("{errs} 次 · {}", protocol.label()),
+                            format_args!(
+                                "{errs}{} · {}",
+                                velt_core::i18n::strings()
+                                    .ui_performance
+                                    .smart_errors_suffix,
+                                protocol.label()
+                            ),
                         )
                     } else {
                         protocol.label()
@@ -2385,7 +2691,7 @@ mod tests {
 
         buf.clear();
         super::write_compressed_memory_value(&mut buf, false, None, velt_core::ByteUnit::Legacy);
-        assert_eq!(buf, "未启用");
+        assert_eq!(buf, velt_core::i18n::strings().ui_performance.disabled);
 
         buf.clear();
         super::write_compressed_memory_value(&mut buf, false, Some(0), velt_core::ByteUnit::Legacy);

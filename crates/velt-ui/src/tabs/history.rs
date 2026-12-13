@@ -130,11 +130,23 @@ impl VeltUi {
                 self.draw_history_unified(right_r, px, pw, overlay_open, state);
             }
             HistoryViewMode::Heatmap30d => {
-                self.draw_history_subview_header(right_r, px, pw, "30 天热力图", overlay_open);
+                self.draw_history_subview_header(
+                    right_r,
+                    px,
+                    pw,
+                    velt_core::i18n::strings().ui_history.subview_heatmap,
+                    overlay_open,
+                );
                 self.draw_history_heatmap(right_r, px, pw, overlay_open);
             }
             HistoryViewMode::ProcessWatch => {
-                self.draw_history_subview_header(right_r, px, pw, "进程观察详情", overlay_open);
+                self.draw_history_subview_header(
+                    right_r,
+                    px,
+                    pw,
+                    velt_core::i18n::strings().ui_history.subview_watch,
+                    overlay_open,
+                );
                 self.draw_history_watch(right_r, px, pw, overlay_open, state);
             }
         }
@@ -158,9 +170,14 @@ impl VeltUi {
             TextAlign::Left,
             &t.text_1,
         );
+        let back_w = if velt_core::i18n::current_lang() == velt_core::i18n::ResolvedLang::EnUs {
+            98.0
+        } else {
+            86.0
+        };
         self.draw_outline_btn(
-            Rect::new((px + pw - 86.0).round(), right_r.y + 18.0, 86.0, 26.0),
-            "← 返回总览",
+            Rect::new((px + pw - back_w).round(), right_r.y + 18.0, back_w, 26.0),
+            velt_core::i18n::strings().ui_history.btn_back_overview,
             false,
             false,
             UiAction::SetHistoryViewMode(HistoryViewMode::System),
@@ -237,14 +254,14 @@ impl VeltUi {
             (right_edge - px - 12.0).max(120.0)
         };
         self.painter.draw_text(
-            "系统历史趋势 · 30 天热力图与跨运行追踪",
+            velt_core::i18n::strings().ui_history.title,
             Rect::new(px, y0, title_w, 24.0),
             FontStyle::Brand,
             TextAlign::Left,
             &t.text_1,
         );
         self.painter.draw_text(
-            "支持滚轮缩放时间窗口、查看 30×24 小时负载分布及长期追踪进程指标",
+            velt_core::i18n::strings().ui_history.subtitle,
             Rect::new(px, y0 + 26.0, title_w, 16.0),
             FontStyle::Small,
             TextAlign::Left,
@@ -252,14 +269,20 @@ impl VeltUi {
         );
 
         if self.history_zoom_range.is_some() {
-            self.draw_outline_btn(reset_r, "回到最新", true, false, UiAction::ResetHistoryZoom);
+            self.draw_outline_btn(
+                reset_r,
+                velt_core::i18n::strings().ui_history.btn_reset_zoom,
+                true,
+                false,
+                UiAction::ResetHistoryZoom,
+            );
         }
 
         self.draw_segmented_two(
             win_track_r,
             seg1_w,
-            "24 小时",
-            "7 天",
+            velt_core::i18n::strings().ui_history.win_24h,
+            velt_core::i18n::strings().ui_history.win_7d,
             !self.history_window_7d,
             self.history_seg_x,
             UiAction::SetHistoryWindow7d(false),
@@ -347,22 +370,25 @@ impl VeltUi {
 
         let cur_span = range_end.saturating_sub(range_start).max(1) as f32;
         let zoom_mult = (window_secs as f32 / cur_span).max(1.0);
+        let his = &velt_core::i18n::strings().ui_history;
         let win_label = if self.history_window_7d {
-            "7天"
+            his.win_7d_short
         } else {
-            "24小时"
+            his.win_24h_short
         };
         let metric_label = match self.history_metric {
-            HistoryMetric::Cpu => "CPU 综合负载",
-            HistoryMetric::Memory => "物理内存使用",
-            HistoryMetric::Disk => "磁盘吞吐",
-            HistoryMetric::Network => "网络吞吐",
+            HistoryMetric::Cpu => his.metric_cpu,
+            HistoryMetric::Memory => his.metric_memory,
+            HistoryMetric::Disk => his.metric_disk,
+            HistoryMetric::Network => his.metric_network,
         };
         let mut tbuf = std::mem::take(&mut self.label_buf);
         let chart_title = format_text(
             &mut tbuf,
             format_args!(
-                "过去{win_label} {metric_label}走势（支持滚轮缩放 · {:.1}x）",
+                "{}{win_label} {metric_label}{} · {:.1}x)",
+                his.chart_title_prefix,
+                his.chart_title_suffix,
                 Fixed::new(zoom_mult)
             ),
         );
@@ -386,13 +412,15 @@ impl VeltUi {
             HistoryMetric::Cpu | HistoryMetric::Memory
         );
         let stat_right = if stats.is_none() {
-            "均值 —  ·  峰值 —"
+            his.stats_empty
         } else if is_pct {
             format_text(
                 &mut tbuf,
                 format_args!(
-                    "均值 {:.1}%  ·  峰值 {:.1}%",
+                    "{}{:.1}%  ·  {}{:.1}%",
+                    his.stats_avg,
                     Fixed::new(avg_v),
+                    his.stats_peak,
                     Fixed::new(max_v)
                 ),
             )
@@ -400,8 +428,10 @@ impl VeltUi {
             format_text(
                 &mut tbuf,
                 format_args!(
-                    "均值 {:.2} MB/s  ·  峰值 {:.2} MB/s",
+                    "{}{:.2} MB/s  ·  {}{:.2} MB/s",
+                    his.stats_avg,
                     Fixed::new(avg_v),
+                    his.stats_peak,
                     Fixed::new(max_v)
                 ),
             )
@@ -416,7 +446,11 @@ impl VeltUi {
         self.label_buf = tbuf;
 
         // Compact metric switcher pills (subtle, inside top-right of chart header if wide enough)
-        let m_w = 34.0;
+        let m_w = if velt_core::i18n::current_lang() == velt_core::i18n::ResolvedLang::EnUs {
+            38.0
+        } else {
+            34.0
+        };
         let m_track_w = m_w * 4.0 + 12.0;
         let m_track_r = Rect::new(
             (chart_r.x + chart_r.w - 220.0 - m_track_w - 8.0).max(chart_r.x + 14.0),
@@ -431,17 +465,17 @@ impl VeltUi {
                 width: Some(m_w),
             },
             widgets::SegmentItem {
-                label: "内存",
+                label: his.tab_memory,
                 active: self.history_metric == HistoryMetric::Memory,
                 width: Some(m_w),
             },
             widgets::SegmentItem {
-                label: "磁盘",
+                label: his.tab_disk,
                 active: self.history_metric == HistoryMetric::Disk,
                 width: Some(m_w),
             },
             widgets::SegmentItem {
-                label: "网络",
+                label: his.tab_network,
                 active: self.history_metric == HistoryMetric::Network,
                 width: Some(m_w),
             },
@@ -478,11 +512,11 @@ impl VeltUi {
         if pts_len == 0 || stats.is_none() {
             self.painter.draw_text(
                 if pts_len != 0 {
-                    "当前时段没有可用采样"
+                    his.empty_no_samples
                 } else if self.history_zoom_range.is_some() {
-                    "当前缩放时段内暂无记录，可滚轮缩小或点击缩小按钮"
+                    his.empty_zoom_hint
                 } else {
-                    "每分钟自动记录一次资源使用情况"
+                    his.empty_interval_hint
                 },
                 plot_r,
                 FontStyle::Small,
@@ -562,7 +596,7 @@ impl VeltUi {
         }
 
         self.painter.draw_text(
-            "30 天 × 24 小时系统负载热力图",
+            his.heatmap_title,
             Rect::new(heatmap_r.x + 14.0, heatmap_r.y + 12.0, 240.0, 18.0),
             FontStyle::BodyMedium,
             TextAlign::Left,
@@ -660,19 +694,22 @@ impl VeltUi {
         let right_hint = if let Some((ts, avg, peak, cnt)) = hovered_block {
             let tstr = format_unix_local_into(&mut self.fmt_buf, ts);
             if cnt == 0 {
-                format_text(&mut hbuf, format_args!("{tstr} · 无采样记录"))
+                format_text(&mut hbuf, format_args!("{tstr}{}", his.heatmap_no_sample))
             } else {
                 format_text(
                     &mut hbuf,
                     format_args!(
-                        "{tstr} · 均值 {:.1}% · 峰值 {:.1}% ({cnt} 样本)",
+                        "{tstr}{}{:.1}%{}{:.1}% ({cnt} {})",
+                        his.heatmap_avg_mid,
                         Fixed::new(avg),
-                        Fixed::new(peak)
+                        his.heatmap_peak_mid,
+                        Fixed::new(peak),
+                        his.heatmap_samples_suffix
                     ),
                 )
             }
         } else {
-            format_text(&mut hbuf, format_args!("悬停任意色块查看小时均值"))
+            format_text(&mut hbuf, format_args!("{}", his.heatmap_hover_hint))
         };
         self.painter.draw_text(
             right_hint,
@@ -690,21 +727,21 @@ impl VeltUi {
 
         let foot_y = grid_y + grid_h + 10.0;
         self.painter.draw_text(
-            "30 天前",
+            his.axis_30d_ago,
             Rect::new(grid_x, foot_y, 70.0, 16.0),
             FontStyle::Small,
             TextAlign::Left,
             &t.text_3,
         );
         self.painter.draw_text(
-            "15 天前",
+            his.axis_15d_ago,
             Rect::new(grid_x + grid_w * 0.5 - 35.0, foot_y, 70.0, 16.0),
             FontStyle::Small,
             TextAlign::Center,
             &t.text_3,
         );
         self.painter.draw_text(
-            "今天 · 00:00-22:00 (2h/格)",
+            his.axis_today,
             Rect::new(grid_x + grid_w - 190.0, foot_y, 190.0, 16.0),
             FontStyle::Small,
             TextAlign::Right,
@@ -735,7 +772,7 @@ impl VeltUi {
         }
 
         self.painter.draw_text(
-            "跨运行进程追踪 (Process Watch)",
+            his.watch_title,
             Rect::new(watch_r.x + 14.0, watch_r.y + 11.0, 260.0, 18.0),
             FontStyle::BodyMedium,
             TextAlign::Left,
@@ -744,7 +781,12 @@ impl VeltUi {
         let mut wbuf = std::mem::take(&mut self.label_buf);
         let watch_sub = format_text(
             &mut wbuf,
-            format_args!("保留 7 天 · {} 个已关注程序", watch_programs.len()),
+            format_args!(
+                "{}{}{}",
+                his.watch_retention_prefix,
+                watch_programs.len(),
+                his.watch_retention_suffix
+            ),
         );
         self.painter.draw_text(
             watch_sub,
@@ -764,7 +806,7 @@ impl VeltUi {
 
         if watch_programs.is_empty() {
             self.painter.draw_text(
-                "尚未观察任何进程 · 在进程列表右键或详情页点击「追踪」即可开始记录",
+                his.watch_empty,
                 Rect::new(watch_r.x + 14.0, watch_r.y + 44.0, watch_r.w - 28.0, 36.0),
                 FontStyle::Small,
                 TextAlign::Center,
@@ -815,14 +857,21 @@ impl VeltUi {
                 let meta = if hrs > 0 {
                     format_text(
                         &mut wbuf,
-                        format_args!("{} 次运行 · 最近 {}h {:02}m", prog.runs.len(), hrs, mins),
+                        format_args!(
+                            "{}{}{}h {:02}m",
+                            prog.runs.len(),
+                            his.watch_runs_mid,
+                            hrs,
+                            mins
+                        ),
                     )
                 } else {
                     format_text(
                         &mut wbuf,
                         format_args!(
-                            "{} 次运行 · 最近 {:02}m {:02}s",
+                            "{}{}{:02}m {:02}s",
                             prog.runs.len(),
+                            his.watch_runs_mid,
                             mins,
                             secs
                         ),
@@ -858,8 +907,10 @@ impl VeltUi {
                 let cpu_txt = format_text(
                     &mut wbuf,
                     format_args!(
-                        "CPU 均 {:.1}% / 峰 {:.1}%",
+                        "{}{:.1}%{}{:.1}%",
+                        his.watch_cpu_avg,
                         Fixed::new(avg_cpu),
+                        his.watch_peak_slash,
                         Fixed::new(peak_cpu)
                     ),
                 );
@@ -873,7 +924,10 @@ impl VeltUi {
 
                 self.fmt_buf.clear();
                 write_mem_unit(&mut self.fmt_buf, peak_mem, self.byte_unit);
-                let mem_txt = format_text(&mut wbuf, format_args!("内存 峰 {}", self.fmt_buf));
+                let mem_txt = format_text(
+                    &mut wbuf,
+                    format_args!("{}{}", his.watch_mem_peak, self.fmt_buf),
+                );
                 self.painter.draw_text(
                     mem_txt,
                     Rect::new(mem_x, row_y, mem_w, 40.0),
@@ -883,7 +937,11 @@ impl VeltUi {
                 );
 
                 self.painter.draw_text(
-                    if running { "运行中" } else { "已结束" },
+                    if running {
+                        his.status_running
+                    } else {
+                        his.status_exited
+                    },
                     Rect::new(status_x, row_y, status_w, 40.0),
                     FontStyle::Small,
                     TextAlign::Right,
@@ -913,10 +971,16 @@ impl VeltUi {
         let summary_txt = format_text(
             &mut buf,
             format_args!(
-                "近 30 天每小时资源使用情况 · 活跃 {} 天 / {} 小时 · {} 条异常事件",
+                "{}{}{}{}{}{}{}",
+                velt_core::i18n::strings().ui_history.heatmap_summary_prefix,
                 self.heatmap_data.active_days,
+                velt_core::i18n::strings().ui_history.heatmap_summary_days,
                 self.heatmap_data.active_hours,
-                self.heatmap_anomalies.len()
+                velt_core::i18n::strings().ui_history.heatmap_summary_hours,
+                self.heatmap_anomalies.len(),
+                velt_core::i18n::strings()
+                    .ui_history
+                    .heatmap_summary_anomalies
             ),
         );
         self.painter.draw_text(
@@ -1002,16 +1066,27 @@ impl VeltUi {
             let ts = format_unix_local_into(&mut self.fmt_buf, cell.bucket_start_secs);
             let mut ibuf = std::mem::take(&mut self.label_buf);
             let txt = if cell.sample_count == 0 {
-                format_text(&mut ibuf, format_args!("{ts} · 无记录"))
-            } else {
                 format_text(
                     &mut ibuf,
                     format_args!(
-                        "{ts} · CPU 均值 {:.1}% / 峰值 {:.1}% · 内存均值 {:.1}% · {} 条样本（点击定位）",
+                        "{ts}{}",
+                        velt_core::i18n::strings().ui_history.heatmap_no_record
+                    ),
+                )
+            } else {
+                let his = &velt_core::i18n::strings().ui_history;
+                format_text(
+                    &mut ibuf,
+                    format_args!(
+                        "{ts}{}{:.1}%{}{:.1}%{}{:.1}% · {}{}",
+                        his.heatmap_detail_cpu,
                         Fixed::new(cell.avg_cpu),
+                        his.heatmap_detail_peak,
                         Fixed::new(cell.peak_cpu),
+                        his.heatmap_detail_mem,
                         Fixed::new(cell.avg_mem),
-                        cell.sample_count
+                        cell.sample_count,
+                        his.heatmap_detail_samples
                     ),
                 )
             };
@@ -1025,7 +1100,7 @@ impl VeltUi {
             self.label_buf = ibuf;
         } else {
             self.painter.draw_text(
-                "纵轴 00–23 时 · 横轴近 30 天（点击有记录时段可跳转放大查看）",
+                velt_core::i18n::strings().ui_history.heatmap_axis_hint,
                 Rect::new(grid_x, info_y, grid_w, 16.0),
                 FontStyle::Small,
                 TextAlign::Left,
@@ -1036,7 +1111,7 @@ impl VeltUi {
         // Anomaly events section below heatmap
         let ev_hdr_y = card_r.y + card_r.h + 14.0;
         self.painter.draw_text(
-            "资源异常事件（CPU ≥ 85% 或内存 ≥ 88%）",
+            velt_core::i18n::strings().ui_history.anomalies_title,
             Rect::new(px, ev_hdr_y, pw, 18.0),
             FontStyle::Small,
             TextAlign::Left,
@@ -1051,7 +1126,7 @@ impl VeltUi {
         if self.heatmap_anomalies.is_empty() {
             widgets::draw_card_frame(&self.painter, list_r, 10.0, t.panel, t.border);
             self.painter.draw_text(
-                "近期未检测到 CPU ≥ 85% 或内存 ≥ 88% 的持续异常事件",
+                velt_core::i18n::strings().ui_history.anomalies_empty,
                 list_r,
                 FontStyle::Small,
                 TextAlign::Center,
@@ -1105,10 +1180,18 @@ impl VeltUi {
             let sub = format_text(
                 &mut ebuf,
                 format_args!(
-                    "峰值 {:.1}% · 均值 {:.1}% · 持续 {} 次采样",
+                    "{}{:.1}%{}{:.1}%{}{}{}",
+                    velt_core::i18n::strings().ui_history.anomaly_peak,
                     Fixed::new(ev.peak_value),
+                    velt_core::i18n::strings().ui_history.anomaly_avg,
                     Fixed::new(ev.avg_value),
-                    ev.sample_count
+                    velt_core::i18n::strings()
+                        .ui_history
+                        .anomaly_duration_prefix,
+                    ev.sample_count,
+                    velt_core::i18n::strings()
+                        .ui_history
+                        .anomaly_duration_suffix
                 ),
             );
             self.painter.draw_text(
@@ -1120,8 +1203,8 @@ impl VeltUi {
             );
             self.label_buf = ebuf;
             self.painter.draw_text(
-                "定位时段 →",
-                Rect::new(rr.x + rr.w - 92.0, rr.y, 80.0, row_h),
+                velt_core::i18n::strings().ui_history.btn_locate_range,
+                Rect::new(rr.x + rr.w - 112.0, rr.y, 100.0, row_h),
                 FontStyle::Small,
                 TextAlign::Right,
                 &t.text_2,
@@ -1161,7 +1244,7 @@ impl VeltUi {
                 &self.painter,
                 &t,
                 empty_r,
-                "尚未观察任何进程 · 在进程列表右键菜单或详情「概览」中点击「观察进程」即可跨次运行记录指标",
+                velt_core::i18n::strings().ui_history.watch_detail_empty,
                 None,
                 Some(12.0),
             );
@@ -1236,15 +1319,21 @@ impl VeltUi {
         drop(strip_clip);
         self.watch_hscroll.draw(&self.painter, t);
 
-        let action_r = Rect::new(px + pw - 82.0, py, 82.0, 26.0);
+        let his = &velt_core::i18n::strings().ui_history;
+        let act_w = if velt_core::i18n::current_lang() == velt_core::i18n::ResolvedLang::EnUs {
+            106.0
+        } else {
+            82.0
+        };
+        let action_r = Rect::new(px + pw - act_w, py, act_w, 26.0);
         let (label, action) = if prog.watching {
             (
-                "停止观察",
+                his.btn_stop_watch,
                 UiAction::StopWatchProgram(self.watch_program_key.clone()),
             )
         } else {
             (
-                "移除记录",
+                his.btn_remove_record,
                 UiAction::RemoveWatchProgram(self.watch_program_key.clone()),
             )
         };
@@ -1258,9 +1347,9 @@ impl VeltUi {
                 &t,
                 empty_r,
                 if prog.watching {
-                    "等待进程启动后记录"
+                    his.watch_waiting_start
                 } else {
-                    "暂无观察记录，可移除此程序"
+                    his.watch_no_records
                 },
                 None,
                 Some(12.0),
@@ -1274,11 +1363,11 @@ impl VeltUi {
         // Metric selector for watch chart
         let m_items = [
             ("CPU", WatchMetric::Cpu),
-            ("内存", WatchMetric::Memory),
+            (his.watch_metric_mem, WatchMetric::Memory),
             ("GPU", WatchMetric::Gpu),
-            ("磁盘", WatchMetric::Disk),
-            ("线程", WatchMetric::Threads),
-            ("句柄", WatchMetric::Handles),
+            (his.watch_metric_disk, WatchMetric::Disk),
+            (his.watch_metric_threads, WatchMetric::Threads),
+            (his.watch_metric_handles, WatchMetric::Handles),
         ];
         let my = py + 46.0;
         let mw = ((pw - (m_items.len() - 1) as f32 * 4.0) / m_items.len() as f32).min(46.0);
@@ -1381,14 +1470,21 @@ impl VeltUi {
         let line1 = format_text(
             &mut cbuf,
             format_args!(
-                "实例 #{} (PID {}) · CPU 峰 {:.1}% / 均 {:.1}% · 内存 峰 {}M / 均 {}M · GPU 峰 {:.1}% · 线程/句柄 峰 {}/{}",
+                "{}{} (PID {}){}{:.1}%{}{:.1}%{}{}M{}{}M{}{:.1}%{}{}/{}",
+                his.watch_instance_prefix,
                 run.run_id,
                 run.pid,
+                his.watch_cpu_peak,
                 Fixed::new(stats.peak_cpu),
+                his.watch_avg_slash,
                 Fixed::new(stats.avg_cpu),
+                his.watch_mem_peak_mid,
                 stats.peak_memory_bytes / (1024 * 1024),
+                his.watch_avg_slash,
                 stats.avg_memory_bytes / (1024 * 1024),
+                his.watch_gpu_peak_mid,
                 Fixed::new(stats.peak_gpu),
+                his.watch_th_peak_mid,
                 stats.peak_threads,
                 stats.peak_handles,
             ),
@@ -1405,14 +1501,21 @@ impl VeltUi {
             let line2 = format_text(
                 &mut cbuf,
                 format_args!(
-                    "对比实例 #{} (PID {}) · CPU 峰 {:.1}% / 均 {:.1}% · 内存 峰 {}M / 均 {}M · GPU 峰 {:.1}% · 线程/句柄 峰 {}/{}",
+                    "{}{} (PID {}){}{:.1}%{}{:.1}%{}{}M{}{}M{}{:.1}%{}{}/{}",
+                    his.watch_compare_prefix,
                     cr.run_id,
                     cr.pid,
+                    his.watch_cpu_peak,
                     Fixed::new(cs.peak_cpu),
+                    his.watch_avg_slash,
                     Fixed::new(cs.avg_cpu),
+                    his.watch_mem_peak_mid,
                     cs.peak_memory_bytes / (1024 * 1024),
+                    his.watch_avg_slash,
                     cs.avg_memory_bytes / (1024 * 1024),
+                    his.watch_gpu_peak_mid,
                     Fixed::new(cs.peak_gpu),
+                    his.watch_th_peak_mid,
                     cs.peak_threads,
                     cs.peak_handles,
                 ),
@@ -1426,7 +1529,7 @@ impl VeltUi {
             );
         } else {
             self.painter.draw_text(
-                "点击下方其他实例的「对比」按钮可对比两次运行的峰值与均值",
+                his.watch_compare_hint,
                 Rect::new(cmp_r.x + 10.0, cmp_r.y + 30.0, cmp_r.w - 20.0, 16.0),
                 FontStyle::Small,
                 TextAlign::Left,
@@ -1478,18 +1581,21 @@ impl VeltUi {
             let rs = r_item.stats();
             let started = &self.watch_run_times[idx];
             let status = if r_item.ended {
-                "已结束"
+                his.status_exited
             } else {
-                "运行中"
+                his.status_running
             };
             let mut rbuf = std::mem::take(&mut self.label_buf);
             let rtxt = format_text(
                 &mut rbuf,
                 format_args!(
-                    "实例 #{} · PID {} · {status} · {started} · CPU 峰 {:.1}% · 内存 峰 {}M",
+                    "{}{} · PID {} · {status} · {started}{}{:.1}%{}{}M",
+                    his.watch_instance_prefix,
                     r_item.run_id,
                     r_item.pid,
+                    his.watch_cpu_peak,
                     Fixed::new(rs.peak_cpu),
+                    his.watch_mem_peak_mid,
                     rs.peak_memory_bytes / (1024 * 1024),
                 ),
             );
@@ -1508,10 +1614,20 @@ impl VeltUi {
 
             if !selected {
                 let is_cmp = self.watch_compare_run == Some(idx);
-                let cmp_btn = Rect::new(rr.x + rr.w - 62.0, rr.y + 6.0, 54.0, 24.0);
+                let cmp_w =
+                    if velt_core::i18n::current_lang() == velt_core::i18n::ResolvedLang::EnUs {
+                        76.0
+                    } else {
+                        54.0
+                    };
+                let cmp_btn = Rect::new(rr.x + rr.w - cmp_w - 8.0, rr.y + 6.0, cmp_w, 24.0);
                 self.draw_outline_btn(
                     cmp_btn,
-                    if is_cmp { "取消对比" } else { "对比" },
+                    if is_cmp {
+                        his.btn_uncompare
+                    } else {
+                        his.btn_compare
+                    },
                     is_cmp,
                     false,
                     UiAction::SelectWatchCompareRun(if is_cmp { None } else { Some(idx) }),

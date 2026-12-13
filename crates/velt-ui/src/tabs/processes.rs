@@ -20,18 +20,19 @@ pub(crate) fn anomaly_suggestion(
     row: &ProcessRow,
 ) -> (&'static str, UiAction) {
     use velt_state::AnomalyKind;
+    let s = &velt_core::i18n::strings().ui_processes;
     match alert.kind {
         AnomalyKind::Memory | AnomalyKind::RuleMemory => (
-            "一键修剪内存",
+            s.action_trim_mem_oneclick,
             UiAction::EmptyWorkingSetPid(row.pid, row.create_time),
         ),
-        AnomalyKind::Hung => ("分析等待链", UiAction::AnalyzeWaitChain(alert.key)),
+        AnomalyKind::Hung => (s.action_wait_chain, UiAction::AnalyzeWaitChain(alert.key)),
         AnomalyKind::Handles => (
-            "查看线程与句柄",
+            s.action_threads_handles,
             UiAction::SetDrawerTab(DrawerTab::ThreadsHandles),
         ),
         AnomalyKind::ChildProcesses | AnomalyKind::Cpu => {
-            ("查看进程", UiAction::RevealAnomaly(alert.key))
+            (s.action_view_proc, UiAction::RevealAnomaly(alert.key))
         }
     }
 }
@@ -40,7 +41,12 @@ fn write_anomaly_value(out: &mut String, kind: velt_state::AnomalyKind, value: u
     if kind.is_memory() {
         write_mem(out, value);
     } else if kind == velt_state::AnomalyKind::Hung {
-        out.push_str(if value == 0 { "已响应" } else { "无响应" });
+        let s = &velt_core::i18n::strings().ui_processes;
+        out.push_str(if value == 0 {
+            s.resp_responding
+        } else {
+            s.resp_not_responding
+        });
     } else {
         let _ = write!(out, "{value}");
         if kind == velt_state::AnomalyKind::Cpu {
@@ -65,100 +71,108 @@ pub(crate) struct ProcessColumnWidths {
 #[derive(Clone, Copy)]
 pub(crate) struct ExtraProcColSpec {
     pub(crate) bit: u32,
-    pub(crate) label: &'static str,
     pub(crate) width: f32,
     pub(crate) align: TextAlign,
     pub(crate) mono: bool,
 }
 
+impl ExtraProcColSpec {
+    pub(crate) fn label(&self) -> &'static str {
+        let s = &velt_core::i18n::strings().ui_processes;
+        match self.bit {
+            velt_core::EXTRA_COL_RUNTIME => s.extra_col_uptime,
+            velt_core::EXTRA_COL_KERNEL_USER_CPU => s.extra_col_kernel_user,
+            velt_core::EXTRA_COL_CONTEXT_SWITCHES => s.extra_col_ctx_switches,
+            velt_core::EXTRA_COL_HARD_FAULTS => s.extra_col_hard_faults,
+            velt_core::EXTRA_COL_PAGED_POOL => s.extra_col_paged_pool,
+            velt_core::EXTRA_COL_NON_PAGED_POOL => s.extra_col_nonpaged_pool,
+            velt_core::EXTRA_COL_GPU_DEDICATED => s.extra_col_vram,
+            velt_core::EXTRA_COL_GPU_SHARED => s.extra_col_shared_vram,
+            velt_core::EXTRA_COL_COMMAND_LINE => s.extra_col_cmdline,
+            velt_core::EXTRA_COL_ARCH => s.extra_col_arch,
+            velt_core::EXTRA_COL_ELEVATED => s.extra_col_elevated,
+            velt_core::EXTRA_COL_FILE_VERSION => s.extra_col_file_ver,
+            velt_core::EXTRA_COL_POWER_USAGE => s.extra_col_power,
+            _ => "—",
+        }
+    }
+}
+
 pub(crate) const EXTRA_PROC_COLS: [ExtraProcColSpec; 13] = [
     ExtraProcColSpec {
         bit: velt_core::EXTRA_COL_RUNTIME,
-        label: "运行时长",
         width: 78.0,
         align: TextAlign::Center,
         mono: true,
     },
     ExtraProcColSpec {
         bit: velt_core::EXTRA_COL_KERNEL_USER_CPU,
-        label: "内核/用户",
         width: 88.0,
         align: TextAlign::Center,
         mono: true,
     },
     ExtraProcColSpec {
         bit: velt_core::EXTRA_COL_CONTEXT_SWITCHES,
-        label: "上下文切换",
-        width: 84.0,
+        width: 88.0,
         align: TextAlign::Center,
         mono: true,
     },
     ExtraProcColSpec {
         bit: velt_core::EXTRA_COL_HARD_FAULTS,
-        label: "硬页错误",
-        width: 72.0,
+        width: 78.0,
         align: TextAlign::Center,
         mono: true,
     },
     ExtraProcColSpec {
         bit: velt_core::EXTRA_COL_PAGED_POOL,
-        label: "分页池",
-        width: 76.0,
+        width: 78.0,
         align: TextAlign::Center,
         mono: true,
     },
     ExtraProcColSpec {
         bit: velt_core::EXTRA_COL_NON_PAGED_POOL,
-        label: "非分页池",
-        width: 76.0,
+        width: 96.0,
         align: TextAlign::Center,
         mono: true,
     },
     ExtraProcColSpec {
         bit: velt_core::EXTRA_COL_GPU_DEDICATED,
-        label: "专用显存",
-        width: 78.0,
+        width: 96.0,
         align: TextAlign::Center,
         mono: true,
     },
     ExtraProcColSpec {
         bit: velt_core::EXTRA_COL_GPU_SHARED,
-        label: "共享显存",
-        width: 78.0,
+        width: 88.0,
         align: TextAlign::Center,
         mono: true,
     },
     ExtraProcColSpec {
         bit: velt_core::EXTRA_COL_COMMAND_LINE,
-        label: "命令行",
         width: 180.0,
         align: TextAlign::Left,
         mono: false,
     },
     ExtraProcColSpec {
         bit: velt_core::EXTRA_COL_ARCH,
-        label: "架构",
         width: 52.0,
         align: TextAlign::Center,
         mono: true,
     },
     ExtraProcColSpec {
         bit: velt_core::EXTRA_COL_ELEVATED,
-        label: "提权",
-        width: 48.0,
+        width: 58.0,
         align: TextAlign::Center,
         mono: false,
     },
     ExtraProcColSpec {
         bit: velt_core::EXTRA_COL_FILE_VERSION,
-        label: "文件版本",
         width: 86.0,
         align: TextAlign::Center,
         mono: true,
     },
     ExtraProcColSpec {
         bit: velt_core::EXTRA_COL_POWER_USAGE,
-        label: "功耗影响",
         width: 64.0,
         align: TextAlign::Center,
         mono: false,
@@ -190,7 +204,7 @@ impl ProcessColumnWidths {
 }
 
 const KPI_LABEL_OFFSET_X: f32 = 11.0;
-const KPI_LABEL_W: f32 = 41.0;
+const KPI_LABEL_W: f32 = 46.0;
 const KPI_SPARK_MIN_GAP: f32 = 8.0;
 const KPI_SPARK_MIN_W: f32 = 20.0;
 const KPI_SPARK_MAX_W: f32 = 240.0;
@@ -305,11 +319,12 @@ impl VeltUi {
             self.draw_pro_drawer(drawer_r, state, items);
         }
         if state.leak_filter_only && !items.iter().any(|i| i.category_header.is_none()) {
+            let sp = &velt_core::i18n::strings().ui_processes;
             self.painter.draw_text(
                 if state.leak_detector.enabled {
-                    "暂无异常进程 · 检测仍在继续"
+                    sp.anomaly_none_active
                 } else {
-                    "异常检测已关闭"
+                    sp.anomaly_disabled
                 },
                 Rect::new(list_r.x + 12.0, list_r.y + 60.0, list_r.w - 24.0, 28.0),
                 FontStyle::Body,
@@ -376,35 +391,43 @@ impl VeltUi {
                 .iter()
                 .find(|p| velt_core::ProcessKey::from(*p) == primary.key)
         });
+        let sp = &velt_core::i18n::strings().ui_processes;
         let (act_label, act_action) = match (primary.kind, primary_row) {
             (velt_state::AnomalyKind::Memory | velt_state::AnomalyKind::RuleMemory, Some(p)) => (
-                "修剪内存",
+                sp.btn_trim_mem,
                 UiAction::EmptyWorkingSetPid(p.pid, p.create_time),
             ),
-            (velt_state::AnomalyKind::Hung, _) => {
-                ("等待链", UiAction::AnalyzeWaitChain(primary.key))
-            }
-            _ => ("查看详情", UiAction::RevealAnomaly(primary.key)),
+            (velt_state::AnomalyKind::Hung, _) => (
+                sp.btn_wait_chain_short,
+                UiAction::AnalyzeWaitChain(primary.key),
+            ),
+            _ => (sp.btn_view_details, UiAction::RevealAnomaly(primary.key)),
         };
-        let act_w = 74.0;
-        let loc_w = 70.0;
+        let act_w = 82.0;
+        let loc_w = 72.0;
         let act_r = Rect::new((close_r.x - 6.0 - act_w).round(), r.y + 6.0, act_w, 24.0);
         let loc_r = Rect::new((act_r.x - 6.0 - loc_w).round(), r.y + 6.0, loc_w, 24.0);
 
-        let proc_name = primary_row.map_or("进程", |p| p.name.as_str());
+        let proc_name = primary_row.map_or(sp.fallback_proc_name, |p| p.name.as_str());
         self.label_buf.clear();
         let _ = write!(
             self.label_buf,
-            "检测到 {} 项资源异常 · {} {}",
+            "{}{}{}{} {}",
+            sp.anomaly_banner_prefix,
             alerts.len(),
+            sp.anomaly_banner_mid,
             proc_name,
             primary.kind.label()
         );
         if primary.kind.is_memory() {
             let secs = primary.updated_ms.saturating_sub(primary.since_ms) / 1000;
-            let _ = write!(self.label_buf, "（工作集 {secs}s 内由 ");
+            let _ = write!(
+                self.label_buf,
+                "{}{secs}{}",
+                sp.anomaly_ws_growth_prefix, sp.anomaly_ws_growth_mid
+            );
             write_mem_unit(&mut self.label_buf, primary.baseline_value, self.byte_unit);
-            self.label_buf.push_str(" 升至 ");
+            self.label_buf.push_str(sp.anomaly_ws_growth_to);
             write_mem_unit(&mut self.label_buf, primary.current_value, self.byte_unit);
             if primary.current_value > primary.baseline_value {
                 self.label_buf.push_str(" (+");
@@ -415,7 +438,13 @@ impl VeltUi {
                 );
                 self.label_buf.push(')');
             }
-            self.label_buf.push('）');
+            self.label_buf.push(
+                if velt_core::i18n::current_lang() == velt_core::i18n::ResolvedLang::ZhCn {
+                    '）'
+                } else {
+                    ')'
+                },
+            );
         }
         let text_x = r.x + 34.0;
         let text_w = (loc_r.x - text_x - 10.0).max(40.0);
@@ -437,7 +466,7 @@ impl VeltUi {
             t.border_strong,
         );
         self.painter.draw_text(
-            "定位进程",
+            sp.btn_locate_proc,
             loc_r,
             FontStyle::Small,
             TextAlign::Center,
@@ -476,13 +505,16 @@ impl VeltUi {
         self.painter
             .draw_line(r.x, line_y, r.x + r.w, line_y, 1.0, &t.border);
 
+        let i18n = velt_core::i18n::strings();
+        let sp = &i18n.ui_processes;
+        let sperf = &i18n.ui_performance;
         if self.kpi_key != Some((state.view_rev, self.byte_unit)) {
             let (cpu_v, cpu_s, mem_v, mem_s, dsk_v, dsk_s, net_v) =
                 if let Some(snap) = &state.latest {
                     let s = &snap.summary;
                     (
                         s.cpu_rate().map_or_else(
-                            || "待采样".to_owned(),
+                            || sperf.pending_sample.to_owned(),
                             |cpu| format!("{:.1}%", Fixed::new(cpu)),
                         ),
                         format!("{:.2} GHz", Fixed::new(s.cpu_mhz as f64 / 1000.0)),
@@ -529,20 +561,20 @@ impl VeltUi {
                         .as_ref()
                         .map(|s| s.summary.network_availability())
                     {
-                        Some(velt_core::NetworkAvailability::Unavailable) => "采集失败",
-                        Some(velt_core::NetworkAvailability::Disconnected) => "已断开",
+                        Some(velt_core::NetworkAvailability::Unavailable) => sperf.sample_failed,
+                        Some(velt_core::NetworkAvailability::Disconnected) => sperf.disconnected,
                         Some(velt_core::NetworkAvailability::Ready) => {
                             if state
                                 .latest
                                 .as_ref()
                                 .is_some_and(|s| s.summary.process_net_access_denied)
                             {
-                                "进程网速需管理员权限"
+                                sp.net_admin_required
                             } else {
-                                "实时"
+                                sp.net_live
                             }
                         }
-                        _ => "待采样",
+                        _ => sperf.pending_sample,
                     }
                     .to_owned(),
                 ),
@@ -581,9 +613,9 @@ impl VeltUi {
         self.kpi_pct_targets = [cpu_pct, mem_pct, dsk_pct, net_pct];
         let kpi_meta = [
             ("CPU", PerfMetric::Cpu, MetricKind::Cpu),
-            ("内存", PerfMetric::Memory, MetricKind::Memory),
-            ("磁盘", PerfMetric::Disk, MetricKind::Disk),
-            ("网络", PerfMetric::Network, MetricKind::Network),
+            (sp.kpi_memory, PerfMetric::Memory, MetricKind::Memory),
+            (sp.kpi_disk, PerfMetric::Disk, MetricKind::Disk),
+            (sp.kpi_network, PerfMetric::Network, MetricKind::Network),
         ];
         let mut cpu_hist_buf = [0.0f32; 60];
         let mut mem_hist_buf = [0.0f32; 60];
@@ -694,36 +726,41 @@ impl VeltUi {
         self.painter
             .draw_line(r.x, top_y, r.x + r.w, top_y, 1.0, &t.border);
 
+        let sp = &velt_core::i18n::strings().ui_processes;
         let btn_y = (r.y + (r.h - 26.0) * 0.5).round();
-        let end_r = Rect::new(r.x + r.w - 18.0 - 74.0, btn_y, 74.0, 26.0);
+        let end_r = Rect::new(r.x + r.w - 18.0 - 76.0, btn_y, 76.0, 26.0);
         let sep_x = (end_r.x - 10.0).round() + 0.5;
         let mut cursor_x = sep_x - 10.0;
 
         if is_pro {
-            let insp_r = Rect::new(cursor_x - 58.0, btn_y, 58.0, 26.0);
+            let insp_r = Rect::new(cursor_x - 68.0, btn_y, 68.0, 26.0);
             self.draw_outline_btn(
                 insp_r,
-                "检查器",
+                sp.btn_inspector,
                 self.drawer_open,
                 false,
                 UiAction::ToggleDrawer,
             );
             cursor_x = insp_r.x - 6.0;
         }
-        let eco_r = Rect::new(cursor_x - 66.0, btn_y, 66.0, 26.0);
+        let eco_r = Rect::new(cursor_x - 72.0, btn_y, 72.0, 26.0);
         self.draw_outline_btn(
             eco_r,
-            "效率模式",
+            sp.btn_eco_mode,
             row.is_efficiency_mode,
             false,
             UiAction::SetEfficiencyModePid(row.pid, row.create_time, !row.is_efficiency_mode),
         );
         cursor_x = eco_r.x - 6.0;
 
-        let susp_r = Rect::new(cursor_x - 54.0, btn_y, 54.0, 26.0);
+        let susp_r = Rect::new(cursor_x - 64.0, btn_y, 64.0, 26.0);
         self.draw_outline_btn(
             susp_r,
-            if row.is_suspended { "恢复" } else { "挂起" },
+            if row.is_suspended {
+                sp.btn_resume
+            } else {
+                sp.btn_suspend
+            },
             row.is_suspended,
             false,
             UiAction::ToggleSuspendSelected,
@@ -736,7 +773,7 @@ impl VeltUi {
             1.0,
             &t.border_strong,
         );
-        self.draw_outline_btn(end_r, "结束任务", false, true, UiAction::EndSelected);
+        self.draw_outline_btn(end_r, sp.btn_end_task, false, true, UiAction::EndSelected);
 
         let icon_r = Rect::new(r.x + 18.0, (r.y + (r.h - 18.0) * 0.5).round(), 18.0, 18.0);
         self.draw_process_icon(&row.exe_path, icon_r);
@@ -798,43 +835,57 @@ impl VeltUi {
             };
             self.subbar_counts_key = Some(state.view_rev);
         }
+        let sp = &velt_core::i18n::strings().ui_processes;
+        let is_en = velt_core::i18n::current_lang() == velt_core::i18n::ResolvedLang::EnUs;
         let (has_snap, all_cnt, app_cnt, bg_cnt, sys_cnt, high_cnt) = self.cached_subbar_counts;
         let show_counts = has_snap && r.w >= 680.0;
         let filters = [
             (
                 ProcessFilter::All,
-                "全部",
+                sp.filter_all,
                 all_cnt,
                 if show_counts { 68.0 } else { 48.0 },
             ),
             (
                 ProcessFilter::App,
-                "应用",
+                sp.filter_app,
                 app_cnt,
-                if show_counts { 64.0 } else { 48.0 },
-            ),
-            (
-                ProcessFilter::Background,
-                "后台",
-                bg_cnt,
                 if show_counts { 68.0 } else { 48.0 },
             ),
             (
+                ProcessFilter::Background,
+                sp.filter_bg,
+                bg_cnt,
+                if is_en {
+                    if show_counts { 104.0 } else { 84.0 }
+                } else if show_counts {
+                    68.0
+                } else {
+                    48.0
+                },
+            ),
+            (
                 ProcessFilter::System,
-                "系统应用",
+                sp.filter_system,
                 sys_cnt,
                 if show_counts { 88.0 } else { 64.0 },
             ),
             (
                 ProcessFilter::HighUsage,
-                "高占用",
+                sp.filter_high,
                 high_cnt,
-                if show_counts { 76.0 } else { 60.0 },
+                if is_en {
+                    if show_counts { 96.0 } else { 78.0 }
+                } else if show_counts {
+                    76.0
+                } else {
+                    60.0
+                },
             ),
         ];
 
         let x = r.x + 16.0;
-        let mut labels_buf = [0u8; 160];
+        let mut labels_buf = [0u8; 192];
         let mut label_spans = [(0usize, 0usize); 5];
         let mut cur = 0usize;
         if show_counts {
@@ -909,27 +960,30 @@ impl VeltUi {
         let tabs_end_x =
             x + filters.iter().map(|f| f.3).sum::<f32>() + (filters.len() as f32) * 4.0;
         let ctrl_y = (r.y + (r.h - 26.0) * 0.5).round();
-        let pause_w = 64.0;
+        let pause_w = 68.0;
         let pause_r = Rect::new(r.x + r.w - 20.0 - pause_w, ctrl_y, pause_w, 26.0);
         let view_lbl = if state.tree_view {
-            "视图·树 ▾"
+            sp.btn_view_tree
         } else {
-            "视图 ▾"
+            sp.btn_view
         };
-        let view_w = if state.tree_view { 74.0 } else { 62.0 };
+        let view_w = if state.tree_view { 84.0 } else { 64.0 };
         let cols_r = Rect::new(pause_r.x - 8.0 - view_w, ctrl_y, view_w, 26.0);
-        let seg_r = Rect::new(cols_r.x - 8.0 - 96.0, ctrl_y, 96.0, 26.0);
+        let seg_r = Rect::new(cols_r.x - 8.0 - 98.0, ctrl_y, 98.0, 26.0);
 
         let mut left_tabs_right = tabs_end_x;
         if leak_count > 0 || state.leak_filter_only {
-            let anom_w = if show_counts { 64.0 } else { 44.0 };
+            let anom_w = if show_counts { 68.0 } else { 48.0 };
             if tabs_end_x + anom_w <= seg_r.x - 6.0 {
                 let anom_r = Rect::new(tabs_end_x, r.y, anom_w, r.h - 1.0);
                 left_tabs_right = anom_r.x + anom_r.w;
                 let anom_lbl = if show_counts {
-                    format_text(&mut self.fmt_buf, format_args!("异常 {leak_count}"))
+                    format_text(
+                        &mut self.fmt_buf,
+                        format_args!("{} {leak_count}", sp.btn_anomaly),
+                    )
                 } else {
-                    "异常"
+                    sp.btn_anomaly
                 };
                 self.painter.draw_text(
                     anom_lbl,
@@ -992,7 +1046,7 @@ impl VeltUi {
             &if state.paused { t.amber } else { t.accent },
         );
         let sample_lbl = if state.paused {
-            "已冻结"
+            sp.badge_frozen
         } else {
             match self.sample_interval_ms {
                 500 => "0.5s",
@@ -1024,9 +1078,9 @@ impl VeltUi {
         let hover_paused = self.is_process_hover_sort_paused();
         if (state.ctrl_frozen || hover_paused) && !state.paused {
             let (freeze_w, freeze_lbl) = if state.ctrl_frozen {
-                (122.0, "已按住 Ctrl 冻结")
+                (132.0, sp.badge_ctrl_frozen)
             } else {
-                (96.0, "排序已暂停")
+                (96.0, sp.badge_sort_paused)
             };
             let freeze_x = left_cluster_x - 10.0 - freeze_w;
             if freeze_x >= left_tabs_right + 8.0 {
@@ -1065,14 +1119,14 @@ impl VeltUi {
         }
         let mode_items = [
             widgets::SegmentItem {
-                label: "普通",
+                label: sp.mode_simple,
                 active: state.mode == ViewMode::Normal,
-                width: Some(45.0),
+                width: Some(46.0),
             },
             widgets::SegmentItem {
-                label: "专业",
+                label: sp.mode_pro,
                 active: state.mode == ViewMode::Pro,
-                width: Some(45.0),
+                width: Some(46.0),
             },
         ];
         widgets::draw_segmented_control(
@@ -1211,16 +1265,26 @@ impl VeltUi {
             cols.port,
         );
 
+        let i18n = velt_core::i18n::strings();
+        let sp = &i18n.ui_processes;
+        let sperf = &i18n.ui_performance;
         let mut label_buf = std::mem::take(&mut self.label_buf);
         let name_label = if state.search_query.trim().is_empty() {
-            "名称"
+            sp.col_name
         } else {
             let shown = items
                 .iter()
                 .filter(|i| i.category_header.is_none() && !i.is_group_child)
                 .count();
-            let unit = if is_pro { "项" } else { "项（含组）" };
-            format_text(&mut label_buf, format_args!("名称 · 匹配 {shown} {unit}"))
+            let unit = if is_pro {
+                sp.col_name_unit_pro
+            } else {
+                sp.col_name_unit_simple
+            };
+            format_text(
+                &mut label_buf,
+                format_args!("{}{}{shown} {unit}", sp.col_name, sp.col_name_match_mid),
+            )
         };
         self.draw_sortable_col_header(
             state,
@@ -1268,7 +1332,7 @@ impl VeltUi {
             self.draw_sortable_col_header(
                 state,
                 SortColumn::Status,
-                "状态",
+                sp.col_status,
                 Rect::new(cx, hdr_r.y, status_w, hdr_r.h),
                 FontStyle::Small,
                 TextAlign::Center,
@@ -1330,7 +1394,7 @@ impl VeltUi {
         self.draw_sortable_col_header(
             state,
             SortColumn::Memory,
-            "内存",
+            sp.col_memory,
             Rect::new(cx, hdr_r.y, mem_w, hdr_r.h),
             FontStyle::Small,
             TextAlign::Center,
@@ -1351,7 +1415,7 @@ impl VeltUi {
             self.draw_sortable_col_header(
                 state,
                 SortColumn::Disk,
-                "磁盘",
+                sp.col_disk,
                 Rect::new(cx, hdr_r.y, disk_w, hdr_r.h),
                 FontStyle::Small,
                 TextAlign::Center,
@@ -1373,7 +1437,7 @@ impl VeltUi {
             self.draw_sortable_col_header(
                 state,
                 SortColumn::Net,
-                "网络",
+                sp.col_network,
                 Rect::new(cx, hdr_r.y, net_w, hdr_r.h),
                 FontStyle::Small,
                 TextAlign::Center,
@@ -1393,7 +1457,7 @@ impl VeltUi {
             self.draw_sortable_col_header(
                 state,
                 SortColumn::Threads,
-                "线程",
+                sp.col_threads,
                 Rect::new(cx, hdr_r.y, thr_w, hdr_r.h),
                 FontStyle::Small,
                 TextAlign::Right,
@@ -1407,7 +1471,7 @@ impl VeltUi {
             self.draw_sortable_col_header(
                 state,
                 SortColumn::Port,
-                "端口",
+                sp.col_ports,
                 Rect::new(cx, hdr_r.y, port_w, hdr_r.h),
                 FontStyle::Small,
                 TextAlign::Center,
@@ -1423,7 +1487,7 @@ impl VeltUi {
                 }
                 self.draw_static_col_divider(cx, hdr_r);
                 self.painter.draw_text(
-                    spec.label,
+                    spec.label(),
                     Rect::new(cx + 4.0, hdr_r.y, (spec.width - 8.0).max(16.0), hdr_r.h),
                     FontStyle::Small,
                     spec.align,
@@ -1433,7 +1497,7 @@ impl VeltUi {
             }
         }
         let hdr_title_start = self.context_titles.len();
-        self.context_titles.push_str("进程列表列");
+        self.context_titles.push_str(sp.ctx_title_columns);
         self.rclick_regions.push(RClickRegion {
             rect: hdr_r,
             title: hdr_title_start..self.context_titles.len(),
@@ -1749,8 +1813,11 @@ impl VeltUi {
                     if let Some(worst) = worst {
                         let _ = write!(
                             self.anomaly_hover_text,
-                            "{anomaly_count} 个进程 · {} · 共 {total} 项异常",
-                            worst.kind.label()
+                            "{anomaly_count}{}{}{}{total}{}",
+                            sp.anomaly_group_procs_mid,
+                            worst.kind.label(),
+                            sp.anomaly_group_total_mid,
+                            sp.anomaly_group_total_suffix
                         );
                     }
                 }
@@ -1775,7 +1842,7 @@ impl VeltUi {
                 };
                 if row.is_hung {
                     self.painter.draw_text(
-                        "无响应",
+                        sp.status_hung,
                         Rect::new(vx, rr.y, status_w, rr.h),
                         status_style,
                         TextAlign::Center,
@@ -1783,7 +1850,7 @@ impl VeltUi {
                     );
                 } else if row.is_suspended {
                     self.painter.draw_text(
-                        "已挂起",
+                        sp.status_suspended,
                         Rect::new(vx, rr.y, status_w, rr.h),
                         status_style,
                         TextAlign::Center,
@@ -1798,7 +1865,7 @@ impl VeltUi {
                         t.success,
                     );
                     self.painter.draw_text(
-                        "效率",
+                        sp.status_eco,
                         Rect::new(content_x + 13.0, rr.y, (content_w - 13.0).max(12.0), rr.h),
                         status_style,
                         TextAlign::Left,
@@ -1806,7 +1873,7 @@ impl VeltUi {
                     );
                 } else {
                     self.painter.draw_text(
-                        "运行中",
+                        sp.status_running,
                         Rect::new(vx, rr.y, status_w, rr.h),
                         status_style,
                         TextAlign::Center,
@@ -1882,7 +1949,7 @@ impl VeltUi {
                             .pid_rates_pending
                             .contains(&velt_core::ProcessKey::new(row.pid, row.create_time))
                 }) {
-                    "待采样"
+                    sperf.pending_sample
                 } else if row.net_bps > 0 {
                     format_rate_unit_into(&mut self.fmt_buf, row.net_bps, self.byte_unit)
                 } else if state
@@ -1890,7 +1957,7 @@ impl VeltUi {
                     .as_ref()
                     .is_some_and(|s| s.summary.process_net_access_denied)
                 {
-                    "需管理员"
+                    sp.need_admin_short
                 } else {
                     "—"
                 };
@@ -2118,11 +2185,12 @@ impl VeltUi {
                     }
                 }
                 velt_core::EXTRA_COL_ELEVATED => {
+                    let sp = &velt_core::i18n::strings().ui_processes;
                     if row.is_elevated() {
                         color = t.text_1;
-                        "是"
+                        sp.yes
                     } else {
-                        "否"
+                        sp.no
                     }
                 }
                 velt_core::EXTRA_COL_FILE_VERSION => {
@@ -2152,12 +2220,13 @@ impl VeltUi {
     #[inline(never)]
     pub(crate) fn draw_col_menu(&mut self, tree_view: bool) {
         let t = self.theme;
+        let sp = &velt_core::i18n::strings().ui_processes;
         let cols_r = self.col_menu_anchor;
         self.push_hit(
             Rect::new(0.0, 0.0, self.width, self.height),
             UiAction::ToggleColMenu,
         );
-        let pop_w = 168.0;
+        let pop_w = 186.0;
         let pop_h = 328.0;
         let pop_x =
             (cols_r.x + cols_r.w - pop_w).clamp(12.0, (self.width - pop_w - 12.0).max(12.0));
@@ -2178,7 +2247,7 @@ impl VeltUi {
             &t.accent,
         );
         self.painter.draw_text(
-            "父子进程树",
+            sp.menu_tree_view,
             Rect::new(tree_ir.x + 24.0, tree_ir.y, tree_ir.w - 28.0, tree_ir.h),
             FontStyle::Small,
             TextAlign::Left,
@@ -2197,11 +2266,11 @@ impl VeltUi {
         );
 
         let col_items = [
-            (0usize, "状态", self.show_col_status),
+            (0usize, sp.menu_col_status, self.show_col_status),
             (1, "GPU %", self.show_col_gpu),
-            (2, "磁盘速率", self.show_col_disk),
-            (3, "网络速率", self.show_col_net),
-            (4, "线程 / 句柄", self.show_col_threads),
+            (2, sp.menu_col_disk, self.show_col_disk),
+            (3, sp.menu_col_net, self.show_col_net),
+            (4, sp.menu_col_threads, self.show_col_threads),
         ];
         for (idx, lbl, on) in col_items {
             let ir = Rect::new(
@@ -2241,19 +2310,23 @@ impl VeltUi {
             &t.border,
         );
         let ops = [
-            (0usize, "运行新任务...", UiAction::OpenRunModal),
-            (1, "重启资源管理器...", UiAction::RequestRestartExplorer),
+            (0usize, sp.menu_run_new_task, UiAction::OpenRunModal),
+            (
+                1,
+                sp.menu_restart_explorer,
+                UiAction::RequestRestartExplorer,
+            ),
             (
                 2,
-                "导出当前页为 CSV…",
+                sp.menu_export_csv,
                 UiAction::ExportCsv(ActiveTab::Processes),
             ),
             (
                 3,
                 if self.proc_leak_filter {
-                    "✓ 仅显示异常进程"
+                    sp.menu_only_anomalies_checked
                 } else {
-                    "仅显示异常进程"
+                    sp.menu_only_anomalies
                 },
                 UiAction::ToggleLeakFilter,
             ),
@@ -2322,9 +2395,10 @@ impl VeltUi {
             .and_then(|i| items.get(i))
             .map(|i| &i.row);
 
+        let sp = &velt_core::i18n::strings().ui_processes;
         let Some(row) = selected_row else {
             self.painter.draw_text(
-                "请在左侧选择一个可见进程",
+                sp.inspector_empty,
                 r,
                 FontStyle::Small,
                 TextAlign::Center,
@@ -2384,22 +2458,22 @@ impl VeltUi {
             .map(|(_, tr)| match &tr.status {
                 SignatureStatus::Verified => {
                     if tr.path_anomaly.is_some() {
-                        ("路径异常", t.amber)
+                        (sp.sig_path_suspicious, t.amber)
                     } else {
-                        ("已签名", t.success)
+                        (sp.sig_verified, t.success)
                     }
                 }
-                SignatureStatus::Unsigned => ("未签名", t.text_3),
-                SignatureStatus::Invalid(_) => ("签名无效", t.danger),
-                SignatureStatus::Unknown => ("未知", t.text_3),
+                SignatureStatus::Unsigned => (sp.sig_unsigned, t.text_3),
+                SignatureStatus::Invalid(_) => (sp.sig_invalid, t.danger),
+                SignatureStatus::Unknown => (sp.sig_unknown, t.text_3),
             })
-            .unwrap_or(("校验中", t.text_3));
+            .unwrap_or((sp.sig_checking, t.text_3));
 
         let meta_prefix = format_text(
             &mut self.fmt_buf,
             format_args!(
-                "PID {} · PPID {} · {} · 完整性 {} · ",
-                row.pid, row.ppid, arch, integrity
+                "PID {} · PPID {} · {}{}{} · ",
+                row.pid, row.ppid, arch, sp.inspector_integrity_mid, integrity
             ),
         );
         let prefix_w = self
@@ -2431,10 +2505,10 @@ impl VeltUi {
                 .process_watch
                 .is_watching_instance(&row.exe_path, row.pid, row.create_time);
         let act_y = r.y + 78.0;
-        let q1 = Rect::new(px, act_y, 68.0, 28.0);
-        let q2 = Rect::new(px + 74.0, act_y, 78.0, 28.0);
-        let q_dir = Rect::new(px + 158.0, act_y, 28.0, 28.0);
-        let q3_w = 96.0_f32.min((pw - 190.0).max(78.0));
+        let q1 = Rect::new(px, act_y, 76.0, 28.0);
+        let q2 = Rect::new(px + 82.0, act_y, 82.0, 28.0);
+        let q_dir = Rect::new(px + 170.0, act_y, 28.0, 28.0);
+        let q3_w = 96.0_f32.min((pw - 202.0).max(78.0));
         let q3 = Rect::new(px + pw - q3_w, act_y, q3_w, 28.0);
         self.draw_outline_icon_btn(
             q1,
@@ -2443,7 +2517,11 @@ impl VeltUi {
             } else {
                 UiGlyph::Pause
             },
-            if row.is_suspended { "恢复" } else { "挂起" },
+            if row.is_suspended {
+                sp.btn_resume
+            } else {
+                sp.btn_suspend
+            },
             row.is_suspended,
             false,
             UiAction::ToggleSuspendSelected,
@@ -2451,7 +2529,11 @@ impl VeltUi {
         self.draw_outline_icon_btn(
             q2,
             UiGlyph::Eye,
-            if is_watched { "追踪中" } else { "追踪" },
+            if is_watched {
+                sp.btn_watching
+            } else {
+                sp.btn_watch
+            },
             is_watched,
             false,
             UiAction::ToggleWatchProcessPid(row.pid, row.create_time),
@@ -2466,7 +2548,7 @@ impl VeltUi {
         self.draw_outline_icon_btn(
             q3,
             UiGlyph::Stop,
-            "结束进程树",
+            sp.btn_end_tree,
             false,
             true,
             UiAction::EndTreeSelected,
@@ -2479,16 +2561,16 @@ impl VeltUi {
         let tabs_h = 34.0;
         let tab_w = (r.w - 24.0) / 3.0;
         let mod_label = if self.selected_modules.is_empty() {
-            "模块"
+            sp.tab_modules
         } else {
             format_text(
                 &mut self.fmt_buf,
-                format_args!("模块 ({})", self.selected_modules.len()),
+                format_args!("{} ({})", sp.tab_modules, self.selected_modules.len()),
             )
         };
         let drawer_tabs = [
             widgets::UnderlineTabItem {
-                label: "概览",
+                label: sp.tab_overview,
                 width: tab_w,
                 active: state.drawer_tab == DrawerTab::Overview,
             },
@@ -2498,7 +2580,7 @@ impl VeltUi {
                 active: state.drawer_tab == DrawerTab::Modules,
             },
             widgets::UnderlineTabItem {
-                label: "线程 & 句柄",
+                label: sp.tab_threads_handles,
                 width: tab_w,
                 active: state.drawer_tab == DrawerTab::ThreadsHandles,
             },
@@ -2547,7 +2629,7 @@ impl VeltUi {
         );
         if self.detail_loading {
             self.painter.draw_text(
-                "正在读取进程信息…",
+                sp.inspector_loading,
                 body_r,
                 FontStyle::Small,
                 TextAlign::Center,
@@ -2633,9 +2715,10 @@ impl VeltUi {
         let mut y = r.y - self.drawer_scroll.offset;
         let mut buf = std::mem::take(&mut self.fmt_buf);
 
+        let sp = &velt_core::i18n::strings().ui_processes;
         if pending_rates {
             self.painter.draw_text(
-                "此实例的网络 / GPU 速率尚未就绪",
+                sp.inspector_net_gpu_pending,
                 Rect::new(r.x, y, cw, 20.0),
                 FontStyle::Small,
                 TextAlign::Left,
@@ -2665,8 +2748,9 @@ impl VeltUi {
             label_buf.clear();
             let _ = write!(
                 label_buf,
-                "{} 秒 · ",
-                alert.updated_ms.saturating_sub(alert.since_ms) / 1000
+                "{}{}",
+                alert.updated_ms.saturating_sub(alert.since_ms) / 1000,
+                sp.sec_suffix
             );
             write_anomaly_value(&mut label_buf, alert.kind, alert.baseline_value);
             label_buf.push_str(" → ");
@@ -2680,11 +2764,11 @@ impl VeltUi {
             );
             label_buf.clear();
             if alert.kind == velt_state::AnomalyKind::Hung {
-                label_buf.push_str("恢复条件：连续响应 5 秒");
+                label_buf.push_str(sp.recovery_hung_cond);
             } else {
-                label_buf.push_str("触发 ≥ ");
+                label_buf.push_str(sp.trigger_ge);
                 write_anomaly_value(&mut label_buf, alert.kind, alert.threshold);
-                label_buf.push_str(" · 恢复 ≤ ");
+                label_buf.push_str(sp.recover_le);
                 write_anomaly_value(&mut label_buf, alert.kind, alert.recovery_threshold);
             }
             self.painter.draw_text(
@@ -2704,7 +2788,7 @@ impl VeltUi {
             if alert.kind == velt_state::AnomalyKind::RuleMemory {
                 for (id, threshold) in state.leak_detector.memory_rule_matches(key) {
                     label_buf.clear();
-                    let _ = write!(label_buf, "规则 #{id} · ≥ ");
+                    let _ = write!(label_buf, "{}{id} · ≥ ", sp.rule_prefix);
                     write_anomaly_value(&mut label_buf, alert.kind, threshold);
                     self.painter.draw_text(
                         &label_buf,
@@ -2728,9 +2812,9 @@ impl VeltUi {
             self.draw_outline_btn(
                 Rect::new(r.x + 10.0, y + 132.0, bw, 26.0),
                 if alert.muted {
-                    "本实例已静音"
+                    sp.btn_muted_instance
                 } else {
-                    "本实例静音"
+                    sp.btn_mute_instance
                 },
                 alert.muted,
                 false,
@@ -2738,7 +2822,7 @@ impl VeltUi {
             );
             self.draw_outline_btn(
                 Rect::new(r.x + 18.0 + bw, y + 132.0, bw, 26.0),
-                "忽略此程序",
+                sp.btn_ignore_app,
                 false,
                 false,
                 UiAction::IgnoreAnomalyProgram(key),
@@ -2752,25 +2836,25 @@ impl VeltUi {
         } else {
             &row.user
         };
-        self.draw_kv(Rect::new(r.x, y, c3_w, 34.0), "用户", user_str, false);
+        self.draw_kv(Rect::new(r.x, y, c3_w, 34.0), sp.kv_user, user_str, false);
         self.draw_kv(
             Rect::new(r.x + c3_w, y, c3_w, 34.0),
-            "会话",
+            sp.kv_session,
             format_text(&mut buf, format_args!("Session {}", row.session_id)),
             true,
         );
         let energy_lbl = if row.is_efficiency_mode {
-            "效率"
+            sp.power_eco
         } else if row.cpu_percent >= 12.0 || row.gpu_percent >= 15.0 {
-            "高"
+            sp.power_high
         } else if row.cpu_percent >= 2.0 || row.gpu_percent >= 2.0 {
-            "中"
+            sp.power_medium
         } else {
-            "低"
+            sp.power_low
         };
         self.draw_kv(
             Rect::new(r.x + c3_w * 2.0, y, c3_w, 34.0),
-            "能耗评估",
+            sp.kv_power_impact,
             energy_lbl,
             false,
         );
@@ -2792,13 +2876,13 @@ impl VeltUi {
         write_mem_unit(&mut label_buf, row.commit_bytes, self.byte_unit);
         self.draw_kv(
             Rect::new(r.x, y, c2_w, 34.0),
-            "私有工作集 / 提交",
+            sp.kv_private_commit,
             &label_buf,
             true,
         );
         self.draw_kv(
             Rect::new(r.x + c2_w, y, c2_w, 34.0),
-            "CPU 内核 / 用户态",
+            sp.kv_cpu_ku,
             format_text(
                 &mut buf,
                 format_args!(
@@ -2816,13 +2900,13 @@ impl VeltUi {
         write_mem_unit(&mut label_buf, row.write_total_bytes, self.byte_unit);
         self.draw_kv(
             Rect::new(r.x, y, c2_w, 34.0),
-            "累计 I/O 读 / 写",
+            sp.kv_total_io,
             &label_buf,
             true,
         );
         self.draw_kv(
             Rect::new(r.x + c2_w, y, c2_w, 34.0),
-            "线程 / 句柄",
+            sp.kv_threads_handles,
             format_text(&mut buf, format_args!("{} / {}", row.threads, row.handles)),
             true,
         );
@@ -2834,13 +2918,13 @@ impl VeltUi {
             .map(|(_, tr)| tr);
         self.draw_kv(
             Rect::new(r.x, y, c2_w, 34.0),
-            "启动时间 · 运行时长",
+            sp.kv_start_uptime,
             &self.process_time_text,
             true,
         );
         let pub_r = Rect::new(r.x + c2_w, y, c2_w, 34.0);
         self.painter.draw_text(
-            "发布者与签名",
+            sp.kv_publisher_sig,
             Rect::new(pub_r.x, pub_r.y, pub_r.w, 14.0),
             FontStyle::Small,
             TextAlign::Left,
@@ -2849,13 +2933,13 @@ impl VeltUi {
         let (pub_verified, pub_text) = match trust_ref {
             Some(tr) => match (&tr.status, tr.signer.as_deref()) {
                 (SignatureStatus::Verified, Some(signer)) => (true, signer),
-                (SignatureStatus::Verified, None) => (true, "已签名 (可信)"),
-                (SignatureStatus::Unsigned, _) => (false, "未签名"),
+                (SignatureStatus::Verified, None) => (true, sp.sig_verified_trusted),
+                (SignatureStatus::Unsigned, _) => (false, sp.sig_unsigned),
                 (SignatureStatus::Invalid(_), Some(signer)) => (false, signer),
-                (SignatureStatus::Invalid(_), None) => (false, "签名无效"),
-                (SignatureStatus::Unknown, _) => (false, "未知"),
+                (SignatureStatus::Invalid(_), None) => (false, sp.sig_invalid),
+                (SignatureStatus::Unknown, _) => (false, sp.sig_unknown),
             },
-            None => (false, "校验中…"),
+            None => (false, sp.sig_checking_ellipsis),
         };
         if pub_verified {
             self.painter.draw_ui_glyph(
@@ -2897,21 +2981,21 @@ impl VeltUi {
         y += 14.0;
 
         self.painter.draw_text(
-            "可执行文件路径",
-            Rect::new(r.x, y, 120.0, 16.0),
+            sp.kv_exe_path,
+            Rect::new(r.x, y, 140.0, 16.0),
             FontStyle::Small,
             TextAlign::Left,
             &t.text_3,
         );
-        let copy_r = Rect::new(r.x + cw - 48.0, y, 48.0, 16.0);
+        let copy_r = Rect::new(r.x + cw - 52.0, y, 52.0, 16.0);
         self.painter.draw_ui_glyph(
             UiGlyph::Copy,
             Rect::new(copy_r.x, copy_r.y + 2.0, 12.0, 12.0),
             t.text_2,
         );
         self.painter.draw_text(
-            "复制",
-            Rect::new(copy_r.x + 14.0, copy_r.y, 34.0, 16.0),
+            sp.btn_copy,
+            Rect::new(copy_r.x + 14.0, copy_r.y, 38.0, 16.0),
             FontStyle::Small,
             TextAlign::Left,
             &t.text_2,
@@ -2954,7 +3038,7 @@ impl VeltUi {
         self.draw_outline_icon_btn(
             eco_r,
             UiGlyph::Leaf,
-            "效率模式",
+            sp.btn_eco_mode,
             row.is_efficiency_mode,
             false,
             UiAction::SetEfficiencyModePid(row.pid, row.create_time, !row.is_efficiency_mode),
@@ -2962,7 +3046,7 @@ impl VeltUi {
         self.draw_outline_icon_btn(
             trim_r,
             UiGlyph::Scissors,
-            "修剪内存",
+            sp.btn_trim_mem,
             false,
             false,
             UiAction::EmptyWorkingSetPid(row.pid, row.create_time),
@@ -2970,7 +3054,7 @@ impl VeltUi {
         self.draw_outline_icon_btn(
             wait_r,
             UiGlyph::Activity,
-            "等待链",
+            sp.btn_wait_chain_short,
             false,
             false,
             UiAction::AnalyzeWaitChain(velt_core::ProcessKey::new(row.pid, row.create_time)),
@@ -2982,14 +3066,14 @@ impl VeltUi {
         let vt_r = Rect::new(r.x + hash_btn_w + 8.0, y, hash_btn_w, 24.0);
         self.draw_outline_btn(
             sha_r,
-            "复制 SHA-256",
+            sp.btn_copy_sha256,
             false,
             false,
             UiAction::CopyProcessSha256Pid(row.pid),
         );
         self.draw_outline_btn(
             vt_r,
-            "查询文件哈希",
+            sp.btn_query_hash,
             false,
             false,
             UiAction::LookupProcessFileHashPid(row.pid),
@@ -3002,16 +3086,16 @@ impl VeltUi {
             .filter(|d| d.pid == row.pid)
             .map(|d| d.priority_class);
         let prio_label = match cur_prio {
-            Some(PriorityClass::Idle) => "低",
-            Some(PriorityClass::BelowNormal) => "低于正常",
-            Some(PriorityClass::Normal) => "正常",
-            Some(PriorityClass::AboveNormal) => "高于正常",
-            Some(PriorityClass::High) => "高",
-            Some(PriorityClass::Realtime) => "实时",
+            Some(PriorityClass::Idle) => sp.prio_idle,
+            Some(PriorityClass::BelowNormal) => sp.prio_below_normal,
+            Some(PriorityClass::Normal) => sp.prio_normal,
+            Some(PriorityClass::AboveNormal) => sp.prio_above_normal,
+            Some(PriorityClass::High) => sp.prio_high,
+            Some(PriorityClass::Realtime) => sp.prio_realtime,
             None => "—",
         };
         self.painter.draw_text(
-            "CPU 调度优先级",
+            sp.label_cpu_prio,
             Rect::new(r.x, y, 120.0, 16.0),
             FontStyle::Small,
             TextAlign::Left,
@@ -3019,7 +3103,7 @@ impl VeltUi {
         );
         self.painter.draw_text(
             prio_label,
-            Rect::new(r.x + cw - 80.0, y, 80.0, 16.0),
+            Rect::new(r.x + cw - 96.0, y, 96.0, 16.0),
             FontStyle::SmallMono,
             TextAlign::Right,
             &t.text_2,
@@ -3029,27 +3113,27 @@ impl VeltUi {
         let p_seg = Rect::new(r.x, y, cw, 26.0);
         let prio_items = [
             widgets::SegmentItem {
-                label: "低",
+                label: sp.prio_idle,
                 active: cur_prio == Some(PriorityClass::Idle),
                 width: None,
             },
             widgets::SegmentItem {
-                label: "低于正常",
+                label: sp.prio_below_normal,
                 active: cur_prio == Some(PriorityClass::BelowNormal),
                 width: None,
             },
             widgets::SegmentItem {
-                label: "正常",
+                label: sp.prio_normal,
                 active: cur_prio == Some(PriorityClass::Normal),
                 width: None,
             },
             widgets::SegmentItem {
-                label: "高于正常",
+                label: sp.prio_above_normal,
                 active: cur_prio == Some(PriorityClass::AboveNormal),
                 width: None,
             },
             widgets::SegmentItem {
-                label: "高",
+                label: sp.prio_high,
                 active: cur_prio == Some(PriorityClass::High),
                 width: None,
             },
@@ -3082,7 +3166,7 @@ impl VeltUi {
             .filter(|d| d.pid == row.pid)
             .and_then(|d| d.io_priority);
         self.painter.draw_text(
-            "I/O 优先级",
+            sp.label_io_prio,
             Rect::new(r.x, y, 120.0, 16.0),
             FontStyle::Small,
             TextAlign::Left,
@@ -3100,22 +3184,22 @@ impl VeltUi {
         let io_seg = Rect::new(r.x, y, cw, 26.0);
         let io_items = [
             widgets::SegmentItem {
-                label: "极低",
+                label: sp.io_very_low,
                 active: cur_io == Some(IoPriority::VeryLow),
                 width: None,
             },
             widgets::SegmentItem {
-                label: "低",
+                label: sp.prio_idle,
                 active: cur_io == Some(IoPriority::Low),
                 width: None,
             },
             widgets::SegmentItem {
-                label: "正常",
+                label: sp.prio_normal,
                 active: cur_io == Some(IoPriority::Normal),
                 width: None,
             },
             widgets::SegmentItem {
-                label: "高",
+                label: sp.prio_high,
                 active: cur_io == Some(IoPriority::High),
                 width: None,
             },
@@ -3147,23 +3231,23 @@ impl VeltUi {
             .filter(|d| d.pid == row.pid)
             .and_then(|d| d.memory_priority);
         self.painter.draw_text(
-            "内存优先级 (1–5)",
-            Rect::new(r.x, y, 140.0, 16.0),
+            sp.label_mem_prio,
+            Rect::new(r.x, y, 150.0, 16.0),
             FontStyle::Small,
             TextAlign::Left,
             &t.text_3,
         );
         let mp_lbl = match cur_mp {
-            Some(1) => "1 (极低)",
-            Some(2) => "2 (低)",
-            Some(3) => "3 (中)",
-            Some(4) => "4 (高)",
-            Some(5) => "5 (正常)",
+            Some(1) => sp.mem_prio_1,
+            Some(2) => sp.mem_prio_2,
+            Some(3) => sp.mem_prio_3,
+            Some(4) => sp.mem_prio_4,
+            Some(5) => sp.mem_prio_5,
             _ => "—",
         };
         self.painter.draw_text(
             mp_lbl,
-            Rect::new(r.x + cw - 80.0, y, 80.0, 16.0),
+            Rect::new(r.x + cw - 96.0, y, 96.0, 16.0),
             FontStyle::SmallMono,
             TextAlign::Right,
             &t.text_2,
@@ -3217,14 +3301,14 @@ impl VeltUi {
         let dbg_r = Rect::new(r.x + diag_w + 8.0, y, diag_w, 26.0);
         self.draw_outline_btn(
             dump_r,
-            "创建转储 (.dmp)",
+            sp.btn_create_dump,
             false,
             false,
             UiAction::WriteMinidumpPid(row.pid, row.create_time),
         );
         self.draw_outline_btn(
             dbg_r,
-            "附加调试器",
+            sp.btn_attach_debugger,
             false,
             false,
             UiAction::AttachDebuggerPid(row.pid, row.create_time),
@@ -3232,16 +3316,16 @@ impl VeltUi {
         y += 38.0;
 
         self.painter.draw_text(
-            "处理器相关性 (Affinity)",
+            sp.label_affinity,
             Rect::new(r.x, y, 160.0, 16.0),
             FontStyle::Small,
             TextAlign::Left,
             &t.text_3,
         );
         let preset_btns = [
-            (AffinityPreset::All, "全选", 34.0),
-            (AffinityPreset::PCores, "前4核", 42.0),
-            (AffinityPreset::ECores, "后4核", 42.0),
+            (AffinityPreset::All, sp.affinity_all, 34.0),
+            (AffinityPreset::PCores, sp.affinity_pcores, 46.0),
+            (AffinityPreset::ECores, sp.affinity_ecores, 46.0),
         ];
         let mut px_right = r.x + cw;
         for (preset, lbl, w) in preset_btns.into_iter().rev() {
@@ -3340,18 +3424,22 @@ impl VeltUi {
         let rclick_start = self.rclick_regions.len();
         let _clip = self.painter.push_clip(r);
 
+        let sp = &velt_core::i18n::strings().ui_processes;
         let mut y = (r.y - self.drawer_scroll.offset).round();
         if y + 16.0 >= r.y && y <= r.y + r.h {
             self.painter.draw_text(
-                format_text(&mut self.fmt_buf, format_args!("线程 ({})", row.threads)),
+                format_text(
+                    &mut self.fmt_buf,
+                    format_args!("{}{})", sp.threads_header_prefix, row.threads),
+                ),
                 Rect::new(r.x, y, 160.0, 16.0),
                 FontStyle::Small,
                 TextAlign::Left,
                 &t.text_3,
             );
             self.painter.draw_text(
-                "TID · 状态 · 控制",
-                Rect::new(r.x + cw - 130.0, y, 130.0, 16.0),
+                sp.threads_col_hint,
+                Rect::new(r.x + cw - 140.0, y, 140.0, 16.0),
                 FontStyle::SmallMono,
                 TextAlign::Right,
                 &t.text_3,
@@ -3362,7 +3450,7 @@ impl VeltUi {
         if threads_len == 0 {
             if y + 24.0 >= r.y && y <= r.y + r.h {
                 self.painter.draw_text(
-                    self.detail_notice.unwrap_or("未返回线程"),
+                    self.detail_notice.unwrap_or(sp.threads_empty),
                     Rect::new(r.x, y, cw, 24.0),
                     FontStyle::Small,
                     TextAlign::Center,
@@ -3388,8 +3476,8 @@ impl VeltUi {
                         ThreadState::Initialized => "Init",
                         ThreadState::Unknown => "Unknown",
                     };
-                    let btn_w = 42.0;
-                    let text_w = (mr.w - btn_w - 72.0).max(60.0);
+                    let btn_w = 56.0;
+                    let text_w = (mr.w - btn_w - 24.0).max(60.0);
                     self.painter.draw_text(
                         format_text(&mut self.fmt_buf, format_args!("TID {} · {}", th.tid, st)),
                         Rect::new(mr.x + 9.0, mr.y + 3.0, text_w, 16.0),
@@ -3411,9 +3499,9 @@ impl VeltUi {
                     let is_suspended = th.wait_reason == "Suspended";
                     let btn_r = Rect::new(mr.x + mr.w - btn_w - 8.0, mr.y + 8.0, btn_w, 22.0);
                     let (btn_lbl, btn_act) = if is_suspended {
-                        ("恢复", UiAction::ResumeThread(th.tid))
+                        (sp.btn_resume, UiAction::ResumeThread(th.tid))
                     } else {
-                        ("暂停", UiAction::SuspendThread(th.tid))
+                        (sp.btn_pause_thread, UiAction::SuspendThread(th.tid))
                     };
                     self.draw_outline_btn(btn_r, btn_lbl, false, false, btn_act);
                 }
@@ -3428,7 +3516,8 @@ impl VeltUi {
                 format_text(
                     &mut self.fmt_buf,
                     format_args!(
-                        "文件句柄 & 端口 ({}) {}",
+                        "{}{}) {}",
+                        sp.handles_header_prefix,
                         handles_len,
                         if handles_len > 0 {
                             self.handles_notice.unwrap_or("")
@@ -3448,7 +3537,7 @@ impl VeltUi {
         if handles_len == 0 {
             if y + 24.0 >= r.y && y <= r.y + r.h {
                 self.painter.draw_text(
-                    self.handles_notice.unwrap_or("未返回文件句柄或端口"),
+                    self.handles_notice.unwrap_or(sp.handles_empty),
                     Rect::new(r.x, y, cw, 24.0),
                     FontStyle::Small,
                     TextAlign::Center,
@@ -3483,19 +3572,24 @@ impl VeltUi {
     #[inline(never)]
     pub(crate) fn draw_drawer_modules(&mut self, r: Rect) {
         let t = self.theme;
+        let sp = &velt_core::i18n::strings().ui_processes;
         let cw = (r.w - 16.0).max(80.0);
         self.painter.draw_text(
             format_text(
                 &mut self.fmt_buf,
-                format_args!("已加载模块 ({})", self.selected_modules.len()),
+                format_args!(
+                    "{}{})",
+                    sp.modules_header_prefix,
+                    self.selected_modules.len()
+                ),
             ),
-            Rect::new(r.x, r.y, 160.0, 16.0),
+            Rect::new(r.x, r.y, 180.0, 16.0),
             FontStyle::Small,
             TextAlign::Left,
             &t.text_3,
         );
         self.painter.draw_text(
-            "基址 · 大小",
+            sp.modules_col_hint,
             Rect::new(r.x + cw - 120.0, r.y, 120.0, 16.0),
             FontStyle::SmallMono,
             TextAlign::Right,
@@ -3504,7 +3598,7 @@ impl VeltUi {
         let list_r = Rect::new(r.x, r.y + 24.0, r.w, (r.h - 24.0).max(1.0));
         if self.selected_modules.is_empty() {
             self.painter.draw_text(
-                self.detail_notice.unwrap_or("当前没有已加载模块"),
+                self.detail_notice.unwrap_or(sp.modules_empty),
                 Rect::new(list_r.x, list_r.y + 16.0, cw, 24.0),
                 FontStyle::Small,
                 TextAlign::Center,

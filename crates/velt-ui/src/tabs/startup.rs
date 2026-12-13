@@ -24,7 +24,7 @@ fn startup_impact(item: &StartupItem) -> (&'static str, u8) {
         || contains_ci(cmd, b"onedrive")
         || contains_ci(cmd, b"electron")
     {
-        ("高", 2)
+        (velt_core::i18n::strings().ui_startup.impact_high, 2)
     } else if contains_ci(cmd, b"powertoys")
         || contains_ci(cmd, b"wechat")
         || contains_ci(cmd, b"qq")
@@ -32,9 +32,9 @@ fn startup_impact(item: &StartupItem) -> (&'static str, u8) {
         || contains_ci(cmd, b"spotify")
         || matches!(item.source, StartupSource::StartupFolder)
     {
-        ("中", 1)
+        (velt_core::i18n::strings().ui_startup.impact_medium, 1)
     } else {
-        ("低", 0)
+        (velt_core::i18n::strings().ui_startup.impact_low, 0)
     }
 }
 
@@ -47,18 +47,15 @@ impl VeltUi {
         let enabled_cnt = startups.iter().filter(|item| item.enabled).count();
         self.startup_enabled = enabled_cnt;
         let exes = std::mem::take(&mut self.startup_exes);
-        let body = self.draw_page_header(
-            r,
-            "启动应用",
-            "统一管理注册表 Run 与启动目录（非破坏性开关）",
-            "",
-        );
+        let ss = &velt_core::i18n::strings().ui_startup;
+        let is_en = velt_core::i18n::current_lang() == velt_core::i18n::ResolvedLang::EnUs;
+        let body = self.draw_page_header(r, ss.title, ss.subtitle, "");
         let summary_txt = format_text(
             &mut label_buf,
-            format_args!("{enabled_cnt} / {} 已启用", startups.len()),
+            format_args!("{enabled_cnt} / {} {}", startups.len(), ss.enabled_suffix),
         );
-        let add_w = 104.0;
-        let csv_w = 88.0;
+        let add_w = if is_en { 116.0 } else { 104.0 };
+        let csv_w = if is_en { 94.0 } else { 88.0 };
         let btn_h = 28.0;
         let btn_y = (r.y + 13.0).round();
         let add_r = Rect::new((r.x + r.w - 22.0 - add_w).round(), btn_y, add_w, btn_h);
@@ -72,14 +69,14 @@ impl VeltUi {
         );
         self.draw_outline_btn(
             csv_r,
-            "导出 CSV",
+            ss.btn_export_csv,
             false,
             false,
             UiAction::ExportCsv(ActiveTab::Startup),
         );
         self.painter.fill_rounded_rect(add_r, 6.0, &t.accent);
         self.painter.draw_text(
-            "+ 添加启动项",
+            ss.btn_add_startup,
             add_r,
             FontStyle::Small,
             TextAlign::Center,
@@ -103,7 +100,7 @@ impl VeltUi {
         );
 
         self.painter.draw_text(
-            "应用",
+            ss.col_app,
             Rect::new(hdr.x + 12.0, hdr.y, (name_w - 12.0).max(20.0), hdr.h),
             FontStyle::Small,
             TextAlign::Left,
@@ -123,7 +120,7 @@ impl VeltUi {
         };
         self.push_col_divider(hdr.x + name_w, hdr, 3, Some(c0), None);
         self.painter.draw_text(
-            "命令行 / 路径",
+            ss.col_command,
             Rect::new(
                 hdr.x + name_w + 12.0,
                 hdr.y,
@@ -136,7 +133,7 @@ impl VeltUi {
         );
         self.draw_static_col_divider(hdr.x + name_w + cmd_w, hdr);
         self.painter.draw_text(
-            "启动影响",
+            ss.col_impact,
             Rect::new(hdr.x + name_w + cmd_w, hdr.y, impact_w, hdr.h),
             FontStyle::Small,
             TextAlign::Center,
@@ -144,7 +141,7 @@ impl VeltUi {
         );
         self.push_col_divider(hdr.x + name_w + cmd_w + impact_w, hdr, 3, None, Some(c1));
         self.painter.draw_text(
-            "来源",
+            ss.col_source,
             Rect::new(hdr.x + name_w + cmd_w + impact_w, hdr.y, src_w, hdr.h),
             FontStyle::Small,
             TextAlign::Center,
@@ -152,7 +149,7 @@ impl VeltUi {
         );
         self.draw_static_col_divider(hdr.x + name_w + cmd_w + impact_w + src_w, hdr);
         self.painter.draw_text(
-            "状态",
+            ss.col_status,
             Rect::new(
                 hdr.x + name_w + cmd_w + impact_w + src_w,
                 hdr.y,
@@ -226,7 +223,7 @@ impl VeltUi {
             let src_label = match item.source {
                 StartupSource::RegistryCurrentUser => "HKCU\\Run",
                 StartupSource::RegistryLocalMachine => "HKLM\\Run",
-                StartupSource::StartupFolder => "启动目录",
+                StartupSource::StartupFolder => ss.source_startup_folder,
             };
             self.painter.draw_text(
                 src_label,

@@ -83,16 +83,19 @@ impl Node {
                 .unwrap_or_default(),
             UIA_ValueValuePropertyId => self.value.as_deref().map(Into::into).unwrap_or_default(),
             UIA_ItemStatusPropertyId if self.checked.is_some() => if self.checked == Some(true) {
-                "已勾选"
+                velt_core::i18n::strings().ui_accessibility.state_checked
             } else {
-                "未勾选"
+                velt_core::i18n::strings().ui_accessibility.state_unchecked
             }
             .into(),
-            UIA_ItemStatusPropertyId if self.selected == Some(true) => "已选中".into(),
+            UIA_ItemStatusPropertyId if self.selected == Some(true) => velt_core::i18n::strings()
+                .ui_accessibility
+                .state_selected
+                .into(),
             UIA_ItemStatusPropertyId if self.expanded.is_some() => if self.expanded == Some(true) {
-                "已展开"
+                velt_core::i18n::strings().ui_accessibility.state_expanded
             } else {
-                "已折叠"
+                velt_core::i18n::strings().ui_accessibility.state_collapsed
             }
             .into(),
             _ => VARIANT::default(),
@@ -341,26 +344,38 @@ impl VeltUi {
             A::SetMode(mode) => tab(
                 format!("mode.{mode:?}"),
                 if mode == ViewMode::Normal {
-                    "普通模式"
+                    velt_core::i18n::strings().ui_accessibility.mode_simple
                 } else {
-                    "专业模式"
+                    velt_core::i18n::strings().ui_accessibility.mode_pro
                 },
                 mode == state.mode,
             ),
             A::SetFilter(f) => tab(
                 format!("filter.{f:?}"),
                 match f {
-                    ProcessFilter::All => "全部",
-                    ProcessFilter::App => "应用",
-                    ProcessFilter::Background => "后台",
-                    ProcessFilter::System => "系统应用",
-                    ProcessFilter::HighUsage => "高占用",
+                    ProcessFilter::All => velt_core::i18n::strings().ui_processes.filter_all,
+                    ProcessFilter::App => velt_core::i18n::strings().ui_processes.filter_app,
+                    ProcessFilter::Background => velt_core::i18n::strings().ui_processes.filter_bg,
+                    ProcessFilter::System => velt_core::i18n::strings().ui_processes.filter_system,
+                    ProcessFilter::HighUsage => velt_core::i18n::strings().ui_processes.filter_high,
                 },
                 f == state.filter,
             ),
-            A::TogglePause => toggle("sampling.pause", "冻结采样显示", state.paused),
-            A::ToggleLeakFilter => toggle("filter.anomalies", "只看异常", state.leak_filter_only),
-            A::ToggleTreeView => toggle("process.tree", "进程树视图", state.tree_view),
+            A::TogglePause => toggle(
+                "sampling.pause",
+                velt_core::i18n::strings().ui_accessibility.toggle_pause,
+                state.paused,
+            ),
+            A::ToggleLeakFilter => toggle(
+                "filter.anomalies",
+                velt_core::i18n::strings().ui_accessibility.toggle_anomalies,
+                state.leak_filter_only,
+            ),
+            A::ToggleTreeView => toggle(
+                "process.tree",
+                velt_core::i18n::strings().ui_accessibility.toggle_tree,
+                state.tree_view,
+            ),
             A::ToggleCategory(c) => {
                 let mut n = Node::new(
                     format!("category.{}", c.index()),
@@ -372,7 +387,10 @@ impl VeltUi {
                 n
             }
             A::EndSelected => {
-                let mut n = button("process.end", "结束任务");
+                let mut n = button(
+                    "process.end",
+                    velt_core::i18n::strings().ui_hunter.btn_end_task,
+                );
                 n.enabled = state.selected_process.is_some();
                 n
             }
@@ -380,73 +398,109 @@ impl VeltUi {
                 format!("metric.{metric:?}"),
                 match metric {
                     PerfMetric::Cpu => "CPU",
-                    PerfMetric::Memory => "内存",
+                    PerfMetric::Memory => velt_core::i18n::strings().ui_performance.nav_memory,
                     PerfMetric::Gpu => "GPU",
                     PerfMetric::Npu => "NPU",
-                    PerfMetric::Network => "网络",
-                    PerfMetric::Disk => "磁盘",
-                    PerfMetric::History => "历史记录",
+                    PerfMetric::Network => velt_core::i18n::strings().ui_performance.nav_network,
+                    PerfMetric::Disk => velt_core::i18n::strings().ui_performance.nav_disk,
+                    PerfMetric::History => velt_core::i18n::strings().ui_performance.nav_history,
                 },
                 self.active_metric == metric,
             ),
             A::SetHistoryMetric(metric) => tab(
                 format!("history.{metric:?}"),
                 match metric {
-                    HistoryMetric::Cpu => "CPU 负载",
-                    HistoryMetric::Memory => "内存使用",
-                    HistoryMetric::Disk => "磁盘吞吐",
-                    HistoryMetric::Network => "网络吞吐",
+                    HistoryMetric::Cpu => velt_core::i18n::strings().ui_accessibility.hist_cpu,
+                    HistoryMetric::Memory => velt_core::i18n::strings().ui_accessibility.hist_mem,
+                    HistoryMetric::Disk => velt_core::i18n::strings().ui_accessibility.hist_disk,
+                    HistoryMetric::Network => velt_core::i18n::strings().ui_accessibility.hist_net,
                 },
                 self.history_metric == metric,
             ),
             A::SetHistoryWindow7d(week) => tab(
                 format!("history.week.{week}"),
                 if week {
-                    "最近 7 天"
+                    velt_core::i18n::strings().ui_accessibility.hist_7d
                 } else {
-                    "最近 24 小时"
+                    velt_core::i18n::strings().ui_accessibility.hist_24h
                 },
                 self.history_window_7d == week,
             ),
             A::SetHunterMode(mode) => tab(
                 format!("hunter.{mode:?}"),
                 if mode == HunterMode::File {
-                    "文件占用"
+                    velt_core::i18n::strings().ui_hunter.mode_file
                 } else {
-                    "端口查询"
+                    velt_core::i18n::strings()
+                        .ui_accessibility
+                        .hunter_port_query
                 },
                 self.hunter_mode == mode,
             ),
-            A::RunHunterFileCheck => button("hunter.file.check", "查询文件占用"),
-            A::RunHunterPortQuery => button("hunter.port.check", "查询端口"),
+            A::RunHunterFileCheck => button(
+                "hunter.file.check",
+                velt_core::i18n::strings()
+                    .ui_accessibility
+                    .hunter_file_check,
+            ),
+            A::RunHunterPortQuery => button(
+                "hunter.port.check",
+                velt_core::i18n::strings()
+                    .ui_accessibility
+                    .hunter_port_query,
+            ),
             A::JumpSettingsSection(index) => tab(
                 format!("settings.section.{index}"),
-                tabs::settings::SETTINGS_CATEGORIES.get(index)?,
+                tabs::settings::settings_categories().get(index).copied()?,
                 index == self.settings_category,
             ),
-            A::ToggleFloatingPill => {
-                toggle("settings.pill", "桌面浮窗", self.floating_pill_enabled)
-            }
+            A::ToggleFloatingPill => toggle(
+                "settings.pill",
+                velt_core::i18n::strings().ui_accessibility.settings_pill,
+                self.floating_pill_enabled,
+            ),
             A::ToggleTaskbarDisplay => toggle(
                 "settings.taskbar",
-                "任务栏状态栏",
+                velt_core::i18n::strings().ui_accessibility.settings_taskbar,
                 self.taskbar_display_enabled,
             ),
             A::ToggleFullscreenThrottleSampling => toggle(
                 "settings.throttle",
-                "全屏时降低采样频率",
+                velt_core::i18n::strings()
+                    .ui_accessibility
+                    .settings_fs_throttle,
                 self.fullscreen_throttle_sampling,
             ),
             A::ToggleFullscreenSilenceAlerts => toggle(
                 "settings.silence",
-                "全屏时静默提醒",
+                velt_core::i18n::strings()
+                    .ui_accessibility
+                    .settings_fs_silence,
                 self.fullscreen_silence_alerts,
             ),
-            A::RetrySettingsSave => button("settings.retry", "重试保存设置"),
-            A::ClearSettingsSearch => button("settings.clear", "清空设置搜索"),
-            A::ClearSearch => button("search.clear", "清空搜索"),
-            A::CheckForUpdates => button("settings.update", "检查更新"),
-            A::OpenRunModal => button("task.open", "运行新任务"),
+            A::RetrySettingsSave => button(
+                "settings.retry",
+                velt_core::i18n::strings()
+                    .ui_accessibility
+                    .settings_retry_save,
+            ),
+            A::ClearSettingsSearch => button(
+                "settings.clear",
+                velt_core::i18n::strings()
+                    .ui_accessibility
+                    .settings_clear_search,
+            ),
+            A::ClearSearch => button(
+                "search.clear",
+                velt_core::i18n::strings().ui_accessibility.search_clear,
+            ),
+            A::CheckForUpdates => button(
+                "settings.update",
+                velt_core::i18n::strings()
+                    .ui_accessibility
+                    .settings_check_update,
+            ),
+            A::OpenRunModal => button("task.open", velt_core::i18n::strings().ui_modals.run_title),
             _ => return None,
         };
         n.keyboard_stop = false;
@@ -462,44 +516,62 @@ impl VeltUi {
             || self.delete_confirm.is_some()
             || layer.is_some();
         let view = layout.rect(Rect::new(0., 0., layout.w, layout.h));
+        let i18n = velt_core::i18n::strings();
+        let a11y = &i18n.ui_accessibility;
+        let ms = &i18n.ui_modals;
         let title = if self.close_modal_open {
-            "关闭 Velt".to_owned()
+            ms.close_title.to_owned()
         } else if self.overlay.details.is_some() {
-            "最近消息".into()
+            ms.recent_msg_title.into()
         } else if self.context_menu.open {
-            format!("上下文菜单 {}", self.context_menu.title)
+            format!("{}{}", a11y.ctx_menu_prefix, self.context_menu.title)
         } else if self.palette_open {
-            "命令面板".into()
+            a11y.palette_name.into()
         } else if let Some(layer) = layer {
             match layer {
-                Layer::Restart => "确认重启资源管理器".into(),
-                Layer::Run => "运行新任务".into(),
+                Layer::Restart => a11y.restart_confirm_name.into(),
+                Layer::Run => ms.run_title.into(),
                 Layer::Wait => format!(
-                    "等待链 {}",
+                    "{}{}",
+                    a11y.wait_chain_prefix,
                     self.wait_chain_modal
                         .as_ref()
                         .map_or("", |w| w.summary.as_str())
                 ),
-                Layer::Picker => "选择进程列".into(),
-                Layer::Columns => "进程视图选项".into(),
-                Layer::Update => "版本更新".into(),
+                Layer::Picker => a11y.col_picker_name.into(),
+                Layer::Columns => a11y.col_menu_name.into(),
+                Layer::Update => a11y.update_name.into(),
             }
         } else if let Some(c) = &self.delete_confirm {
             match c {
                 DeleteConfirmTarget::Process(p) => format!(
-                    "确认结束{} {}，PID {}，涉及 {} 个进程",
-                    if p.tree { "进程树" } else { "进程" },
+                    "{}{} {}，PID {}{}{}",
+                    a11y.confirm_end_prefix,
+                    if p.tree {
+                        a11y.confirm_end_tree
+                    } else {
+                        a11y.confirm_end_proc
+                    },
                     p.name,
                     p.root.0,
+                    a11y.confirm_end_involves,
                     p.members.len()
                 ),
                 DeleteConfirmTarget::Logoff { session } => {
-                    format!("确认注销 {}，未保存的工作会丢失", session.username)
+                    format!(
+                        "{}{}{}",
+                        a11y.confirm_logoff_prefix, session.username, a11y.confirm_logoff_suffix
+                    )
                 }
                 DeleteConfirmTarget::Service { name } => {
-                    format!("确认永久删除服务 {name}，操作不可撤销")
+                    format!(
+                        "{}{name}{}",
+                        a11y.confirm_del_svc_prefix, a11y.confirm_del_svc_suffix
+                    )
                 }
-                DeleteConfirmTarget::Startup { name, .. } => format!("确认删除启动项 {name}"),
+                DeleteConfirmTarget::Startup { name, .. } => {
+                    format!("{}{name}", a11y.confirm_del_startup_prefix)
+                }
             }
         } else {
             format!("Velt · {}", self.active_tab.title())
@@ -528,10 +600,10 @@ impl VeltUi {
         };
         if self.close_modal_open {
             for (i, (a, name)) in [
-                (A::CloseModalCancel, "取消"),
-                (A::CloseModalToggleRemember, "记住我的选择"),
-                (A::CloseModalMinimizeToTray, "最小化到托盘"),
-                (A::CloseModalExit, "退出 Velt"),
+                (A::CloseModalCancel, ms.btn_cancel),
+                (A::CloseModalToggleRemember, a11y.close_remember),
+                (A::CloseModalMinimizeToTray, ms.close_minimize_tray),
+                (A::CloseModalExit, a11y.close_exit),
             ]
             .iter()
             .enumerate()
@@ -568,35 +640,35 @@ impl VeltUi {
                 let Some(rect) = rect else { continue };
                 let mut check = None;
                 let name = match act {
-                    A::CloseWaitChainModal => "关闭等待链",
-                    A::FocusRunInput => "任务名称或路径",
+                    A::CloseWaitChainModal => a11y.close_wait_chain,
+                    A::FocusRunInput => a11y.run_input_name,
                     A::ToggleRunAsAdmin => {
                         check = Some(self.run_as_admin);
-                        "以管理员权限运行此任务"
+                        ms.run_as_admin
                     }
-                    A::CloseRunModal | A::CancelRestartExplorer => "取消",
-                    A::SubmitRunModal => "确定",
-                    A::ConfirmRestartExplorer => "确认重启",
-                    A::CloseColPicker => "完成",
-                    A::ResetProcCols => "恢复默认",
-                    A::OpenRunModal => "运行新任务",
-                    A::RequestRestartExplorer => "重启资源管理器",
-                    A::ExportCsv(_) => "导出当前页为 CSV",
+                    A::CloseRunModal | A::CancelRestartExplorer => ms.btn_cancel,
+                    A::SubmitRunModal => ms.btn_ok,
+                    A::ConfirmRestartExplorer => ms.restart_explorer_confirm,
+                    A::CloseColPicker => ms.btn_done,
+                    A::ResetProcCols => ms.btn_reset_default,
+                    A::OpenRunModal => ms.run_title,
+                    A::RequestRestartExplorer => i18n.ui_processes.menu_restart_explorer,
+                    A::ExportCsv(_) => i18n.ui_processes.menu_export_csv,
                     A::ToggleTreeView => {
                         check = Some(state.tree_view);
-                        "父子进程树"
+                        i18n.ui_processes.menu_tree_view
                     }
                     A::ToggleLeakFilter => {
                         check = Some(self.proc_leak_filter);
-                        "仅显示异常进程"
+                        i18n.ui_processes.menu_only_anomalies
                     }
                     A::ToggleProcCol(c) => {
                         let (name, on) = [
-                            ("状态", self.show_col_status),
+                            (i18n.ui_processes.col_status, self.show_col_status),
                             ("GPU %", self.show_col_gpu),
-                            ("磁盘速率", self.show_col_disk),
-                            ("网络速率", self.show_col_net),
-                            ("线程 / 句柄", self.show_col_threads),
+                            (i18n.ui_processes.menu_col_disk, self.show_col_disk),
+                            (i18n.ui_processes.menu_col_net, self.show_col_net),
+                            (i18n.ui_processes.menu_col_threads, self.show_col_threads),
                         ][c];
                         check = Some(on);
                         name
@@ -606,12 +678,12 @@ impl VeltUi {
                         tabs::processes::EXTRA_PROC_COLS
                             .iter()
                             .find(|x| x.bit == bit)
-                            .map_or("附加列", |x| x.label)
+                            .map_or(a11y.extra_col_fallback, |x| x.label())
                     }
-                    A::SkipUpdateVersion => "跳过此版本",
-                    A::DismissUpdatePopup => "关闭更新通知",
-                    A::OpenReleasePage if i == 1 => "更新日志",
-                    A::OpenReleasePage => "发布页",
+                    A::SkipUpdateVersion => i18n.ui_nav.update_btn_skip,
+                    A::DismissUpdatePopup => a11y.dismiss_update,
+                    A::OpenReleasePage if i == 1 => i18n.ui_nav.update_btn_changelog,
+                    A::OpenReleasePage => i18n.ui_nav.update_btn_release_page,
                     _ => continue,
                 };
                 let kind = if act == A::FocusRunInput {
@@ -635,7 +707,7 @@ impl VeltUi {
         } else if let Some(msg) = self.visible_message() {
             add(
                 "message",
-                "消息内容",
+                a11y.msg_content,
                 UIA_TextControlTypeId,
                 Rect::default(),
                 false,
@@ -645,7 +717,7 @@ impl VeltUi {
             if let Some(rect) = hit(&A::ToggleMessageDetails) {
                 add(
                     "message.close",
-                    "关闭",
+                    ms.btn_close,
                     UIA_ButtonControlTypeId,
                     rect,
                     true,
@@ -721,7 +793,7 @@ impl VeltUi {
                 let r = pair[1].rect;
                 add(
                     "palette.input",
-                    "命令输入",
+                    a11y.palette_input,
                     UIA_EditControlTypeId,
                     Rect::new(r.x + 14., r.y + 14., r.w - 28., 36.),
                     true,
@@ -746,7 +818,7 @@ impl VeltUi {
             if let Some(r) = hit(&A::CancelDeleteConfirm) {
                 add(
                     "confirm.cancel",
-                    "取消",
+                    ms.btn_cancel,
                     UIA_ButtonControlTypeId,
                     r,
                     self.overlay.confirm != Some(1),
@@ -759,9 +831,9 @@ impl VeltUi {
                 && let Some(r) = hit(a)
             {
                 let label = match a {
-                    A::ConfirmEndProcess(_) => "确认结束",
-                    A::ConfirmLogoffSession(_) => "注销用户",
-                    _ => "确认删除",
+                    A::ConfirmEndProcess(_) => ms.end_proc_confirm,
+                    A::ConfirmLogoffSession(_) => ms.logoff_confirm,
+                    _ => ms.delete_confirm,
                 };
                 add(
                     "confirm.accept",
@@ -784,20 +856,20 @@ impl VeltUi {
                 None,
             );
             for (a, id, label) in [
-                (A::WinMinimize, "minimize", "最小化"),
+                (A::WinMinimize, "minimize", a11y.win_minimize),
                 (
                     A::WinMaximize,
                     "maximize",
                     if self.is_maximized {
-                        "还原"
+                        a11y.win_restore
                     } else {
-                        "最大化"
+                        a11y.win_maximize
                     },
                 ),
-                (A::WinClose, "close", "关闭"),
-                (A::ToggleAlwaysOnTop, "pin", "窗口置顶"),
-                (A::OpenPalette, "palette", "命令面板"),
-                (A::ToggleColMenu, "columns", "进程列选项"),
+                (A::WinClose, "close", ms.btn_close),
+                (A::ToggleAlwaysOnTop, "pin", a11y.win_pin),
+                (A::OpenPalette, "palette", a11y.palette_name),
+                (A::ToggleColMenu, "columns", a11y.col_options),
             ] {
                 if let Some(r) = hit(&a) {
                     add(
@@ -815,35 +887,35 @@ impl VeltUi {
                 (
                     A::FocusSearch,
                     "search",
-                    "搜索进程",
+                    a11y.input_search_proc,
                     FocusedInput::Search,
                     state.search_query.as_str(),
                 ),
                 (
                     A::FocusSettingsSearch,
                     "settings.search",
-                    "搜索设置",
+                    a11y.input_search_settings,
                     FocusedInput::SettingsSearch,
                     self.settings_search.as_str(),
                 ),
                 (
                     A::FocusCustomAccentInput,
                     "settings.accent",
-                    "自定义主题色",
+                    a11y.input_custom_accent,
                     FocusedInput::CustomAccent,
                     self.custom_accent_input.as_str(),
                 ),
                 (
                     A::FocusRuleInput,
                     "settings.rule",
-                    "监控规则进程名",
+                    a11y.input_rule_proc,
                     FocusedInput::RuleInput,
                     self.rule_input.as_str(),
                 ),
                 (
                     A::FocusRuleMemory,
                     "settings.rule.memory",
-                    "内存阈值",
+                    a11y.input_mem_threshold,
                     FocusedInput::RuleMemory,
                     self.rule_memory_input.as_str(),
                 ),
@@ -851,7 +923,7 @@ impl VeltUi {
                     (
                         A::FocusHunterInput,
                         "hunter.port",
-                        "查询端口",
+                        a11y.hunter_port_query,
                         FocusedInput::HunterPort,
                         self.hunter_port_input.as_str(),
                     )
@@ -859,7 +931,7 @@ impl VeltUi {
                     (
                         A::FocusHunterInput,
                         "hunter.file",
-                        "查询文件占用",
+                        a11y.hunter_file_check,
                         FocusedInput::HunterFile,
                         self.hunter_file_input.as_str(),
                     )
@@ -881,9 +953,9 @@ impl VeltUi {
                 add(
                     "settings.permission.status",
                     if self.is_elevated {
-                        "运行权限：管理员"
+                        a11y.perm_admin
                     } else {
-                        "运行权限：普通用户"
+                        a11y.perm_standard
                     },
                     UIA_TextControlTypeId,
                     status,
@@ -897,7 +969,7 @@ impl VeltUi {
             {
                 add(
                     "settings.permission.restart",
-                    tabs::settings::ELEVATE_LABEL,
+                    tabs::settings::elevate_label(),
                     UIA_ButtonControlTypeId,
                     r,
                     self.permission_focus == Some(A::RequestElevation),
@@ -909,12 +981,12 @@ impl VeltUi {
                 (
                     false,
                     "settings.permission.default.user",
-                    "默认运行权限：普通用户",
+                    a11y.default_perm_standard,
                 ),
                 (
                     true,
                     "settings.permission.default.admin",
-                    "默认运行权限：管理员，下次手动启动需 Windows 确认",
+                    a11y.default_perm_admin,
                 ),
             ] {
                 let action = A::SetDefaultRunAsAdmin(admin);
@@ -924,7 +996,7 @@ impl VeltUi {
                     item.selected = Some(self.default_run_as_admin == admin);
                     item.focused = foreground && self.permission_focus.as_ref() == Some(&action);
                     if self.default_permission_pending {
-                        item.name.push_str("（未保存）");
+                        item.name.push_str(a11y.unsaved_suffix);
                     }
                     nodes.push(item);
                 }
@@ -979,7 +1051,13 @@ impl VeltUi {
                         }) {
                             let mut n = Node::new(
                                 format!("group.{pid}.{}", item.row.create_time),
-                                format!("{}，{} 个进程", item.row.name, item.row.child_count),
+                                format!(
+                                    "{}{}{}{}",
+                                    item.row.name,
+                                    a11y.group_procs_mid,
+                                    item.row.child_count,
+                                    a11y.group_procs_suffix
+                                ),
                                 UIA_GroupControlTypeId,
                                 layout.rect(h.rect),
                             );
@@ -1008,7 +1086,10 @@ impl VeltUi {
                         }) {
                             let mut n = Node::new(
                                 format!("user.group.{session_id}.{group_key}"),
-                                format!("{name}，{count} 个进程"),
+                                format!(
+                                    "{name}{}{count}{}",
+                                    a11y.group_procs_mid, a11y.group_procs_suffix
+                                ),
                                 UIA_GroupControlTypeId,
                                 layout.rect(h.rect),
                             );

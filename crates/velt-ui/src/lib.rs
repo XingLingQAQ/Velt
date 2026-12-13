@@ -67,15 +67,16 @@ pub enum ActiveTab {
 
 impl ActiveTab {
     fn title(self) -> &'static str {
+        let s = &velt_core::i18n::strings().ui_nav;
         match self {
-            Self::Processes => "进程",
-            Self::Performance => "性能",
-            Self::Startup => "启动应用",
-            Self::Users => "用户",
-            Self::Services => "服务",
-            Self::Hunter => "占用与端口",
-            Self::MemoryCleaner => "内存清理",
-            Self::Settings => "设置",
+            Self::Processes => s.tab_processes,
+            Self::Performance => s.tab_performance,
+            Self::Startup => s.tab_startup,
+            Self::Users => s.tab_users,
+            Self::Services => s.tab_services,
+            Self::Hunter => s.tab_hunter,
+            Self::MemoryCleaner => s.tab_memory,
+            Self::Settings => s.tab_settings,
         }
     }
 
@@ -271,12 +272,16 @@ pub struct ProcessEndPreview {
 
 impl ProcessEndPreview {
     fn description(&self) -> String {
+        let sm = &velt_core::i18n::strings().ui_modals;
         let mut text = format!(
-            "PID {} · 实例 {} · {} 个进程 · {} 个已知监听端点\n{}",
+            "PID {} · {} {} · {} {} · {} {}\n{}",
             self.root.0,
+            sm.end_proc_meta_instance,
             self.root.1,
             self.members.len(),
+            sm.end_proc_meta_procs,
             self.ports.len(),
+            sm.end_proc_meta_ports,
             self.name
         );
         for port in &self.ports {
@@ -1676,7 +1681,7 @@ impl VeltUi {
             self.hotkey_recording = false;
             self.hotkey_error = None;
         } else {
-            self.hotkey_error = Some("请同时按 Ctrl、Alt、Shift 或 Win");
+            self.hotkey_error = Some(velt_core::i18n::strings().ui_nav.toast_hotkey_need_modifier);
         }
         hotkey
     }
@@ -1784,7 +1789,7 @@ impl VeltUi {
             && !items.iter().any(|item| &item.id == id)
         {
             self.close_context_menu();
-            self.show_toast("目标启动项已不存在，已取消菜单");
+            self.show_toast(velt_core::i18n::strings().ui_nav.toast_startup_missing);
         }
         self.startup_exes = items
             .iter()
@@ -1843,7 +1848,7 @@ impl VeltUi {
             && !services.iter().any(|svc| &svc.name == name)
         {
             self.close_context_menu();
-            self.show_toast("目标服务已不存在，已取消菜单");
+            self.show_toast(velt_core::i18n::strings().ui_nav.toast_service_missing);
         }
         self.service_name_keys = services
             .iter()
@@ -2098,6 +2103,8 @@ impl VeltUi {
         resolved: velt_core::i18n::ResolvedLang,
     ) {
         self.language = setting;
+        self.kpi_key = None;
+        self.palette_cache.borrow_mut().0 = u64::MAX;
         self.painter.set_language(resolved);
     }
 
@@ -2131,8 +2138,9 @@ impl VeltUi {
 
     pub fn queue_anomaly_alert(&mut self, event: velt_state::AnomalyEvent) {
         let a = event.anomaly;
+        let view = velt_core::i18n::strings().ui_nav.anomaly_chip_view;
         self.queue_targeted_alert(
-            format!("{} · PID {} · 查看", a.kind.label(), a.key.pid),
+            format!("{} · PID {} · {view}", a.kind.label(), a.key.pid),
             Some((a.key, a.kind)),
         );
     }
@@ -2348,7 +2356,7 @@ impl VeltUi {
 
     pub fn set_settings_category(&mut self, idx: usize) {
         self.hotkey_recording = false;
-        self.settings_category = idx.min(tabs::settings::SETTINGS_CATEGORIES.len() - 1);
+        self.settings_category = idx.min(tabs::settings::SETTINGS_CATEGORY_COUNT - 1);
         self.clear_text_focus();
         self.settings_reveal_rules = false;
         self.reset_scroll();
@@ -2896,7 +2904,11 @@ impl VeltUi {
         self.context_menu.open = false;
         self.col_menu_open = false;
         if session.logon_time <= 0 {
-            self.show_toast("无法确认用户登录信息，请刷新后重试");
+            self.show_toast(
+                velt_core::i18n::strings()
+                    .ui_nav
+                    .toast_user_session_unverified,
+            );
             return;
         }
         self.reset_confirm_focus();
@@ -4095,11 +4107,22 @@ impl VeltUi {
             ContextTarget::HunterPort { key, .. } => ContextAnchor::HunterPort(key.clone()),
         };
 
+        let i18n = velt_core::i18n::strings();
+        let sp = &i18n.ui_processes;
+        let sm = &i18n.ui_modals;
+        let sh = &i18n.ui_hunter;
         let items = match target {
             ContextTarget::ProcessHeader => vec![
-                ContextMenuItem::action("选择列…", "", true, false, false, UiAction::OpenColPicker),
                 ContextMenuItem::action(
-                    "恢复默认列",
+                    sp.ctx_choose_cols,
+                    "",
+                    true,
+                    false,
+                    false,
+                    UiAction::OpenColPicker,
+                ),
+                ContextMenuItem::action(
+                    sp.ctx_reset_cols,
                     "",
                     true,
                     false,
@@ -4120,7 +4143,7 @@ impl VeltUi {
             } => {
                 let mut list = vec![
                     ContextMenuItem::action(
-                        "结束任务",
+                        sp.btn_end_task,
                         "Del",
                         pid > 4,
                         true,
@@ -4128,7 +4151,7 @@ impl VeltUi {
                         UiAction::EndProcessPid(pid, create_time),
                     ),
                     ContextMenuItem::action(
-                        "结束进程树",
+                        sp.btn_end_tree,
                         "",
                         pid > 4,
                         true,
@@ -4137,9 +4160,9 @@ impl VeltUi {
                     ),
                     ContextMenuItem::action(
                         if is_suspended {
-                            "恢复进程"
+                            sp.ctx_resume_proc
                         } else {
-                            "暂停进程"
+                            sp.ctx_suspend_proc
                         },
                         "",
                         pid > 4,
@@ -4148,8 +4171,8 @@ impl VeltUi {
                         UiAction::ToggleSuspendPid(pid, create_time),
                     ),
                     ContextMenuItem::action(
-                        "查看详情",
-                        "双击",
+                        sp.btn_view_details,
+                        sp.ctx_double_click,
                         true,
                         false,
                         false,
@@ -4159,9 +4182,9 @@ impl VeltUi {
                 if has_children {
                     list.push(ContextMenuItem::action(
                         if is_expanded {
-                            "折叠子进程"
+                            sp.ctx_collapse_children
                         } else {
-                            "展开子进程"
+                            sp.ctx_expand_children
                         },
                         "Enter",
                         true,
@@ -4172,16 +4195,16 @@ impl VeltUi {
                 }
                 let perf_submenu = vec![
                     ContextMenuItem::action(
-                        "效率模式",
+                        sp.btn_eco_mode,
                         "",
                         pid > 4,
                         false,
                         false,
                         UiAction::SetEfficiencyModePid(pid, create_time, true),
                     ),
-                    ContextMenuItem::header("CPU 优先级", true),
+                    ContextMenuItem::header(sp.ctx_cpu_prio, true),
                     ContextMenuItem::action(
-                        "高",
+                        sp.prio_high,
                         "",
                         pid > 4,
                         false,
@@ -4189,7 +4212,7 @@ impl VeltUi {
                         UiAction::SetProcessPriorityPid(pid, create_time, PriorityClass::High),
                     ),
                     ContextMenuItem::action(
-                        "正常",
+                        sp.prio_normal,
                         "",
                         pid > 4,
                         false,
@@ -4197,16 +4220,16 @@ impl VeltUi {
                         UiAction::SetProcessPriorityPid(pid, create_time, PriorityClass::Normal),
                     ),
                     ContextMenuItem::action(
-                        "低",
+                        sp.prio_idle,
                         "",
                         pid > 4,
                         false,
                         false,
                         UiAction::SetProcessPriorityPid(pid, create_time, PriorityClass::Idle),
                     ),
-                    ContextMenuItem::header("I/O 优先级", true),
+                    ContextMenuItem::header(sp.label_io_prio, true),
                     ContextMenuItem::action(
-                        "极低",
+                        sp.io_very_low,
                         "",
                         pid > 4,
                         false,
@@ -4214,7 +4237,7 @@ impl VeltUi {
                         UiAction::SetProcessIoPriorityPid(pid, create_time, IoPriority::VeryLow),
                     ),
                     ContextMenuItem::action(
-                        "低",
+                        sp.prio_idle,
                         "",
                         pid > 4,
                         false,
@@ -4222,7 +4245,7 @@ impl VeltUi {
                         UiAction::SetProcessIoPriorityPid(pid, create_time, IoPriority::Low),
                     ),
                     ContextMenuItem::action(
-                        "正常",
+                        sp.prio_normal,
                         "",
                         pid > 4,
                         false,
@@ -4230,16 +4253,16 @@ impl VeltUi {
                         UiAction::SetProcessIoPriorityPid(pid, create_time, IoPriority::Normal),
                     ),
                     ContextMenuItem::action(
-                        "高",
+                        sp.prio_high,
                         "",
                         pid > 4,
                         false,
                         false,
                         UiAction::SetProcessIoPriorityPid(pid, create_time, IoPriority::High),
                     ),
-                    ContextMenuItem::header("内存优先级", true),
+                    ContextMenuItem::header(sp.ctx_mem_prio, true),
                     ContextMenuItem::action(
-                        "1 (极低)",
+                        sp.mem_prio_1,
                         "",
                         pid > 4,
                         false,
@@ -4247,16 +4270,16 @@ impl VeltUi {
                         UiAction::SetProcessMemoryPriorityPid(pid, create_time, 1),
                     ),
                     ContextMenuItem::action(
-                        "5 (正常)",
+                        sp.mem_prio_5,
                         "",
                         pid > 4,
                         false,
                         false,
                         UiAction::SetProcessMemoryPriorityPid(pid, create_time, 5),
                     ),
-                    ContextMenuItem::header("CPU 亲和性", true),
+                    ContextMenuItem::header(sp.ctx_cpu_affinity, true),
                     ContextMenuItem::action(
-                        "全部核心",
+                        sp.ctx_affinity_all_cores,
                         "",
                         pid > 4,
                         false,
@@ -4268,7 +4291,7 @@ impl VeltUi {
                         ),
                     ),
                     ContextMenuItem::action(
-                        "前 4 核 (P 核)",
+                        sp.ctx_affinity_pcores,
                         "",
                         pid > 4,
                         false,
@@ -4280,7 +4303,7 @@ impl VeltUi {
                         ),
                     ),
                     ContextMenuItem::action(
-                        "后 4 核 (E 核)",
+                        sp.ctx_affinity_ecores,
                         "",
                         pid > 4,
                         false,
@@ -4292,7 +4315,7 @@ impl VeltUi {
                         ),
                     ),
                     ContextMenuItem::action(
-                        "修剪工作集内存",
+                        sp.ctx_trim_ws,
                         "",
                         pid > 4,
                         false,
@@ -4300,7 +4323,7 @@ impl VeltUi {
                         UiAction::EmptyWorkingSetPid(pid, create_time),
                     ),
                     ContextMenuItem::action(
-                        "添加自动规则",
+                        sp.ctx_add_watchdog,
                         "",
                         pid > 4,
                         false,
@@ -4309,7 +4332,7 @@ impl VeltUi {
                     ),
                 ];
                 list.push(ContextMenuItem::submenu(
-                    "性能与调度",
+                    sp.ctx_sub_perf,
                     pid > 4,
                     true,
                     perf_submenu,
@@ -4318,9 +4341,9 @@ impl VeltUi {
                 let diag_submenu = vec![
                     ContextMenuItem::action(
                         if is_watched {
-                            "停止观察"
+                            sp.ctx_stop_watch
                         } else {
-                            "观察进程"
+                            sp.ctx_watch_proc
                         },
                         "",
                         pid > 4 && create_time > 0,
@@ -4329,7 +4352,7 @@ impl VeltUi {
                         UiAction::ToggleWatchProcessPid(pid, create_time),
                     ),
                     ContextMenuItem::action(
-                        "分析等待链",
+                        sp.action_wait_chain,
                         "",
                         pid > 4,
                         false,
@@ -4337,7 +4360,7 @@ impl VeltUi {
                         UiAction::AnalyzeWaitChain(velt_core::ProcessKey::new(pid, create_time)),
                     ),
                     ContextMenuItem::action(
-                        "创建内存转储文件",
+                        sp.ctx_create_dump,
                         "",
                         pid > 4,
                         false,
@@ -4345,7 +4368,7 @@ impl VeltUi {
                         UiAction::WriteMinidumpPid(pid, create_time),
                     ),
                     ContextMenuItem::action(
-                        "附加调试器",
+                        sp.btn_attach_debugger,
                         "",
                         pid > 4,
                         false,
@@ -4353,7 +4376,7 @@ impl VeltUi {
                         UiAction::AttachDebuggerPid(pid, create_time),
                     ),
                     ContextMenuItem::action(
-                        "复制 SHA-256",
+                        sp.btn_copy_sha256,
                         "",
                         has_exe,
                         false,
@@ -4361,7 +4384,7 @@ impl VeltUi {
                         UiAction::CopyProcessSha256Pid(pid),
                     ),
                     ContextMenuItem::action(
-                        "查询文件哈希",
+                        sp.btn_query_hash,
                         "",
                         has_exe,
                         false,
@@ -4370,7 +4393,7 @@ impl VeltUi {
                     ),
                 ];
                 list.push(ContextMenuItem::submenu(
-                    "诊断与调试",
+                    sp.ctx_sub_diag,
                     true,
                     false,
                     diag_submenu,
@@ -4378,7 +4401,7 @@ impl VeltUi {
 
                 let copy_submenu = vec![
                     ContextMenuItem::action(
-                        "复制名称",
+                        sp.ctx_copy_name,
                         "Ctrl+C",
                         true,
                         false,
@@ -4386,7 +4409,7 @@ impl VeltUi {
                         UiAction::CopyProcessNamePid(pid),
                     ),
                     ContextMenuItem::action(
-                        "复制完整行详情",
+                        sp.ctx_copy_row_full,
                         "Ctrl+Shift+C",
                         true,
                         false,
@@ -4394,7 +4417,7 @@ impl VeltUi {
                         UiAction::CopyProcessRowPid(pid),
                     ),
                     ContextMenuItem::action(
-                        "复制命令行",
+                        sp.ctx_copy_cmdline,
                         "",
                         true,
                         false,
@@ -4402,7 +4425,7 @@ impl VeltUi {
                         UiAction::CopyProcessCommandLinePid(pid),
                     ),
                     ContextMenuItem::action(
-                        "复制文件路径",
+                        sp.ctx_copy_path,
                         "",
                         has_exe,
                         false,
@@ -4410,7 +4433,7 @@ impl VeltUi {
                         UiAction::CopyProcessPathPid(pid),
                     ),
                     ContextMenuItem::action(
-                        "复制 PID",
+                        sp.ctx_copy_pid,
                         "",
                         true,
                         false,
@@ -4418,16 +4441,21 @@ impl VeltUi {
                         UiAction::CopyProcessPid(pid),
                     ),
                 ];
-                list.push(ContextMenuItem::submenu("复制", true, false, copy_submenu));
+                list.push(ContextMenuItem::submenu(
+                    sp.btn_copy,
+                    true,
+                    false,
+                    copy_submenu,
+                ));
 
                 if has_window && pid > 4 {
                     let is_topmost = velt_core::is_window_topmost(pid);
                     let window_submenu = vec![
                         ContextMenuItem::action(
                             if is_topmost {
-                                "取消置顶窗口"
+                                sp.ctx_unpin_win
                             } else {
-                                "置顶窗口"
+                                sp.ctx_pin_win
                             },
                             "",
                             true,
@@ -4436,7 +4464,7 @@ impl VeltUi {
                             UiAction::ToggleWindowTopmostPid(pid),
                         ),
                         ContextMenuItem::action(
-                            "拉回屏幕居中",
+                            sp.ctx_center_win,
                             "",
                             true,
                             false,
@@ -4445,7 +4473,7 @@ impl VeltUi {
                         ),
                     ];
                     list.push(ContextMenuItem::submenu(
-                        "窗口控制",
+                        sp.ctx_sub_window,
                         true,
                         false,
                         window_submenu,
@@ -4453,7 +4481,7 @@ impl VeltUi {
                 }
 
                 list.push(ContextMenuItem::action(
-                    "打开文件所在位置",
+                    sp.ctx_open_location,
                     "",
                     has_exe,
                     false,
@@ -4462,7 +4490,7 @@ impl VeltUi {
                 ));
                 if is_explorer {
                     list.push(ContextMenuItem::action(
-                        "重启资源管理器",
+                        sm.restart_explorer_title,
                         "",
                         true,
                         false,
@@ -4475,7 +4503,7 @@ impl VeltUi {
             ContextTarget::Service { name, running } => {
                 vec![
                     ContextMenuItem::action(
-                        "启动服务",
+                        sp.ctx_start_service,
                         "",
                         !running,
                         false,
@@ -4483,7 +4511,7 @@ impl VeltUi {
                         UiAction::ToggleService(Arc::clone(&name)),
                     ),
                     ContextMenuItem::action(
-                        "停止服务",
+                        sp.ctx_stop_service,
                         "",
                         running,
                         true,
@@ -4491,7 +4519,7 @@ impl VeltUi {
                         UiAction::ToggleService(Arc::clone(&name)),
                     ),
                     ContextMenuItem::action(
-                        "重启服务",
+                        sp.ctx_restart_service,
                         "",
                         true,
                         false,
@@ -4499,7 +4527,7 @@ impl VeltUi {
                         UiAction::RestartService(Arc::clone(&name)),
                     ),
                     ContextMenuItem::action(
-                        "复制名称",
+                        sp.ctx_copy_name,
                         "",
                         true,
                         false,
@@ -4507,7 +4535,7 @@ impl VeltUi {
                         UiAction::CopyServiceName(Arc::clone(&name)),
                     ),
                     ContextMenuItem::action(
-                        "复制整行详情",
+                        sp.ctx_copy_row,
                         "",
                         true,
                         false,
@@ -4515,7 +4543,7 @@ impl VeltUi {
                         UiAction::CopyServiceRow(Arc::clone(&name)),
                     ),
                     ContextMenuItem::action(
-                        "删除服务",
+                        sp.ctx_delete_service,
                         "",
                         true,
                         true,
@@ -4533,9 +4561,9 @@ impl VeltUi {
                 let mut items = vec![
                     ContextMenuItem::action(
                         if enabled {
-                            "禁用启动项"
+                            sp.ctx_disable_startup
                         } else {
-                            "启用启动项"
+                            sp.ctx_enable_startup
                         },
                         "",
                         true,
@@ -4544,7 +4572,7 @@ impl VeltUi {
                         UiAction::ToggleStartup(Arc::clone(&id)),
                     ),
                     ContextMenuItem::action(
-                        "打开文件所在位置",
+                        sp.ctx_open_location,
                         "",
                         has_cmd,
                         false,
@@ -4552,7 +4580,7 @@ impl VeltUi {
                         UiAction::OpenStartupLocation(Arc::clone(&id)),
                     ),
                     ContextMenuItem::action(
-                        "复制名称",
+                        sp.ctx_copy_name,
                         "",
                         true,
                         false,
@@ -4560,7 +4588,7 @@ impl VeltUi {
                         UiAction::CopyStartupName(Arc::clone(&id)),
                     ),
                     ContextMenuItem::action(
-                        "复制整行详情",
+                        sp.ctx_copy_row,
                         "",
                         true,
                         false,
@@ -4568,7 +4596,7 @@ impl VeltUi {
                         UiAction::CopyStartupRow(Arc::clone(&id)),
                     ),
                     ContextMenuItem::action(
-                        "复制命令",
+                        sp.ctx_copy_cmd,
                         "",
                         has_cmd,
                         false,
@@ -4578,7 +4606,7 @@ impl VeltUi {
                 ];
                 if can_delete {
                     items.push(ContextMenuItem::action(
-                        "删除启动项",
+                        sp.ctx_delete_startup,
                         "",
                         true,
                         true,
@@ -4587,8 +4615,8 @@ impl VeltUi {
                     ));
                 } else {
                     items.push(ContextMenuItem::action(
-                        "删除启动项",
-                        "仅支持禁用",
+                        sp.ctx_delete_startup,
+                        sp.ctx_disable_only,
                         false,
                         false,
                         true,
@@ -4599,7 +4627,7 @@ impl VeltUi {
             }
             ContextTarget::UserSession { session_id } => vec![
                 ContextMenuItem::action(
-                    "断开会话",
+                    sp.ctx_disconnect_session,
                     "",
                     true,
                     false,
@@ -4607,7 +4635,7 @@ impl VeltUi {
                     UiAction::DisconnectSession(session_id),
                 ),
                 ContextMenuItem::action(
-                    "注销会话",
+                    sp.ctx_logoff_session,
                     "",
                     true,
                     true,
@@ -4628,15 +4656,15 @@ impl VeltUi {
                 });
                 let mut items = vec![
                     ContextMenuItem::action(
-                        "定位并查看进程详情",
-                        "双击",
+                        sp.ctx_locate_inspect,
+                        sp.ctx_double_click,
                         verified.is_some(),
                         false,
                         false,
                         locate,
                     ),
                     ContextMenuItem::action(
-                        "复制名称",
+                        sp.ctx_copy_name,
                         "",
                         true,
                         false,
@@ -4644,7 +4672,7 @@ impl VeltUi {
                         UiAction::CopyHunterPortName(key.clone()),
                     ),
                     ContextMenuItem::action(
-                        "复制整行详情",
+                        sp.ctx_copy_row,
                         "",
                         true,
                         false,
@@ -4652,7 +4680,7 @@ impl VeltUi {
                         UiAction::CopyHunterPortRow(key.clone()),
                     ),
                     ContextMenuItem::action(
-                        "复制本地地址",
+                        sp.ctx_copy_local_addr,
                         "",
                         true,
                         false,
@@ -4662,7 +4690,7 @@ impl VeltUi {
                 ];
                 if is_tcp {
                     items.push(ContextMenuItem::action(
-                        "无法按监听端口断开单条连接",
+                        sp.ctx_cannot_close_single_conn,
                         "",
                         false,
                         false,
@@ -4673,9 +4701,9 @@ impl VeltUi {
                 let can_end = verified.is_some() && pid > 4;
                 items.push(ContextMenuItem::action(
                     if can_end {
-                        "结束占用进程…"
+                        sh.btn_end_locker
                     } else {
-                        "进程受保护或实例未确认"
+                        sp.ctx_protected_or_unverified
                     },
                     "",
                     can_end,
@@ -4916,7 +4944,7 @@ impl VeltUi {
                     self.push_hit(tr, UiAction::RevealAnomaly(key));
                 } else {
                     self.painter.draw_text(
-                        "详情 F8",
+                        velt_core::i18n::strings().ui_nav.details_f8,
                         Rect::new(tr.x + tw - 78., tr.y, 66., tr.h),
                         FontStyle::Small,
                         TextAlign::Right,
@@ -5063,10 +5091,11 @@ impl VeltUi {
         let badge = Rect::new(x + 16.0, y + 14.0, 36.0, 36.0);
         self.draw_velt_four_bar_badge(badge);
 
+        let snav = &velt_core::i18n::strings().ui_nav;
         let text_x = badge.x + badge.w + 12.0;
         let text_w = (close_r.x - text_x - 6.0).max(80.0);
         self.painter.draw_text(
-            "发现 Velt 新版本",
+            snav.update_new_version_title,
             Rect::new(text_x, y + 13.0, text_w, 20.0),
             FontStyle::BodyMedium,
             TextAlign::Left,
@@ -5082,9 +5111,9 @@ impl VeltUi {
             _ => "",
         };
         let channel = if prerelease == Some(true) {
-            "测试版"
+            snav.update_channel_beta
         } else {
-            "稳定版"
+            snav.update_channel_stable
         };
         let _ = write!(
             &mut fmt_buf,
@@ -5110,9 +5139,9 @@ impl VeltUi {
             UpdateStatus::Available { summary, .. } if !summary.trim().is_empty() => {
                 summary.as_str()
             }
-            UpdateStatus::Downloading { .. } => "更新包需要手动核验后安装，不会自动重启。",
-            UpdateStatus::ReadyToRestart { .. } => "请核验版本和发布来源后手动安装。",
-            _ => "请在发布页核验版本和来源后手动安装。",
+            UpdateStatus::Downloading { .. } => snav.update_note_downloading,
+            UpdateStatus::ReadyToRestart { .. } => snav.update_note_ready,
+            _ => snav.update_note_default,
         };
         let (line1, line2) = self.split_two_lines(summary_str, body_w, FontStyle::Small);
         self.painter.draw_text(
@@ -5135,7 +5164,7 @@ impl VeltUi {
 
         // Footer actions
         let fy = y + h - 42.0;
-        let log_r = Rect::new(x + 16.0, fy, 88.0, 28.0);
+        let log_r = Rect::new(x + 16.0, fy, 94.0, 28.0);
         let log_hov = log_r.contains(self.hover_pos.0, self.hover_pos.1);
         self.painter
             .fill_rounded_rect(log_r, 7.0, if log_hov { &t.nav_active } else { &t.panel });
@@ -5147,7 +5176,7 @@ impl VeltUi {
         );
         self.draw_doc_icon(log_r.x + 9.0, log_r.y + log_r.h * 0.5, &t.text_2);
         self.painter.draw_text(
-            "更新日志",
+            snav.update_btn_changelog,
             Rect::new(log_r.x + 22.0, log_r.y, log_r.w - 26.0, log_r.h),
             FontStyle::Small,
             TextAlign::Center,
@@ -5156,10 +5185,10 @@ impl VeltUi {
         self.push_hit(log_r, UiAction::OpenReleasePage);
 
         if is_avail && !skipped {
-            let skip_r = Rect::new(log_r.x + log_r.w + 10.0, fy, 74.0, 28.0);
+            let skip_r = Rect::new(log_r.x + log_r.w + 10.0, fy, 84.0, 28.0);
             let skip_hov = skip_r.contains(self.hover_pos.0, self.hover_pos.1);
             self.painter.draw_text(
-                "跳过此版本",
+                snav.update_btn_skip,
                 skip_r,
                 FontStyle::Small,
                 TextAlign::Left,
@@ -5169,13 +5198,13 @@ impl VeltUi {
         }
 
         // Right primary action button
-        let btn_w = 100.0;
+        let btn_w = 108.0;
         let btn_r = Rect::new(x + w - 16.0 - btn_w, fy - 1.0, btn_w, 30.0);
         if is_dl {
             self.painter.fill_rounded_rect(btn_r, 7.0, &t.subtle);
             self.painter.stroke_rounded_rect(btn_r, 7.0, 1.0, &t.border);
             self.painter.draw_text(
-                "下载中…",
+                snav.update_btn_downloading,
                 btn_r,
                 FontStyle::Small,
                 TextAlign::Center,
@@ -5184,7 +5213,7 @@ impl VeltUi {
         } else if is_ready {
             self.painter.fill_rounded_rect(btn_r, 7.0, &t.accent_soft);
             self.painter.draw_text(
-                "手动安装",
+                snav.update_btn_manual_install,
                 btn_r,
                 FontStyle::Small,
                 TextAlign::Center,
@@ -5200,7 +5229,7 @@ impl VeltUi {
             self.painter.fill_rounded_rect(btn_r, 7.0, &bg);
             self.draw_download_icon(btn_r.x + 12.0, btn_r.y + btn_r.h * 0.5, &t.ink_inv);
             self.painter.draw_text(
-                "发布页",
+                snav.update_btn_release_page,
                 Rect::new(btn_r.x + 24.0, btn_r.y, btn_r.w - 30.0, btn_r.h),
                 FontStyle::Small,
                 TextAlign::Center,
@@ -5349,25 +5378,36 @@ impl VeltUi {
             .filter(|s| s.summary.port_status == velt_core::SampleStatus::Ready)
             .map(|s| s.ports.len());
 
+        let snav = &velt_core::i18n::strings().ui_nav;
         let primary_nav = [
             (
                 ActiveTab::Processes,
                 SidebarIcon::Processes,
-                "进程",
+                snav.tab_processes,
                 Some(proc_count),
             ),
             (
                 ActiveTab::Performance,
                 SidebarIcon::Performance,
-                "性能",
+                snav.tab_performance,
                 None,
             ),
-            (ActiveTab::Startup, SidebarIcon::Startup, "启动应用", None),
-            (ActiveTab::Users, SidebarIcon::Users, "用户", user_count),
+            (
+                ActiveTab::Startup,
+                SidebarIcon::Startup,
+                snav.tab_startup,
+                None,
+            ),
+            (
+                ActiveTab::Users,
+                SidebarIcon::Users,
+                snav.tab_users,
+                user_count,
+            ),
             (
                 ActiveTab::Services,
                 SidebarIcon::Services,
-                "服务",
+                snav.tab_services,
                 svc_count,
             ),
         ];
@@ -5383,7 +5423,7 @@ impl VeltUi {
 
         if nav.headings {
             self.painter.draw_text(
-                "系统监控",
+                snav.section_monitoring,
                 Rect::new(r.x + 18.0, r.y + 48.0, r.w - 36.0, 16.0),
                 FontStyle::Small,
                 TextAlign::Left,
@@ -5399,7 +5439,7 @@ impl VeltUi {
                 &t.border,
             );
             self.painter.draw_text(
-                "实用工具",
+                snav.section_utilities,
                 Rect::new(r.x + 18.0, tools_y - 19.0, r.w - 36.0, 16.0),
                 FontStyle::Small,
                 TextAlign::Left,
@@ -5418,14 +5458,14 @@ impl VeltUi {
             nav.button(ActiveTab::Hunter.nav_index()),
             ActiveTab::Hunter,
             SidebarIcon::Hunter,
-            "占用与端口",
+            snav.tab_hunter,
             hunter_badge,
         );
         self.draw_nav_button(
             nav.button(ActiveTab::MemoryCleaner.nav_index()),
             ActiveTab::MemoryCleaner,
             SidebarIcon::MemoryCleaner,
-            "内存清理",
+            snav.tab_memory,
             None,
         );
 
@@ -5436,7 +5476,7 @@ impl VeltUi {
             settings_btn,
             ActiveTab::Settings,
             SidebarIcon::Settings,
-            "设置",
+            snav.tab_settings,
             None,
         );
         let ver_div_y = nav.version_divider;
@@ -5467,14 +5507,14 @@ impl VeltUi {
             UpdateStatus::Available { .. } | UpdateStatus::ReadyToRestart { .. }
         ) {
             let pill_r = Rect::new(
-                settings_btn.x + settings_btn.w - 52.0,
+                settings_btn.x + settings_btn.w - 56.0,
                 settings_btn.y + 8.0,
-                42.0,
+                46.0,
                 17.0,
             );
             self.painter.fill_rounded_rect(pill_r, 8.5, &t.accent_soft);
             self.painter.draw_text(
-                "新版本",
+                snav.badge_new_version,
                 pill_r,
                 FontStyle::Small,
                 TextAlign::Center,
@@ -5548,12 +5588,13 @@ impl VeltUi {
         self.painter
             .draw_line(r.x, line_y, r.x + r.w, line_y, 1.0, &t.border);
 
+        let snav = &velt_core::i18n::strings().ui_nav;
         if self.perf_compact {
             self.search_rect = Rect::default();
             self.search_text_rect = Rect::default();
             self.draw_outline_btn(
                 Rect::new(r.x + r.w - 284.0, r.y + 8.0, 98.0, 28.0),
-                "退出简洁",
+                snav.exit_compact,
                 false,
                 false,
                 UiAction::TogglePerfCompact,
@@ -5563,7 +5604,11 @@ impl VeltUi {
         }
 
         let cap_w = 44.0 * 4.0;
-        let run_w = 98.0;
+        let run_w = if velt_core::i18n::current_lang() == velt_core::i18n::ResolvedLang::EnUs {
+            114.0
+        } else {
+            98.0
+        };
         let ctrl_h = 28.0;
         let ctrl_y = (r.y + (r.h - ctrl_h) * 0.5).round();
         let sep_x = (r.x + r.w - cap_w - 8.0).round() + 0.5;
@@ -5670,7 +5715,7 @@ impl VeltUi {
         if show_compact {
             self.draw_outline_btn(
                 compact_r,
-                "简洁显示",
+                snav.enter_compact,
                 false,
                 false,
                 UiAction::TogglePerfCompact,
@@ -5718,7 +5763,13 @@ impl VeltUi {
         }
 
         if show_run {
-            self.draw_outline_btn(run_r, "+ 运行新任务", false, false, UiAction::OpenRunModal);
+            self.draw_outline_btn(
+                run_r,
+                snav.btn_run_new_task,
+                false,
+                false,
+                UiAction::OpenRunModal,
+            );
             #[cfg(test)]
             self.header_control_rects.push(run_r);
         }
@@ -5793,10 +5844,10 @@ impl VeltUi {
             let text_right_pad =
                 search_r.x + search_r.w - pal_btn_r.x + if has_query { 26. } else { 6. };
             let placeholder = match self.active_tab {
-                ActiveTab::Processes => "搜索进程名、PID 或描述...",
-                ActiveTab::Hunter => "搜索路径、:端口 或协议关键字...",
-                ActiveTab::Services => "搜索服务名或显示名称...",
-                _ => "搜索进程、端口或 Ctrl+K 执行指令…",
+                ActiveTab::Processes => snav.search_processes_placeholder,
+                ActiveTab::Hunter => snav.search_hunter_placeholder,
+                ActiveTab::Services => snav.search_services_placeholder,
+                _ => snav.search_default_placeholder,
             };
             let search_inner = Rect::new(
                 search_r.x + 12.0,
@@ -5973,95 +6024,97 @@ impl VeltUi {
             return cache.2.clone();
         }
         let q = self.palette_input.trim().to_ascii_lowercase();
+        let i18n = velt_core::i18n::strings();
+        let snav = &i18n.ui_nav;
         let mut items = vec![
             (
-                "kill :<端口>".to_owned(),
-                "查看匹配的进程，核对目标后再操作".to_owned(),
+                snav.palette_kill_cmd.to_owned(),
+                snav.palette_kill_desc.to_owned(),
                 "kill :".to_owned(),
             ),
             (
                 "lock <path>".to_owned(),
-                "查文件被哪个进程锁定占用".to_owned(),
+                snav.palette_lock_desc.to_owned(),
                 "lock ".to_owned(),
             ),
             (
                 "svc restart <name>".to_owned(),
-                "启动 / 停止 / 重启 Windows 服务".to_owned(),
+                snav.palette_svc_desc.to_owned(),
                 "svc restart ".to_owned(),
             ),
             (
                 "eco <pid|name>".to_owned(),
-                "为进程开启效率模式 (EcoQoS)".to_owned(),
+                snav.palette_eco_desc.to_owned(),
                 "eco ".to_owned(),
             ),
             (
                 "trim <pid|name>".to_owned(),
-                "清理进程闲置工作集内存".to_owned(),
+                snav.palette_trim_desc.to_owned(),
                 "trim ".to_owned(),
             ),
             (
                 "clean mem".to_owned(),
-                "温和清理系统内存（工作集 + 低优先级备用列表）".to_owned(),
+                snav.palette_clean_gentle_desc.to_owned(),
                 "clean mem".to_owned(),
             ),
             (
                 "clean mem deep".to_owned(),
-                "深度清理系统内存（全量备用列表 + 系统缓存 + 落盘）".to_owned(),
+                snav.palette_clean_deep_desc.to_owned(),
                 "clean mem deep".to_owned(),
             ),
             (
                 "flush dns".to_owned(),
-                "刷新系统 DNS 解析缓存 (DnsFlushResolverCache)".to_owned(),
+                snav.palette_dns_desc.to_owned(),
                 "flush dns".to_owned(),
             ),
             (
                 "theme dark".to_owned(),
-                "切换到深色主题".to_owned(),
+                snav.palette_theme_dark_desc.to_owned(),
                 "theme dark".to_owned(),
             ),
             (
                 "theme light".to_owned(),
-                "切换到浅色主题".to_owned(),
+                snav.palette_theme_light_desc.to_owned(),
                 "theme light".to_owned(),
             ),
             (
                 "run".to_owned(),
-                "运行新任务（支持管理员身份）".to_owned(),
+                snav.palette_run_desc.to_owned(),
                 "run".to_owned(),
             ),
             (
                 "restart explorer".to_owned(),
-                "重启 Windows 资源管理器 (explorer.exe)".to_owned(),
+                snav.palette_restart_explorer_desc.to_owned(),
                 "restart explorer".to_owned(),
             ),
             (
                 "elevate".to_owned(),
-                tabs::settings::ELEVATE_LABEL.to_owned(),
+                i18n.ui_settings.elevate_label.to_owned(),
                 "elevate".to_owned(),
             ),
             (
-                "tab 进程".to_owned(),
-                "跳转到进程列表".to_owned(),
+                snav.palette_tab_proc_cmd.to_owned(),
+                snav.palette_tab_proc_desc.to_owned(),
                 "tab processes".to_owned(),
             ),
             (
-                "tab 性能".to_owned(),
-                "跳转到性能与 GPU 监控".to_owned(),
+                snav.palette_tab_perf_cmd.to_owned(),
+                snav.palette_tab_perf_desc.to_owned(),
                 "tab performance".to_owned(),
             ),
             (
-                "tab 服务".to_owned(),
-                "跳转到 Windows 服务".to_owned(),
+                snav.palette_tab_svc_cmd.to_owned(),
+                snav.palette_tab_svc_desc.to_owned(),
                 "tab services".to_owned(),
             ),
             (
-                "tab 用户".to_owned(),
-                "跳转到用户与会话".to_owned(),
+                snav.palette_tab_users_cmd.to_owned(),
+                snav.palette_tab_users_desc.to_owned(),
                 "tab users".to_owned(),
             ),
             (
-                "tab 设置".to_owned(),
-                "跳转到设置与自动规则".to_owned(),
+                snav.palette_tab_settings_cmd.to_owned(),
+                snav.palette_tab_settings_desc.to_owned(),
                 "tab settings".to_owned(),
             ),
         ];
@@ -6070,7 +6123,7 @@ impl VeltUi {
                 if p.pid > 4 {
                     items.push((
                         format!("{} (PID {})", p.name, p.pid),
-                        "定位到进程专业检查器".to_owned(),
+                        snav.palette_inspect_desc.to_owned(),
                         format!("pid {}", p.pid),
                     ));
                 }
@@ -6132,13 +6185,14 @@ impl VeltUi {
             .stroke_rounded_rect(card, 12.0, 1.0, &fade_color(t.border_strong, alpha));
         self.push_hit(card, UiAction::None);
 
+        let snav = &velt_core::i18n::strings().ui_nav;
         let inp = Rect::new(card.x + 14.0, card.y + 14.0, pw - 28.0, 36.0);
         let has_palette_input = !self.palette_input.is_empty();
         let palette_txt = std::mem::take(&mut self.palette_input);
         self.draw_text_input(TextInputSpec {
             rect: inp,
             text: &palette_txt,
-            placeholder: "输入完整指令或搜索进程，点击建议可填入示例…",
+            placeholder: snav.palette_placeholder,
             font: FontStyle::SmallMono,
             radius: 8.0,
             bg: t.subtle,
@@ -6213,7 +6267,7 @@ impl VeltUi {
             &t.border,
         );
         self.painter.draw_text(
-            "↑↓ 选择  ·  Tab 或点击填入  ·  Enter 提交输入  ·  Esc 关闭",
+            snav.palette_footer_hint,
             Rect::new(card.x + 14.0, hint_y, card.w - 28.0, hint_h),
             FontStyle::Small,
             TextAlign::Left,
@@ -6258,17 +6312,18 @@ impl VeltUi {
             self.push_hit(card, UiAction::None);
         }
 
+        let sm = &velt_core::i18n::strings().ui_modals;
         let px = card.x + 18.0;
         let pw = card.w - 36.0;
         self.painter.draw_text(
-            "运行新任务",
+            sm.run_title,
             Rect::new(px, card.y + 16.0, pw, 22.0),
             FontStyle::Brand,
             TextAlign::Left,
             &fade_color(t.text_1, alpha),
         );
         self.painter.draw_text(
-            "输入程序、文件夹、文档或命令名称，Velt 将为你打开它。",
+            sm.run_desc,
             Rect::new(px, card.y + 40.0, pw, 16.0),
             FontStyle::Small,
             TextAlign::Left,
@@ -6281,7 +6336,7 @@ impl VeltUi {
         self.draw_text_input(TextInputSpec {
             rect: inp,
             text: &run_txt,
-            placeholder: "例如: cmd.exe, wt, powershell",
+            placeholder: sm.run_placeholder,
             font: FontStyle::Mono,
             radius: 8.0,
             bg: t.subtle,
@@ -6299,7 +6354,7 @@ impl VeltUi {
         });
         self.run_input = run_txt;
 
-        let chk_row = Rect::new(px, card.y + 114.0, 200.0, 22.0);
+        let chk_row = Rect::new(px, card.y + 114.0, 280.0, 22.0);
         widgets::draw_checkbox_row(
             &self.painter,
             &t,
@@ -6307,7 +6362,7 @@ impl VeltUi {
             self.mouse_down,
             &mut self.hit_regions,
             chk_row,
-            "以管理员权限运行此任务",
+            sm.run_as_admin,
             self.run_as_admin,
             true,
             alpha,
@@ -6318,7 +6373,7 @@ impl VeltUi {
         let ok_r = Rect::new(card.x + card.w - 18.0 - 62.0, card.y + 148.0, 62.0, 30.0);
         self.draw_outline_btn_inner(
             cancel_r,
-            "取消",
+            sm.btn_cancel,
             false,
             false,
             if self.run_modal_open {
@@ -6332,7 +6387,7 @@ impl VeltUi {
         );
         self.draw_primary_btn_inner(
             ok_r,
-            "确定",
+            sm.btn_ok,
             if self.run_modal_open {
                 UiAction::SubmitRunModal
             } else {
@@ -6345,12 +6400,13 @@ impl VeltUi {
 
     #[inline(never)]
     fn draw_restart_explorer_modal(&mut self) {
+        let sm = &velt_core::i18n::strings().ui_modals;
         self.draw_confirm_modal(
             (390.0, 152.0),
-            "重启资源管理器",
-            "将结束当前 explorer.exe 并重新启动桌面与任务栏。",
+            sm.restart_explorer_title,
+            sm.restart_explorer_desc,
             36.0,
-            "确认重启",
+            sm.restart_explorer_confirm,
             UiAction::CancelRestartExplorer,
             UiAction::ConfirmRestartExplorer,
         );
@@ -6359,6 +6415,9 @@ impl VeltUi {
     #[inline(never)]
     fn draw_col_picker_modal(&mut self) {
         let t = self.theme;
+        let i18n = velt_core::i18n::strings();
+        let sm = &i18n.ui_modals;
+        let sp = &i18n.ui_processes;
         let card = widgets::draw_modal_card(
             &self.painter,
             &t,
@@ -6372,14 +6431,14 @@ impl VeltUi {
         let px = card.x + 20.0;
         let pw = card.w - 40.0;
         self.painter.draw_text(
-            "选择进程列表显示列",
+            sm.col_picker_title,
             Rect::new(px, card.y + 18.0, pw, 22.0),
             FontStyle::Brand,
             TextAlign::Left,
             &t.text_1,
         );
         self.painter.draw_text(
-            "勾选常规列或按需采集的性能扩展列（取消勾选后即停止额外采集）",
+            sm.col_picker_desc,
             Rect::new(px, card.y + 42.0, pw, 18.0),
             FontStyle::Small,
             TextAlign::Left,
@@ -6387,12 +6446,24 @@ impl VeltUi {
         );
 
         let regular = [
-            ("状态", self.show_col_status, UiAction::ToggleProcCol(0)),
-            ("GPU %", self.show_col_gpu, UiAction::ToggleProcCol(1)),
-            ("磁盘速率", self.show_col_disk, UiAction::ToggleProcCol(2)),
-            ("网络速率", self.show_col_net, UiAction::ToggleProcCol(3)),
             (
-                "线程 / 句柄",
+                sp.menu_col_status,
+                self.show_col_status,
+                UiAction::ToggleProcCol(0),
+            ),
+            ("GPU %", self.show_col_gpu, UiAction::ToggleProcCol(1)),
+            (
+                sp.menu_col_disk,
+                self.show_col_disk,
+                UiAction::ToggleProcCol(2),
+            ),
+            (
+                sp.menu_col_net,
+                self.show_col_net,
+                UiAction::ToggleProcCol(3),
+            ),
+            (
+                sp.menu_col_threads,
                 self.show_col_threads,
                 UiAction::ToggleProcCol(4),
             ),
@@ -6412,7 +6483,7 @@ impl VeltUi {
             } else {
                 let spec = &tabs::processes::EXTRA_PROC_COLS[idx - regular.len()];
                 (
-                    spec.label,
+                    spec.label(),
                     (self.proc_extra_cols & spec.bit) != 0,
                     UiAction::ToggleExtraProcCol(spec.bit),
                 )
@@ -6447,10 +6518,16 @@ impl VeltUi {
             self.push_hit(ir, action);
         }
 
-        let reset_r = Rect::new(px, card.y + card.h - 46.0, 92.0, 30.0);
-        self.draw_outline_btn(reset_r, "恢复默认", false, false, UiAction::ResetProcCols);
+        let reset_r = Rect::new(px, card.y + card.h - 46.0, 108.0, 30.0);
+        self.draw_outline_btn(
+            reset_r,
+            sm.btn_reset_default,
+            false,
+            false,
+            UiAction::ResetProcCols,
+        );
         let ok_r = Rect::new(card.x + card.w - 94.0, card.y + card.h - 46.0, 74.0, 30.0);
-        self.draw_primary_btn_inner(ok_r, "完成", UiAction::CloseColPicker, true, 1.0);
+        self.draw_primary_btn_inner(ok_r, sm.btn_done, UiAction::CloseColPicker, true, 1.0);
     }
 
     #[inline(never)]
@@ -6458,13 +6535,14 @@ impl VeltUi {
         let Some(target) = self.delete_confirm.as_ref() else {
             return;
         };
+        let sm = &velt_core::i18n::strings().ui_modals;
         let mut body_buf = std::mem::take(&mut self.fmt_buf);
         let (title, confirm_lbl, confirm_action) = match target {
             DeleteConfirmTarget::Process(preview) => {
                 let warning = if preview.tree {
-                    "该树内的程序会退出，未保存的工作将丢失。"
+                    sm.end_tree_warn
                 } else {
-                    "进程及其全部连接将关闭，未保存的工作会丢失。"
+                    sm.end_proc_warn
                 };
                 format_text(
                     &mut body_buf,
@@ -6472,11 +6550,11 @@ impl VeltUi {
                 );
                 (
                     if preview.tree {
-                        "确认结束进程树"
+                        sm.end_tree_title
                     } else {
-                        "确认结束进程"
+                        sm.end_proc_title
                     },
-                    "确认结束",
+                    sm.end_proc_confirm,
                     UiAction::ConfirmEndProcess(preview.clone()),
                 )
             }
@@ -6484,24 +6562,27 @@ impl VeltUi {
                 format_text(
                     &mut body_buf,
                     format_args!(
-                        "将关闭所有应用，未保存的工作会丢失。\n{} · 会话 {}",
-                        session.username, session.session_id
+                        "{}\n{} · {} {}",
+                        sm.logoff_warn_prefix,
+                        session.username,
+                        sm.logoff_session_label,
+                        session.session_id
                     ),
                 );
                 (
-                    "确认注销用户",
-                    "注销用户",
+                    sm.logoff_title,
+                    sm.logoff_confirm,
                     UiAction::ConfirmLogoffSession(session.session_id),
                 )
             }
             DeleteConfirmTarget::Service { name } => {
                 format_text(
                     &mut body_buf,
-                    format_args!("将停止并永久删除服务，操作不可撤销。\n{name}"),
+                    format_args!("{}\n{name}", sm.delete_service_warn),
                 );
                 (
-                    "确认删除服务",
-                    "确认删除",
+                    sm.delete_service_title,
+                    sm.delete_confirm,
                     UiAction::ConfirmDeleteService(name.clone()),
                 )
             }
@@ -6513,17 +6594,17 @@ impl VeltUi {
                 if *is_folder {
                     format_text(
                         &mut body_buf,
-                        format_args!("将把启动目录条目移至回收站。\n{name}"),
+                        format_args!("{}\n{name}", sm.delete_startup_folder_warn),
                     );
                 } else {
                     format_text(
                         &mut body_buf,
-                        format_args!("将移除对应的注册表启动项。\n{name}"),
+                        format_args!("{}\n{name}", sm.delete_startup_reg_warn),
                     );
                 }
                 (
-                    "确认删除启动项",
-                    "确认删除",
+                    sm.delete_startup_title,
+                    sm.delete_confirm,
                     UiAction::ConfirmDeleteStartup(id.clone()),
                 )
             }
@@ -6588,14 +6669,17 @@ impl VeltUi {
                 4,
                 &t.text_2,
             );
+            let sm = &velt_core::i18n::strings().ui_modals;
             if self.overlay.pages > 1 {
                 self.painter.draw_text(
                     format_text(
                         &mut self.fmt_buf,
                         format_args!(
-                            "对象 {}/{} · PgUp/PgDn 查看全名",
+                            "{}{}/{}{}",
+                            sm.confirm_target_pager_prefix,
                             self.overlay.page + 1,
-                            self.overlay.pages
+                            self.overlay.pages,
+                            sm.confirm_target_pager_suffix
                         ),
                     ),
                     Rect::new(px, card.y + 158., pw, 22.),
@@ -6614,9 +6698,16 @@ impl VeltUi {
                 &t.text_2,
             );
         }
-        let cancel_r = Rect::new(card.x + card.w - 178.0, card.y + card.h - 46.0, 74.0, 30.0);
-        self.draw_outline_btn(cancel_r, "取消", false, false, cancel_action);
-        let ok_r = Rect::new(card.x + card.w - 96.0, card.y + card.h - 46.0, 78.0, 30.0);
+        let sm = &velt_core::i18n::strings().ui_modals;
+        let ok_w = 92.0;
+        let ok_r = Rect::new(
+            card.x + card.w - 18.0 - ok_w,
+            card.y + card.h - 46.0,
+            ok_w,
+            30.0,
+        );
+        let cancel_r = Rect::new(ok_r.x - 8.0 - 74.0, card.y + card.h - 46.0, 74.0, 30.0);
+        self.draw_outline_btn(cancel_r, sm.btn_cancel, false, false, cancel_action);
         self.draw_primary_btn_inner(ok_r, confirm_label, confirm_action, true, 1.0);
         if self.delete_confirm.is_some() {
             self.focus_ring(if self.overlay.confirm == Some(1) {
@@ -6643,12 +6734,13 @@ impl VeltUi {
             UiAction::CloseWaitChainModal,
         );
 
+        let sm = &velt_core::i18n::strings().ui_modals;
         let px = card.x + 18.0;
         let pw = card.w - 36.0;
         self.painter.draw_text(
             format_text(
                 &mut self.fmt_buf,
-                format_args!("线程等待链分析 · PID {}", report.key.pid),
+                format_args!("{}{}", sm.wait_chain_title_prefix, report.key.pid),
             ),
             Rect::new(px, card.y + 16.0, pw, 22.0),
             FontStyle::Brand,
@@ -6671,8 +6763,13 @@ impl VeltUi {
             format_text(
                 &mut self.fmt_buf,
                 format_args!(
-                    "已检查 {} · 查询失败 {} · 未检查 {}",
-                    report.queried_threads, report.failed_threads, report.skipped_threads
+                    "{}{}{}{}{}{}",
+                    sm.wait_chain_checked,
+                    report.queried_threads,
+                    sm.wait_chain_failed,
+                    report.failed_threads,
+                    sm.wait_chain_unchecked,
+                    report.skipped_threads
                 ),
             ),
             Rect::new(px, card.y + 64.0, pw, 18.0),
@@ -6688,7 +6785,7 @@ impl VeltUi {
         let max_y = card.y + card.h - 54.0;
         if report.nodes.is_empty() {
             self.painter.draw_text(
-                "没有可显示的等待节点",
+                sm.wait_chain_empty,
                 Rect::new(px, ny + 40.0, pw, 24.0),
                 FontStyle::Small,
                 TextAlign::Center,
@@ -6713,7 +6810,7 @@ impl VeltUi {
                 );
                 self.painter.draw_text(
                     if node.is_deadlock {
-                        "死锁环"
+                        sm.wait_chain_deadlock
                     } else {
                         node.object_status
                     },
@@ -6734,7 +6831,7 @@ impl VeltUi {
         );
         self.draw_outline_btn_inner(
             close_r,
-            "关闭",
+            sm.btn_close,
             false,
             false,
             UiAction::CloseWaitChainModal,
@@ -6747,6 +6844,7 @@ impl VeltUi {
     #[inline(never)]
     fn draw_close_modal(&mut self) {
         let t = self.theme;
+        let sm = &velt_core::i18n::strings().ui_modals;
         let card = widgets::draw_modal_card(
             &self.painter,
             &t,
@@ -6760,21 +6858,21 @@ impl VeltUi {
         let px = card.x + 20.0;
         let pw = card.w - 40.0;
         self.painter.draw_text(
-            "关闭 Velt",
+            sm.close_title,
             Rect::new(px, card.y + 18.0, pw, 22.0),
             FontStyle::Brand,
             TextAlign::Left,
             &t.text_1,
         );
         self.painter.draw_text(
-            "点击关闭按钮时，你希望如何处理？",
+            sm.close_desc,
             Rect::new(px, card.y + 44.0, pw, 18.0),
             FontStyle::Small,
             TextAlign::Left,
             &t.text_2,
         );
 
-        let chk_row = Rect::new(px, card.y + 80.0, 232.0, 24.0);
+        let chk_row = Rect::new(px, card.y + 80.0, 280.0, 24.0);
         widgets::draw_checkbox_row(
             &self.painter,
             &t,
@@ -6782,7 +6880,7 @@ impl VeltUi {
             self.mouse_down,
             &mut self.hit_regions,
             chk_row,
-            "记住我的选择，之后不再询问",
+            sm.close_remember,
             self.close_modal_remember,
             false,
             1.0,
@@ -6792,18 +6890,18 @@ impl VeltUi {
         let btn_y = card.y + card.h - 18.0 - 32.0;
         let cancel_r = Rect::new(card.x + card.w - 20.0 - 68.0, btn_y, 68.0, 32.0);
         let exit_r = Rect::new(cancel_r.x - 8.0 - 88.0, btn_y, 88.0, 32.0);
-        let min_r = Rect::new(exit_r.x - 8.0 - 108.0, btn_y, 108.0, 32.0);
+        let min_r = Rect::new(exit_r.x - 8.0 - 124.0, btn_y, 124.0, 32.0);
 
         self.draw_primary_btn_inner(
             min_r,
-            "最小化到托盘",
+            sm.close_minimize_tray,
             UiAction::CloseModalMinimizeToTray,
             true,
             1.0,
         );
         self.draw_outline_btn_inner(
             exit_r,
-            "直接退出",
+            sm.close_exit_now,
             false,
             true,
             UiAction::CloseModalExit,
@@ -6813,7 +6911,7 @@ impl VeltUi {
         );
         self.draw_outline_btn_inner(
             cancel_r,
-            "取消",
+            sm.btn_cancel,
             false,
             false,
             UiAction::CloseModalCancel,

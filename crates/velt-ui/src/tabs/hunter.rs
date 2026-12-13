@@ -10,30 +10,29 @@ use velt_core::PortProtocol;
 use velt_state::{AppState, PortDisplayItem, PortProtoFilter, PortStateFilter};
 
 fn empty_ports_message(status: velt_core::SampleStatus, unfiltered: bool) -> &'static str {
+    let hs = &velt_core::i18n::strings().ui_hunter;
     match status {
-        velt_core::SampleStatus::Unavailable => "端口采集失败，请稍后刷新",
-        velt_core::SampleStatus::NotRequested => "正在等待端口数据",
-        velt_core::SampleStatus::Ready if unfiltered => "当前没有监听中的 TCP/UDP 端口",
-        velt_core::SampleStatus::Ready => "未找到匹配的监听端口",
+        velt_core::SampleStatus::Unavailable => hs.ports_unavailable,
+        velt_core::SampleStatus::NotRequested => hs.ports_waiting,
+        velt_core::SampleStatus::Ready if unfiltered => hs.ports_empty_all,
+        velt_core::SampleStatus::Ready => hs.ports_empty_filtered,
     }
 }
 
 #[test]
 fn telemetry_review_port_failure_is_not_an_empty_machine() {
     use velt_core::SampleStatus::*;
-    assert_eq!(
-        empty_ports_message(Ready, true),
-        "当前没有监听中的 TCP/UDP 端口"
-    );
-    assert_eq!(empty_ports_message(Ready, false), "未找到匹配的监听端口");
+    let hs = &velt_core::i18n::strings().ui_hunter;
+    assert_eq!(empty_ports_message(Ready, true), hs.ports_empty_all);
+    assert_eq!(empty_ports_message(Ready, false), hs.ports_empty_filtered);
     for unfiltered in [true, false] {
         assert_eq!(
             empty_ports_message(Unavailable, unfiltered),
-            "端口采集失败，请稍后刷新"
+            hs.ports_unavailable
         );
         assert_eq!(
             empty_ports_message(NotRequested, unfiltered),
-            "正在等待端口数据"
+            hs.ports_waiting
         );
     }
 }
@@ -154,12 +153,14 @@ impl VeltUi {
         } else {
             Vec::new()
         };
+        let hs = &velt_core::i18n::strings().ui_hunter;
+        let is_en = velt_core::i18n::current_lang() == velt_core::i18n::ResolvedLang::EnUs;
         let summary = match self.hunter_mode {
             HunterMode::File => {
                 if self.hunter_queried_path.is_some() {
                     format_text(
                         &mut label_buf,
-                        format_args!("{} 个占用进程", self.hunter_lockers.len()),
+                        format_args!("{} {}", self.hunter_lockers.len(), hs.lockers_suffix),
                     )
                 } else {
                     "Restart Manager API"
@@ -167,15 +168,10 @@ impl VeltUi {
             }
             HunterMode::Port => format_text(
                 &mut label_buf,
-                format_args!("{} 个监听端点", self.cached_port_matched_count),
+                format_args!("{} {}", self.cached_port_matched_count, hs.endpoints_suffix),
             ),
         };
-        let body = self.draw_page_header(
-            r,
-            "占用与端口",
-            "快速排查文件/目录锁定进程，以及本机 TCP/UDP 监听端口",
-            summary,
-        );
+        let body = self.draw_page_header(r, hs.title, hs.subtitle, summary);
 
         let px = body.x + 20.0;
         let pw = (body.w - 40.0).max(200.0);
@@ -197,8 +193,8 @@ impl VeltUi {
         self.draw_segmented_two(
             seg_r,
             82.0,
-            "文件占用",
-            "端口与网络",
+            hs.mode_file,
+            hs.mode_port,
             self.hunter_mode == HunterMode::File,
             self.hunter_seg_x,
             UiAction::SetHunterMode(HunterMode::File),
@@ -214,13 +210,16 @@ impl VeltUi {
                 (card_r.y + 13.0).round(),
                 26.0,
                 show_hint.then_some((
-                    "支持多文件/目录或拖入",
+                    hs.hint_file_drop,
                     FontStyle::Small,
                     hint_left,
                     seg_r.y,
                     28.0,
                 )),
-                &[("选择文件夹", 88.0), ("选择文件", 76.0)],
+                &[
+                    (hs.btn_pick_folder, if is_en { 98.0 } else { 88.0 }),
+                    (hs.btn_pick_file, if is_en { 88.0 } else { 76.0 }),
+                ],
                 &mut |i| {
                     if i == 0 {
                         UiAction::PickHunterFolder
@@ -238,13 +237,16 @@ impl VeltUi {
                 (card_r.y + 13.0).round(),
                 26.0,
                 show_hint.then_some((
-                    "支持 :8080 / 8080 / 协议关键字实时过滤",
+                    hs.hint_port_filter,
                     FontStyle::Small,
                     hint_left,
                     seg_r.y,
                     28.0,
                 )),
-                &[("导出 CSV…", 88.0)],
+                &[(
+                    velt_core::i18n::strings().ui_services.btn_export_csv,
+                    if is_en { 96.0 } else { 88.0 },
+                )],
                 &mut |_| UiAction::ExportCsv(ActiveTab::Hunter),
             );
         }
@@ -268,7 +270,7 @@ impl VeltUi {
                 self.draw_text_input(TextInputSpec {
                     rect: inp_r,
                     text: &file_txt,
-                    placeholder: "输入或粘贴文件 / 目录路径，例如 D:\\logs\\app.log",
+                    placeholder: hs.file_placeholder,
                     font: FontStyle::SmallMono,
                     radius: 7.0,
                     bg: t.subtle,
@@ -286,7 +288,7 @@ impl VeltUi {
                 });
                 self.hunter_file_input = file_txt;
 
-                self.draw_primary_btn(primary_r, "检查占用", UiAction::RunHunterFileCheck);
+                self.draw_primary_btn(primary_r, hs.btn_check_locks, UiAction::RunHunterFileCheck);
 
                 let drop_r = Rect::new(
                     (card_r.x + 14.0).round(),
@@ -299,7 +301,7 @@ impl VeltUi {
                 let drop_txt = self
                     .hunter_selected_summary
                     .as_deref()
-                    .unwrap_or("支持拖入多个文件或文件夹到窗口任意位置，自动回填并立即检查占用");
+                    .unwrap_or(hs.file_drop_tip);
                 self.painter.draw_text(
                     drop_txt,
                     drop_r,
@@ -319,7 +321,7 @@ impl VeltUi {
                 self.draw_text_input(TextInputSpec {
                     rect: inp_r,
                     text: &port_txt,
-                    placeholder: "输入端口号 (如 8080 / :8080) 或协议关键字 (TCP / UDP)",
+                    placeholder: hs.port_placeholder,
                     font: FontStyle::SmallMono,
                     radius: 7.0,
                     bg: t.subtle,
@@ -337,12 +339,12 @@ impl VeltUi {
                 });
                 self.hunter_port_input = port_txt;
 
-                self.draw_primary_btn(primary_r, "查询端口", UiAction::RunHunterPortQuery);
+                self.draw_primary_btn(primary_r, hs.btn_query_port, UiAction::RunHunterPortQuery);
 
                 // Quick dev port pills row
                 let pill_y = (card_r.y + 88.0).round();
                 self.painter.draw_text(
-                    "常用端口",
+                    hs.common_ports,
                     Rect::new(card_r.x + 14.0, pill_y, 56.0, 24.0),
                     FontStyle::Small,
                     TextAlign::Left,
@@ -377,11 +379,17 @@ impl VeltUi {
                     );
                     qx += 60.0;
                 }
-                self.draw_outline_btn(dns_r, "刷新 DNS", false, false, UiAction::FlushDnsCache);
+                self.draw_outline_btn(
+                    dns_r,
+                    hs.btn_flush_dns,
+                    false,
+                    false,
+                    UiAction::FlushDnsCache,
+                );
 
                 // Filter bar row: protocol pills + state pills + group by app toggle
                 let filter_y = (card_r.y + 122.0).round();
-                let group_btn_w = 96.0;
+                let group_btn_w = if is_en { 104.0 } else { 96.0 };
                 let group_r = Rect::new(
                     (card_r.x + card_r.w - 14.0 - group_btn_w).round(),
                     filter_y,
@@ -390,7 +398,7 @@ impl VeltUi {
                 );
                 self.draw_outline_btn(
                     group_r,
-                    "按应用分组",
+                    hs.btn_group_by_app,
                     self.port_group_by_app,
                     false,
                     UiAction::TogglePortGroupByApp,
@@ -398,7 +406,11 @@ impl VeltUi {
 
                 let mut fx = (card_r.x + 14.0).round();
                 for (pf, lbl, pw_pill) in [
-                    (PortProtoFilter::All, "全部协议", 64.0),
+                    (
+                        PortProtoFilter::All,
+                        hs.filter_all_proto,
+                        if is_en { 66.0 } else { 64.0 },
+                    ),
                     (PortProtoFilter::Tcp, "TCP", 44.0),
                     (PortProtoFilter::TcpV6, "TCPv6", 56.0),
                     (PortProtoFilter::Udp, "UDP", 44.0),
@@ -426,7 +438,11 @@ impl VeltUi {
 
                 fx += 6.0;
                 for (sf, lbl, sw_pill) in [
-                    (PortStateFilter::All, "全部状态", 64.0),
+                    (
+                        PortStateFilter::All,
+                        hs.filter_all_state,
+                        if is_en { 66.0 } else { 64.0 },
+                    ),
                     (PortStateFilter::Listening, "LISTENING", 76.0),
                     (PortStateFilter::Bound, "BOUND", 58.0),
                 ] {
@@ -475,7 +491,7 @@ impl VeltUi {
                     hdr,
                     &[
                         StaticCol {
-                            label: "进程",
+                            label: hs.col_process,
                             width: proc_w,
                             align: TextAlign::Left,
                             mono: false,
@@ -487,19 +503,19 @@ impl VeltUi {
                             mono: true,
                         },
                         StaticCol {
-                            label: "类型 / 状态",
+                            label: hs.col_type_status,
                             width: type_w,
                             align: TextAlign::Center,
                             mono: false,
                         },
                         StaticCol {
-                            label: "完整路径",
+                            label: hs.col_full_path,
                             width: path_w,
                             align: TextAlign::Left,
                             mono: false,
                         },
                         StaticCol {
-                            label: "操作",
+                            label: hs.col_actions,
                             width: act_w,
                             align: TextAlign::Center,
                             mono: false,
@@ -509,7 +525,10 @@ impl VeltUi {
 
                 if let Some(err) = &self.hunter_error {
                     self.painter.draw_text(
-                        format_text(&mut label_buf, format_args!("查询失败: {err}")),
+                        format_text(
+                            &mut label_buf,
+                            format_args!("{}{err}", hs.query_failed_prefix),
+                        ),
                         self.list_scroll.viewport,
                         FontStyle::Body,
                         TextAlign::Center,
@@ -523,7 +542,7 @@ impl VeltUi {
                         &self.painter,
                         &t,
                         self.list_scroll.viewport,
-                        "输入路径、拖入文件或使用 Ctrl+K lock <path> 开始检查",
+                        hs.file_empty_hint,
                         None,
                         None,
                     );
@@ -535,7 +554,7 @@ impl VeltUi {
                         &self.painter,
                         &t,
                         self.list_scroll.viewport,
-                        "当前无进程占用该文件",
+                        hs.file_no_lockers,
                         self.hunter_queried_path.as_deref(),
                         None,
                     );
@@ -589,7 +608,7 @@ impl VeltUi {
                     rx += pid_w;
 
                     let status_txt = if row.is_suspended {
-                        "已挂起"
+                        hs.status_suspended
                     } else if !row.service_name.is_empty() {
                         format_text(
                             &mut self.fmt_buf,
@@ -625,14 +644,14 @@ impl VeltUi {
 
                     let actions = [
                         InlineAction {
-                            label: "查看详情",
+                            label: hs.btn_view_details,
                             width: 56.0,
                             danger: false,
                             enabled: true,
                         },
                         InlineAction {
-                            label: "结束任务",
-                            width: 56.0,
+                            label: hs.btn_end_task,
+                            width: if is_en { 64.0 } else { 56.0 },
                             danger: true,
                             enabled: row.pid > 4,
                         },
@@ -720,7 +739,7 @@ impl VeltUi {
                 );
 
                 self.painter.draw_text(
-                    "协议",
+                    hs.col_proto,
                     Rect::new(hdr.x, hdr.y, proto_w, hdr.h),
                     FontStyle::Small,
                     TextAlign::Center,
@@ -729,7 +748,7 @@ impl VeltUi {
                 let mut cx = hdr.x + proto_w;
                 self.draw_static_col_divider(cx, hdr);
                 self.painter.draw_text(
-                    "本地地址:端口",
+                    hs.col_local_addr,
                     Rect::new(cx, hdr.y, addr_w, hdr.h),
                     FontStyle::Small,
                     TextAlign::Center,
@@ -750,7 +769,7 @@ impl VeltUi {
                 cx += addr_w;
                 self.push_col_divider(cx, hdr, 4, Some(c0), Some(c1));
                 self.painter.draw_text(
-                    "状态",
+                    hs.col_state,
                     Rect::new(cx, hdr.y, state_w, hdr.h),
                     FontStyle::Small,
                     TextAlign::Center,
@@ -759,7 +778,7 @@ impl VeltUi {
                 cx += state_w;
                 self.push_col_divider(cx, hdr, 4, Some(c1), None);
                 self.painter.draw_text(
-                    "所属进程",
+                    hs.col_owner_proc,
                     Rect::new(cx + 12.0, hdr.y, (proc_w - 12.0).max(20.0), hdr.h),
                     FontStyle::Small,
                     TextAlign::Left,
@@ -777,7 +796,7 @@ impl VeltUi {
                 cx += pid_w;
                 self.draw_static_col_divider(cx, hdr);
                 self.painter.draw_text(
-                    "操作",
+                    hs.col_actions,
                     Rect::new(cx, hdr.y, act_w, hdr.h),
                     FontStyle::Small,
                     TextAlign::Center,
@@ -876,7 +895,7 @@ impl VeltUi {
                         );
                         let title = format_text(
                             &mut label_buf,
-                            format_args!("{process_name} ({count} 个连接)"),
+                            format_args!("{process_name} ({count} {})", hs.group_conns_suffix),
                         );
                         self.painter.draw_text(
                             title,
@@ -985,18 +1004,18 @@ impl VeltUi {
 
                     let actions = [
                         InlineAction {
-                            label: "查看详情",
+                            label: hs.btn_view_details,
                             width: 56.0,
                             danger: false,
                             enabled: create_time.is_some(),
                         },
                         InlineAction {
                             label: if can_end {
-                                "结束占用进程…"
+                                hs.btn_end_locker
                             } else if p.pid <= 4 {
-                                "受保护"
+                                hs.btn_protected
                             } else {
-                                "实例未确认"
+                                hs.btn_unverified
                             },
                             width: 90.0,
                             danger: true,
@@ -1074,7 +1093,7 @@ impl VeltUi {
                     })
                 {
                     self.close_context_menu();
-                    self.show_toast("目标端口已不存在，已取消菜单");
+                    self.show_toast(velt_core::i18n::strings().ui_hunter.toast_port_missing);
                 }
                 drop(_clip);
                 self.clip_regions_since(

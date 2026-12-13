@@ -169,7 +169,7 @@ fn settings_pages_reflow_and_scroll_without_allocating_or_overlapping()
             let state = AppState::new();
             for theme in [Theme::light(), Theme::dark()] {
                 ui.theme = theme;
-                for category in 0..tabs::settings::SETTINGS_CATEGORIES.len() {
+                for category in 0..tabs::settings::SETTINGS_CATEGORY_COUNT {
                     ui.set_settings_category(category);
                     ui.paint(hwnd, &state);
                     for fraction in [0.0, 0.5, 1.0] {
@@ -245,7 +245,7 @@ fn settings_trailing_controls_align_in_wide_and_stacked_rows()
                 skipped: false,
             };
             let state = AppState::new();
-            for category in 0..tabs::settings::SETTINGS_CATEGORIES.len() {
+            for category in 0..tabs::settings::SETTINGS_CATEGORY_COUNT {
                 ui.set_settings_category(category);
                 assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
                 let bounds = ui.settings_row_bounds.borrow();

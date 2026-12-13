@@ -42,11 +42,18 @@ impl VeltUi {
         let matching_indices = std::mem::take(&mut self.cached_svc_indices);
 
         let running = self.cached_svc_running;
-        let body = self.draw_page_header(r, "Windows 服务", "查看与控制本机系统服务（SCM）", "");
+        let svs = &velt_core::i18n::strings().ui_services;
+        let is_en = velt_core::i18n::current_lang() == velt_core::i18n::ResolvedLang::EnUs;
+        let body = self.draw_page_header(r, svs.title, svs.subtitle, "");
         let summary_txt = format_text(
             &mut label_buf,
-            format_args!("{running} / {} 运行中", matching_indices.len()),
+            format_args!(
+                "{running} / {} {}",
+                matching_indices.len(),
+                svs.running_suffix
+            ),
         );
+        let csv_w = if is_en { 96.0 } else { 88.0 };
         self.draw_page_header_actions(
             r.x + r.w - 22.0,
             r.y + 13.0,
@@ -54,11 +61,11 @@ impl VeltUi {
             Some((
                 summary_txt,
                 FontStyle::SmallMono,
-                r.x + r.w - 110.0 - 132.0,
+                r.x + r.w - (csv_w + 22.0) - 132.0,
                 r.y + 18.0,
                 20.0,
             )),
-            &[("导出 CSV…", 88.0)],
+            &[(svs.btn_export_csv, csv_w)],
             &mut |_| UiAction::ExportCsv(ActiveTab::Services),
         );
 
@@ -84,7 +91,7 @@ impl VeltUi {
         );
 
         self.painter.draw_text(
-            "名称",
+            svs.col_name,
             Rect::new(hdr.x + 12.0, hdr.y, (name_w - 12.0).max(20.0), hdr.h),
             FontStyle::Small,
             TextAlign::Left,
@@ -114,7 +121,7 @@ impl VeltUi {
         cx += pid_w;
         self.push_col_divider(cx, hdr, 2, Some(c1), None);
         self.painter.draw_text(
-            "描述",
+            svs.col_description,
             Rect::new(cx + 12.0, hdr.y, (desc_w - 12.0).max(20.0), hdr.h),
             FontStyle::Small,
             TextAlign::Left,
@@ -123,7 +130,7 @@ impl VeltUi {
         cx += desc_w;
         self.draw_static_col_divider(cx, hdr);
         self.painter.draw_text(
-            "状态",
+            svs.col_status,
             Rect::new(cx, hdr.y, st_w, hdr.h),
             FontStyle::Small,
             TextAlign::Center,
@@ -132,7 +139,7 @@ impl VeltUi {
         cx += st_w;
         self.draw_static_col_divider(cx, hdr);
         self.painter.draw_text(
-            "启动类型",
+            svs.col_start_type,
             Rect::new(cx, hdr.y, type_w, hdr.h),
             FontStyle::Small,
             TextAlign::Center,
@@ -141,7 +148,7 @@ impl VeltUi {
         cx += type_w;
         self.draw_static_col_divider(cx, hdr);
         self.painter.draw_text(
-            "操作",
+            svs.col_actions,
             Rect::new(cx, hdr.y, act_w, hdr.h),
             FontStyle::Small,
             TextAlign::Center,
@@ -212,12 +219,12 @@ impl VeltUi {
             vx += desc_w;
 
             let (st_txt, st_col) = match s.status {
-                ServiceStatus::Running => ("正在运行", t.success),
-                ServiceStatus::Stopped => ("已停止", t.text_3),
-                ServiceStatus::Paused => ("已暂停", t.amber),
-                ServiceStatus::StartPending => ("正在启动", t.amber),
-                ServiceStatus::StopPending => ("正在停止", t.amber),
-                ServiceStatus::Other(_) => ("其他", t.text_3),
+                ServiceStatus::Running => (svs.status_running, t.success),
+                ServiceStatus::Stopped => (svs.status_stopped, t.text_3),
+                ServiceStatus::Paused => (svs.status_paused, t.amber),
+                ServiceStatus::StartPending => (svs.status_start_pending, t.amber),
+                ServiceStatus::StopPending => (svs.status_stop_pending, t.amber),
+                ServiceStatus::Other(_) => (svs.status_other, t.text_3),
             };
             self.painter.draw_text(
                 st_txt,
@@ -229,13 +236,13 @@ impl VeltUi {
             vx += st_w;
 
             let type_txt = match s.start_type {
-                ServiceStartType::Auto => "自动",
-                ServiceStartType::AutoDelayed => "自动(延迟)",
-                ServiceStartType::Manual => "手动",
-                ServiceStartType::Disabled => "已禁用",
-                ServiceStartType::Boot => "引导",
-                ServiceStartType::System => "系统",
-                ServiceStartType::Unknown => "未知",
+                ServiceStartType::Auto => svs.start_auto,
+                ServiceStartType::AutoDelayed => svs.start_auto_delayed,
+                ServiceStartType::Manual => svs.start_manual,
+                ServiceStartType::Disabled => svs.start_disabled,
+                ServiceStartType::Boot => svs.start_boot,
+                ServiceStartType::System => svs.start_system,
+                ServiceStartType::Unknown => svs.start_unknown,
             };
             self.painter.draw_text(
                 type_txt,
@@ -265,12 +272,16 @@ impl VeltUi {
                     } else {
                         UiGlyph::Play
                     },
-                    if is_running { "停止" } else { "启动" },
+                    if is_running {
+                        svs.btn_stop
+                    } else {
+                        svs.btn_start
+                    },
                     UiAction::ToggleService(Arc::clone(&name_key)),
                 ),
                 (
                     UiGlyph::Restart,
-                    "重启",
+                    svs.btn_restart,
                     UiAction::RestartService(Arc::clone(&name_key)),
                 ),
             ]
