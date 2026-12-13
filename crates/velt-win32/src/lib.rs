@@ -1364,6 +1364,19 @@ pub enum ElevatedHelperResult {
     LaunchFailed(u32),
 }
 
+struct OwnedProcessHandle(HANDLE);
+
+impl Drop for OwnedProcessHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() && !self.0.0.is_null() {
+            // SAFETY: self.0 is a valid process handle owned exclusively by this guard.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
 pub fn run_elevated_helper_and_wait(
     hwnd: Option<HWND>,
     args: &str,
@@ -1389,7 +1402,7 @@ pub fn run_elevated_helper_and_wait(
         ..Default::default()
     };
     // SAFETY: sei is properly sized with live NUL-terminated UTF-16 buffers; any returned
-    // hProcess handle is closed before returning.
+    // hProcess handle is wrapped in OwnedProcessHandle so it is closed on every return path.
     if let Err(err) = unsafe { ShellExecuteExW(&mut sei) } {
         let code = err.code().0 as u32 & 0xFFFF;
         return if code == ERROR_CANCELLED.0 {
@@ -1401,12 +1414,13 @@ pub fn run_elevated_helper_and_wait(
     if sei.hProcess.is_invalid() || sei.hProcess.0.is_null() {
         return ElevatedHelperResult::LaunchFailed(0);
     }
-    // SAFETY: sei.hProcess is a valid process handle owned by this call via SEE_MASK_NOCLOSEPROCESS.
+    let handle = OwnedProcessHandle(sei.hProcess);
+    // SAFETY: handle.0 is a valid process handle owned by OwnedProcessHandle via SEE_MASK_NOCLOSEPROCESS.
     unsafe {
-        let wait = WaitForSingleObject(sei.hProcess, timeout_ms);
-        let result = if wait == WAIT_OBJECT_0 {
+        let wait = WaitForSingleObject(handle.0, timeout_ms);
+        if wait == WAIT_OBJECT_0 {
             let mut exit_code = 1u32;
-            if GetExitCodeProcess(sei.hProcess, &mut exit_code).is_ok() {
+            if GetExitCodeProcess(handle.0, &mut exit_code).is_ok() {
                 ElevatedHelperResult::Exited(exit_code)
             } else {
                 ElevatedHelperResult::LaunchFailed(0)
@@ -1415,9 +1429,7 @@ pub fn run_elevated_helper_and_wait(
             ElevatedHelperResult::TimedOut
         } else {
             ElevatedHelperResult::LaunchFailed(0)
-        };
-        let _ = CloseHandle(sei.hProcess);
-        result
+        }
     }
 }
 

@@ -72,26 +72,46 @@ pub fn is_taskmgr_replaced() -> bool {
     debugger_matches(&debugger, &exe.to_string_lossy())
 }
 
+fn can_safely_strip_verbatim(stripped: &str) -> bool {
+    if stripped.len() >= 260 {
+        return false;
+    }
+    let rest = if let Some(unc) = stripped.strip_prefix(r"\\") {
+        unc
+    } else {
+        let bytes = stripped.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/')
+        {
+            &stripped[3..]
+        } else {
+            return false;
+        }
+    };
+    !rest.split(['\\', '/']).any(|seg| {
+        seg.is_empty() || seg == "." || seg == ".." || seg.ends_with('.') || seg.ends_with(' ')
+    })
+}
+
 fn normalize_ifeo_path(path: &str) -> Cow<'_, str> {
     let stripped = path
         .strip_prefix(r"\\?\UNC\")
         .or_else(|| path.strip_prefix(r"\\?\unc\"))
         .map(|rest| format!(r"\\{rest}"))
+        .filter(|candidate| can_safely_strip_verbatim(candidate))
         .or_else(|| {
             path.strip_prefix(r"\\?\")
-                .filter(|rest| {
-                    let bytes = rest.as_bytes();
-                    bytes.len() >= 3
-                        && bytes[0].is_ascii_alphabetic()
-                        && bytes[1] == b':'
-                        && (bytes[2] == b'\\' || bytes[2] == b'/')
-                })
+                .filter(|rest| can_safely_strip_verbatim(rest))
                 .map(str::to_owned)
         });
     match stripped {
         Some(s) if s.contains('/') => Cow::Owned(s.replace('/', "\\")),
         Some(s) => Cow::Owned(s),
-        None if path.contains('/') => Cow::Owned(path.replace('/', "\\")),
+        None if !path.starts_with(r"\\?\") && path.contains('/') => {
+            Cow::Owned(path.replace('/', "\\"))
+        }
         None => Cow::Borrowed(path),
     }
 }
@@ -244,6 +264,9 @@ pub fn set_taskmgr_replacement(enable: bool) -> Result<(), CoreError> {
     }
     let exe = std::env::current_exe().map_err(io_error)?;
     let exe_str = exe.to_string_lossy();
+    if exe_str.is_empty() || exe_str.contains(['"', '\0', '\r', '\n']) {
+        return Err(CoreError::Win32(IFEO_VERIFY_FAILED_WIN32));
+    }
     let clean_exe = normalize_ifeo_path(&exe_str);
     // IFEO's Debugger is a command line; quote paths containing spaces and pass --ifeo-taskmgr.
     let formatted = format_ifeo_debugger(&clean_exe);

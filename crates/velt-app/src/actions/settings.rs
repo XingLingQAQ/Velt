@@ -1662,8 +1662,8 @@ fn reconcile_ifeo_toggle(
                     s.app.settings_taskmgr_verify_failed.to_string()
                 }
                 ElevatedHelperResult::Cancelled => s.app.settings_taskmgr_uac_cancelled.to_string(),
+                ElevatedHelperResult::TimedOut => s.app.settings_taskmgr_timed_out.to_string(),
                 ElevatedHelperResult::Exited(IFEO_HELPER_EXIT_ACCESS_DENIED)
-                | ElevatedHelperResult::TimedOut
                 | ElevatedHelperResult::LaunchFailed(_)
                 | ElevatedHelperResult::Exited(_) => s.app.settings_taskmgr_need_admin.to_string(),
             };
@@ -1922,6 +1922,15 @@ mod tests {
         );
         assert!(!enabled);
         assert_eq!(msg, s.app.settings_taskmgr_uac_cancelled);
+
+        let (enabled, msg) = reconcile_ifeo_toggle(
+            true,
+            Err(CoreError::AccessDenied),
+            |_| ElevatedHelperResult::TimedOut,
+            || false,
+        );
+        assert!(!enabled);
+        assert_eq!(msg, s.app.settings_taskmgr_timed_out);
 
         let (enabled, msg) = reconcile_ifeo_toggle(
             true,

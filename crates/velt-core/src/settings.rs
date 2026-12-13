@@ -1578,13 +1578,19 @@ pub(crate) fn parse_settings(content: &str) -> VeltSettings {
     }
     if let Some(raw_order) = parse_string_array(content, "widget_metric_order") {
         let mut parsed = [WidgetMetric::Cpu; WIDGET_METRIC_COUNT];
+        let mut seen = 0u8;
         let mut len = 0usize;
         for item in &raw_order {
-            if let Some(metric) = WidgetMetric::parse(item)
-                && len < WIDGET_METRIC_COUNT
-            {
-                parsed[len] = metric;
-                len += 1;
+            if let Some(metric) = WidgetMetric::parse(item) {
+                let bit = metric.bit();
+                if (seen & bit) == 0 && len < WIDGET_METRIC_COUNT {
+                    seen |= bit;
+                    parsed[len] = metric;
+                    len += 1;
+                    if len == WIDGET_METRIC_COUNT {
+                        break;
+                    }
+                }
             }
         }
         s.widget_metric_order = WidgetMetricOrder::normalize(&parsed[..len]);
@@ -1651,6 +1657,12 @@ pub(crate) fn parse_settings(content: &str) -> VeltSettings {
             s.taskbar_display_enabled = false;
         }
     }
+    s.floating_pill_metrics = s
+        .floating_pill_metrics
+        .ensure_non_empty(FLOATING_SUPPORTED_METRICS, MonitorMetrics::DEFAULT_FLOATING);
+    s.taskbar_display_metrics = s
+        .taskbar_display_metrics
+        .ensure_non_empty(TASKBAR_SUPPORTED_METRICS, MonitorMetrics::DEFAULT_TASKBAR);
     s.toggle_window_hotkey = extract_u64(content, "toggle_window_hotkey")
         .and_then(|v| u32::try_from(v).ok())
         .and_then(HotkeyConfig::decode);
@@ -2606,6 +2618,40 @@ mod tests {
         assert_eq!(
             partial.widget_metric_order.as_slice().len(),
             WIDGET_METRIC_COUNT
+        );
+
+        // Duplicates before unique tokens must not truncate later valid metrics (F8).
+        let dedup_before_cap = parse_settings(
+            r#"{"widget_metric_order": ["gpu", "gpu", "gpu", "gpu", "gpu", "gpu", "gpu", "network", "memory", "cpu"]}"#,
+        );
+        assert_eq!(
+            &dedup_before_cap.widget_metric_order.as_slice()[..4],
+            &[
+                WidgetMetric::Gpu,
+                WidgetMetric::Network,
+                WidgetMetric::Memory,
+                WidgetMetric::Cpu
+            ]
+        );
+
+        // Empty or unsupported-only metric masks fall back to non-empty defaults on load (F7).
+        let empty_masks = parse_settings(
+            r#"{"floating_pill_enabled": true, "floating_pill_metrics": 0, "taskbar_display_enabled": true, "taskbar_display_metrics": 0}"#,
+        );
+        assert_eq!(
+            empty_masks.floating_pill_metrics,
+            MonitorMetrics::DEFAULT_FLOATING
+        );
+        assert_eq!(
+            empty_masks.taskbar_display_metrics,
+            MonitorMetrics::DEFAULT_TASKBAR
+        );
+        let unsupported_taskbar = parse_settings(
+            r#"{"taskbar_display_enabled": true, "taskbar_display_metrics": 32}"#, // METRIC_NPU only
+        );
+        assert_eq!(
+            unsupported_taskbar.taskbar_display_metrics,
+            MonitorMetrics::DEFAULT_TASKBAR
         );
     }
 

@@ -62,6 +62,39 @@ fn format_ifeo_debugger_strips_extended_prefix_and_quotes_spaces() {
 }
 
 #[test]
+fn format_ifeo_debugger_preserves_verbatim_prefix_when_stripping_would_alter_target() {
+    let trailing_dot = r"\\?\C:\Tools.\velt.exe";
+    assert_eq!(
+        format_ifeo_debugger(trailing_dot),
+        r#""\\?\C:\Tools.\velt.exe" --ifeo-taskmgr"#
+    );
+    assert!(debugger_matches(
+        r#""\\?\C:\Tools.\velt.exe" --ifeo-taskmgr"#,
+        trailing_dot
+    ));
+    assert!(!debugger_matches(
+        r#""C:\Tools\velt.exe" --ifeo-taskmgr"#,
+        trailing_dot
+    ));
+    assert!(!needs_ifeo_sync(
+        r#""\\?\C:\Tools.\velt.exe" --ifeo-taskmgr"#,
+        trailing_dot
+    ));
+
+    let trailing_space = r"\\?\C:\Tools \velt.exe";
+    assert_eq!(
+        format_ifeo_debugger(trailing_space),
+        r#""\\?\C:\Tools \velt.exe" --ifeo-taskmgr"#
+    );
+
+    let trailing_dot_unc = r"\\?\UNC\files\share.\velt.exe";
+    assert_eq!(
+        format_ifeo_debugger(trailing_dot_unc),
+        r#""\\?\UNC\files\share.\velt.exe" --ifeo-taskmgr"#
+    );
+}
+
+#[test]
 fn needs_ifeo_sync_upgrades_legacy_and_portable_sibling_versions() {
     let cur = r"C:\Program Files\Velt\velt.exe";
     assert!(!needs_ifeo_sync(

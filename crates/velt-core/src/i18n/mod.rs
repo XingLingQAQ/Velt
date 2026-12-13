@@ -974,6 +974,7 @@ string_group! {
         pub settings_taskmgr_uac_requested: &'static str,
         pub settings_taskmgr_uac_cancelled: &'static str,
         pub settings_taskmgr_verify_failed: &'static str,
+        pub settings_taskmgr_timed_out: &'static str,
         pub settings_taskmgr_need_admin: &'static str,
         pub settings_taskmgr_foreign_close_first: &'static str,
         pub settings_admin_default_on_saved: &'static str,

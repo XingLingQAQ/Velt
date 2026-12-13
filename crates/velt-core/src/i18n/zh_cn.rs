@@ -612,6 +612,7 @@ pub static ZH_CN: Strings = Strings {
         settings_taskmgr_uac_requested: "需要管理员权限，已请求 UAC 提权",
         settings_taskmgr_uac_cancelled: "已取消管理员授权，默认任务管理器设置未更改",
         settings_taskmgr_verify_failed: "未能验证默认任务管理器设置，可能被系统或安全软件拦截",
+        settings_taskmgr_timed_out: "提权操作尚未完成，请稍后刷新查看默认任务管理器状态",
         settings_taskmgr_need_admin: "需要管理员权限才能更改默认任务管理器",
         settings_taskmgr_foreign_close_first: "任务管理器已由其他程序接管，请先关闭原设置",
         settings_admin_default_on_saved: "保存后，下次手动启动将请求 Windows 管理员确认",

@@ -612,6 +612,7 @@ pub static EN_US: Strings = Strings {
         settings_taskmgr_uac_requested: "Administrator privileges required; requested elevation",
         settings_taskmgr_uac_cancelled: "Elevation cancelled; default Task Manager was not changed",
         settings_taskmgr_verify_failed: "Could not verify default Task Manager setting; it may be blocked by Windows or security software",
+        settings_taskmgr_timed_out: "Elevation helper is still running; check the default Task Manager status again shortly",
         settings_taskmgr_need_admin: "Administrator privileges are required to change the default Task Manager",
         settings_taskmgr_foreign_close_first: "Task Manager is replaced by another app; disable it there first",
         settings_admin_default_on_saved: "Saved; next manual launch will request administrator confirmation",
