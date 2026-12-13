@@ -12,6 +12,7 @@ mod fixed;
 mod gpu;
 mod history;
 mod hotkey;
+pub mod i18n;
 mod icon;
 mod ifeo;
 mod lock;
@@ -47,6 +48,10 @@ pub use history::{
     now_unix_secs, round_history_percent, summarize_history, top5_from_processes,
 };
 pub use hotkey::HotkeyConfig;
+pub use i18n::{
+    Language, LanguageMeta, ResolvedLang, SUPPORTED_LANGUAGES, Strings, apply_language_setting,
+    current_lang, detect_system_language, resolve_lang_id, set_current_lang, strings, strings_for,
+};
 pub use icon::{IconCache, IconPixels, extract_exe_icon};
 pub use ifeo::{
     IfeoRemoveOutcome, is_elevated, is_taskmgr_replaced, remove_taskmgr_replacement,

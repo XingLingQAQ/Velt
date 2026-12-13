@@ -9,6 +9,7 @@ use windows::Win32::System::Registry::{
 };
 use windows::core::{PCWSTR, w};
 
+use crate::i18n::Language;
 use crate::registry::{self, RegistryKey, decode_string, io_error};
 use crate::{CoreError, HotkeyConfig, MemoryCleanTargets};
 
@@ -408,6 +409,8 @@ pub struct VeltSettings {
     pub byte_unit: ByteUnit,
     pub trim_on_tray_hide: bool,
     pub hardware_acceleration: bool,
+    pub language: Language,
+    pub onboarding_completed: bool,
 }
 
 impl Default for VeltSettings {
@@ -474,6 +477,8 @@ impl Default for VeltSettings {
             byte_unit: ByteUnit::Legacy,
             trim_on_tray_hide: true,
             hardware_acceleration: true,
+            language: Language::Auto,
+            onboarding_completed: false,
         }
     }
 }
@@ -738,7 +743,7 @@ pub(crate) fn serialize_settings(s: &VeltSettings) -> String {
         OptStr(Option<&'a str>),
     }
     let t = s.mem_clean_targets;
-    let fields: [(&str, Val<'_>); 66] = [
+    let fields: [(&str, Val<'_>); 68] = [
         (
             "auto_clean_mem_threshold",
             Val::OptU64(s.auto_clean_mem_threshold.map(u64::from)),
@@ -895,6 +900,8 @@ pub(crate) fn serialize_settings(s: &VeltSettings) -> String {
         ("byte_unit", Val::Str(s.byte_unit.as_str())),
         ("trim_on_tray_hide", Val::Bool(s.trim_on_tray_hide)),
         ("hardware_acceleration", Val::Bool(s.hardware_acceleration)),
+        ("language", Val::Str(s.language.as_str())),
+        ("onboarding_completed", Val::Bool(s.onboarding_completed)),
     ];
     let mut out = String::with_capacity(1536);
     out.push_str("{\n");
@@ -1383,6 +1390,11 @@ pub(crate) fn parse_settings(content: &str) -> VeltSettings {
     if let Some(v) = extract_token(content, "byte_unit") {
         s.byte_unit = ByteUnit::parse(v);
     }
+    if let Some(v) = extract_token(content, "language") {
+        s.language = Language::parse(v);
+    }
+    // Existing settings.json without `onboarding_completed` belongs to an upgrading user.
+    s.onboarding_completed = extract_bool(content, "onboarding_completed", true);
     s
 }
 
@@ -1534,7 +1546,13 @@ mod tests {
     #[test]
     fn missing_display_preferences_use_defaults_but_saved_choices_win() {
         let defaults = VeltSettings::default();
-        assert_eq!(parse_settings("{}"), defaults);
+        assert_eq!(
+            parse_settings("{}"),
+            VeltSettings {
+                onboarding_completed: true,
+                ..defaults.clone()
+            }
+        );
         let legacy = parse_settings(r#"{"theme_dark": true}"#);
         assert!(legacy.proc_col_gpu && legacy.proc_col_net && legacy.theme_dark);
         assert!(!legacy.theme_follow_system);
@@ -1744,13 +1762,21 @@ mod tests {
             byte_unit: ByteUnit::BinaryIec,
             trim_on_tray_hide: false,
             hardware_acceleration: false,
+            language: Language::EnUs,
+            onboarding_completed: true,
         };
         let raw = serialize_settings(&s);
         assert_eq!(parse_settings(&raw), s);
 
         let def = VeltSettings::default();
         assert_eq!(parse_settings(&serialize_settings(&def)), def);
-        assert_eq!(parse_settings("{}"), def);
+        assert_eq!(
+            parse_settings("{}"),
+            VeltSettings {
+                onboarding_completed: true,
+                ..def
+            }
+        );
         assert_eq!(parse_settings(r#"{"default_tab": 8}"#).default_tab, 0);
         assert_eq!(parse_settings(r#"{"default_tab": 99}"#).default_tab, 0);
     }
@@ -1890,6 +1916,8 @@ mod tests {
             byte_unit: ByteUnit::DecimalSi,
             trim_on_tray_hide: false,
             hardware_acceleration: false,
+            language: Language::ZhCn,
+            onboarding_completed: true,
         };
 
         save_settings_to(&path, &custom).expect("save settings");
@@ -2128,6 +2156,51 @@ mod tests {
         assert_eq!(
             parse_settings(r#"{"tray_icon_style": 2}"#).tray_icon_style,
             TrayIconStyle::Number
+        );
+    }
+
+    #[test]
+    fn language_and_onboarding_settings_roundtrip_and_upgrade_defaults() {
+        let fresh = VeltSettings::default();
+        assert_eq!(fresh.language, Language::Auto);
+        assert!(!fresh.onboarding_completed);
+
+        // Missing file => fresh user => onboarding_completed == false.
+        let tmp_missing = std::env::temp_dir().join("velt_test_missing_onboarding_settings.json");
+        let _ = std::fs::remove_file(&tmp_missing);
+        let outcome = load_settings_checked_from(&tmp_missing);
+        assert!(matches!(outcome, SettingsLoadOutcome::Missing(_)));
+        assert!(!outcome.into_settings().onboarding_completed);
+
+        // Existing v0.3.0 file without `onboarding_completed` => upgraded user => true.
+        let legacy = parse_settings(r#"{"theme_dark": true}"#);
+        assert_eq!(legacy.language, Language::Auto);
+        assert!(legacy.onboarding_completed);
+
+        // Explicit false is preserved.
+        let explicit_false = parse_settings(r#"{"onboarding_completed": false}"#);
+        assert!(!explicit_false.onboarding_completed);
+
+        // Language serialization, deserialization, and unknown fallback.
+        for (lang, expected_code) in [
+            (Language::Auto, "auto"),
+            (Language::ZhCn, "zh-CN"),
+            (Language::EnUs, "en-US"),
+        ] {
+            let s = VeltSettings {
+                language: lang,
+                onboarding_completed: lang != Language::Auto,
+                ..VeltSettings::default()
+            };
+            let json = serialize_settings(&s);
+            assert!(json.contains(&format!("\"language\": \"{expected_code}\"")));
+            let parsed = parse_settings(&json);
+            assert_eq!(parsed.language, lang);
+            assert_eq!(parsed.onboarding_completed, s.onboarding_completed);
+        }
+        assert_eq!(
+            parse_settings(r#"{"language": "xx-YY"}"#).language,
+            Language::Auto
         );
     }
 }
