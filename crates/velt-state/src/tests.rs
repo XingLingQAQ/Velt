@@ -81,6 +81,14 @@ fn telemetry_review_cadence_switch_stall_and_optional_failure() {
         assert_eq!(app.net_history.len(), 60);
         app.select_gpu(Some(9));
         assert_eq!(app.active_gpu_history().latest(), 80.0);
+        let detail = app.active_gpu_detail_history().unwrap();
+        assert_eq!(detail.engine_3d.len(), 60);
+        assert_eq!(detail.engine_copy.latest(), 80.0);
+        assert_eq!(detail.engine_3d.latest(), 10.0);
+        assert_eq!(detail.engine_video_decode.len(), 60);
+        assert_eq!(detail.engine_video_encode.len(), 60);
+        assert_eq!(detail.dedicated_vram_pct.len(), 60);
+        assert_eq!(detail.shared_vram_pct.len(), 60);
         let mut missed = snapshot(vec![]);
         missed.timestamp_ms = 121_000;
         missed.summary.network_status = velt_core::SampleStatus::Unavailable;

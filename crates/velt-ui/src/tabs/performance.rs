@@ -812,7 +812,10 @@ impl VeltUi {
                             let peak = values.iter().copied().fold(0.0_f32, f32::max);
                             (values, network_chart_max(peak))
                         }
-                        PerfMetric::Gpu => (state.gpu_history.copy_values(&mut spark_buf), 100.0),
+                        PerfMetric::Gpu => (
+                            state.active_gpu_history().copy_values(&mut spark_buf),
+                            100.0,
+                        ),
                         PerfMetric::Npu => (
                             state.active_npu_history().copy_values(&mut spark_buf),
                             100.0,
@@ -1644,9 +1647,9 @@ impl VeltUi {
                         &big_val,
                         120.0,
                     );
-                    let bar_y = right_r.y + 74.0;
+                    let bar_y = right_r.y + 72.0;
                     if let Some(snap) = state.latest.as_ref()
-                        && !snap.summary.gpus.is_empty()
+                        && snap.summary.gpus.len() > 1
                     {
                         let active_luid = state
                             .selected_gpu_luid
@@ -1671,9 +1674,9 @@ impl VeltUi {
                             }
                         }
                         self.fmt_buf = pbuf;
-                        right_r.y + 112.0
+                        right_r.y + 108.0
                     } else {
-                        right_r.y + 78.0
+                        right_r.y + 74.0
                     }
                 }
                 PerfMetric::Npu | PerfMetric::History => {
@@ -1688,6 +1691,12 @@ impl VeltUi {
                 }
             }
         };
+
+        if !self.perf_compact && self.active_metric == PerfMetric::Gpu {
+            self.draw_gpu_performance_view(right_r, px, chart_y, pw, state);
+            self.perf_text = Some((title, big_val, max_val, stats));
+            return;
+        }
 
         let mut memory_tooltip = None;
         let gpu_layout = (!self.perf_compact && self.active_metric == PerfMetric::Gpu)
@@ -2558,6 +2567,340 @@ impl VeltUi {
                 val_txt,
                 Rect::new(cr.x + 12.0, cr.y + 32.0, cr.w - 24.0, 20.0),
                 FontStyle::Mono,
+                TextAlign::Left,
+                &t.text_1,
+            );
+        }
+    }
+
+    #[inline(never)]
+    fn draw_gpu_performance_view(
+        &mut self,
+        right_r: Rect,
+        px: f32,
+        top_y: f32,
+        pw: f32,
+        state: &AppState,
+    ) {
+        let t = self.theme;
+        let p = &velt_core::i18n::strings().ui_performance;
+        let _clip = self.painter.push_clip(right_r);
+
+        let avail_h = (right_r.y + right_r.h - top_y - 14.0).max(180.0);
+        let compact_v = avail_h < 440.0;
+        let gap_v = if compact_v { 8.0 } else { 12.0 };
+        let gap_h = 12.0;
+        let spec_h = if compact_v { 96.0 } else { 118.0 };
+        let charts_total_h = (avail_h - spec_h - gap_v * 3.0).max(150.0);
+        let eng_row_h = (charts_total_h * 0.34).clamp(54.0, 156.0);
+        let mem_row_h = (charts_total_h - eng_row_h * 2.0).clamp(54.0, 152.0);
+        let card_w = ((pw - gap_h) * 0.5).max(80.0);
+
+        let engine_grid_r = Rect::new(px, top_y, pw, eng_row_h * 2.0 + gap_v);
+        self.perf_chart_rect = engine_grid_r;
+        self.dbl_regions.push(DoubleClickRegion {
+            rect: engine_grid_r,
+            action: DoubleClickAction::TogglePerfCompact,
+        });
+
+        let summary = state.latest.as_ref().map(|s| &s.summary);
+        let active_gpu = summary.and_then(|s| state.active_gpu(s));
+        let detail = state.active_gpu_detail_history();
+        let rev_base = state.view_rev.wrapping_mul(16);
+
+        let gpu_col = t.metric_color(MetricKind::Gpu);
+        let gpu_fill = fade_color(
+            gpu_col,
+            if t.mode == ThemeMode::Dark {
+                0.16
+            } else {
+                0.11
+            },
+        );
+        let mem_col = t.metric_color(MetricKind::Memory);
+        let mem_fill = fade_color(
+            mem_col,
+            if t.mode == ThemeMode::Dark {
+                0.16
+            } else {
+                0.11
+            },
+        );
+
+        let mut series_buf = [0.0f32; 60];
+        let engines: [(
+            &'static str,
+            f32,
+            Option<&velt_state::RingBuffer<60>>,
+            usize,
+        ); 4] = [
+            (
+                p.gpu_engine_3d,
+                active_gpu.map_or(0.0, |g| g.engine_3d),
+                detail.map(|h| &h.engine_3d),
+                2,
+            ),
+            (
+                p.gpu_engine_copy,
+                active_gpu.map_or(0.0, |g| g.engine_copy),
+                detail.map(|h| &h.engine_copy),
+                3,
+            ),
+            (
+                p.gpu_engine_video_decode,
+                active_gpu.map_or(0.0, |g| g.engine_video_decode),
+                detail.map(|h| &h.engine_video_decode),
+                4,
+            ),
+            (
+                p.gpu_engine_video_encode,
+                active_gpu.map_or(0.0, |g| g.engine_video_encode),
+                detail.map(|h| &h.engine_video_encode),
+                5,
+            ),
+        ];
+
+        for (idx, (label, pct, ring, slot)) in engines.into_iter().enumerate() {
+            let col = idx % 2;
+            let row = idx / 2;
+            let cr = Rect::new(
+                px + col as f32 * (card_w + gap_h),
+                top_y + row as f32 * (eng_row_h + gap_v),
+                card_w,
+                eng_row_h,
+            );
+            widgets::draw_card_frame(&self.painter, cr, 10.0, t.panel, t.border);
+            self.painter.draw_text(
+                label,
+                Rect::new(cr.x + 12.0, cr.y + 8.0, (cr.w - 84.0).max(40.0), 16.0),
+                FontStyle::Small,
+                TextAlign::Left,
+                &t.text_2,
+            );
+            let pct_txt = format_text(&mut self.fmt_buf, format_args!("{:.1}%", Fixed::new(pct)));
+            self.painter.draw_text(
+                pct_txt,
+                Rect::new(cr.x + cr.w - 72.0, cr.y + 8.0, 60.0, 16.0),
+                FontStyle::SmallMono,
+                TextAlign::Right,
+                &t.text_1,
+            );
+            let plot_r = Rect::new(
+                cr.x + 10.0,
+                cr.y + 28.0,
+                (cr.w - 20.0).max(16.0),
+                (cr.h - 36.0).max(16.0),
+            );
+            let vals = ring.map_or(&[][..], |r| r.copy_values(&mut series_buf));
+            self.painter.draw_area_chart(
+                slot,
+                rev_base.wrapping_add(slot as u64),
+                plot_r,
+                vals,
+                100.0,
+                ChartColors {
+                    stroke: gpu_col,
+                    fill: gpu_fill,
+                    grid: t.border,
+                },
+            );
+        }
+
+        // 2-column Memory Mini-Charts (Dedicated & Shared GPU Memory)
+        let mem_y = top_y + eng_row_h * 2.0 + gap_v * 2.0;
+        let ded_used = active_gpu
+            .map(|g| g.vram_used_bytes)
+            .or_else(|| summary.map(|s| s.gpu_vram_used_bytes))
+            .unwrap_or(0);
+        let ded_total = active_gpu
+            .map(|g| g.vram_total_bytes)
+            .or_else(|| summary.map(|s| s.gpu_vram_total_bytes))
+            .unwrap_or(0);
+        let shared_used = active_gpu
+            .map(|g| g.shared_vram_used_bytes)
+            .or_else(|| summary.map(|s| s.gpu_shared_vram_used_bytes))
+            .unwrap_or(0);
+        let shared_total = active_gpu.map_or(0, |g| g.shared_vram_total_bytes);
+
+        let mem_cards: [(
+            &'static str,
+            u64,
+            u64,
+            Option<&velt_state::RingBuffer<60>>,
+            usize,
+        ); 2] = [
+            (
+                p.gpu_dedicated_mem,
+                ded_used,
+                ded_total,
+                detail.map(|h| &h.dedicated_vram_pct),
+                6,
+            ),
+            (
+                p.gpu_shared_mem,
+                shared_used,
+                shared_total,
+                detail.map(|h| &h.shared_vram_pct),
+                7,
+            ),
+        ];
+
+        for (idx, (label, used, total, ring, slot)) in mem_cards.into_iter().enumerate() {
+            let cr = Rect::new(px + idx as f32 * (card_w + gap_h), mem_y, card_w, mem_row_h);
+            widgets::draw_card_frame(&self.painter, cr, 10.0, t.panel, t.border);
+            let title_w = ((cr.w - 24.0) * 0.48).max(40.0);
+            let val_w = ((cr.w - 24.0) * 0.52).max(40.0);
+            self.painter.draw_text(
+                label,
+                Rect::new(cr.x + 12.0, cr.y + 8.0, title_w, 16.0),
+                FontStyle::Small,
+                TextAlign::Left,
+                &t.text_2,
+            );
+            self.fmt_buf.clear();
+            if total > 0 {
+                write_mem_unit(&mut self.fmt_buf, used, self.byte_unit);
+                self.fmt_buf.push_str(" / ");
+                write_mem_unit(&mut self.fmt_buf, total, self.byte_unit);
+            } else if active_gpu.is_some() || used > 0 {
+                write_mem_unit(&mut self.fmt_buf, used, self.byte_unit);
+            } else {
+                self.fmt_buf.push('—');
+            }
+            self.painter.draw_text(
+                &self.fmt_buf,
+                Rect::new(cr.x + cr.w - 12.0 - val_w, cr.y + 8.0, val_w, 16.0),
+                FontStyle::SmallMono,
+                TextAlign::Right,
+                &t.text_1,
+            );
+            let plot_r = Rect::new(
+                cr.x + 10.0,
+                cr.y + 28.0,
+                (cr.w - 20.0).max(16.0),
+                (cr.h - 36.0).max(16.0),
+            );
+            let vals = ring.map_or(&[][..], |r| r.copy_values(&mut series_buf));
+            self.painter.draw_area_chart(
+                slot,
+                rev_base.wrapping_add(slot as u64),
+                plot_r,
+                vals,
+                100.0,
+                ChartColors {
+                    stroke: mem_col,
+                    fill: mem_fill,
+                    grid: t.border,
+                },
+            );
+        }
+
+        // Compact 2x5 Telemetry & Hardware Spec Grid Card
+        let spec_y = mem_y + mem_row_h + gap_v;
+        let spec_r = Rect::new(px, spec_y, pw, spec_h);
+        widgets::draw_card_frame(&self.painter, spec_r, 10.0, t.panel, t.border);
+        let mid_y = spec_r.y + spec_r.h * 0.5;
+        self.painter.draw_line(
+            spec_r.x + 14.0,
+            mid_y,
+            spec_r.x + spec_r.w - 14.0,
+            mid_y,
+            1.0,
+            &t.border,
+        );
+
+        let col_w = ((spec_r.w - 28.0) / 5.0).max(40.0);
+        let row_h = spec_r.h * 0.5;
+        let lbl_dy = if compact_v { 7.0 } else { 10.0 };
+        let val_dy = if compact_v { 23.0 } else { 29.0 };
+        let val_style = if compact_v {
+            FontStyle::SmallMono
+        } else {
+            FontStyle::Mono
+        };
+
+        let labels: [&'static str; 10] = [
+            p.gpu_spec_temp,
+            p.gpu_spec_max_temp,
+            p.gpu_spec_core_clock,
+            p.gpu_spec_max_clock,
+            p.gpu_spec_mem_clock,
+            p.gpu_spec_power,
+            p.gpu_spec_driver_ver,
+            p.gpu_spec_driver_date,
+            p.gpu_spec_directx,
+            p.gpu_spec_engines,
+        ];
+
+        for (idx, label) in labels.into_iter().enumerate() {
+            let col = idx % 5;
+            let row = idx / 5;
+            let cx = spec_r.x + 14.0 + col as f32 * col_w;
+            let cy = spec_r.y + row as f32 * row_h;
+            let cell_w = (col_w - 8.0).max(24.0);
+            self.painter.draw_text(
+                label,
+                Rect::new(cx, cy + lbl_dy, cell_w, 15.0),
+                FontStyle::Small,
+                TextAlign::Left,
+                &t.text_3,
+            );
+            let val_txt: &str = match idx {
+                0 => match active_gpu.and_then(|g| g.temp_celsius) {
+                    Some(temp) => format_text(&mut self.fmt_buf, format_args!("{temp} °C")),
+                    None => "—",
+                },
+                1 => match active_gpu.and_then(|g| g.max_temp_celsius) {
+                    Some(temp) => format_text(&mut self.fmt_buf, format_args!("{temp} °C")),
+                    None => "—",
+                },
+                2 => match active_gpu.and_then(|g| g.core_clock_mhz) {
+                    Some(mhz) => format_text(&mut self.fmt_buf, format_args!("{mhz} MHz")),
+                    None => "—",
+                },
+                3 => match active_gpu.and_then(|g| g.max_core_clock_mhz) {
+                    Some(mhz) => format_text(&mut self.fmt_buf, format_args!("{mhz} MHz")),
+                    None => "—",
+                },
+                4 => match active_gpu.and_then(|g| g.memory_clock_mhz) {
+                    Some(mhz) => format_text(&mut self.fmt_buf, format_args!("{mhz} MHz")),
+                    None => "—",
+                },
+                5 => match (
+                    active_gpu.and_then(|g| g.power_watts),
+                    active_gpu.and_then(|g| g.power_limit_watts),
+                ) {
+                    (Some(w), Some(lim)) => format_text(
+                        &mut self.fmt_buf,
+                        format_args!("{:.0} W / {:.0} W", Fixed::new(w), Fixed::new(lim)),
+                    ),
+                    (Some(w), None) => {
+                        format_text(&mut self.fmt_buf, format_args!("{:.0} W", Fixed::new(w)))
+                    }
+                    (None, Some(lim)) => format_text(
+                        &mut self.fmt_buf,
+                        format_args!("— / {:.0} W", Fixed::new(lim)),
+                    ),
+                    (None, None) => "—",
+                },
+                6 => active_gpu
+                    .and_then(|g| g.driver_version.as_deref())
+                    .unwrap_or("—"),
+                7 => active_gpu
+                    .and_then(|g| g.driver_date.as_deref())
+                    .unwrap_or("—"),
+                8 => active_gpu
+                    .and_then(|g| g.directx_version.as_deref())
+                    .unwrap_or("—"),
+                _ => match active_gpu.map(|g| g.engine_count).filter(|&c| c > 0) {
+                    Some(c) => format_text(&mut self.fmt_buf, format_args!("{c}")),
+                    None => "—",
+                },
+            };
+            self.painter.draw_text(
+                val_txt,
+                Rect::new(cx, cy + val_dy, cell_w, 20.0),
+                val_style,
                 TextAlign::Left,
                 &t.text_1,
             );

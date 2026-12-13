@@ -479,6 +479,45 @@ impl NetworkHistory {
     }
 }
 
+/// Sixty one-second per-engine and VRAM percentage histories for one GPU adapter.
+#[derive(Default)]
+pub struct GpuEngineHistories {
+    pub engine_3d: RingBuffer<60>,
+    pub engine_copy: RingBuffer<60>,
+    pub engine_video_decode: RingBuffer<60>,
+    pub engine_video_encode: RingBuffer<60>,
+    pub dedicated_vram_pct: RingBuffer<60>,
+    pub shared_vram_pct: RingBuffer<60>,
+}
+
+impl GpuEngineHistories {
+    fn push(&mut self, timestamp_ms: u64, gpu: &GpuAdapterSample) {
+        self.engine_3d.push_at(timestamp_ms, gpu.engine_3d, false);
+        self.engine_copy
+            .push_at(timestamp_ms, gpu.engine_copy, false);
+        self.engine_video_decode
+            .push_at(timestamp_ms, gpu.engine_video_decode, false);
+        self.engine_video_encode
+            .push_at(timestamp_ms, gpu.engine_video_encode, false);
+        let ded_pct = if gpu.vram_total_bytes > 0 {
+            ((gpu.vram_used_bytes as f64 / gpu.vram_total_bytes as f64) * 100.0).clamp(0.0, 100.0)
+                as f32
+        } else {
+            0.0
+        };
+        let shared_pct = if gpu.shared_vram_total_bytes > 0 {
+            ((gpu.shared_vram_used_bytes as f64 / gpu.shared_vram_total_bytes as f64) * 100.0)
+                .clamp(0.0, 100.0) as f32
+        } else {
+            0.0
+        };
+        self.dedicated_vram_pct
+            .push_at(timestamp_ms, ded_pct, false);
+        self.shared_vram_pct
+            .push_at(timestamp_ms, shared_pct, false);
+    }
+}
+
 #[derive(Clone, Default)]
 /// Latest published [`SystemSnapshot`] shared between the collector thread and UI thread.
 pub struct SharedSnapshot {
@@ -767,6 +806,7 @@ pub struct AppState {
     pub net_all_history: NetworkHistory,
     pub gpu_history: RingBuffer<60>,
     pub gpu_histories: HashMap<u64, RingBuffer<60>>,
+    pub gpu_detail_histories: HashMap<u64, GpuEngineHistories>,
     pub npu_history: RingBuffer<60>,
     pub npu_histories: HashMap<u64, RingBuffer<60>>,
     pub disk_histories: HashMap<String, RingBuffer<60>>,
@@ -817,6 +857,7 @@ impl AppState {
             net_all_history: NetworkHistory::default(),
             gpu_history: RingBuffer::new(),
             gpu_histories: HashMap::new(),
+            gpu_detail_histories: HashMap::new(),
             npu_history: RingBuffer::new(),
             npu_histories: HashMap::new(),
             disk_histories: HashMap::new(),
@@ -1166,6 +1207,20 @@ impl AppState {
         &self.gpu_history
     }
 
+    pub fn active_gpu_detail_history(&self) -> Option<&GpuEngineHistories> {
+        if let Some(luid) = self.selected_gpu_luid
+            && let Some(hist) = self.gpu_detail_histories.get(&luid)
+        {
+            return Some(hist);
+        }
+        let primary_luid = self
+            .latest
+            .as_ref()
+            .and_then(|s| s.summary.gpus.first())
+            .map(|g| g.luid)?;
+        self.gpu_detail_histories.get(&primary_luid)
+    }
+
     pub fn active_npu_history(&self) -> &RingBuffer<60> {
         if let Some(luid) = self.selected_npu_luid
             && let Some(ring) = self.npu_histories.get(&luid)
@@ -1300,12 +1355,18 @@ impl AppState {
             }
             self.gpu_histories
                 .retain(|luid, _| summary.gpus.iter().any(|g| g.luid == *luid));
+            self.gpu_detail_histories
+                .retain(|luid, _| summary.gpus.iter().any(|g| g.luid == *luid));
             for gpu in &summary.gpus {
                 self.gpu_histories.entry(gpu.luid).or_default().push_at(
                     now,
                     gpu.utilization_percent,
                     false,
                 );
+                self.gpu_detail_histories
+                    .entry(gpu.luid)
+                    .or_default()
+                    .push(now, gpu);
             }
             let primary_npu_util = summary.npus.first().map_or(0.0, |n| n.utilization_percent);
             self.npu_history.push_at(now, primary_npu_util, false);

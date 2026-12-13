@@ -1565,6 +1565,22 @@ string_group! {
         pub smart_read_prefix: &'static str,
         pub smart_write_prefix: &'static str,
         pub smart_errors_suffix: &'static str,
+        pub gpu_engine_3d: &'static str,
+        pub gpu_engine_copy: &'static str,
+        pub gpu_engine_video_decode: &'static str,
+        pub gpu_engine_video_encode: &'static str,
+        pub gpu_dedicated_mem: &'static str,
+        pub gpu_shared_mem: &'static str,
+        pub gpu_spec_temp: &'static str,
+        pub gpu_spec_max_temp: &'static str,
+        pub gpu_spec_core_clock: &'static str,
+        pub gpu_spec_max_clock: &'static str,
+        pub gpu_spec_mem_clock: &'static str,
+        pub gpu_spec_power: &'static str,
+        pub gpu_spec_driver_ver: &'static str,
+        pub gpu_spec_driver_date: &'static str,
+        pub gpu_spec_directx: &'static str,
+        pub gpu_spec_engines: &'static str,
     }
 }
 
