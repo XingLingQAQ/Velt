@@ -455,7 +455,7 @@ pub(crate) struct D3dkmtAdapterType {
 impl D3dkmtAdapterType {
     pub(crate) const RENDER_SUPPORTED: u32 = 1 << 0;
     pub(crate) const SOFTWARE_DEVICE: u32 = 1 << 2;
-    pub(crate) const INDIRECT_DISPLAY_DEVICE: u32 = 1 << 8;
+    pub(crate) const INDIRECT_DISPLAY_DEVICE: u32 = 1 << 6;
 
     pub(crate) fn should_exclude(self) -> bool {
         (self.value & Self::SOFTWARE_DEVICE) != 0
@@ -865,20 +865,6 @@ pub(crate) fn deduplicate_gpu_adapters(adapters: Vec<GpuAdapterInfo>) -> Vec<Gpu
             if existing.vendor_id == candidate.vendor_id
                 && let (Some(a), Some(b)) = (existing_trusted_pci, cand_trusted_pci)
                 && a == b
-            {
-                return true;
-            }
-            // Safe fallback: when at least one entry lacks a trusted PCI address,
-            // merge identical hardware identities so virtual/mirror LUIDs cannot duplicate,
-            // while preserving genuine multi-GPU setups with distinct trusted PCI addresses.
-            if existing.vendor_id != 0
-                && existing.device_id != 0
-                && existing.vendor_id == candidate.vendor_id
-                && existing.device_id == candidate.device_id
-                && existing.subsys_id == candidate.subsys_id
-                && existing.revision == candidate.revision
-                && existing.dedicated_vram_bytes == candidate.dedicated_vram_bytes
-                && !(existing_trusted_pci.is_some() && cand_trusted_pci.is_some())
             {
                 return true;
             }
@@ -1308,33 +1294,43 @@ fn normalize_gpu_name(s: &str) -> String {
         .replace("geforce ", "")
 }
 
+fn nvml_pci_conflicts(adapter: &GpuAdapterInfo, device: &NvmlDevice) -> bool {
+    let Some(pci) = adapter.pci_addr.filter(|p| p.is_trusted()) else {
+        return false;
+    };
+    let Some(dev_pci) = device.pci_bus_device else {
+        return false;
+    };
+    (pci.bus, pci.device) != dev_pci
+}
+
 /// Assigns at most one NVML device index to each NVIDIA adapter:
 /// 1. Exact PCI (bus, device) match (strict 1-to-1).
-/// 2. Exact normalized name match only when both sides are uniquely named (strict 1-to-1).
-/// 3. Single remaining NVIDIA adapter + single remaining NVML device fallback.
+/// 2. Exact normalized name match only when both sides are uniquely named and PCI does not conflict.
+/// 3. Single remaining NVIDIA adapter + single remaining NVML device fallback when PCI does not conflict.
 fn assign_nvml_devices(adapters: &[GpuAdapterInfo], devices: &[NvmlDevice]) -> Vec<Option<usize>> {
     let mut assigned = vec![None; adapters.len()];
     let mut used = vec![false; devices.len()];
 
-    // Pass 1: trusted PCI (bus, device) match.
+    // Pass 1: trusted PCI (bus, device) match (strictly unique).
     for (ai, adapter) in adapters.iter().enumerate() {
         if adapter.vendor_id != 0x10DE {
             continue;
         }
-        let Some(pci) = adapter.pci_addr else {
+        let Some(pci) = adapter.pci_addr.filter(|p| p.is_trusted()) else {
             continue;
         };
-        if let Some((di, _)) = devices
+        let mut matches = devices
             .iter()
             .enumerate()
-            .find(|&(di, d)| !used[di] && d.pci_bus_device == Some((pci.bus, pci.device)))
-        {
+            .filter(|&(di, d)| !used[di] && d.pci_bus_device == Some((pci.bus, pci.device)));
+        if let (Some((di, _)), None) = (matches.next(), matches.next()) {
             assigned[ai] = Some(di);
             used[di] = true;
         }
     }
 
-    // Pass 2: strict 1-to-1 normalized exact name match (no fuzzy substrings, no duplicate-name cross-binding).
+    // Pass 2: strict 1-to-1 normalized exact name match (no fuzzy substrings, no duplicate-name or PCI-conflict cross-binding).
     let norm_adapters: Vec<String> = adapters
         .iter()
         .map(|a| normalize_gpu_name(&a.name))
@@ -1362,20 +1358,26 @@ fn assign_nvml_devices(adapters: &[GpuAdapterInfo], devices: &[NvmlDevice]) -> V
         if matching_adapters != 1 {
             continue;
         }
-        let mut matching_devices =
-            (0..devices.len()).filter(|&di| !used[di] && norm_devices[di] == *target);
+        let mut matching_devices = (0..devices.len()).filter(|&di| {
+            !used[di]
+                && norm_devices[di] == *target
+                && !nvml_pci_conflicts(&adapters[ai], &devices[di])
+        });
         if let (Some(di), None) = (matching_devices.next(), matching_devices.next()) {
             assigned[ai] = Some(di);
             used[di] = true;
         }
     }
 
-    // Pass 3: single unbound NVIDIA adapter + single unbound NVML device.
+    // Pass 3: single unbound NVIDIA adapter + single unbound NVML device (only without known PCI conflict).
     let unbound_adapters: Vec<usize> = (0..adapters.len())
         .filter(|&i| adapters[i].vendor_id == 0x10DE && assigned[i].is_none())
         .collect();
     let unbound_devices: Vec<usize> = (0..devices.len()).filter(|&di| !used[di]).collect();
-    if unbound_adapters.len() == 1 && unbound_devices.len() == 1 {
+    if unbound_adapters.len() == 1
+        && unbound_devices.len() == 1
+        && !nvml_pci_conflicts(&adapters[unbound_adapters[0]], &devices[unbound_devices[0]])
+    {
         assigned[unbound_adapters[0]] = Some(unbound_devices[0]);
     }
 
@@ -2623,30 +2625,30 @@ mod tests {
         assert_eq!(KMTQAITYPE_ADAPTERADDRESS, 6);
         assert_eq!(KMTQAITYPE_ADAPTERTYPE, 15);
 
-        // Normal hardware render GPU: RenderSupported = 1, SoftwareDevice = 0, IndirectDisplay = 0
-        assert!(
-            !D3dkmtAdapterType {
-                value: D3dkmtAdapterType::RENDER_SUPPORTED,
-            }
-            .should_exclude()
-        );
-        // Indirect Display Device (IDD virtual/mirror adapter)
-        assert!(
-            D3dkmtAdapterType {
-                value: D3dkmtAdapterType::RENDER_SUPPORTED
-                    | D3dkmtAdapterType::INDIRECT_DISPLAY_DEVICE,
-            }
-            .should_exclude()
-        );
-        // Software adapter
-        assert!(
-            D3dkmtAdapterType {
-                value: D3dkmtAdapterType::RENDER_SUPPORTED | D3dkmtAdapterType::SOFTWARE_DEVICE,
-            }
-            .should_exclude()
-        );
+        // Literal WDK _D3DKMT_ADAPTERTYPE bitmask assertions (d3dkmthk.h)
+        assert_eq!(D3dkmtAdapterType::RENDER_SUPPORTED, 0x0001);
+        assert_eq!(D3dkmtAdapterType::SOFTWARE_DEVICE, 0x0004);
+        assert_eq!(D3dkmtAdapterType::INDIRECT_DISPLAY_DEVICE, 0x0040);
+
+        // Real-world hardware masks from Issue #25:
+        // NVIDIA GeForce RTX 3050 Ti Laptop GPU (has bit 8 ACGSupported, bit 6 = 0): MUST KEEP
+        assert!(!D3dkmtAdapterType { value: 0x2313 }.should_exclude());
+        // Intel UHD Graphics (has bit 8 ACGSupported, bit 6 = 0): MUST KEEP
+        assert!(!D3dkmtAdapterType { value: 0x232B }.should_exclude());
+        // Duplicate Intel UHD Graphics virtual/indirect entry (bit 6 = 1, bit 0 = 0): MUST EXCLUDE
+        assert!(D3dkmtAdapterType { value: 0x0342 }.should_exclude());
+        // Microsoft Basic Render Driver (bit 2 SoftwareDevice = 1): MUST EXCLUDE
+        assert!(D3dkmtAdapterType { value: 0x0105 }.should_exclude());
+
+        // Isolated bit 6 (IndirectDisplayDevice) vs bit 8 (ACGSupported) with RenderSupported = 1
+        assert!(!D3dkmtAdapterType { value: 0x0101 }.should_exclude());
+        assert!(D3dkmtAdapterType { value: 0x0041 }.should_exclude());
+        // HybridDiscrete (bit 4) and HybridIntegrated (bit 5) with RenderSupported = 1: MUST KEEP
+        assert!(!D3dkmtAdapterType { value: 0x0011 }.should_exclude());
+        assert!(!D3dkmtAdapterType { value: 0x0021 }.should_exclude());
         // Non-render display-only adapter
-        assert!(D3dkmtAdapterType { value: 0 }.should_exclude());
+        assert!(D3dkmtAdapterType { value: 0x0000 }.should_exclude());
+        assert!(D3dkmtAdapterType { value: 0x0002 }.should_exclude());
 
         // Remote DXGI adapter flag (DXGI_ADAPTER_FLAG_REMOTE = 1)
         assert!(is_software_adapter(
@@ -2658,8 +2660,27 @@ mod tests {
     }
 
     #[test]
-    fn deduplicates_missing_pci_ghosts_while_preserving_dual_pci_gpus() {
-        let ghost_entries = vec![
+    fn deduplicate_preserves_igpu_and_distinct_missing_pci_gpus() {
+        // iGPU-only with PCI 00:02.0 and 0 dedicated VRAM (UMA) must be preserved with trusted PCI
+        let igpu_only = deduplicate_gpu_adapters(vec![GpuAdapterInfo {
+            name: "Intel(R) UHD Graphics".to_owned(),
+            vendor_id: 0x8086,
+            device_id: 0x9A60,
+            dedicated_vram_bytes: 0,
+            shared_vram_total_bytes: 8 * 1024 * 1024 * 1024,
+            luid_low: 0x4001,
+            pci_addr: Some(PciAddress {
+                bus: 0,
+                device: 2,
+                function: 0,
+            }),
+            ..Default::default()
+        }]);
+        assert_eq!(igpu_only.len(), 1);
+        assert!(igpu_only[0].pci_addr.is_some_and(PciAddress::is_trusted));
+
+        // Two identical physical GPUs where one lacks a trusted PCI address must NOT be merged
+        let dual_missing_pci = vec![
             GpuAdapterInfo {
                 name: "NVIDIA GeForce RTX 5060".to_owned(),
                 vendor_id: 0x10DE,
@@ -2676,7 +2697,6 @@ mod tests {
                 }),
                 ..Default::default()
             },
-            // Ghost duplicate with missing PCI address
             GpuAdapterInfo {
                 name: "NVIDIA GeForce RTX 5060".to_owned(),
                 vendor_id: 0x10DE,
@@ -2689,37 +2709,33 @@ mod tests {
                 pci_addr: None,
                 ..Default::default()
             },
-            // Ghost duplicate with untrusted 0:0:0 PCI address
-            GpuAdapterInfo {
-                name: "NVIDIA GeForce RTX 5060".to_owned(),
-                vendor_id: 0x10DE,
-                device_id: 0x2D05,
-                subsys_id: 0x89AB_1043,
-                revision: 0xA1,
-                dedicated_vram_bytes: 8 * 1024 * 1024 * 1024,
-                shared_vram_total_bytes: 16 * 1024 * 1024 * 1024,
-                luid_low: 0x3003,
-                pci_addr: Some(PciAddress {
-                    bus: 0,
-                    device: 0,
-                    function: 0,
-                }),
-                ..Default::default()
-            },
         ];
-        let deduped = deduplicate_gpu_adapters(ghost_entries);
-        assert_eq!(deduped.len(), 1);
-        assert!(deduped[0].matches_luid(0, 0x3001));
-        assert!(deduped[0].matches_luid(0, 0x3002));
-        assert!(deduped[0].matches_luid(0, 0x3003));
-        assert_eq!(
-            deduped[0].pci_addr,
-            Some(PciAddress {
+        let deduped = deduplicate_gpu_adapters(dual_missing_pci);
+        assert_eq!(deduped.len(), 2);
+        assert!(deduped.iter().any(|g| g.matches_luid(0, 0x3001)));
+        assert!(deduped.iter().any(|g| g.matches_luid(0, 0x3002)));
+    }
+
+    #[test]
+    fn nvml_assignment_never_overrides_conflicting_pci_addresses() {
+        let adapters = vec![GpuAdapterInfo {
+            name: "NVIDIA GeForce RTX 4090".to_owned(),
+            vendor_id: 0x10DE,
+            luid_low: 0x5001,
+            pci_addr: Some(PciAddress {
                 bus: 1,
                 device: 0,
                 function: 0,
-            })
-        );
+            }),
+            ..Default::default()
+        }];
+        let devices = vec![NvmlDevice {
+            handle: std::ptr::null_mut(),
+            name: "NVIDIA GeForce RTX 4090".to_owned(),
+            pci_bus_device: Some((2, 0)),
+        }];
+        let assigned = assign_nvml_devices(&adapters, &devices);
+        assert_eq!(assigned, vec![None]);
     }
 
     #[test]
