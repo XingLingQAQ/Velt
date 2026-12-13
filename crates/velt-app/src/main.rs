@@ -6267,6 +6267,7 @@ mod tests {
 
     fn input_window() -> windows::core::Result<(VeltApp, InputWindow)> {
         use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, WS_POPUP};
+        velt_core::i18n::set_current_lang(velt_core::i18n::ResolvedLang::ZhCn);
         let mut app = VeltApp::new_with_environment(None, None, None, None, false);
         app.input_probe = Some(InputProbe::default());
         let mut ui = VeltUi::new(96)?;
@@ -7468,6 +7469,7 @@ mod tests {
 
     #[test]
     fn meter_fix_history_slot_and_menu_distinguish_unknown_from_idle() {
+        velt_core::i18n::set_current_lang(velt_core::i18n::ResolvedLang::ZhCn);
         let mut summary = velt_core::SystemSummary {
             telemetry_pending: true,
             ..Default::default()
@@ -7681,6 +7683,7 @@ mod tests {
             let mut st = app.pill_shared.borrow_mut();
             st.data_dir = Some(dir.clone());
             st.apply_loaded_settings(velt_core::load_settings_checked_from(&path));
+            velt_core::i18n::set_current_lang(velt_core::i18n::ResolvedLang::ZhCn);
             st.settings.accent_color = 3;
             st.save_settings();
             assert!(st.settings_dirty && st.settings_warning().is_some());
@@ -7931,6 +7934,7 @@ mod tests {
 
     #[test]
     fn isolated_startup_reports_failures_without_silent_recovery() {
+        velt_core::i18n::set_current_lang(velt_core::i18n::ResolvedLang::ZhCn);
         assert!(
             startup_error_message("example", false, || panic!(), || panic!()).contains("example")
         );

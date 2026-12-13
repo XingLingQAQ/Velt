@@ -110,7 +110,7 @@ fn retry_partial_publication_keeps_both_images_and_the_original_intent() {
             Err(PublicationError::Uncertain("injected".into()))
         })
         .unwrap_err();
-        assert!(error.contains("登记未能完整核验"));
+        assert!(error.contains(crate::i18n::strings().maint_reg_uncertain_prefix));
         assert!(retry::pending(&f.dir).unwrap());
         assert_eq!(fs::read(&f.app).unwrap(), NEXT[0]);
         assert_eq!(fs::read(&f.helper).unwrap(), NEXT[1]);
