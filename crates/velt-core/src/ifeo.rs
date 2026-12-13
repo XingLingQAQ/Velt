@@ -1,12 +1,14 @@
 //! Full-path ownership checks for the Task Manager debugger registration.
 
+use std::borrow::Cow;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::AsRawHandle;
 
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{ERROR_CANTWRITE, HANDLE};
 use windows::Win32::Security::{TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::Registry::{
-    HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_EXPAND_SZ, REG_SZ, RegDeleteValueW,
+    HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, KEY_WOW64_64KEY, REG_EXPAND_SZ,
+    REG_SAM_FLAGS, REG_SZ, RegDeleteValueW,
 };
 use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::core::{PCWSTR, w};
@@ -19,6 +21,12 @@ const TASKMGR_IFEO: PCWSTR = w!(
     "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\taskmgr.exe"
 );
 const IFEO_TASKMGR_ARG: &str = "--ifeo-taskmgr";
+const IFEO_LEGACY_ARGS: &[&str] = &[IFEO_TASKMGR_ARG, "--from-taskmgr"];
+const IFEO_READ_ACCESS: REG_SAM_FLAGS = REG_SAM_FLAGS(KEY_QUERY_VALUE.0 | KEY_WOW64_64KEY.0);
+const IFEO_WRITE_ACCESS: REG_SAM_FLAGS =
+    REG_SAM_FLAGS(KEY_QUERY_VALUE.0 | KEY_SET_VALUE.0 | KEY_WOW64_64KEY.0);
+
+pub const IFEO_VERIFY_FAILED_WIN32: u32 = ERROR_CANTWRITE.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IfeoRemoveOutcome {
@@ -44,7 +52,7 @@ pub fn is_elevated() -> bool {
 }
 
 fn query_ifeo_debugger() -> Option<String> {
-    let key = RegistryKey::open(HKEY_LOCAL_MACHINE, TASKMGR_IFEO, KEY_QUERY_VALUE)
+    let key = RegistryKey::open(HKEY_LOCAL_MACHINE, TASKMGR_IFEO, IFEO_READ_ACCESS)
         .ok()
         .flatten()?;
     let (reg_type, data) = key.value("Debugger").ok().flatten()?;
@@ -64,25 +72,54 @@ pub fn is_taskmgr_replaced() -> bool {
     debugger_matches(&debugger, &exe.to_string_lossy())
 }
 
+fn normalize_ifeo_path(path: &str) -> Cow<'_, str> {
+    let stripped = path
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| path.strip_prefix(r"\\?\unc\"))
+        .map(|rest| format!(r"\\{rest}"))
+        .or_else(|| {
+            path.strip_prefix(r"\\?\")
+                .filter(|rest| {
+                    let bytes = rest.as_bytes();
+                    bytes.len() >= 3
+                        && bytes[0].is_ascii_alphabetic()
+                        && bytes[1] == b':'
+                        && (bytes[2] == b'\\' || bytes[2] == b'/')
+                })
+                .map(str::to_owned)
+        });
+    match stripped {
+        Some(s) if s.contains('/') => Cow::Owned(s.replace('/', "\\")),
+        Some(s) => Cow::Owned(s),
+        None if path.contains('/') => Cow::Owned(path.replace('/', "\\")),
+        None => Cow::Borrowed(path),
+    }
+}
+
 fn parse_ifeo_debugger_exe(debugger: &str) -> Option<&str> {
     let mut rest = debugger.trim();
-    if rest.len() > IFEO_TASKMGR_ARG.len() {
-        let split = rest.len() - IFEO_TASKMGR_ARG.len();
-        if rest.is_char_boundary(split)
-            && rest[split..].eq_ignore_ascii_case(IFEO_TASKMGR_ARG)
-            && rest[..split].ends_with(char::is_whitespace)
-        {
-            rest = rest[..split].trim_end();
+    for arg in IFEO_LEGACY_ARGS {
+        if rest.len() > arg.len() {
+            let split = rest.len() - arg.len();
+            if rest.is_char_boundary(split)
+                && rest[split..].eq_ignore_ascii_case(arg)
+                && rest[..split].ends_with(char::is_whitespace)
+            {
+                rest = rest[..split].trim_end();
+                break;
+            }
         }
     }
     let path = rest
         .strip_prefix('"')
         .and_then(|inner| inner.strip_suffix('"'))
-        .unwrap_or(rest);
-    if path.is_empty()
-        || path.contains(['"', '\0', '\r', '\n'])
-        || !std::path::Path::new(path).is_absolute()
-    {
+        .unwrap_or(rest)
+        .trim();
+    if path.is_empty() || path.contains(['"', '\0', '\r', '\n']) {
+        return None;
+    }
+    let normalized = normalize_ifeo_path(path);
+    if !std::path::Path::new(normalized.as_ref()).is_absolute() {
         return None;
     }
     Some(path)
@@ -96,8 +133,10 @@ fn is_velt_portable_filename(name: &str) -> bool {
 }
 
 fn same_dir_portable_sibling(debugger_exe: &str, current_exe: &str) -> bool {
-    let dbg_path = std::path::Path::new(debugger_exe);
-    let cur_path = std::path::Path::new(current_exe);
+    let dbg_norm = normalize_ifeo_path(debugger_exe);
+    let cur_norm = normalize_ifeo_path(current_exe);
+    let dbg_path = std::path::Path::new(dbg_norm.as_ref());
+    let cur_path = std::path::Path::new(cur_norm.as_ref());
     let (Some(dbg_dir), Some(cur_dir)) = (dbg_path.parent(), cur_path.parent()) else {
         return false;
     };
@@ -115,19 +154,24 @@ fn same_dir_portable_sibling(debugger_exe: &str, current_exe: &str) -> bool {
 }
 
 fn debugger_matches(debugger: &str, exe: &str) -> bool {
-    std::path::Path::new(exe).is_absolute()
-        && parse_ifeo_debugger_exe(debugger).is_some_and(|path| path.eq_ignore_ascii_case(exe))
+    let norm_exe = normalize_ifeo_path(exe);
+    std::path::Path::new(norm_exe.as_ref()).is_absolute()
+        && parse_ifeo_debugger_exe(debugger)
+            .is_some_and(|path| normalize_ifeo_path(path).eq_ignore_ascii_case(norm_exe.as_ref()))
 }
 
 fn debugger_owned_or_portable_sibling(debugger: &str, current_exe: &str) -> bool {
-    std::path::Path::new(current_exe).is_absolute()
+    let norm_cur = normalize_ifeo_path(current_exe);
+    std::path::Path::new(norm_cur.as_ref()).is_absolute()
         && parse_ifeo_debugger_exe(debugger).is_some_and(|path| {
-            path.eq_ignore_ascii_case(current_exe) || same_dir_portable_sibling(path, current_exe)
+            normalize_ifeo_path(path).eq_ignore_ascii_case(norm_cur.as_ref())
+                || same_dir_portable_sibling(path, current_exe)
         })
 }
 
 fn format_ifeo_debugger(exe: &str) -> String {
-    format!("\"{exe}\" {IFEO_TASKMGR_ARG}")
+    let clean = normalize_ifeo_path(exe);
+    format!("\"{clean}\" {IFEO_TASKMGR_ARG}")
 }
 
 pub fn needs_ifeo_sync(debugger: &str, current_exe: &str) -> bool {
@@ -167,33 +211,30 @@ fn classify_remove_existing(existing: Option<(u32, &str)>, current_exe: &str) ->
 
 pub fn remove_taskmgr_replacement() -> Result<IfeoRemoveOutcome, CoreError> {
     let exe = std::env::current_exe().map_err(io_error)?;
-    let Some(key) = RegistryKey::open(
-        HKEY_LOCAL_MACHINE,
-        TASKMGR_IFEO,
-        KEY_QUERY_VALUE | KEY_SET_VALUE,
-    )?
-    else {
+    let exe_str = exe.to_string_lossy();
+    let Some(key) = RegistryKey::open(HKEY_LOCAL_MACHINE, TASKMGR_IFEO, IFEO_WRITE_ACCESS)? else {
         return Ok(IfeoRemoveOutcome::Missing);
     };
     let Some((kind, data)) = key.value("Debugger")? else {
         return Ok(IfeoRemoveOutcome::Missing);
     };
     let decoded = decode_string(&data);
-    if classify_remove_existing(Some((kind.0, &decoded)), &exe.to_string_lossy())
-        != IfeoRemoveOutcome::Removed
-    {
+    if classify_remove_existing(Some((kind.0, &decoded)), &exe_str) != IfeoRemoveOutcome::Removed {
         return Ok(IfeoRemoveOutcome::Foreign);
     }
     // SAFETY: key has set-value access and the value name is static NUL-terminated UTF-16.
     let status = unsafe { RegDeleteValueW(key.0, w!("Debugger")) };
     if registry::is_missing(status) {
-        Ok(IfeoRemoveOutcome::Missing)
-    } else {
-        status
-            .ok()
-            .map(|()| IfeoRemoveOutcome::Removed)
-            .map_err(|_| registry::error(status))
+        return Ok(IfeoRemoveOutcome::Missing);
     }
+    status.ok().map_err(|_| registry::error(status))?;
+    drop(key);
+    if query_ifeo_debugger()
+        .is_some_and(|remaining| debugger_owned_or_portable_sibling(&remaining, &exe_str))
+    {
+        return Err(CoreError::Win32(IFEO_VERIFY_FAILED_WIN32));
+    }
+    Ok(IfeoRemoveOutcome::Removed)
 }
 
 pub fn set_taskmgr_replacement(enable: bool) -> Result<(), CoreError> {
@@ -203,24 +244,29 @@ pub fn set_taskmgr_replacement(enable: bool) -> Result<(), CoreError> {
     }
     let exe = std::env::current_exe().map_err(io_error)?;
     let exe_str = exe.to_string_lossy();
+    let clean_exe = normalize_ifeo_path(&exe_str);
     // IFEO's Debugger is a command line; quote paths containing spaces and pass --ifeo-taskmgr.
-    let data: Vec<_> = [b'"' as u16]
-        .into_iter()
-        .chain(exe.as_os_str().encode_wide())
-        .chain("\" --ifeo-taskmgr".encode_utf16())
+    let formatted = format_ifeo_debugger(&clean_exe);
+    let data: Vec<_> = std::ffi::OsStr::new(&formatted)
+        .encode_wide()
         .chain(Some(0))
         .flat_map(u16::to_le_bytes)
         .collect();
-    let key = RegistryKey::create(HKEY_LOCAL_MACHINE, TASKMGR_IFEO)?;
-    if let Some((kind, data)) = key.value("Debugger")?
+    let key = RegistryKey::create_with_access(HKEY_LOCAL_MACHINE, TASKMGR_IFEO, IFEO_WRITE_ACCESS)?;
+    if let Some((kind, existing_data)) = key.value("Debugger")?
         && (kind != REG_SZ && kind != REG_EXPAND_SZ
-            || !debugger_owned_or_portable_sibling(&decode_string(&data), &exe_str))
+            || !debugger_owned_or_portable_sibling(&decode_string(&existing_data), &exe_str))
     {
         return Err(CoreError::Win32(
             windows::Win32::Foundation::ERROR_ALREADY_EXISTS.0,
         ));
     }
-    key.set_value("Debugger", REG_SZ, &data)
+    key.set_value("Debugger", REG_SZ, &data)?;
+    drop(key);
+    if !query_ifeo_debugger().is_some_and(|readback| debugger_matches(&readback, &exe_str)) {
+        return Err(CoreError::Win32(IFEO_VERIFY_FAILED_WIN32));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

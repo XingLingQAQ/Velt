@@ -16,23 +16,24 @@ use velt_core::Fixed;
 use worker::QueryWorker;
 
 use velt_core::{
-    CloseBehavior, CoreError, DiskSmartHealth, HistoryPoint, HistoryStore, IconPixels,
-    IfeoRemoveOutcome, MAX_CLEAN_LOG_ENTRIES, MemoryCleanLogEntry, MemoryCleanMode,
-    MemoryCleanReport, MemoryCleanTargets, PaletteCommand, ReleaseInfo, RuleEvaluator, ServiceInfo,
-    ServiceOp, TaskbarDockSide, TrustReport, UpdatePolicy, VeltSettings, WaitChainReport,
-    WatchdogRule, analyze_process_wait_chain, check_latest_release, clean_system_memory,
-    clean_system_memory_with_targets, download_and_apply_update, extract_exe_icon,
-    find_lockers_for_paths, flush_dns_cache, inspect_process, inspect_process_for_instance,
-    inspect_process_handles_for_instance, inspect_process_modules_for_instance,
-    inspect_process_threads_for_instance, is_elevated, is_taskmgr_replaced, list_listening_ports,
-    list_services, list_startup_items, list_user_sessions, load_clean_history, load_rules,
-    normalize_lock_path, now_unix_secs, parse_lock_paths, parse_palette_command,
-    parse_physical_drive_index, query_disk_smart_health, query_memory_overview,
-    query_system_dark_mode, query_system_taskbar_dark_mode, remove_taskmgr_replacement,
-    restart_service, resume_process_for_instance, save_clean_history, save_rules, start_service,
-    stop_service, suspend_process_for_instance, sync_run_at_startup_if_needed,
-    sync_taskmgr_replacement_if_needed, terminate_process_for_instance, top5_from_processes,
-    trim_current_working_set, verify_process_trust,
+    CloseBehavior, CoreError, DiskSmartHealth, HistoryPoint, HistoryStore,
+    IFEO_VERIFY_FAILED_WIN32, IconPixels, IfeoRemoveOutcome, MAX_CLEAN_LOG_ENTRIES,
+    MemoryCleanLogEntry, MemoryCleanMode, MemoryCleanReport, MemoryCleanTargets, PaletteCommand,
+    ReleaseInfo, RuleEvaluator, ServiceInfo, ServiceOp, TaskbarDockSide, TrustReport, UpdatePolicy,
+    VeltSettings, WaitChainReport, WatchdogRule, analyze_process_wait_chain, check_latest_release,
+    clean_system_memory, clean_system_memory_with_targets, download_and_apply_update,
+    extract_exe_icon, find_lockers_for_paths, flush_dns_cache, inspect_process,
+    inspect_process_for_instance, inspect_process_handles_for_instance,
+    inspect_process_modules_for_instance, inspect_process_threads_for_instance, is_elevated,
+    is_taskmgr_replaced, list_listening_ports, list_services, list_startup_items,
+    list_user_sessions, load_clean_history, load_rules, normalize_lock_path, now_unix_secs,
+    parse_lock_paths, parse_palette_command, parse_physical_drive_index, query_disk_smart_health,
+    query_memory_overview, query_system_dark_mode, query_system_taskbar_dark_mode,
+    remove_taskmgr_replacement, restart_service, resume_process_for_instance, save_clean_history,
+    save_rules, set_taskmgr_replacement, start_service, stop_service, suspend_process_for_instance,
+    sync_run_at_startup_if_needed, sync_taskmgr_replacement_if_needed,
+    terminate_process_for_instance, top5_from_processes, trim_current_working_set,
+    verify_process_trust,
 };
 use velt_state::{AppState, CollectorLoop, DrawerTab, SharedSnapshot, ViewMode};
 use velt_ui::menu::{POPUP_MENU_WIDTH, PopupMenuEntry, PopupMenuView};
@@ -58,11 +59,11 @@ use velt_win32::{
     pick_open_json_dialog, pick_save_csv_dialog, pick_save_json_dialog, pick_startup_file_dialog,
     post_deferred_init, post_icon_ready, post_snapshot_ready, query_taskbar_edge,
     read_from_clipboard_checked, relaunch_elevated_with_args, release_capture, resize_pill_window,
-    restore_and_focus_window, run_window, set_animation_timer, set_capture, set_caret_timer,
-    set_pill_click_through, set_pill_opacity, set_pill_visible, set_window_dark_mode,
-    set_window_topmost, show_message_box, show_popup_menu, sync_floating_pill_position,
-    sync_pill_exact_rect, toggle_main_window_visibility, toggle_maximize_window,
-    update_tray_icon_metrics,
+    restore_and_focus_window, run_elevated_helper_and_wait, run_window, set_animation_timer,
+    set_capture, set_caret_timer, set_pill_click_through, set_pill_opacity, set_pill_visible,
+    set_window_dark_mode, set_window_topmost, show_message_box, show_popup_menu,
+    sync_floating_pill_position, sync_pill_exact_rect, toggle_main_window_visibility,
+    toggle_maximize_window, update_tray_icon_metrics,
 };
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
@@ -2644,6 +2645,10 @@ impl VeltApp {
         }
         if entering_settings {
             self.refresh_autostart_settings();
+            if let Some(ui) = &mut self.ui {
+                ui.ifeo_enabled = is_taskmgr_replaced();
+                ui.is_elevated = is_elevated();
+            }
         }
         self.refresh_tab_data();
         self.sync_port_collection();
@@ -5871,10 +5876,17 @@ fn resolve_process_path(pid: u32, cached_path: String) -> String {
     }
 }
 
+pub(crate) const IFEO_HELPER_EXIT_OK: u32 = 0;
+pub(crate) const IFEO_HELPER_EXIT_ERROR: u32 = 1;
+pub(crate) const IFEO_HELPER_EXIT_FOREIGN: u32 = 3;
+pub(crate) const IFEO_HELPER_EXIT_ACCESS_DENIED: u32 = 4;
+pub(crate) const IFEO_HELPER_EXIT_VERIFY_FAILED: u32 = 5;
+
 #[derive(Debug, Default, PartialEq, Eq)]
 struct LaunchArgs {
     recover_taskmgr: bool,
     ifeo_taskmgr: bool,
+    set_ifeo: Option<bool>,
     no_elevate: bool,
     from_installer: bool,
     start_minimized: bool,
@@ -5932,6 +5944,14 @@ fn parse_launch_args<I: IntoIterator<Item = String>>(args: I) -> Result<LaunchAr
         };
         match flag.as_str() {
             "--recover-taskmgr" => out.recover_taskmgr = true,
+            "--set-ifeo" => {
+                let raw = value()?;
+                out.set_ifeo = Some(match raw.trim().to_ascii_lowercase().as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err(s.app.cli_taskmgr_invalid_arg),
+                });
+            }
             "--ifeo-taskmgr" => {
                 if seen.len() != 1 {
                     return Err(s.app.cli_taskmgr_mix_error);
@@ -5980,6 +6000,9 @@ fn parse_launch_args<I: IntoIterator<Item = String>>(args: I) -> Result<LaunchAr
     }
     if out.recover_taskmgr && seen.len() != 1 {
         return Err(s.app.cli_recover_must_be_alone);
+    }
+    if out.set_ifeo.is_some() && seen.len() != 1 {
+        return Err(s.app.cli_taskmgr_mix_error);
     }
     Ok(out)
 }
@@ -6102,6 +6125,42 @@ fn format_takeover_args(
     args
 }
 
+fn run_set_ifeo_helper(enable: bool) -> u32 {
+    if enable {
+        match set_taskmgr_replacement(true) {
+            Ok(()) if is_taskmgr_replaced() => IFEO_HELPER_EXIT_OK,
+            Ok(()) => IFEO_HELPER_EXIT_VERIFY_FAILED,
+            Err(CoreError::AccessDenied) => IFEO_HELPER_EXIT_ACCESS_DENIED,
+            Err(CoreError::Win32(code))
+                if code == windows::Win32::Foundation::ERROR_ALREADY_EXISTS.0 =>
+            {
+                IFEO_HELPER_EXIT_FOREIGN
+            }
+            Err(CoreError::Win32(code)) if code == IFEO_VERIFY_FAILED_WIN32 => {
+                IFEO_HELPER_EXIT_VERIFY_FAILED
+            }
+            Err(_) => IFEO_HELPER_EXIT_ERROR,
+        }
+    } else {
+        match remove_taskmgr_replacement() {
+            Ok(IfeoRemoveOutcome::Foreign) => IFEO_HELPER_EXIT_FOREIGN,
+            Ok(IfeoRemoveOutcome::Removed | IfeoRemoveOutcome::Missing)
+                if !is_taskmgr_replaced() =>
+            {
+                IFEO_HELPER_EXIT_OK
+            }
+            Ok(IfeoRemoveOutcome::Removed | IfeoRemoveOutcome::Missing) => {
+                IFEO_HELPER_EXIT_VERIFY_FAILED
+            }
+            Err(CoreError::AccessDenied) => IFEO_HELPER_EXIT_ACCESS_DENIED,
+            Err(CoreError::Win32(code)) if code == IFEO_VERIFY_FAILED_WIN32 => {
+                IFEO_HELPER_EXIT_VERIFY_FAILED
+            }
+            Err(_) => IFEO_HELPER_EXIT_ERROR,
+        }
+    }
+}
+
 fn main() -> std::process::ExitCode {
     use std::process::ExitCode;
     let initial_settings = velt_core::load_settings();
@@ -6165,6 +6224,10 @@ fn main() -> std::process::ExitCode {
             }
         }
         return ExitCode::SUCCESS;
+    }
+    if let Some(enable) = launch.set_ifeo {
+        let code = run_set_ifeo_helper(enable);
+        return ExitCode::from(code as u8);
     }
 
     let start_minimized = launch.start_minimized && !launch.ifeo_taskmgr;
@@ -8013,6 +8076,7 @@ mod tests {
             LaunchArgs {
                 recover_taskmgr: false,
                 ifeo_taskmgr: false,
+                set_ifeo: None,
                 no_elevate: false,
                 from_installer: false,
                 start_minimized: false,
@@ -8036,6 +8100,7 @@ mod tests {
             LaunchArgs {
                 recover_taskmgr: false,
                 ifeo_taskmgr: false,
+                set_ifeo: None,
                 no_elevate: true,
                 from_installer: false,
                 start_minimized: true,
@@ -8043,6 +8108,21 @@ mod tests {
                 bounds: None,
                 tab: None,
             }
+        );
+
+        let set_ifeo_on = parse_launch_args(["--set-ifeo".to_string(), "on".to_string()]).unwrap();
+        assert_eq!(set_ifeo_on.set_ifeo, Some(true));
+        let set_ifeo_off =
+            parse_launch_args(["--set-ifeo".to_string(), "OFF".to_string()]).unwrap();
+        assert_eq!(set_ifeo_off.set_ifeo, Some(false));
+        assert!(parse_launch_args(["--set-ifeo".to_string(), "maybe".to_string()]).is_err());
+        assert!(
+            parse_launch_args([
+                "--set-ifeo".to_string(),
+                "on".to_string(),
+                "--minimized".to_string(),
+            ])
+            .is_err()
         );
 
         let ifeo = parse_launch_args([

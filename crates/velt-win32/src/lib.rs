@@ -29,8 +29,8 @@ use std::ffi::c_void;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, GetLastError, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT,
-    RECT, WPARAM,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_CANCELLED, GetLastError, GlobalFree, HANDLE, HGLOBAL,
+    HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -57,7 +57,7 @@ use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 use windows::Win32::System::Threading::{
-    CreateMutexW, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    CreateMutexW, GetExitCodeProcess, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
 use windows::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, GetSaveFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST,
@@ -78,8 +78,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::{
     DragAcceptFiles, DragFinish, DragQueryFileW, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS,
     FileOpenDialog, HDROP, IFileOpenDialog, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO,
-    NIIF_NOSOUND, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, SIGDN_FILESYSPATH,
-    Shell_NotifyIconW, ShellExecuteW,
+    NIIF_NOSOUND, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, SEE_MASK_FLAG_NO_UI,
+    SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, SIGDN_FILESYSPATH, Shell_NotifyIconW,
+    ShellExecuteExW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::HICON;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -1353,6 +1354,71 @@ pub fn relaunch_elevated_with_args(args: &str) -> bool {
 
 pub fn relaunch_elevated() -> bool {
     relaunch_elevated_with_args("")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ElevatedHelperResult {
+    Exited(u32),
+    Cancelled,
+    TimedOut,
+    LaunchFailed(u32),
+}
+
+pub fn run_elevated_helper_and_wait(
+    hwnd: Option<HWND>,
+    args: &str,
+    timeout_ms: u32,
+) -> ElevatedHelperResult {
+    let Ok(exe) = std::env::current_exe() else {
+        return ElevatedHelperResult::LaunchFailed(0);
+    };
+    let exe_w = to_wide(&exe.to_string_lossy());
+    let args_w = to_wide(args);
+    let mut sei = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI,
+        hwnd: hwnd.unwrap_or_default(),
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(exe_w.as_ptr()),
+        lpParameters: if args.is_empty() {
+            PCWSTR::null()
+        } else {
+            PCWSTR(args_w.as_ptr())
+        },
+        nShow: SW_HIDE.0,
+        ..Default::default()
+    };
+    // SAFETY: sei is properly sized with live NUL-terminated UTF-16 buffers; any returned
+    // hProcess handle is closed before returning.
+    if let Err(err) = unsafe { ShellExecuteExW(&mut sei) } {
+        let code = err.code().0 as u32 & 0xFFFF;
+        return if code == ERROR_CANCELLED.0 {
+            ElevatedHelperResult::Cancelled
+        } else {
+            ElevatedHelperResult::LaunchFailed(code)
+        };
+    }
+    if sei.hProcess.is_invalid() || sei.hProcess.0.is_null() {
+        return ElevatedHelperResult::LaunchFailed(0);
+    }
+    // SAFETY: sei.hProcess is a valid process handle owned by this call via SEE_MASK_NOCLOSEPROCESS.
+    unsafe {
+        let wait = WaitForSingleObject(sei.hProcess, timeout_ms);
+        let result = if wait == WAIT_OBJECT_0 {
+            let mut exit_code = 1u32;
+            if GetExitCodeProcess(sei.hProcess, &mut exit_code).is_ok() {
+                ElevatedHelperResult::Exited(exit_code)
+            } else {
+                ElevatedHelperResult::LaunchFailed(0)
+            }
+        } else if wait == WAIT_TIMEOUT {
+            ElevatedHelperResult::TimedOut
+        } else {
+            ElevatedHelperResult::LaunchFailed(0)
+        };
+        let _ = CloseHandle(sei.hProcess);
+        result
+    }
 }
 
 fn load_app_icon(size: i32) -> HICON {

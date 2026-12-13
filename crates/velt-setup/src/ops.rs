@@ -14,9 +14,10 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD,
-    REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW,
-    RegDeleteKeyW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, KEY_WOW64_64KEY,
+    REG_DWORD, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RegCloseKey,
+    RegCreateKeyExW, RegDeleteKeyW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
+    RegSetValueExW,
 };
 use windows::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -119,6 +120,10 @@ fn open_reg_key(root: HKEY, subkey: &str, access: u32) -> Result<Option<RegHandl
 }
 
 fn create_reg_key(root: HKEY, subkey: &str) -> Result<RegHandle, String> {
+    create_reg_key_with_access(root, subkey, (KEY_SET_VALUE | KEY_QUERY_VALUE).0)
+}
+
+fn create_reg_key_with_access(root: HKEY, subkey: &str, access: u32) -> Result<RegHandle, String> {
     let wide = to_wide(subkey);
     let mut hkey = HKEY::default();
     // SAFETY: wide is NUL-terminated UTF-16; hkey receives the created/opened handle.
@@ -129,7 +134,7 @@ fn create_reg_key(root: HKEY, subkey: &str) -> Result<RegHandle, String> {
             Some(0),
             PCWSTR::null(),
             REG_OPTION_NON_VOLATILE,
-            KEY_SET_VALUE | KEY_QUERY_VALUE,
+            windows::Win32::System::Registry::REG_SAM_FLAGS(access),
             None,
             &mut hkey,
             None,
@@ -144,7 +149,7 @@ fn create_reg_key(root: HKEY, subkey: &str) -> Result<RegHandle, String> {
 }
 
 fn query_reg_sz(root: HKEY, subkey: &str, name: &str) -> Result<Option<String>, String> {
-    let Some(key) = open_reg_key(root, subkey, KEY_QUERY_VALUE.0)? else {
+    let Some(key) = open_reg_key(root, subkey, (KEY_QUERY_VALUE | KEY_WOW64_64KEY).0)? else {
         return Ok(None);
     };
     query_reg_sz_from_key(&key, name)
@@ -628,8 +633,9 @@ fn should_cleanup_ifeo_on_uninstall(existing_debugger: Option<&str>, install_dir
 
 fn set_ifeo(enable: bool, exe_path: &Path) -> Result<(), String> {
     let s = crate::i18n::strings();
+    let access = (KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_WOW64_64KEY).0;
     if enable {
-        let key = create_reg_key(HKEY_LOCAL_MACHINE, TASKMGR_IFEO_SUBKEY)?;
+        let key = create_reg_key_with_access(HKEY_LOCAL_MACHINE, TASKMGR_IFEO_SUBKEY, access)?;
         let Some(dir) = exe_path.parent() else {
             return Err(s.ops_missing_install_dir.into());
         };
@@ -640,12 +646,7 @@ fn set_ifeo(enable: bool, exe_path: &Path) -> Result<(), String> {
         }
         set_reg_sz(&key, "Debugger", &format_ifeo_debugger_command(exe_path))
     } else {
-        let Some(key) = open_reg_key(
-            HKEY_LOCAL_MACHINE,
-            TASKMGR_IFEO_SUBKEY,
-            (KEY_QUERY_VALUE | KEY_SET_VALUE).0,
-        )?
-        else {
+        let Some(key) = open_reg_key(HKEY_LOCAL_MACHINE, TASKMGR_IFEO_SUBKEY, access)? else {
             return Ok(());
         };
         let Some(dir) = exe_path.parent() else {

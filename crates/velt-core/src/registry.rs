@@ -29,6 +29,14 @@ impl RegistryKey {
     }
 
     pub(super) fn create(root: HKEY, path: PCWSTR) -> Result<Self, CoreError> {
+        Self::create_with_access(root, path, KEY_QUERY_VALUE | KEY_SET_VALUE)
+    }
+
+    pub(super) fn create_with_access(
+        root: HKEY,
+        path: PCWSTR,
+        access: REG_SAM_FLAGS,
+    ) -> Result<Self, CoreError> {
         let mut key = HKEY::default();
         // SAFETY: path is NUL-terminated; key is writable handle storage.
         let status = unsafe {
@@ -38,7 +46,7 @@ impl RegistryKey {
                 None,
                 None,
                 REG_OPTION_NON_VOLATILE,
-                KEY_QUERY_VALUE | KEY_SET_VALUE,
+                access,
                 None,
                 &mut key,
                 None,

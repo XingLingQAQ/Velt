@@ -1,20 +1,24 @@
 use velt_core::autostart_task::{RemoveOutcome, TaskStatus};
 use velt_core::{
-    CloseBehavior, CoreError, IfeoRemoveOutcome, TaskbarDockSide, VeltSettings, WatchdogRule,
-    is_run_at_startup, is_taskmgr_replaced, parse_settings_json, remove_taskmgr_replacement,
-    serialize_settings_json, set_run_at_startup, set_taskmgr_replacement,
+    CloseBehavior, CoreError, IFEO_VERIFY_FAILED_WIN32, IfeoRemoveOutcome, TaskbarDockSide,
+    VeltSettings, WatchdogRule, is_elevated, is_run_at_startup, is_taskmgr_replaced,
+    parse_settings_json, remove_taskmgr_replacement, serialize_settings_json, set_run_at_startup,
+    set_taskmgr_replacement,
 };
 use velt_ui::theme::AccentColor;
 use velt_ui::{AutostartState, UiAction, UpdateStatus, VeltUi};
+use velt_win32::ElevatedHelperResult;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{SW_MINIMIZE, ShowWindow};
 
 use super::DispatchFlow;
 use crate::{
-    Maintenance, VeltApp, close_window, force_close_window, hide_to_tray, invalidate,
-    pick_open_json_dialog, pick_save_json_dialog, set_pill_opacity, set_window_topmost,
-    sync_floating_pill_layout, sync_taskbar_display_layout, to_win32_tray_style,
-    toggle_maximize_window, update_tray_icon_metrics,
+    IFEO_HELPER_EXIT_ACCESS_DENIED, IFEO_HELPER_EXIT_FOREIGN, IFEO_HELPER_EXIT_OK,
+    IFEO_HELPER_EXIT_VERIFY_FAILED, Maintenance, VeltApp, close_window, force_close_window,
+    hide_to_tray, invalidate, pick_open_json_dialog, pick_save_json_dialog,
+    run_elevated_helper_and_wait, set_pill_opacity, set_window_topmost, sync_floating_pill_layout,
+    sync_taskbar_display_layout, to_win32_tray_style, toggle_maximize_window,
+    update_tray_icon_metrics,
 };
 
 fn complete_onboarding(app: &mut VeltApp) {
@@ -562,6 +566,8 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         }
         UiAction::OpenOnboarding => {
             if let Some(ui) = &mut app.ui {
+                ui.ifeo_enabled = is_taskmgr_replaced();
+                ui.is_elevated = is_elevated();
                 ui.open_onboarding();
             }
         }
@@ -1237,40 +1243,26 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         }
         UiAction::ToggleIfeo => {
             let target = app.ui.as_ref().is_some_and(|u| !u.ifeo_enabled);
-            let res = if target {
+            let direct = if target {
                 set_taskmgr_replacement(true).map(|()| IfeoRemoveOutcome::Removed)
             } else {
                 remove_taskmgr_replacement()
             };
-            let s = velt_core::i18n::strings();
-            let msg = match res {
-                Ok(outcome) => {
-                    if let Some(ui) = &mut app.ui {
-                        ui.ifeo_enabled = is_taskmgr_replaced();
-                    }
-                    if target {
-                        s.app.settings_taskmgr_replaced.to_string()
-                    } else if outcome == IfeoRemoveOutcome::Foreign {
-                        s.app.settings_taskmgr_foreign_unchanged.to_string()
+            let (actual, msg) = reconcile_ifeo_toggle(
+                target,
+                direct,
+                |enable| {
+                    let args = if enable {
+                        "--set-ifeo on"
                     } else {
-                        s.app.settings_taskmgr_restored.to_string()
-                    }
-                }
-                Err(CoreError::AccessDenied) => {
-                    if app.request_elevated_takeover(Some(hwnd)) {
-                        s.app.settings_taskmgr_uac_requested.to_string()
-                    } else {
-                        s.app.settings_taskmgr_need_admin.to_string()
-                    }
-                }
-                Err(CoreError::Win32(code))
-                    if code == windows::Win32::Foundation::ERROR_ALREADY_EXISTS.0 =>
-                {
-                    s.app.settings_taskmgr_foreign_close_first.to_string()
-                }
-                Err(e) => super::fmt_err(s.errors.change_taskmgr_failed, &e),
-            };
+                        "--set-ifeo off"
+                    };
+                    run_elevated_helper_and_wait(Some(hwnd), args, 15_000)
+                },
+                is_taskmgr_replaced,
+            );
             if let Some(ui) = &mut app.ui {
+                ui.ifeo_enabled = actual;
                 ui.show_toast(msg);
             }
         }
@@ -1531,9 +1523,90 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
     Some(DispatchFlow::Continue)
 }
 
+fn reconcile_ifeo_toggle(
+    target: bool,
+    direct: Result<IfeoRemoveOutcome, CoreError>,
+    run_elevated: impl FnOnce(bool) -> ElevatedHelperResult,
+    verify_replaced: impl FnOnce() -> bool,
+) -> (bool, String) {
+    let s = velt_core::i18n::strings();
+    match direct {
+        Ok(outcome) => {
+            let actual = verify_replaced();
+            let msg = if target {
+                if actual {
+                    s.app.settings_taskmgr_replaced.to_string()
+                } else {
+                    s.app.settings_taskmgr_verify_failed.to_string()
+                }
+            } else if outcome == IfeoRemoveOutcome::Foreign {
+                s.app.settings_taskmgr_foreign_unchanged.to_string()
+            } else if !actual {
+                s.app.settings_taskmgr_restored.to_string()
+            } else {
+                s.app.settings_taskmgr_verify_failed.to_string()
+            };
+            (actual, msg)
+        }
+        Err(CoreError::AccessDenied) => {
+            let helper = run_elevated(target);
+            let actual = verify_replaced();
+            let msg = match helper {
+                ElevatedHelperResult::Exited(IFEO_HELPER_EXIT_OK) => {
+                    if actual == target {
+                        if target {
+                            s.app.settings_taskmgr_replaced.to_string()
+                        } else {
+                            s.app.settings_taskmgr_restored.to_string()
+                        }
+                    } else {
+                        s.app.settings_taskmgr_verify_failed.to_string()
+                    }
+                }
+                ElevatedHelperResult::Exited(IFEO_HELPER_EXIT_FOREIGN) => {
+                    if target {
+                        s.app.settings_taskmgr_foreign_close_first.to_string()
+                    } else {
+                        s.app.settings_taskmgr_foreign_unchanged.to_string()
+                    }
+                }
+                ElevatedHelperResult::Exited(IFEO_HELPER_EXIT_VERIFY_FAILED) => {
+                    s.app.settings_taskmgr_verify_failed.to_string()
+                }
+                ElevatedHelperResult::Cancelled => s.app.settings_taskmgr_uac_cancelled.to_string(),
+                ElevatedHelperResult::Exited(IFEO_HELPER_EXIT_ACCESS_DENIED)
+                | ElevatedHelperResult::TimedOut
+                | ElevatedHelperResult::LaunchFailed(_)
+                | ElevatedHelperResult::Exited(_) => s.app.settings_taskmgr_need_admin.to_string(),
+            };
+            (actual, msg)
+        }
+        Err(CoreError::Win32(code))
+            if code == windows::Win32::Foundation::ERROR_ALREADY_EXISTS.0 =>
+        {
+            (
+                verify_replaced(),
+                s.app.settings_taskmgr_foreign_close_first.to_string(),
+            )
+        }
+        Err(CoreError::Win32(code)) if code == IFEO_VERIFY_FAILED_WIN32 => (
+            verify_replaced(),
+            s.app.settings_taskmgr_verify_failed.to_string(),
+        ),
+        Err(e) => (
+            verify_replaced(),
+            super::fmt_err(s.errors.change_taskmgr_failed, &e),
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{apply_autostart_toggle, autostart_toggle_plan, normal_startup_error};
+    use super::{
+        ElevatedHelperResult, IFEO_HELPER_EXIT_FOREIGN, IFEO_HELPER_EXIT_OK,
+        IFEO_VERIFY_FAILED_WIN32, IfeoRemoveOutcome, apply_autostart_toggle, autostart_toggle_plan,
+        normal_startup_error, reconcile_ifeo_toggle,
+    };
     use std::cell::RefCell;
     use velt_core::{CoreError, autostart_task::TaskStatus};
 
@@ -1695,5 +1768,92 @@ mod tests {
             |_| Err("access denied"),
         );
         assert_eq!(result, Err("access denied"));
+    }
+
+    #[test]
+    fn ifeo_toggle_reconciles_direct_write_and_verification_failure() {
+        let s = velt_core::i18n::strings();
+        let (enabled, msg) = reconcile_ifeo_toggle(
+            true,
+            Ok(IfeoRemoveOutcome::Removed),
+            |_| panic!("direct write succeeded"),
+            || true,
+        );
+        assert!(enabled);
+        assert_eq!(msg, s.app.settings_taskmgr_replaced);
+
+        // Write returned Ok, but HKLM readback shows it did not persist (e.g. AV/policy blocked).
+        let (enabled, msg) = reconcile_ifeo_toggle(
+            true,
+            Ok(IfeoRemoveOutcome::Removed),
+            |_| panic!("direct write succeeded"),
+            || false,
+        );
+        assert!(!enabled);
+        assert_eq!(msg, s.app.settings_taskmgr_verify_failed);
+
+        let (enabled, msg) = reconcile_ifeo_toggle(
+            true,
+            Err(CoreError::Win32(IFEO_VERIFY_FAILED_WIN32)),
+            |_| panic!("verify failure should not re-prompt UAC"),
+            || false,
+        );
+        assert!(!enabled);
+        assert_eq!(msg, s.app.settings_taskmgr_verify_failed);
+    }
+
+    #[test]
+    fn ifeo_toggle_reconciles_elevated_helper_outcomes() {
+        let s = velt_core::i18n::strings();
+        let (enabled, msg) = reconcile_ifeo_toggle(
+            true,
+            Err(CoreError::AccessDenied),
+            |enable| {
+                assert!(enable);
+                ElevatedHelperResult::Exited(IFEO_HELPER_EXIT_OK)
+            },
+            || true,
+        );
+        assert!(enabled);
+        assert_eq!(msg, s.app.settings_taskmgr_replaced);
+
+        let (enabled, msg) = reconcile_ifeo_toggle(
+            true,
+            Err(CoreError::AccessDenied),
+            |_| ElevatedHelperResult::Exited(IFEO_HELPER_EXIT_OK),
+            || false,
+        );
+        assert!(!enabled);
+        assert_eq!(msg, s.app.settings_taskmgr_verify_failed);
+
+        let (enabled, msg) = reconcile_ifeo_toggle(
+            true,
+            Err(CoreError::AccessDenied),
+            |_| ElevatedHelperResult::Cancelled,
+            || false,
+        );
+        assert!(!enabled);
+        assert_eq!(msg, s.app.settings_taskmgr_uac_cancelled);
+
+        let (enabled, msg) = reconcile_ifeo_toggle(
+            true,
+            Err(CoreError::AccessDenied),
+            |_| ElevatedHelperResult::Exited(IFEO_HELPER_EXIT_FOREIGN),
+            || false,
+        );
+        assert!(!enabled);
+        assert_eq!(msg, s.app.settings_taskmgr_foreign_close_first);
+
+        let (enabled, msg) = reconcile_ifeo_toggle(
+            false,
+            Err(CoreError::AccessDenied),
+            |enable| {
+                assert!(!enable);
+                ElevatedHelperResult::Exited(IFEO_HELPER_EXIT_OK)
+            },
+            || false,
+        );
+        assert!(!enabled);
+        assert_eq!(msg, s.app.settings_taskmgr_restored);
     }
 }

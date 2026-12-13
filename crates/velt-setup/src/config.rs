@@ -138,25 +138,42 @@ pub fn format_quoted_command(exe_path: &Path) -> String {
 }
 
 pub fn format_ifeo_debugger_command(exe_path: &Path) -> String {
-    format!("\"{}\" --ifeo-taskmgr", exe_path.display())
+    let raw = exe_path.to_string_lossy();
+    let clean = strip_extended_path_prefix(&raw);
+    format!("\"{clean}\" --ifeo-taskmgr")
+}
+
+fn strip_extended_path_prefix(path: &str) -> &str {
+    path.strip_prefix(r"\\?\")
+        .filter(|rest| {
+            let bytes = rest.as_bytes();
+            bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && (bytes[2] == b'\\' || bytes[2] == b'/')
+        })
+        .unwrap_or(path)
 }
 
 pub fn unquote_command_path(raw: &str) -> &str {
     let mut trimmed = raw.trim();
-    const IFE_ARG: &str = "--ifeo-taskmgr";
-    if trimmed.len() > IFE_ARG.len() {
-        let split = trimmed.len() - IFE_ARG.len();
-        if trimmed.is_char_boundary(split)
-            && trimmed[split..].eq_ignore_ascii_case(IFE_ARG)
-            && trimmed[..split].ends_with(char::is_whitespace)
-        {
-            trimmed = trimmed[..split].trim_end();
+    for arg in ["--ifeo-taskmgr", "--from-taskmgr"] {
+        if trimmed.len() > arg.len() {
+            let split = trimmed.len() - arg.len();
+            if trimmed.is_char_boundary(split)
+                && trimmed[split..].eq_ignore_ascii_case(arg)
+                && trimmed[..split].ends_with(char::is_whitespace)
+            {
+                trimmed = trimmed[..split].trim_end();
+                break;
+            }
         }
     }
-    trimmed
+    let inner = trimmed
         .strip_prefix('"')
         .and_then(|rest| rest.strip_suffix('"'))
-        .unwrap_or(trimmed)
+        .unwrap_or(trimmed);
+    strip_extended_path_prefix(inner)
 }
 
 pub fn is_velt_ifeo_debugger(debugger: &str, install_dir: &str) -> bool {
@@ -251,6 +268,18 @@ mod tests {
             r#""C:\Program Files\Velt\velt.exe" --ifeo-taskmgr"#,
             r"C:\Program Files\Velt"
         ));
+        assert!(is_velt_ifeo_debugger(
+            r#""C:\Program Files\Velt\velt.exe" --from-taskmgr"#,
+            r"C:\Program Files\Velt"
+        ));
+        assert!(is_velt_ifeo_debugger(
+            r#""\\?\C:\Program Files\Velt\velt.exe" --ifeo-taskmgr"#,
+            r"C:\Program Files\Velt"
+        ));
+        assert_eq!(
+            format_ifeo_debugger_command(Path::new(r"\\?\C:\Program Files\Velt\velt.exe")),
+            r#""C:\Program Files\Velt\velt.exe" --ifeo-taskmgr"#
+        );
         assert_eq!(
             format_ifeo_debugger_command(Path::new(r"C:\Program Files\Velt\velt.exe")),
             r#""C:\Program Files\Velt\velt.exe" --ifeo-taskmgr"#

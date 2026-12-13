@@ -55,8 +55,8 @@ pub use i18n::{
 };
 pub use icon::{IconCache, IconPixels, extract_exe_icon};
 pub use ifeo::{
-    IfeoRemoveOutcome, is_elevated, is_taskmgr_replaced, remove_taskmgr_replacement,
-    set_taskmgr_replacement, sync_taskmgr_replacement_if_needed,
+    IFEO_VERIFY_FAILED_WIN32, IfeoRemoveOutcome, is_elevated, is_taskmgr_replaced,
+    remove_taskmgr_replacement, set_taskmgr_replacement, sync_taskmgr_replacement_if_needed,
 };
 pub use lock::{
     FileLockerInfo, find_file_lockers, find_file_lockers_with_processes, find_lockers_for_paths,

@@ -14,10 +14,50 @@ fn debugger_matching_trims_whitespace_outer_quotes_and_ifeo_arg() {
         "C:\\Velt\\velt.exe --IFEO-TASKMGR",
         "C:\\VELT\\VELT.EXE"
     ));
+    assert!(debugger_matches(
+        "\"C:\\Program Files\\Velt\\velt.exe\" --from-taskmgr",
+        r"c:\program files\velt\velt.exe"
+    ));
+    assert!(debugger_matches(
+        r"C:\Program Files\Velt\velt.exe --FROM-TASKMGR",
+        r"\\?\C:\Program Files\Velt\velt.exe"
+    ));
+    assert!(debugger_matches(
+        r#""\\?\C:\Program Files\Velt\velt.exe" --ifeo-taskmgr"#,
+        r"C:\Program Files\Velt\velt.exe"
+    ));
+    assert!(debugger_matches(
+        r#""C:/Program Files/Velt/velt.exe" --ifeo-taskmgr"#,
+        r"C:\Program Files\Velt\velt.exe"
+    ));
     assert!(debugger_matches("C:\\Velt\\velt.exe", "C:\\VELT\\VELT.EXE"));
     assert!(!debugger_matches(
         "C:\\Velt\\other.exe",
         "C:\\Velt\\velt.exe"
+    ));
+}
+
+#[test]
+fn format_ifeo_debugger_strips_extended_prefix_and_quotes_spaces() {
+    assert_eq!(
+        format_ifeo_debugger(r"\\?\C:\Program Files\Velt\velt.exe"),
+        r#""C:\Program Files\Velt\velt.exe" --ifeo-taskmgr"#
+    );
+    assert_eq!(
+        format_ifeo_debugger(r"C:/Tools/My Velt/velt.exe"),
+        r#""C:\Tools\My Velt\velt.exe" --ifeo-taskmgr"#
+    );
+    assert_eq!(
+        format_ifeo_debugger(r"\\?\UNC\files\share\velt.exe"),
+        r#""\\files\share\velt.exe" --ifeo-taskmgr"#
+    );
+    assert!(needs_ifeo_sync(
+        r#""C:\Program Files\Velt\velt.exe" --from-taskmgr"#,
+        r"C:\Program Files\Velt\velt.exe"
+    ));
+    assert!(needs_ifeo_sync(
+        r#""\\?\C:\Program Files\Velt\velt.exe" --ifeo-taskmgr"#,
+        r"C:\Program Files\Velt\velt.exe"
     ));
 }
 
