@@ -19,6 +19,7 @@ impl VeltUi {
         self.onboarding_open = true;
         self.onboarding_step = 0;
         self.overlay.stop = 0;
+        self.overlay.onboarding_focus_visible = false;
     }
 
     /// Closes the onboarding modal and resets step state.
@@ -26,6 +27,17 @@ impl VeltUi {
         self.onboarding_open = false;
         self.onboarding_step = 0;
         self.overlay.stop = 0;
+        self.overlay.onboarding_focus_visible = false;
+    }
+
+    /// Hides the onboarding keyboard focus ring after mouse interaction.
+    pub fn clear_onboarding_focus_ring(&mut self) {
+        self.overlay.onboarding_focus_visible = false;
+    }
+
+    /// Returns whether the onboarding keyboard focus ring is currently visible.
+    pub fn onboarding_focus_ring_visible(&self) -> bool {
+        self.onboarding_open && self.overlay.onboarding_focus_visible
     }
 
     /// Advances to the next onboarding step, or closes and returns `true` if already on the final step.
@@ -684,6 +696,49 @@ mod tests {
         ui.close_onboarding();
         assert!(!ui.onboarding_open);
         assert!(!ui.any_overlay_open());
+        Ok(())
+    }
+
+    #[test]
+    fn onboarding_focus_ring_is_hidden_on_open_and_mouse_click_but_shown_on_keyboard_nav()
+    -> windows_core::Result<()> {
+        let mut ui = VeltUi::new(96)?;
+        ui.open_onboarding();
+        assert!(!ui.onboarding_focus_ring_visible());
+        assert_eq!(ui.overlay_key(13, false), Some(UiAction::None));
+        assert_eq!(ui.overlay_key(32, false), Some(UiAction::None));
+
+        // Pressing Tab reveals keyboard focus on stop 0 ("Follow System").
+        assert_eq!(ui.overlay_key(9, false), Some(UiAction::None));
+        assert!(ui.onboarding_focus_ring_visible());
+        assert_eq!(ui.overlay.stop, 0);
+        assert_eq!(
+            ui.overlay_key(13, false),
+            Some(UiAction::SetLanguage(Language::Auto))
+        );
+
+        // Arrow Right advances focus and keeps keyboard focus visible.
+        assert_eq!(ui.overlay_key(0x27, false), Some(UiAction::None));
+        assert!(ui.onboarding_focus_ring_visible());
+        assert_eq!(ui.overlay.stop, 1);
+        assert_eq!(
+            ui.overlay_key(32, false),
+            Some(UiAction::SetLanguage(SUPPORTED_LANGUAGES[0].lang))
+        );
+
+        // Mouse click hides the keyboard focus ring and disables Enter/Space activation until Tab/Arrows.
+        ui.clear_onboarding_focus_ring();
+        assert!(!ui.onboarding_focus_ring_visible());
+        assert_eq!(ui.overlay_key(13, false), Some(UiAction::None));
+
+        // Shift+Tab reveals keyboard focus on the last stop ("Next").
+        assert_eq!(ui.overlay_key(9, true), Some(UiAction::None));
+        assert!(ui.onboarding_focus_ring_visible());
+        assert_eq!(ui.overlay.stop, ui.onboarding_stop_count() - 1);
+        assert_eq!(
+            ui.overlay_key(13, false),
+            Some(UiAction::OnboardingNextStep)
+        );
         Ok(())
     }
 }

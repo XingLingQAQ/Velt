@@ -107,8 +107,8 @@ pub struct ProcessRow {
     pub name: String,
     pub desc: Arc<str>,
     pub window_title: String,
-    pub subprocess_role: String,
-    pub semantic_tag: String,
+    pub subprocess_role: Option<velt_core::SubprocessRole>,
+    pub semantic_tag: velt_core::SemanticTag,
     pub exe_path: Arc<str>,
     pub user: Arc<str>,
     pub session_id: u32,
@@ -156,8 +156,8 @@ impl ProcessRow {
             name: String::new(),
             desc: Arc::from(""),
             window_title: String::new(),
-            subprocess_role: String::new(),
-            semantic_tag: String::new(),
+            subprocess_role: None,
+            semantic_tag: velt_core::SemanticTag::None,
             exe_path: Arc::from(""),
             user: Arc::from(""),
             session_id: 0,
@@ -237,8 +237,8 @@ impl ProcessRow {
     pub fn display_name(&self) -> (&str, Option<&str>) {
         let primary = if !self.window_title.is_empty() {
             self.window_title.as_str()
-        } else if !self.subprocess_role.is_empty() {
-            self.subprocess_role.as_str()
+        } else if let Some(role) = self.subprocess_role {
+            role.label()
         } else if !self.desc.is_empty() {
             self.desc.as_ref()
         } else {
@@ -313,7 +313,7 @@ impl From<&ProcessSample> for ProcessRow {
             name: process.name.clone(),
             desc: process.file_description.clone(),
             window_title: process.window_title.clone(),
-            subprocess_role: process.subprocess_role.clone(),
+            subprocess_role: process.subprocess_role,
             semantic_tag: process.semantic_tag.clone(),
             exe_path: process.exe_path.clone(),
             user: process.user.clone(),
@@ -1858,7 +1858,7 @@ fn aggregate(
                     row.group = process.group;
                     row.integrity.clone_from(&process.integrity);
                     row.window_title.clone_from(&process.window_title);
-                    row.subprocess_role.clone_from(&process.subprocess_role);
+                    row.subprocess_role = process.subprocess_role;
                     row.semantic_tag.clone_from(&process.semantic_tag);
                     row.command_line.clone_from(&process.command_line);
                     row.file_version.clone_from(&process.file_version);

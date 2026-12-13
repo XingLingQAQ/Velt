@@ -772,13 +772,15 @@ impl VeltUi {
                 } else {
                     UIA_ButtonControlTypeId
                 };
+                let is_focused = self.focused_stop(layer) == i
+                    && !(layer == Layer::Onboarding && !self.overlay.onboarding_focus_visible);
                 // A command line may contain a token. Do not export it.
                 add(
                     &format!("layer.{layer:?}.{i}"),
                     name,
                     kind,
                     rect,
-                    self.focused_stop(layer) == i,
+                    is_focused,
                     check,
                     None,
                 );
@@ -1696,8 +1698,8 @@ mod tests {
             exe_path: Arc::from(""),
             file_description: Arc::from(""),
             window_title: String::new(),
-            subprocess_role: String::new(),
-            semantic_tag: String::new(),
+            subprocess_role: None,
+            semantic_tag: velt_core::SemanticTag::None,
             user: Arc::from("User"),
             arch: "x64".to_owned(),
             integrity: "中".to_owned(),

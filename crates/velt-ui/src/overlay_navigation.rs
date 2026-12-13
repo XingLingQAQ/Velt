@@ -8,6 +8,7 @@ pub(crate) struct OverlayNavigation {
     pub(super) confirm_return: Option<(ActiveTab, FocusedInput)>,
     layer: Option<Layer>,
     pub(super) stop: usize,
+    pub(super) onboarding_focus_visible: bool,
     update_focused: bool,
     consume_space: bool,
     pub confirm: Option<usize>,
@@ -686,6 +687,7 @@ impl VeltUi {
     pub(super) fn draw_extra_focus(&mut self) {
         self.sync_overlay_focus();
         if let Some(layer) = self.extra_layer()
+            && !(layer == Layer::Onboarding && !self.overlay.onboarding_focus_visible)
             && let Some(index) = self.focused_hit(layer)
             && self.hit_regions[index].action != UiAction::FocusRunInput
         {
@@ -697,6 +699,9 @@ impl VeltUi {
         use UiAction as A;
         if vk == 27 {
             self.overlay.stop = 0;
+            if layer == Layer::Onboarding {
+                self.overlay.onboarding_focus_visible = false;
+            }
             return Some(match layer {
                 Layer::Onboarding => A::SkipOnboarding,
                 Layer::Update => {
@@ -717,11 +722,19 @@ impl VeltUi {
             return None;
         }
         if vk == 9 || matches!(vk, 0x25..=0x28) {
+            let current = if layer == Layer::Onboarding && !self.overlay.onboarding_focus_visible {
+                None
+            } else {
+                Some(self.overlay.stop)
+            };
             self.overlay.stop = move_by(
-                Some(self.overlay.stop),
+                current,
                 self.stop_count(layer),
                 vk == 9 && shift || matches!(vk, 0x25 | 0x26),
             );
+            if layer == Layer::Onboarding {
+                self.overlay.onboarding_focus_visible = true;
+            }
             if layer == Layer::Run {
                 if self.overlay.stop == 0 {
                     self.set_focused_input(FocusedInput::RunInput);
@@ -730,6 +743,9 @@ impl VeltUi {
                 }
             }
         } else if matches!(vk, 13 | 32) {
+            if layer == Layer::Onboarding && !self.overlay.onboarding_focus_visible {
+                return Some(A::None);
+            }
             let action = if edit {
                 A::SubmitRunModal
             } else {

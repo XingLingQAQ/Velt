@@ -92,7 +92,10 @@ pub use rules::{
     PaletteCommand, RuleAction, RuleAlert, RuleEvaluator, ServiceOp, WatchdogRule,
     allocate_rule_id, load_rules, parse_palette_command, process_name_matches, save_rules,
 };
-pub use semantic::{MAX_SEMANTIC_TAG_CHARS, SemanticTagCache, extract_semantic_tag};
+pub use semantic::{
+    MAX_SEMANTIC_TAG_CHARS, SemanticTag, SemanticTagCache, SemanticTagKind, SubprocessRole,
+    classify_semantic_tag, extract_semantic_tag,
+};
 pub use service::{
     ServiceInfo, ServiceStartType, ServiceStatus, delete_service, list_services, restart_service,
     start_service, stop_service,
@@ -295,8 +298,8 @@ pub struct ProcessSample {
     pub exe_path: Arc<str>,
     pub file_description: Arc<str>,
     pub window_title: String,
-    pub subprocess_role: String,
-    pub semantic_tag: String,
+    pub subprocess_role: Option<SubprocessRole>,
+    pub semantic_tag: SemanticTag,
     pub user: Arc<str>,
     pub arch: String,
     pub integrity: String,
@@ -801,8 +804,7 @@ impl SystemCollector {
                 process.arch = "x64".to_owned();
                 process.integrity = crate::i18n::strings().core.integrity_medium.to_owned();
             } else {
-                process.semantic_tag =
-                    semantic::extract_semantic_tag(&process.name, None, None).unwrap_or_default();
+                process.semantic_tag = semantic::classify_semantic_tag(&process.name, None, None);
                 process.user = "SYSTEM".into();
                 process.arch = "x64".to_owned();
                 process.integrity = crate::i18n::strings().core.integrity_system.to_owned();
@@ -1058,7 +1060,7 @@ impl SystemCollector {
                 if let Some(meta) = self.meta_cache.get(&key) {
                     process.exe_path = meta.exe_path.clone();
                     process.file_description = meta.file_description.clone();
-                    process.subprocess_role = meta.subprocess_role.clone();
+                    process.subprocess_role = meta.subprocess_role;
                     process.semantic_tag = meta.semantic_tag.clone();
                     process.user = meta.user.clone();
                     process.arch = meta.arch.clone();
@@ -1116,8 +1118,7 @@ impl SystemCollector {
                     }
                 }
             } else {
-                process.semantic_tag =
-                    semantic::extract_semantic_tag(&process.name, None, None).unwrap_or_default();
+                process.semantic_tag = semantic::classify_semantic_tag(&process.name, None, None);
                 process.user = "SYSTEM".into();
                 process.arch = "x64".to_owned();
                 process.integrity = crate::i18n::strings().core.integrity_system.to_owned();

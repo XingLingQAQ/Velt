@@ -907,8 +907,8 @@ fn watch_process() -> velt_core::ProcessSample {
         exe_path: Arc::from("C:\\Apps\\sample.exe"),
         file_description: Arc::from("Sample"),
         window_title: String::new(),
-        subprocess_role: String::new(),
-        semantic_tag: String::new(),
+        subprocess_role: None,
+        semantic_tag: velt_core::SemanticTag::None,
         user: Arc::from("User"),
         arch: "x64".into(),
         integrity: "中".into(),
@@ -1800,11 +1800,11 @@ fn scrolled_grouped_process_list_frames_do_not_allocate() -> Result<(), Box<dyn 
                 exe_path: Arc::from(exe.as_str()),
                 file_description: Arc::from(""),
                 window_title: String::new(),
-                subprocess_role: String::new(),
+                subprocess_role: None,
                 semantic_tag: if i % 4 == 0 {
-                    "Renderer".to_owned()
+                    velt_core::SemanticTag::Builtin(velt_core::SemanticTagKind::Renderer)
                 } else {
-                    String::new()
+                    velt_core::SemanticTag::None
                 },
                 user: Arc::from("User"),
                 arch: "x64".to_owned(),
@@ -1916,8 +1916,8 @@ fn extra_process_columns_warmed_frames_do_not_allocate() -> Result<(), Box<dyn s
                 exe_path: Arc::from("C:\\App\\extra.exe"),
                 file_description: Arc::from("Extra App"),
                 window_title: String::new(),
-                subprocess_role: String::new(),
-                semantic_tag: String::new(),
+                subprocess_role: None,
+                semantic_tag: velt_core::SemanticTag::None,
                 user: Arc::from("User"),
                 arch: "x64".to_owned(),
                 integrity: "高".to_owned(),

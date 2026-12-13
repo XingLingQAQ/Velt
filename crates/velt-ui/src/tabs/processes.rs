@@ -1658,7 +1658,7 @@ impl VeltUi {
 
             let has_group_count = !is_pro && !item.is_group_child && row.child_count > 1;
             let is_webview_attributed = !row.webview_host_name.is_empty()
-                && !(item.is_group_child && !row.subprocess_role.is_empty());
+                && !(item.is_group_child && row.subprocess_role.is_some());
             let (primary, secondary_exe) = if is_webview_attributed {
                 let wv_suffix = velt_core::i18n::strings().state.webview2_suffix;
                 let text = if has_group_count {
@@ -1708,7 +1708,8 @@ impl VeltUi {
             let primary_measured = self.painter.measure_text_width(primary, primary_style);
             let secondary_measured =
                 secondary_exe.map(|exe| self.painter.measure_text_width(exe, FontStyle::Small));
-            let cell_layout = if row.semantic_tag.is_empty() && secondary_exe.is_none() {
+            let semantic_tag = row.semantic_tag.as_str();
+            let cell_layout = if semantic_tag.is_empty() && secondary_exe.is_none() {
                 NameCellLayout {
                     primary_rect_w: label_w,
                     tag_rect: None,
@@ -1716,9 +1717,9 @@ impl VeltUi {
                     secondary_rect: None,
                 }
             } else {
-                let tag_measured = (!row.semantic_tag.is_empty()).then(|| {
+                let tag_measured = (!semantic_tag.is_empty()).then(|| {
                     self.painter
-                        .measure_text_width(&row.semantic_tag, FontStyle::Small)
+                        .measure_text_width(semantic_tag, FontStyle::Small)
                 });
                 layout_name_cell_segments(
                     label_x,
@@ -1758,7 +1759,7 @@ impl VeltUi {
                 );
                 if let Some((text_x, text_w)) = cell_layout.tag_text_rect {
                     self.painter.draw_text(
-                        &row.semantic_tag,
+                        semantic_tag,
                         Rect::new(text_x, rr.y, text_w, rr.h),
                         FontStyle::Small,
                         TextAlign::Left,

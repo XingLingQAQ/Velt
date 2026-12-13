@@ -719,8 +719,8 @@ fn render_processes_anomaly_123_screenshot() -> Result<(), Box<dyn std::error::E
         exe_path: Arc::from(format!("C:\\Apps\\{name}")),
         file_description: Arc::from(desc),
         window_title: String::new(),
-        subprocess_role: String::new(),
-        semantic_tag: String::new(),
+        subprocess_role: None,
+        semantic_tag: velt_core::SemanticTag::None,
         user: Arc::from("XingLingQAQ"),
         arch: "x64".into(),
         integrity: "中".into(),
@@ -1309,8 +1309,8 @@ fn render_wave3_onboarding_audit_screenshots() -> Result<(), Box<dyn std::error:
         exe_path: Arc::from(format!("C:\\Apps\\{name}")),
         file_description: Arc::from(desc),
         window_title: String::new(),
-        subprocess_role: String::new(),
-        semantic_tag: String::new(),
+        subprocess_role: None,
+        semantic_tag: velt_core::SemanticTag::None,
         user: Arc::from("User"),
         arch: "x64".into(),
         integrity: "Medium".into(),
@@ -1578,8 +1578,12 @@ fn render_webview2_host_screenshots() -> Result<(), Box<dyn std::error::Error>> 
         exe_path: Arc::from(exe),
         file_description: Arc::from(desc),
         window_title: String::new(),
-        subprocess_role: role.into(),
-        semantic_tag: String::new(),
+        subprocess_role: if role.eq_ignore_ascii_case("Renderer") {
+            Some(velt_core::SubprocessRole::Renderer)
+        } else {
+            None
+        },
+        semantic_tag: velt_core::SemanticTag::None,
         user: Arc::from("User"),
         arch: "x64".into(),
         integrity: "Medium".into(),

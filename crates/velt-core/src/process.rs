@@ -1293,12 +1293,13 @@ pub(crate) struct ProcessMeta {
     pub user: Arc<str>,
     pub arch: String,
     pub integrity: String,
-    pub subprocess_role: String,
-    pub semantic_tag: String,
+    pub subprocess_role: Option<crate::semantic::SubprocessRole>,
+    pub semantic_tag: crate::semantic::SemanticTag,
     pub webview_cmdline: Arc<str>,
 }
 
-pub fn classify_subprocess_role(cmd_line: &str) -> Option<&'static str> {
+pub fn classify_subprocess_role_kind(cmd_line: &str) -> Option<crate::semantic::SubprocessRole> {
+    use crate::semantic::SubprocessRole;
     let lower = cmd_line.to_ascii_lowercase();
     let idx = lower.find("--type=")?;
     let rest = &lower[idx + "--type=".len()..];
@@ -1306,28 +1307,32 @@ pub fn classify_subprocess_role(cmd_line: &str) -> Option<&'static str> {
         .split(|c: char| c.is_whitespace() || c == '"' || c == '\'')
         .next()
         .unwrap_or("");
-    let s = &crate::i18n::strings().core;
     match proc_type {
-        "gpu-process" => Some(s.role_gpu_process),
-        "renderer" => Some(s.role_renderer),
+        "gpu-process" => Some(SubprocessRole::GpuProcess),
+        "renderer" => Some(SubprocessRole::Renderer),
         "utility" => {
             if lower.contains("network.mojom.networkservice") {
-                Some(s.role_network_service)
+                Some(SubprocessRole::NetworkService)
             } else if lower.contains("audio.mojom.audioservice") {
-                Some(s.role_audio_service)
+                Some(SubprocessRole::AudioService)
             } else if lower.contains("storage.mojom.storageservice") {
-                Some(s.role_storage_service)
+                Some(SubprocessRole::StorageService)
             } else {
-                Some(s.role_utility)
+                Some(SubprocessRole::Utility)
             }
         }
-        "crashpad-handler" => Some(s.role_crashpad),
-        "ppapi" => Some(s.role_plugin),
-        "extension" => Some(s.role_extension),
-        "zygote" => Some(s.role_zygote),
-        "broker" => Some(s.role_broker),
+        "crashpad-handler" => Some(SubprocessRole::Crashpad),
+        "ppapi" => Some(SubprocessRole::Plugin),
+        "extension" => Some(SubprocessRole::Extension),
+        "zygote" => Some(SubprocessRole::Zygote),
+        "broker" => Some(SubprocessRole::Broker),
         _ => None,
     }
+}
+
+#[cfg(test)]
+pub fn classify_subprocess_role(cmd_line: &str) -> Option<&'static str> {
+    classify_subprocess_role_kind(cmd_line).map(crate::semantic::SubprocessRole::label)
 }
 
 pub(crate) fn query_process_meta(
@@ -1377,13 +1382,8 @@ pub(crate) fn query_process_meta(
     let (user, integrity) = query_token_info(handle, sid_cache, user_cache);
     let arch = query_process_arch(handle);
     let cmd_line = nt::command_line(handle).ok();
-    let subprocess_role = cmd_line
-        .as_deref()
-        .and_then(classify_subprocess_role)
-        .unwrap_or("")
-        .to_owned();
-    let semantic_tag = crate::semantic::extract_semantic_tag(&exe_path, cmd_line.as_deref(), None)
-        .unwrap_or_default();
+    let subprocess_role = cmd_line.as_deref().and_then(classify_subprocess_role_kind);
+    let semantic_tag = crate::semantic::classify_semantic_tag(&exe_path, cmd_line.as_deref(), None);
     let webview_cmdline: Arc<str> = if crate::webview::is_webview2_exe_path(&exe_path) {
         cmd_line.as_deref().map(Arc::from).unwrap_or_default()
     } else {

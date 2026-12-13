@@ -3883,6 +3883,7 @@ impl WindowHandler for VeltApp {
         self.pressed_action = None;
         if let Some(ui) = &mut self.ui {
             ui.clear_permission_focus();
+            ui.clear_onboarding_focus_ring();
             ui.mouse_down = true;
             ui.hotkey_recording = false;
             if ui.start_scrollbar_drag(x, y) || ui.start_resize_drag(x, y) {
@@ -6353,8 +6354,8 @@ mod tests {
             exe_path: Arc::<str>::from(""),
             file_description: Arc::<str>::from(""),
             window_title: String::new(),
-            subprocess_role: String::new(),
-            semantic_tag: String::new(),
+            subprocess_role: None,
+            semantic_tag: velt_core::SemanticTag::None,
             user: Arc::<str>::from("user"),
             arch: "x64".to_owned(),
             integrity: "Medium".to_owned(),

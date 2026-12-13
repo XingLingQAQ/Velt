@@ -5,6 +5,100 @@ use std::collections::HashMap;
 /// Maximum character length for a semantic process sub-tag.
 pub const MAX_SEMANTIC_TAG_CHARS: usize = 24;
 
+/// Language-independent subprocess role resolved live from the active i18n table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubprocessRole {
+    GpuProcess,
+    Renderer,
+    NetworkService,
+    AudioService,
+    StorageService,
+    Utility,
+    Crashpad,
+    Plugin,
+    Extension,
+    Zygote,
+    Broker,
+}
+
+impl SubprocessRole {
+    pub fn label(self) -> &'static str {
+        let s = &crate::i18n::strings().core;
+        match self {
+            Self::GpuProcess => s.role_gpu_process,
+            Self::Renderer => s.role_renderer,
+            Self::NetworkService => s.role_network_service,
+            Self::AudioService => s.role_audio_service,
+            Self::StorageService => s.role_storage_service,
+            Self::Utility => s.role_utility,
+            Self::Crashpad => s.role_crashpad,
+            Self::Plugin => s.role_plugin,
+            Self::Extension => s.role_extension,
+            Self::Zygote => s.role_zygote,
+            Self::Broker => s.role_broker,
+        }
+    }
+}
+
+/// Language-independent Chromium/Electron semantic badge kind resolved live via i18n.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SemanticTagKind {
+    Gpu,
+    Renderer,
+    Network,
+    Audio,
+    Storage,
+    Utility,
+    Plugin,
+    Crashpad,
+    Extension,
+}
+
+impl SemanticTagKind {
+    pub fn label(self) -> &'static str {
+        let s = &crate::i18n::strings().core;
+        match self {
+            Self::Gpu => "GPU",
+            Self::Renderer => s.sem_renderer,
+            Self::Network => s.sem_network,
+            Self::Audio => s.sem_audio,
+            Self::Storage => s.sem_storage,
+            Self::Utility => s.sem_utility,
+            Self::Plugin => s.sem_plugin,
+            Self::Crashpad => s.sem_crashpad,
+            Self::Extension => s.sem_extension,
+        }
+    }
+}
+
+/// Semantic sub-tag for a process: either a language-independent built-in kind
+/// (resolved dynamically with zero heap allocation) or a dynamic command/service tag.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum SemanticTag {
+    #[default]
+    None,
+    Builtin(SemanticTagKind),
+    Custom(String),
+}
+
+impl SemanticTag {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::None => "",
+            Self::Builtin(kind) => kind.label(),
+            Self::Custom(s) => s.as_str(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::None => true,
+            Self::Builtin(_) => false,
+            Self::Custom(s) => s.is_empty(),
+        }
+    }
+}
+
 /// Cache of semantic sub-tags keyed by `(pid, create_time)` for zero steady-state overhead.
 #[derive(Debug, Default)]
 pub struct SemanticTagCache {
@@ -39,27 +133,50 @@ impl SemanticTagCache {
     }
 }
 
+/// Extracts a language-independent semantic sub-tag for high-frequency multi-instance processes.
+pub fn classify_semantic_tag(
+    exe_name: &str,
+    cmd_line: Option<&str>,
+    service_name: Option<&str>,
+) -> SemanticTag {
+    let base = file_name_from_path(exe_name).to_ascii_lowercase();
+    if matches!(base.as_str(), "chrome.exe" | "msedge.exe" | "electron.exe") {
+        return cmd_line
+            .and_then(extract_chromium_tag_kind)
+            .map_or(SemanticTag::None, SemanticTag::Builtin);
+    }
+    let Some(tag) = (match base.as_str() {
+        "vmmemwsl" | "vmmemwsl.exe" | "wslhost.exe" => Some("WSL".to_owned()),
+        "svchost.exe" => extract_svchost_tag(cmd_line, service_name),
+        "node.exe" | "bun.exe" | "deno.exe" => {
+            cmd_line.and_then(|c| extract_js_runtime_tag(&base, c))
+        }
+        "python.exe" | "pythonw.exe" => cmd_line.and_then(extract_python_tag),
+        "java.exe" | "javaw.exe" => cmd_line.and_then(extract_java_tag),
+        _ => None,
+    }) else {
+        return SemanticTag::None;
+    };
+    let trimmed = tag.trim();
+    if trimmed.is_empty() {
+        SemanticTag::None
+    } else {
+        SemanticTag::Custom(truncate_tag(trimmed, MAX_SEMANTIC_TAG_CHARS))
+    }
+}
+
 /// Extracts a concise (<= 24 chars) semantic sub-tag for high-frequency multi-instance processes.
 pub fn extract_semantic_tag(
     exe_name: &str,
     cmd_line: Option<&str>,
     service_name: Option<&str>,
 ) -> Option<String> {
-    let base = file_name_from_path(exe_name).to_ascii_lowercase();
-    let tag = match base.as_str() {
-        "vmmemwsl" | "vmmemwsl.exe" | "wslhost.exe" => Some("WSL".to_owned()),
-        "chrome.exe" | "msedge.exe" | "electron.exe" => extract_chromium_tag(cmd_line?),
-        "svchost.exe" => extract_svchost_tag(cmd_line, service_name),
-        "node.exe" | "bun.exe" | "deno.exe" => extract_js_runtime_tag(&base, cmd_line?),
-        "python.exe" | "pythonw.exe" => extract_python_tag(cmd_line?),
-        "java.exe" | "javaw.exe" => extract_java_tag(cmd_line?),
-        _ => None,
-    }?;
-    let trimmed = tag.trim();
-    if trimmed.is_empty() {
+    let tag = classify_semantic_tag(exe_name, cmd_line, service_name);
+    let text = tag.as_str();
+    if text.is_empty() {
         None
     } else {
-        Some(truncate_tag(trimmed, MAX_SEMANTIC_TAG_CHARS))
+        Some(text.to_owned())
     }
 }
 
@@ -114,7 +231,7 @@ fn tokenize_cmdline(cmd_line: &str) -> Vec<String> {
     tokens
 }
 
-fn extract_chromium_tag(cmd_line: &str) -> Option<String> {
+fn extract_chromium_tag_kind(cmd_line: &str) -> Option<SemanticTagKind> {
     let lower = cmd_line.to_ascii_lowercase();
     let idx = lower.find("--type=")?;
     let rest = &lower[idx + "--type=".len()..];
@@ -122,27 +239,26 @@ fn extract_chromium_tag(cmd_line: &str) -> Option<String> {
         .split(|c: char| c.is_whitespace() || c == '"' || c == '\'')
         .next()
         .unwrap_or("");
-    let s = &crate::i18n::strings().core;
-    let label = match proc_type {
-        "gpu-process" => "GPU",
-        "renderer" => s.sem_renderer,
+    let kind = match proc_type {
+        "gpu-process" => SemanticTagKind::Gpu,
+        "renderer" => SemanticTagKind::Renderer,
         "utility" => {
             if lower.contains("network.mojom.networkservice") {
-                s.sem_network
+                SemanticTagKind::Network
             } else if lower.contains("audio.mojom.audioservice") {
-                s.sem_audio
+                SemanticTagKind::Audio
             } else if lower.contains("storage.mojom.storageservice") {
-                s.sem_storage
+                SemanticTagKind::Storage
             } else {
-                s.sem_utility
+                SemanticTagKind::Utility
             }
         }
-        "ppapi" | "plugin" => s.sem_plugin,
-        "crashpad-handler" => s.sem_crashpad,
-        "extension" => s.sem_extension,
+        "ppapi" | "plugin" => SemanticTagKind::Plugin,
+        "crashpad-handler" => SemanticTagKind::Crashpad,
+        "extension" => SemanticTagKind::Extension,
         _ => return None,
     };
-    Some(label.to_owned())
+    Some(kind)
 }
 
 fn extract_svchost_tag(cmd_line: Option<&str>, service_name: Option<&str>) -> Option<String> {
@@ -514,5 +630,23 @@ mod tests {
 
         cache.retain_alive(|pid, ct| pid == 100 && ct == 2000);
         assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn semantic_tag_and_subprocess_role_switch_immediately_with_active_language() {
+        let prev = crate::i18n::current_lang();
+        crate::i18n::set_current_lang(crate::i18n::ResolvedLang::ZhCn);
+        let tag = classify_semantic_tag("msedge.exe", Some("msedge.exe --type=renderer"), None);
+        let role = crate::process::classify_subprocess_role_kind("msedge.exe --type=renderer")
+            .expect("renderer role");
+        assert_eq!(tag, SemanticTag::Builtin(SemanticTagKind::Renderer));
+        assert_eq!(tag.as_str(), "渲染");
+        assert_eq!(role.label(), "渲染进程");
+
+        crate::i18n::set_current_lang(crate::i18n::ResolvedLang::EnUs);
+        assert_eq!(tag.as_str(), "Renderer");
+        assert_eq!(role.label(), "Renderer");
+
+        crate::i18n::set_current_lang(prev);
     }
 }

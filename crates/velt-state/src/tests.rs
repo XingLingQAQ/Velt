@@ -703,8 +703,8 @@ pub(crate) fn process(pid: u32, name: &str, memory: u64, cpu: f32) -> ProcessSam
         exe_path: format!("C:\\App\\{name}").into(),
         file_description: format!("{name} Desc").into(),
         window_title: String::new(),
-        subprocess_role: String::new(),
-        semantic_tag: String::new(),
+        subprocess_role: None,
+        semantic_tag: velt_core::SemanticTag::None,
         user: "Tester".into(),
         arch: "x64".to_owned(),
         integrity: "中".to_owned(),
@@ -1554,9 +1554,30 @@ fn process_row_display_name_and_status_label_prioritize_friendly_names_and_state
 
     let mut gpu_child = process(102, "msedge.exe", 512, 0.5);
     gpu_child.file_description = "Microsoft Edge".into();
-    gpu_child.subprocess_role = "GPU 进程".to_owned();
+    gpu_child.subprocess_role = Some(velt_core::SubprocessRole::GpuProcess);
     let row3 = ProcessRow::from(&gpu_child);
     assert_eq!(row3.display_name(), ("GPU 进程", Some("msedge.exe")));
+}
+
+#[test]
+fn process_row_semantic_labels_refresh_immediately_on_language_switch() {
+    let prev = velt_core::i18n::current_lang();
+    velt_core::i18n::set_current_lang(velt_core::i18n::ResolvedLang::ZhCn);
+
+    let mut renderer = process(205, "msedge.exe", 512, 0.5);
+    renderer.file_description = "Microsoft Edge".into();
+    renderer.subprocess_role = Some(velt_core::SubprocessRole::Renderer);
+    renderer.semantic_tag = velt_core::SemanticTag::Builtin(velt_core::SemanticTagKind::Renderer);
+
+    let row = ProcessRow::from(&renderer);
+    assert_eq!(row.display_name(), ("渲染进程", Some("msedge.exe")));
+    assert_eq!(row.semantic_tag.as_str(), "渲染");
+
+    velt_core::i18n::set_current_lang(velt_core::i18n::ResolvedLang::EnUs);
+    assert_eq!(row.display_name(), ("Renderer", Some("msedge.exe")));
+    assert_eq!(row.semantic_tag.as_str(), "Renderer");
+
+    velt_core::i18n::set_current_lang(prev);
 }
 
 #[test]
