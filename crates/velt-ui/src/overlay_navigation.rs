@@ -607,8 +607,16 @@ impl VeltUi {
             Layer::Onboarding => self.onboarding_stop_action(i),
             Layer::Update => match i {
                 0 => A::DismissUpdatePopup,
+                1 => A::OpenReleasePage,
                 2 if self.stop_count(layer) == 4 => A::SkipUpdateVersion,
-                _ => A::OpenReleasePage,
+                _ => match &self.update_status {
+                    UpdateStatus::Available {
+                        download_url: Some(_),
+                        sha256sums_url: Some(_),
+                        ..
+                    } => A::InstallUpdate,
+                    _ => A::OpenReleasePage,
+                },
             },
             Layer::Wait => A::CloseWaitChainModal,
             Layer::Picker => match i {

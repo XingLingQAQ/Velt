@@ -690,17 +690,28 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             let target = app.ui.as_ref().and_then(|ui| match &ui.update_status {
                 UpdateStatus::Available {
                     latest_tag,
-                    download_url: Some(url),
+                    html_url,
+                    download_url,
+                    sha256sums_url,
                     ..
-                } => Some((latest_tag.clone(), url.clone())),
+                } => Some((
+                    latest_tag.clone(),
+                    html_url.clone(),
+                    download_url.clone(),
+                    sha256sums_url.clone(),
+                )),
                 _ => None,
             });
-            if let Some((tag, url)) = target {
-                if let Some(ui) = &mut app.ui {
-                    ui.update_popup_visible = false;
+            if let Some((tag, html_url, download_url, sha256sums_url)) = target {
+                if let (Some(url), Some(sums_url)) = (download_url, sha256sums_url) {
+                    if let Some(ui) = &mut app.ui {
+                        ui.update_popup_visible = false;
+                    }
+                    app.pending_update_popup_tag = None;
+                    app.spawn_update_download(hwnd.0 as isize, tag, url, Some(sums_url));
+                } else {
+                    let _ = velt_win32::open_url(&html_url);
                 }
-                app.pending_update_popup_tag = None;
-                app.spawn_update_download(hwnd.0 as isize, tag, url);
             }
         }
         UiAction::OpenReleasePage => {
@@ -1203,6 +1214,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         }
         UiAction::SetUpdateStrategy(strategy) => {
             let policy = match strategy {
+                1 => velt_core::UpdatePolicy::Auto,
                 2 => velt_core::UpdatePolicy::Manual,
                 _ => velt_core::UpdatePolicy::Notify,
             };

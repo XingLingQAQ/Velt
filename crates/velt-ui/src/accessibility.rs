@@ -683,6 +683,7 @@ impl VeltUi {
                     }
                     A::SkipUpdateVersion => i18n.ui_nav.update_btn_skip,
                     A::DismissUpdatePopup => a11y.dismiss_update,
+                    A::InstallUpdate => i18n.ui_nav.update_btn_update_now,
                     A::OpenReleasePage if i == 1 => i18n.ui_nav.update_btn_changelog,
                     A::OpenReleasePage => i18n.ui_nav.update_btn_release_page,
                     A::SetLanguage(lang) => {

@@ -34,6 +34,7 @@ pub struct ReleaseInfo {
     pub html_url: String,
     pub body_summary: String,
     pub download_url: Option<String>,
+    pub sha256sums_url: Option<String>,
     pub asset_size_bytes: Option<u64>,
     pub published_at: Option<String>,
     pub prerelease: Option<bool>,
@@ -500,12 +501,15 @@ fn extract_top_level_u64(json: &str, key: &str) -> Option<u64> {
     rest[..end].parse::<u64>().ok()
 }
 
-fn extract_matching_asset(json: &str, suffix: &str) -> (Option<String>, Option<u64>) {
+fn extract_matching_assets(
+    json: &str,
+    suffix: &str,
+) -> (Option<String>, Option<u64>, Option<String>) {
     let Some(assets_rest) = find_top_level_value(json, "assets") else {
-        return (None, None);
+        return (None, None, None);
     };
     if !assets_rest.starts_with('[') {
-        return (None, None);
+        return (None, None, None);
     }
     let bytes = assets_rest.as_bytes();
     let mut i = 1;
@@ -513,6 +517,9 @@ fn extract_matching_asset(json: &str, suffix: &str) -> (Option<String>, Option<u
     let mut escaped = false;
     let mut depth = 0i32;
     let mut obj_start: Option<usize> = None;
+    let mut download_url: Option<String> = None;
+    let mut asset_size: Option<u64> = None;
+    let mut sha256sums_url: Option<String> = None;
     while i < bytes.len() {
         let b = bytes[i];
         if in_str {
@@ -540,12 +547,19 @@ fn extract_matching_asset(json: &str, suffix: &str) -> (Option<String>, Option<u
                     && let Some(start) = obj_start.take()
                 {
                     let obj = &assets_rest[start..=i];
-                    if let Some(url) = extract_top_level_string(obj, "browser_download_url")
-                        && url.ends_with(suffix)
-                        && !url.ends_with("-setup.exe")
-                    {
-                        let size = extract_top_level_u64(obj, "size");
-                        return (Some(url), size);
+                    if let Some(url) = extract_top_level_string(obj, "browser_download_url") {
+                        if download_url.is_none()
+                            && url.ends_with(suffix)
+                            && !url.ends_with("-setup.exe")
+                        {
+                            asset_size = extract_top_level_u64(obj, "size");
+                            download_url = Some(url);
+                        } else if sha256sums_url.is_none()
+                            && extract_asset_filename(&url)
+                                .is_some_and(|name| name.eq_ignore_ascii_case("SHA256SUMS.txt"))
+                        {
+                            sha256sums_url = Some(url);
+                        }
                     }
                 }
             }
@@ -554,7 +568,7 @@ fn extract_matching_asset(json: &str, suffix: &str) -> (Option<String>, Option<u
         }
         i += 1;
     }
-    (None, None)
+    (download_url, asset_size, sha256sums_url)
 }
 
 fn strip_markdown_line(line: &str) -> String {
@@ -622,13 +636,15 @@ pub(crate) fn parse_latest_release_json(
         .unwrap_or_default();
     let published_at = extract_top_level_string(json, "published_at");
     let prerelease = extract_top_level_bool(json, "prerelease");
-    let (download_url, asset_size_bytes) = extract_matching_asset(json, arch_suffix);
+    let (download_url, asset_size_bytes, sha256sums_url) =
+        extract_matching_assets(json, arch_suffix);
     let is_newer = prerelease != Some(true) && is_newer_version(current_version, &tag_name);
     Some(ReleaseInfo {
         tag_name,
         html_url,
         body_summary: summarize_release_body(&body),
         download_url,
+        sha256sums_url,
         asset_size_bytes,
         published_at,
         prerelease,
@@ -644,6 +660,7 @@ pub(crate) fn parse_tags_json(json: &str, current_version: &str) -> Option<Relea
         tag_name,
         body_summary: String::new(),
         download_url: None,
+        sha256sums_url: None,
         asset_size_bytes: None,
         published_at: None,
         prerelease: None,
@@ -672,6 +689,9 @@ pub(crate) fn parse_latest_release_html(
         html_url: format!("https://github.com/XingLingQAQ/Velt/releases/tag/{tag}"),
         download_url: Some(format!(
             "https://github.com/XingLingQAQ/Velt/releases/download/{tag}/velt-{tag}{arch_suffix}"
+        )),
+        sha256sums_url: Some(format!(
+            "https://github.com/XingLingQAQ/Velt/releases/download/{tag}/SHA256SUMS.txt"
         )),
         tag_name: tag,
         body_summary: String::new(),
@@ -727,21 +747,106 @@ pub fn check_latest_release(current_version: &str) -> Result<ReleaseInfo, String
     parse_tags_json(&text, current_version).ok_or_else(|| s.updater_no_version_parsed.to_owned())
 }
 
-// Keep the update check and manual release page available, but fail closed at
-// both entry points. A checksum from the same release is not a publisher key.
-// Do not enable staging until authenticated metadata and an acknowledged,
-// reversible handoff have been implemented together.
-fn require_authenticated_update() -> Result<(), String> {
-    Err(crate::i18n::strings()
-        .core
-        .updater_untrusted_publisher
-        .into())
+const OFFICIAL_RELEASE_URL_PREFIX: &str = "https://github.com/XingLingQAQ/Velt/releases/";
+
+pub(crate) fn validate_official_release_url(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed != url
+        || trimmed.bytes().any(|b| b.is_ascii_control() || b == b' ')
+        || !trimmed.starts_with(OFFICIAL_RELEASE_URL_PREFIX)
+        || trimmed.contains("..")
+        || trimmed.contains('\\')
+    {
+        return Err(crate::i18n::strings().core.updater_untrusted_url.to_owned());
+    }
+    let parsed = crack_url(trimmed)
+        .map_err(|_| crate::i18n::strings().core.updater_untrusted_url.to_owned())?;
+    if !parsed.is_https
+        || !parsed.host.eq_ignore_ascii_case("github.com")
+        || parsed.port != 443
+        || !parsed
+            .path_and_query
+            .starts_with("/XingLingQAQ/Velt/releases/")
+    {
+        return Err(crate::i18n::strings().core.updater_untrusted_url.to_owned());
+    }
+    Ok(())
 }
 
-pub fn download_and_apply_update(download_url: &str) -> Result<PathBuf, String> {
-    require_authenticated_update()?;
-    let (status, bytes) = winhttp_get_bytes(download_url, None)?;
+fn extract_asset_filename(url: &str) -> Option<&str> {
+    let without_frag = url.split('#').next().unwrap_or(url);
+    let without_query = without_frag.split('?').next().unwrap_or(without_frag);
+    let name = without_query.rsplit('/').next()?;
+    (!name.is_empty()).then_some(name)
+}
+
+pub(crate) fn parse_sha256sums_entry(text: &str, asset_name: &str) -> Option<String> {
+    let target = asset_name.trim().trim_start_matches("./");
+    if target.is_empty() {
+        return None;
+    }
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.splitn(2, char::is_whitespace);
+        let digest = parts.next()?.trim();
+        let file = parts
+            .next()?
+            .trim()
+            .trim_start_matches('*')
+            .trim_start_matches("./");
+        if digest.len() == 64
+            && digest.bytes().all(|b| b.is_ascii_hexdigit())
+            && file.eq_ignore_ascii_case(target)
+        {
+            return Some(digest.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+pub(crate) fn verify_downloaded_sha256(
+    bytes: &[u8],
+    sha256sums_text: &str,
+    asset_name: &str,
+) -> Result<(), String> {
     let s = &crate::i18n::strings().core;
+    let expected = parse_sha256sums_entry(sha256sums_text, asset_name)
+        .ok_or_else(|| s.updater_checksum_entry_missing.to_owned())?;
+    let actual = crate::trust::compute_bytes_sha256(bytes).map_err(|e| e.to_string())?;
+    if actual != expected {
+        return Err(s.updater_checksum_mismatch.to_owned());
+    }
+    Ok(())
+}
+
+pub fn download_and_apply_update(
+    download_url: &str,
+    sha256sums_url: Option<&str>,
+) -> Result<PathBuf, String> {
+    let s = &crate::i18n::strings().core;
+    validate_official_release_url(download_url)?;
+    let sums_url = sha256sums_url.ok_or_else(|| s.updater_checksum_missing.to_owned())?;
+    validate_official_release_url(sums_url)?;
+    let asset_name =
+        extract_asset_filename(download_url).ok_or_else(|| s.updater_untrusted_url.to_owned())?;
+
+    let (sums_status, sums_bytes) = winhttp_get_bytes(sums_url, Some("text/plain"))?;
+    if sums_status != 200 {
+        return Err(format!(
+            "{}{sums_status}{}",
+            s.updater_checksum_http_prefix, s.updater_download_http_suffix
+        ));
+    }
+    let sums_text = String::from_utf8_lossy(&sums_bytes);
+    if parse_sha256sums_entry(&sums_text, asset_name).is_none() {
+        return Err(s.updater_checksum_entry_missing.to_owned());
+    }
+
+    let (status, bytes) = winhttp_get_bytes(download_url, None)?;
     if status != 200 {
         return Err(format!(
             "{}{status}{}",
@@ -751,6 +856,8 @@ pub fn download_and_apply_update(download_url: &str) -> Result<PathBuf, String> 
     if bytes.len() < 64 || &bytes[..2] != b"MZ" {
         return Err(s.updater_invalid_pe.to_owned());
     }
+    verify_downloaded_sha256(&bytes, &sums_text, asset_name)?;
+
     let current_exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let dir = StagingDir::create(&std::env::temp_dir()).map_err(|e| e.to_string())?;
     protect_update_directory(&dir.path)?;
@@ -868,7 +975,6 @@ fn replace_and_start(
 
 /// Runs in the staged copy of Velt; paths never pass through a command interpreter.
 pub fn run_update_helper(current: &Path, old_pid: u32) -> Result<(), String> {
-    require_authenticated_update()?;
     let helper = std::env::current_exe().map_err(|e| e.to_string())?;
     let parent = helper
         .parent()
@@ -940,14 +1046,70 @@ mod tests {
     }
 
     #[test]
-    fn unsigned_updates_stop_before_network_or_staging() {
-        assert!(require_authenticated_update().unwrap_err().contains("签名"));
-        assert!(download_and_apply_update("").unwrap_err().contains("签名"));
+    fn release_url_allowlist_and_sha256_verification_work() {
+        // Official GitHub Releases HTTPS URLs are allowed.
         assert!(
-            run_update_helper(Path::new(""), 0)
-                .unwrap_err()
-                .contains("签名")
+            validate_official_release_url(
+                "https://github.com/XingLingQAQ/Velt/releases/download/v0.3.2/velt-v0.3.2-x64.exe"
+            )
+            .is_ok()
         );
+        assert!(
+            validate_official_release_url(
+                "https://github.com/XingLingQAQ/Velt/releases/download/v0.3.2/SHA256SUMS.txt"
+            )
+            .is_ok()
+        );
+
+        // Non-HTTPS, arbitrary hosts, other repos, and path traversal are rejected.
+        for bad in [
+            "",
+            "http://github.com/XingLingQAQ/Velt/releases/download/v0.3.2/velt-v0.3.2-x64.exe",
+            "https://evil.example/XingLingQAQ/Velt/releases/download/v0.3.2/velt-v0.3.2-x64.exe",
+            "https://github.com.evil.example/XingLingQAQ/Velt/releases/download/v0.3.2/velt.exe",
+            "https://github.com/OtherOwner/Velt/releases/download/v0.3.2/velt-v0.3.2-x64.exe",
+            "https://github.com/XingLingQAQ/Velt/releases/download/../evil.exe",
+        ] {
+            assert!(
+                validate_official_release_url(bad).is_err(),
+                "expected untrusted URL to fail: {bad}"
+            );
+        }
+
+        // Missing SHA256SUMS URL or untrusted download URL stops before network/staging.
+        assert!(download_and_apply_update("http://example.invalid/a.exe", None).is_err());
+        assert!(
+            download_and_apply_update(
+                "https://github.com/XingLingQAQ/Velt/releases/download/v0.3.2/velt-v0.3.2-x64.exe",
+                None
+            )
+            .is_err()
+        );
+
+        // Windows CNG SHA-256 computation + SHA256SUMS.txt parsing & verification.
+        let payload = b"MZ-test-velt-release-binary-payload-for-sha256-verification-0123456789";
+        let digest = crate::trust::compute_bytes_sha256(payload).unwrap();
+        assert_eq!(digest.len(), 64);
+
+        let sums = format!(
+            "# Velt v0.3.2 checksums\n\
+             {}  velt-v0.3.2-x64.exe\n\
+             0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef *./velt-v0.3.2-arm64.exe\n",
+            digest.to_ascii_uppercase()
+        );
+        assert_eq!(
+            parse_sha256sums_entry(&sums, "velt-v0.3.2-x64.exe").as_deref(),
+            Some(digest.as_str())
+        );
+        assert_eq!(
+            parse_sha256sums_entry(&sums, "VELT-V0.3.2-ARM64.EXE").as_deref(),
+            Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        );
+        assert!(parse_sha256sums_entry(&sums, "missing.exe").is_none());
+
+        assert!(verify_downloaded_sha256(payload, &sums, "velt-v0.3.2-x64.exe").is_ok());
+        assert!(verify_downloaded_sha256(b"tampered", &sums, "velt-v0.3.2-x64.exe").is_err());
+        assert!(verify_downloaded_sha256(payload, &sums, "other.exe").is_err());
     }
 
     #[test]

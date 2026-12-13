@@ -487,6 +487,11 @@ string_group! {
         pub updater_check_http_suffix: &'static str,
         pub updater_no_version_parsed: &'static str,
         pub updater_untrusted_publisher: &'static str,
+        pub updater_untrusted_url: &'static str,
+        pub updater_checksum_missing: &'static str,
+        pub updater_checksum_http_prefix: &'static str,
+        pub updater_checksum_entry_missing: &'static str,
+        pub updater_checksum_mismatch: &'static str,
         pub updater_download_http_prefix: &'static str,
         pub updater_download_http_suffix: &'static str,
         pub updater_invalid_pe: &'static str,
@@ -1100,6 +1105,7 @@ string_group! {
         pub update_btn_changelog: &'static str,
         pub update_btn_skip: &'static str,
         pub update_btn_downloading: &'static str,
+        pub update_btn_update_now: &'static str,
         pub update_btn_manual_install: &'static str,
         pub update_btn_release_page: &'static str,
         pub palette_kill_cmd: &'static str,
@@ -2148,6 +2154,7 @@ string_group! {
         pub row_update_strategy_title: &'static str,
         pub row_update_strategy_desc: &'static str,
         pub update_strat_startup: &'static str,
+        pub update_strat_auto: &'static str,
         pub update_strat_manual: &'static str,
     }
 }

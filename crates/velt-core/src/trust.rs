@@ -255,16 +255,7 @@ pub fn virustotal_file_url(sha256: &str) -> String {
     format!("https://www.virustotal.com/gui/file/{sha256}")
 }
 
-pub fn compute_file_sha256(path: &str) -> Result<String, CoreError> {
-    if path.trim().is_empty() {
-        return Err(CoreError::NotFound);
-    }
-    let mut file = std::fs::File::open(path).map_err(|err| match err.kind() {
-        std::io::ErrorKind::NotFound => CoreError::NotFound,
-        std::io::ErrorKind::PermissionDenied => CoreError::AccessDenied,
-        _ => CoreError::Win32(err.raw_os_error().unwrap_or(1) as u32),
-    })?;
-
+fn compute_reader_sha256(reader: &mut impl Read) -> Result<String, CoreError> {
     struct AlgGuard(BCRYPT_ALG_HANDLE);
     impl Drop for AlgGuard {
         fn drop(&mut self) {
@@ -304,7 +295,7 @@ pub fn compute_file_sha256(path: &str) -> Result<String, CoreError> {
 
     let mut chunk = [0u8; 64 * 1024];
     loop {
-        let n = file
+        let n = reader
             .read(&mut chunk)
             .map_err(|err| CoreError::Win32(err.raw_os_error().unwrap_or(1) as u32))?;
         if n == 0 {
@@ -330,6 +321,23 @@ pub fn compute_file_sha256(path: &str) -> Result<String, CoreError> {
         let _ = write!(hex, "{byte:02x}");
     }
     Ok(hex)
+}
+
+pub(crate) fn compute_bytes_sha256(bytes: &[u8]) -> Result<String, CoreError> {
+    let mut cursor = std::io::Cursor::new(bytes);
+    compute_reader_sha256(&mut cursor)
+}
+
+pub fn compute_file_sha256(path: &str) -> Result<String, CoreError> {
+    if path.trim().is_empty() {
+        return Err(CoreError::NotFound);
+    }
+    let mut file = std::fs::File::open(path).map_err(|err| match err.kind() {
+        std::io::ErrorKind::NotFound => CoreError::NotFound,
+        std::io::ErrorKind::PermissionDenied => CoreError::AccessDenied,
+        _ => CoreError::Win32(err.raw_os_error().unwrap_or(1) as u32),
+    })?;
+    compute_reader_sha256(&mut file)
 }
 
 #[cfg(test)]

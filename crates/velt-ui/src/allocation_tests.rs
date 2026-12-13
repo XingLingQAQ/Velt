@@ -238,6 +238,7 @@ fn settings_trailing_controls_align_in_wide_and_stacked_rows()
                 latest_tag: "v0.2.6".into(),
                 html_url: String::new(),
                 download_url: None,
+                sha256sums_url: None,
                 summary: "更新说明".into(),
                 asset_size_bytes: Some(5_033_164),
                 published_at: Some("2026-12-12T01:40:00Z".into()),

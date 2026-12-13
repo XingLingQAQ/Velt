@@ -2032,7 +2032,13 @@ impl VeltApp {
         }
     }
 
-    fn spawn_update_download(&mut self, raw_hwnd: isize, tag_name: String, download_url: String) {
+    fn spawn_update_download(
+        &mut self,
+        raw_hwnd: isize,
+        tag_name: String,
+        download_url: String,
+        sha256sums_url: Option<String>,
+    ) {
         if self.update_in_flight {
             return;
         }
@@ -2050,7 +2056,7 @@ impl VeltApp {
         }
         let tx = self.update_tx.clone();
         std::thread::spawn(Box::new(move || {
-            let res = download_and_apply_update(&download_url)
+            let res = download_and_apply_update(&download_url, sha256sums_url.as_deref())
                 .map(|_| ())
                 .map_err(|e| e.to_string());
             let _ = tx.send(UpdateWorkerMsg::Downloaded {
@@ -2082,11 +2088,10 @@ impl VeltApp {
                     completed_at,
                     result,
                 } => {
-                    let skipped_version = {
+                    let (update_policy, skipped_version) = {
                         let mut st = self.pill_shared.borrow_mut();
-                        if reason == UpdateCheckReason::Startup
-                            && st.settings.effective_update_policy() == UpdatePolicy::Manual
-                        {
+                        let policy = st.settings.effective_update_policy();
+                        if reason == UpdateCheckReason::Startup && policy == UpdatePolicy::Manual {
                             if let Some(ui) = &mut self.ui
                                 && ui.update_status == UpdateStatus::Checking
                             {
@@ -2096,7 +2101,7 @@ impl VeltApp {
                         }
                         st.settings.last_update_check = Some(completed_at);
                         st.save_settings();
-                        st.settings.skipped_version.clone()
+                        (policy, st.settings.skipped_version.clone())
                     };
                     if let Some(ui) = &mut self.ui {
                         ui.last_update_check = Some(completed_at);
@@ -2108,6 +2113,18 @@ impl VeltApp {
                                     skipped_version.as_deref() == Some(info.tag_name.as_str());
 
                                 let tag = info.tag_name.clone();
+                                let auto_install_target = if reason == UpdateCheckReason::Startup
+                                    && !skipped
+                                    && update_policy == UpdatePolicy::Auto
+                                    && info.prerelease != Some(true)
+                                {
+                                    match (info.download_url.clone(), info.sha256sums_url.clone()) {
+                                        (Some(dl_url), Some(sums_url)) => Some((dl_url, sums_url)),
+                                        _ => None,
+                                    }
+                                } else {
+                                    None
+                                };
                                 let visible = !hwnd.0.is_null()
                                     // SAFETY: hwnd is the live main window handle.
                                     && unsafe {
@@ -2117,15 +2134,15 @@ impl VeltApp {
                                     ui.update_status = UpdateStatus::Available {
                                         latest_tag: info.tag_name,
                                         html_url: info.html_url,
-                                        // No automatic install until the release identity can be verified.
-                                        download_url: None,
+                                        download_url: info.download_url,
+                                        sha256sums_url: info.sha256sums_url,
                                         summary: info.body_summary,
                                         asset_size_bytes: info.asset_size_bytes,
                                         published_at: info.published_at,
                                         prerelease: info.prerelease,
                                         skipped,
                                     };
-                                    if skipped {
+                                    if skipped || auto_install_target.is_some() {
                                         if self.pending_update_popup_tag.as_deref()
                                             == Some(tag.as_str())
                                         {
@@ -2144,6 +2161,14 @@ impl VeltApp {
                                             self.pending_update_popup_tag = Some(tag.clone());
                                         }
                                     }
+                                }
+                                if let Some((dl_url, sums_url)) = auto_install_target {
+                                    self.spawn_update_download(
+                                        hwnd.0 as isize,
+                                        tag,
+                                        dl_url,
+                                        Some(sums_url),
+                                    );
                                 }
                             } else {
                                 self.pending_update_popup_tag = None;
@@ -2167,12 +2192,14 @@ impl VeltApp {
                     result: Ok(()),
                 } => {
                     if let Some(ui) = &mut self.ui {
-                        let warning = format!(
+                        let notice = format!(
                             "{tag_name}{}",
                             velt_core::i18n::strings().app.update_manual_verify_suffix
                         );
-                        ui.update_status = UpdateStatus::Error(warning.clone());
-                        ui.show_toast(warning);
+                        ui.update_status = UpdateStatus::ReadyToRestart {
+                            latest_tag: tag_name,
+                        };
+                        ui.show_toast(notice);
                     }
                 }
                 UpdateWorkerMsg::Downloaded {
@@ -6232,18 +6259,24 @@ fn main() -> std::process::ExitCode {
         return ExitCode::SUCCESS;
     }
     if args.first().is_some_and(|arg| arg == "--apply-update") {
-        if args.len() != 3
-            || args[1].is_empty()
-            || !args[2]
-                .to_str()
-                .and_then(|raw| raw.parse::<u32>().ok())
-                .is_some_and(|pid| pid > 0)
-        {
+        let parsed_pid = args
+            .get(2)
+            .and_then(|raw| raw.to_str())
+            .and_then(|raw| raw.parse::<u32>().ok())
+            .filter(|pid| *pid > 0);
+        let (Some(target), Some(pid)) = (args.get(1).filter(|p| !p.is_empty()), parsed_pid) else {
+            show_message_box("Velt", s.app.updater_helper_args_invalid, true);
+            return ExitCode::from(2);
+        };
+        if args.len() != 3 {
             show_message_box("Velt", s.app.updater_helper_args_invalid, true);
             return ExitCode::from(2);
         }
-        show_message_box("Velt", s.app.updater_manual_install_only, true);
-        return ExitCode::FAILURE;
+        if let Err(err) = velt_core::run_update_helper(std::path::Path::new(target), pid) {
+            show_message_box("Velt", &err.to_string(), true);
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
     }
     let Some(args) = args
         .into_iter()
@@ -7773,7 +7806,7 @@ mod tests {
         actions::dispatch(&mut app, hwnd, &UiAction::SetUpdateStrategy(1));
         assert_eq!(
             app.pill_shared.borrow().settings.effective_update_policy(),
-            UpdatePolicy::Notify
+            UpdatePolicy::Auto
         );
         assert!(app.pill_shared.borrow().settings_dirty);
         app.on_paint(hwnd);
@@ -7887,12 +7920,19 @@ mod tests {
                 completed_at: 1234,
                 result: Ok(ReleaseInfo {
                     tag_name: "v2".into(),
-                    html_url: "https://example.invalid/".into(),
+                    html_url: "https://github.com/XingLingQAQ/Velt/releases/tag/v2".into(),
                     body_summary: "demo".into(),
-                    download_url: Some("https://example.invalid/test".into()),
+                    download_url: Some(
+                        "https://github.com/XingLingQAQ/Velt/releases/download/v2/velt-v2-x64.exe"
+                            .into(),
+                    ),
+                    sha256sums_url: Some(
+                        "https://github.com/XingLingQAQ/Velt/releases/download/v2/SHA256SUMS.txt"
+                            .into(),
+                    ),
                     asset_size_bytes: None,
                     published_at: None,
-                    prerelease: None,
+                    prerelease: Some(false),
                     is_newer: true,
                 }),
             })
@@ -7901,11 +7941,39 @@ mod tests {
         assert!(matches!(
             app.ui.as_ref().unwrap().update_status,
             UpdateStatus::Available {
-                download_url: None,
+                download_url: Some(_),
+                sha256sums_url: Some(_),
                 ..
             }
         ));
         assert_eq!(app.input_probe.as_ref().unwrap().tasks, 1);
+        app.update_tx
+            .send(UpdateWorkerMsg::Checked {
+                reason: UpdateCheckReason::Startup,
+                completed_at: 2345,
+                result: Ok(ReleaseInfo {
+                    tag_name: "v2".into(),
+                    html_url: "https://github.com/XingLingQAQ/Velt/releases/tag/v2".into(),
+                    body_summary: "demo".into(),
+                    download_url: Some(
+                        "https://github.com/XingLingQAQ/Velt/releases/download/v2/velt-v2-x64.exe"
+                            .into(),
+                    ),
+                    sha256sums_url: Some(
+                        "https://github.com/XingLingQAQ/Velt/releases/download/v2/SHA256SUMS.txt"
+                            .into(),
+                    ),
+                    asset_size_bytes: None,
+                    published_at: None,
+                    prerelease: Some(false),
+                    is_newer: true,
+                }),
+            })
+            .unwrap();
+        assert!(app.consume_update_messages(hwnd));
+        // Startup check under UpdatePolicy::Auto automatically kicks off the verified download.
+        assert_eq!(app.input_probe.as_ref().unwrap().tasks, 2);
+        app.update_in_flight = false;
         app.ui.as_mut().unwrap().update_status = UpdateStatus::Checking;
         app.pill_shared
             .borrow_mut()
@@ -7919,7 +7987,7 @@ mod tests {
             })
             .unwrap();
         assert!(app.consume_update_messages(hwnd));
-        assert_eq!(app.ui.as_ref().unwrap().last_update_check, Some(1234));
+        assert_eq!(app.ui.as_ref().unwrap().last_update_check, Some(2345));
         assert_eq!(app.ui.as_ref().unwrap().update_status, UpdateStatus::Idle);
         app.update_tx
             .send(UpdateWorkerMsg::Downloaded {
@@ -7928,8 +7996,11 @@ mod tests {
             })
             .unwrap();
         assert!(app.consume_update_messages(hwnd));
-        assert!(
-            matches!(app.ui.as_ref().unwrap().update_status,UpdateStatus::Error(ref msg) if msg.contains("人工核验"))
+        assert_eq!(
+            app.ui.as_ref().unwrap().update_status,
+            UpdateStatus::ReadyToRestart {
+                latest_tag: "v2".into()
+            }
         );
         Ok(())
     }
@@ -9182,6 +9253,10 @@ mod tests {
             body_summary: "优化更新中心与图标".to_owned(),
             download_url: Some(
                 "https://github.com/XingLingQAQ/Velt/releases/download/v0.2.9/velt-v0.2.9-x64.exe"
+                    .to_owned(),
+            ),
+            sha256sums_url: Some(
+                "https://github.com/XingLingQAQ/Velt/releases/download/v0.2.9/SHA256SUMS.txt"
                     .to_owned(),
             ),
             asset_size_bytes: Some(5_033_164),

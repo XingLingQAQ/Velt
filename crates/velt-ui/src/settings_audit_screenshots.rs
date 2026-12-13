@@ -332,6 +332,10 @@ fn render_round3_audit_screenshots() -> Result<(), Box<dyn std::error::Error>> {
             "https://github.com/XingLingQAQ/Velt/releases/download/v0.2.9/velt-v0.2.9-x64.exe"
                 .to_owned(),
         ),
+        sha256sums_url: Some(
+            "https://github.com/XingLingQAQ/Velt/releases/download/v0.2.9/SHA256SUMS.txt"
+                .to_owned(),
+        ),
         summary: "优化版本与更新中心及启动自动检测 · 还原轻盈空心侧边栏图标与任务栏胶囊样式"
             .to_owned(),
         asset_size_bytes: Some(5_033_164), // 4.8 MB

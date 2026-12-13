@@ -220,6 +220,7 @@ pub enum UpdateStatus {
         latest_tag: String,
         html_url: String,
         download_url: Option<String>,
+        sha256sums_url: Option<String>,
         summary: String,
         asset_size_bytes: Option<u64>,
         published_at: Option<String>,
@@ -5242,16 +5243,27 @@ impl VeltUi {
 
     #[inline(never)]
     fn draw_update_popup(&mut self) {
-        let (is_avail, is_dl, is_ready, skipped, prerelease, asset_size) = match &self.update_status
+        let (is_avail, is_dl, is_ready, can_install, skipped, prerelease, asset_size) = match &self
+            .update_status
         {
             UpdateStatus::Available {
+                download_url,
+                sha256sums_url,
                 asset_size_bytes,
                 prerelease,
                 skipped,
                 ..
-            } => (true, false, false, *skipped, *prerelease, *asset_size_bytes),
-            UpdateStatus::Downloading { .. } => (false, true, false, false, None, None),
-            UpdateStatus::ReadyToRestart { .. } => (false, false, true, false, None, None),
+            } => (
+                true,
+                false,
+                false,
+                download_url.is_some() && sha256sums_url.is_some(),
+                *skipped,
+                *prerelease,
+                *asset_size_bytes,
+            ),
+            UpdateStatus::Downloading { .. } => (false, true, false, false, false, None, None),
+            UpdateStatus::ReadyToRestart { .. } => (false, false, true, false, false, None, None),
             _ => return,
         };
 
@@ -5447,14 +5459,19 @@ impl VeltUi {
             };
             self.painter.fill_rounded_rect(btn_r, 7.0, &bg);
             self.draw_download_icon(btn_r.x + 12.0, btn_r.y + btn_r.h * 0.5, &t.ink_inv);
+            let (label, action) = if can_install {
+                (snav.update_btn_update_now, UiAction::InstallUpdate)
+            } else {
+                (snav.update_btn_release_page, UiAction::OpenReleasePage)
+            };
             self.painter.draw_text(
-                snav.update_btn_release_page,
+                label,
                 Rect::new(btn_r.x + 24.0, btn_r.y, btn_r.w - 30.0, btn_r.h),
                 FontStyle::Small,
                 TextAlign::Center,
                 &t.ink_inv,
             );
-            self.push_hit(btn_r, UiAction::OpenReleasePage);
+            self.push_hit(btn_r, action);
         }
     }
 

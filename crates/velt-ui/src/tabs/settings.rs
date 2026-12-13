@@ -4058,7 +4058,7 @@ impl VeltUi {
         let is_avail = matches!(self.update_status, UpdateStatus::Available { .. });
         let hero_h = 74.0_f32;
         let detail_h = if is_avail { 76.0_f32 } else { 0.0_f32 };
-        let u1 = Self::grouped_row_height(page.w, 224.0);
+        let u1 = Self::grouped_row_height(page.w, 282.0);
         let card3 = self.draw_grouped_card_shell(page.x, page.y, page.w, hero_h + detail_h + u1);
 
         // Top section: Velt 4-bar badge + Version/Channel title + Status subtitle + Primary CTA
@@ -4122,6 +4122,8 @@ impl VeltUi {
             }
             UpdateStatus::Available {
                 latest_tag,
+                download_url,
+                sha256sums_url,
                 asset_size_bytes,
                 published_at,
                 ..
@@ -4148,7 +4150,12 @@ impl VeltUi {
                     }
                     (None, None) => {}
                 }
-                (t.accent, 5u8)
+                let kind = if download_url.is_some() && sha256sums_url.is_some() {
+                    4u8
+                } else {
+                    5u8
+                };
+                (t.accent, kind)
             }
             UpdateStatus::Downloading { latest_tag } => {
                 label_buf.clear();
@@ -4215,20 +4222,28 @@ impl VeltUi {
                     &t.accent,
                 );
             }
-            5 => {
+            4 | 5 => {
                 let hov =
                     !self.any_overlay_open() && btn_r.contains(self.hover_pos.0, self.hover_pos.1);
                 let bg = if hov { fade_color(t.ink, 0.88) } else { t.ink };
                 self.painter.fill_rounded_rect(btn_r, 7.0, &bg);
                 self.draw_download_icon(btn_r.x + 12.0, btn_r.y + btn_r.h * 0.5, &t.ink_inv);
+                let (label, action) = if btn_kind == 4 {
+                    (i18n.ui_nav.update_btn_update_now, UiAction::InstallUpdate)
+                } else {
+                    (
+                        i18n.ui_nav.update_btn_release_page,
+                        UiAction::OpenReleasePage,
+                    )
+                };
                 self.painter.draw_text(
-                    i18n.ui_nav.update_btn_release_page,
+                    label,
                     Rect::new(btn_r.x + 24.0, btn_r.y, btn_r.w - 30.0, btn_r.h),
                     FontStyle::Small,
                     TextAlign::Center,
                     &t.ink_inv,
                 );
-                self.push_hit(btn_r, UiAction::OpenReleasePage);
+                self.push_hit(btn_r, action);
             }
             _ => {
                 self.draw_system_icon_btn(
@@ -4340,7 +4355,9 @@ impl VeltUi {
             1.0,
             &t.border,
         );
-        let check_at_start = self.auto_update || self.auto_check_update;
+        let is_auto = self.auto_update;
+        let is_startup = !self.auto_update && self.auto_check_update;
+        let is_manual = !self.auto_update && !self.auto_check_update;
         let uc1 = self.draw_grouped_row(
             card3.x,
             ry3,
@@ -4349,19 +4366,24 @@ impl VeltUi {
             true,
             ss.row_update_strategy_title,
             ss.row_update_strategy_desc,
-            (224.0, 30.0),
+            (282.0, 30.0),
         );
         self.draw_segmented_control(
             uc1,
             &[
                 (
                     ss.update_strat_startup,
-                    check_at_start,
+                    is_startup,
                     UiAction::SetUpdateStrategy(0),
                 ),
                 (
+                    ss.update_strat_auto,
+                    is_auto,
+                    UiAction::SetUpdateStrategy(1),
+                ),
+                (
                     ss.update_strat_manual,
-                    !check_at_start,
+                    is_manual,
                     UiAction::SetUpdateStrategy(2),
                 ),
             ],
