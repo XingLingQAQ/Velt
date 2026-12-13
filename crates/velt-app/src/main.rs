@@ -8871,6 +8871,7 @@ mod tests {
     #[test]
     fn rule_memory_escape_keeps_search_and_save_errors_survive_other_toasts()
     -> windows::core::Result<()> {
+        velt_core::i18n::set_current_lang(velt_core::i18n::ResolvedLang::ZhCn);
         let mut app = VeltApp::new_with_data_dir(None, None, None, None);
         app.ui = Some(VeltUi::new(96)?);
         app.state.search_query = "worker".into();
