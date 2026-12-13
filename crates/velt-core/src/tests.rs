@@ -665,6 +665,8 @@ fn explorer_pids_matches_case_insensitively_and_skips_system_pids() {
         gpu_shared_bytes: 0,
         command_line: Arc::from(""),
         file_version: Arc::from(""),
+        webview_host_name: Arc::from(""),
+        webview_host_exe_path: Arc::from(""),
     };
 
     let list = vec![

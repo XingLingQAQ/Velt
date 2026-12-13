@@ -207,6 +207,7 @@ pub static ZH_CN: Strings = Strings {
         status_hung: "无响应",
         status_suspended: "已挂起",
         status_efficiency_mode: "效率模式",
+        webview2_suffix: " (WebView2)",
         filter_all_protocols: "全部协议",
         filter_all_states: "全部状态",
 
@@ -1280,6 +1281,7 @@ pub static ZH_CN: Strings = Strings {
         kv_publisher_sig: "发布者与签名",
         sig_verified_trusted: "已签名 (可信)",
         sig_checking_ellipsis: "校验中…",
+        kv_webview_host: "宿主应用",
         kv_exe_path: "可执行文件路径",
         btn_copy: "复制",
         btn_copy_sha256: "复制 SHA-256",

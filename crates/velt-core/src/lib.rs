@@ -35,6 +35,7 @@ mod startup;
 mod trust;
 mod updater;
 mod wait_chain;
+mod webview;
 mod window_ops;
 
 pub use fixed::{
@@ -131,6 +132,10 @@ pub use updater::{
 };
 pub use wait_chain::{
     WaitChainNode, WaitChainReport, analyze_process_wait_chain, analyze_wait_chain,
+};
+pub use webview::{
+    is_generic_shell_or_launcher, is_webview2_process_name, parse_webview_exe_name,
+    parse_webview_user_data_dir, process_group_key, resolve_webview_hosts, same_process_group,
 };
 pub use window_ops::{
     center_process_window, find_main_window_for_pid, is_window_topmost, toggle_window_topmost,
@@ -308,6 +313,24 @@ pub struct ProcessSample {
     pub gpu_shared_bytes: u64,
     pub command_line: Arc<str>,
     pub file_version: Arc<str>,
+    pub webview_host_name: Arc<str>,
+    pub webview_host_exe_path: Arc<str>,
+}
+
+impl ProcessSample {
+    /// Canonical grouping key; splits attributed WebView2 processes by host app.
+    pub fn group_key(&self) -> String {
+        webview::process_group_key(&self.name, &self.webview_host_name)
+    }
+
+    /// Executable path to use for icon loading (host app icon for attributed WebView2).
+    pub fn icon_exe_path(&self) -> &str {
+        if !self.webview_host_exe_path.is_empty() {
+            self.webview_host_exe_path.as_ref()
+        } else {
+            self.exe_path.as_ref()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -800,6 +823,7 @@ impl SystemCollector {
             process.window_title.shrink_to_fit();
             processes.push(process);
         }
+        webview::resolve_webview_hosts(&mut processes);
         summary.memory_compressed_bytes = collect_memory_compressed_bytes(&processes);
         std::mem::swap(&mut self.previous, &mut self.current);
         self.last_sample = Some(sampled_at);
@@ -1115,6 +1139,12 @@ impl SystemCollector {
             process.window_title.shrink_to_fit();
             processes.push(process);
         }
+        let meta_cache = &self.meta_cache;
+        webview::resolve_webview_hosts_with_cmdlines(&mut processes, |pid, created| {
+            meta_cache
+                .get(&(pid, created))
+                .map(|m| m.webview_cmdline.as_ref())
+        });
         summary.memory_compressed_bytes = collect_memory_compressed_bytes(&processes);
         summary.gpu_process_engines.retain(|engine| {
             self.current

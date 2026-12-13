@@ -591,6 +591,8 @@ mod tests {
             gpu_shared_bytes: 0,
             command_line: std::sync::Arc::from(""),
             file_version: std::sync::Arc::from(""),
+            webview_host_name: std::sync::Arc::from(""),
+            webview_host_exe_path: std::sync::Arc::from(""),
         };
         let first = eval.evaluate(&rules, std::slice::from_ref(&sample));
         assert_eq!(first.len(), 1);

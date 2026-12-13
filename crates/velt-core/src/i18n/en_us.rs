@@ -207,6 +207,7 @@ pub static EN_US: Strings = Strings {
         status_hung: "Not Responding",
         status_suspended: "Suspended",
         status_efficiency_mode: "Efficiency Mode",
+        webview2_suffix: " (WebView2)",
         filter_all_protocols: "All Protocols",
         filter_all_states: "All States",
 
@@ -1280,6 +1281,7 @@ pub static EN_US: Strings = Strings {
         kv_publisher_sig: "Publisher & Signature",
         sig_verified_trusted: "Signed (Trusted)",
         sig_checking_ellipsis: "Verifying...",
+        kv_webview_host: "Host App",
         kv_exe_path: "Executable Path",
         btn_copy: "Copy",
         btn_copy_sha256: "Copy SHA-256",

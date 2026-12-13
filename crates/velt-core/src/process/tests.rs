@@ -143,6 +143,8 @@ fn process(pid: u32, ppid: u32) -> ProcessSample {
         gpu_shared_bytes: 0,
         command_line: Arc::from(""),
         file_version: Arc::from(""),
+        webview_host_name: Arc::from(""),
+        webview_host_exe_path: Arc::from(""),
     }
 }
 

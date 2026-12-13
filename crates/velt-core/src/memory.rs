@@ -800,6 +800,8 @@ mod tests {
             gpu_shared_bytes: 0,
             command_line: Default::default(),
             file_version: Default::default(),
+            webview_host_name: Default::default(),
+            webview_host_exe_path: Default::default(),
         };
 
         assert_eq!(

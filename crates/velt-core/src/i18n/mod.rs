@@ -544,6 +544,7 @@ string_group! {
         pub status_hung: &'static str,
         pub status_suspended: &'static str,
         pub status_efficiency_mode: &'static str,
+        pub webview2_suffix: &'static str,
         pub filter_all_protocols: &'static str,
         pub filter_all_states: &'static str,
 
@@ -1694,6 +1695,7 @@ string_group! {
         pub kv_publisher_sig: &'static str,
         pub sig_verified_trusted: &'static str,
         pub sig_checking_ellipsis: &'static str,
+        pub kv_webview_host: &'static str,
         pub kv_exe_path: &'static str,
         pub btn_copy: &'static str,
         pub btn_copy_sha256: &'static str,

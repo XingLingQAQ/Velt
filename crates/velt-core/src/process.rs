@@ -1295,6 +1295,7 @@ pub(crate) struct ProcessMeta {
     pub integrity: String,
     pub subprocess_role: String,
     pub semantic_tag: String,
+    pub webview_cmdline: Arc<str>,
 }
 
 pub fn classify_subprocess_role(cmd_line: &str) -> Option<&'static str> {
@@ -1383,6 +1384,11 @@ pub(crate) fn query_process_meta(
         .to_owned();
     let semantic_tag = crate::semantic::extract_semantic_tag(&exe_path, cmd_line.as_deref(), None)
         .unwrap_or_default();
+    let webview_cmdline: Arc<str> = if crate::webview::is_webview2_exe_path(&exe_path) {
+        cmd_line.as_deref().map(Arc::from).unwrap_or_default()
+    } else {
+        Arc::default()
+    };
 
     ProcessMeta {
         exe_path,
@@ -1392,6 +1398,7 @@ pub(crate) fn query_process_meta(
         integrity,
         subprocess_role,
         semantic_tag,
+        webview_cmdline,
     }
 }
 
