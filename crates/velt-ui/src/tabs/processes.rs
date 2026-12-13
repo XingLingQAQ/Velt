@@ -776,7 +776,7 @@ impl VeltUi {
         self.draw_outline_btn(end_r, sp.btn_end_task, false, true, UiAction::EndSelected);
 
         let icon_r = Rect::new(r.x + 18.0, (r.y + (r.h - 18.0) * 0.5).round(), 18.0, 18.0);
-        self.draw_process_icon(&row.exe_path, icon_r);
+        self.draw_process_icon(row.icon_exe_path(), icon_r);
 
         let info_x = icon_r.x + 26.0;
         let info_w = (susp_r.x - 12.0 - info_x).max(40.0);
@@ -1646,7 +1646,7 @@ impl VeltUi {
             }
 
             let icon_r = Rect::new(cell_x + 20.0, rr.y + 9.0, 18.0, 18.0);
-            self.draw_process_icon(&row.exe_path, icon_r);
+            self.draw_process_icon(row.icon_exe_path(), icon_r);
             let aggregate = !is_pro && !item.is_group_child && row.child_count > 1;
             let anomaly_count = state.anomaly_count_for_row(row, aggregate);
             let is_watched =
@@ -1656,15 +1656,37 @@ impl VeltUi {
             let inline_icons_w =
                 if is_watched { 18.0 } else { 0.0 } + if anomaly_count > 0 { 18.0 } else { 0.0 };
 
-            let (primary_raw, secondary_exe) = row.display_name();
             let has_group_count = !is_pro && !item.is_group_child && row.child_count > 1;
-            let primary = if has_group_count {
-                format_text(
-                    &mut self.fmt_buf,
-                    format_args!("{primary_raw}  ({})", row.child_count),
-                )
+            let is_webview_attributed = !row.webview_host_name.is_empty()
+                && !(item.is_group_child && !row.subprocess_role.is_empty());
+            let (primary, secondary_exe) = if is_webview_attributed {
+                let wv_suffix = velt_core::i18n::strings().state.webview2_suffix;
+                let text = if has_group_count {
+                    format_text(
+                        &mut self.fmt_buf,
+                        format_args!(
+                            "{}{wv_suffix}  ({})",
+                            row.webview_host_name, row.child_count
+                        ),
+                    )
+                } else {
+                    format_text(
+                        &mut self.fmt_buf,
+                        format_args!("{}{wv_suffix}", row.webview_host_name),
+                    )
+                };
+                (text, None)
             } else {
-                primary_raw
+                let (primary_raw, secondary_exe) = row.display_name();
+                let text = if has_group_count {
+                    format_text(
+                        &mut self.fmt_buf,
+                        format_args!("{primary_raw}  ({})", row.child_count),
+                    )
+                } else {
+                    primary_raw
+                };
+                (text, secondary_exe)
             };
 
             let label_x = icon_r.x + icon_r.w + 8.0;
@@ -1683,14 +1705,7 @@ impl VeltUi {
             } else {
                 t.text_1
             };
-            let mut primary_measured = self.painter.measure_text_width(primary_raw, primary_style);
-            if has_group_count {
-                self.label_buf.clear();
-                let _ = write!(self.label_buf, "  ({})", row.child_count);
-                primary_measured += self
-                    .painter
-                    .measure_text_width(&self.label_buf, primary_style);
-            }
+            let primary_measured = self.painter.measure_text_width(primary, primary_style);
             let secondary_measured =
                 secondary_exe.map(|exe| self.painter.measure_text_width(exe, FontStyle::Small));
             let cell_layout = if row.semantic_tag.is_empty() && secondary_exe.is_none() {
@@ -2414,7 +2429,7 @@ impl VeltUi {
         let icon_box = Rect::new(px, r.y + 13.0, 28.0, 28.0);
         widgets::draw_card_frame(&self.painter, icon_box, 6.0, t.subtle, t.border);
         let icon_r = Rect::new(icon_box.x + 5.0, icon_box.y + 5.0, 18.0, 18.0);
-        self.draw_process_icon(&row.exe_path, icon_r);
+        self.draw_process_icon(row.icon_exe_path(), icon_r);
 
         let arch = if row.arch.is_empty() {
             "x64"
@@ -2979,6 +2994,16 @@ impl VeltUi {
             &t.border,
         );
         y += 14.0;
+
+        if !row.webview_host_name.is_empty() {
+            self.draw_kv(
+                Rect::new(r.x, y, cw, 34.0),
+                sp.kv_webview_host,
+                row.webview_host_name.as_ref(),
+                false,
+            );
+            y += 42.0;
+        }
 
         self.painter.draw_text(
             sp.kv_exe_path,

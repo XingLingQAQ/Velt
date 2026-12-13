@@ -11,11 +11,41 @@ use crate::*;
 use velt_core::SessionState;
 use velt_state::{AppState, UserSessionRow};
 
+struct SessionProcessChild<'a> {
+    pid: u32,
+    name: String,
+    icon_exe_path: Arc<str>,
+    cpu_percent: f32,
+    memory_bytes: u64,
+    _marker: std::marker::PhantomData<&'a ()>,
+}
+
 struct SessionProcessGroup<'a> {
     group_key: String,
-    children: Vec<(u32, &'a str, f32, u64)>,
+    icon_exe_path: Arc<str>,
+    children: Vec<SessionProcessChild<'a>>,
     total_cpu: f32,
     total_mem: u64,
+}
+
+fn user_process_display_name(p: &velt_core::ProcessSample) -> String {
+    if !p.webview_host_name.is_empty() {
+        let suffix = velt_core::i18n::strings().state.webview2_suffix;
+        let mut s = String::with_capacity(p.webview_host_name.len() + suffix.len());
+        s.push_str(&p.webview_host_name);
+        s.push_str(suffix);
+        s
+    } else {
+        p.name.clone()
+    }
+}
+
+fn user_process_icon_path(p: &velt_core::ProcessSample) -> Arc<str> {
+    if !p.webview_host_exe_path.is_empty() {
+        Arc::clone(&p.webview_host_exe_path)
+    } else {
+        Arc::clone(&p.exe_path)
+    }
 }
 
 pub(crate) fn build_users_flat_rows(
@@ -33,27 +63,42 @@ pub(crate) fn build_users_flat_rows(
             badge_num: idx + 1,
         });
         if expanded && let Some(snap) = state.latest.as_ref() {
-            let mut by_name: HashMap<String, Vec<(u32, &str, f32, u64)>> = HashMap::new();
+            let mut by_key: HashMap<String, Vec<SessionProcessChild<'_>>> = HashMap::new();
             for p in snap
                 .processes
                 .iter()
                 .filter(|p| p.session_id == u.session_id)
             {
-                by_name.entry(p.name.to_lowercase()).or_default().push((
-                    p.pid,
-                    p.name.as_str(),
-                    p.cpu_percent,
-                    p.private_working_set,
-                ));
+                by_key
+                    .entry(p.group_key())
+                    .or_default()
+                    .push(SessionProcessChild {
+                        pid: p.pid,
+                        name: user_process_display_name(p),
+                        icon_exe_path: user_process_icon_path(p),
+                        cpu_percent: p.cpu_percent,
+                        memory_bytes: p.private_working_set,
+                        _marker: std::marker::PhantomData,
+                    });
             }
-            let mut groups: Vec<SessionProcessGroup<'_>> = by_name
+            let mut groups: Vec<SessionProcessGroup<'_>> = by_key
                 .into_iter()
                 .map(|(group_key, mut children)| {
-                    children.sort_unstable_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
-                    let total_cpu: f32 = children.iter().map(|c| c.2).sum();
-                    let total_mem: u64 = children.iter().map(|c| c.3).sum();
+                    children.sort_unstable_by(|a, b| {
+                        b.memory_bytes
+                            .cmp(&a.memory_bytes)
+                            .then_with(|| a.pid.cmp(&b.pid))
+                    });
+                    let total_cpu: f32 = children.iter().map(|c| c.cpu_percent).sum();
+                    let total_mem: u64 = children.iter().map(|c| c.memory_bytes).sum();
+                    let icon_exe_path = children
+                        .iter()
+                        .find(|c| !c.icon_exe_path.is_empty())
+                        .map(|c| Arc::clone(&c.icon_exe_path))
+                        .unwrap_or_default();
                     SessionProcessGroup {
                         group_key,
+                        icon_exe_path,
                         children,
                         total_cpu,
                         total_mem,
@@ -68,35 +113,38 @@ pub(crate) fn build_users_flat_rows(
 
             for group in groups {
                 if group.children.len() == 1 {
-                    let (pid, name, cpu_percent, memory_bytes) = group.children[0];
+                    let child = group.children.into_iter().next().expect("len == 1");
                     flat.push(UserFlatEntry::Process {
-                        pid,
-                        name: name.to_owned(),
-                        cpu_percent,
-                        memory_bytes,
+                        pid: child.pid,
+                        name: child.name,
+                        icon_exe_path: child.icon_exe_path,
+                        cpu_percent: child.cpu_percent,
+                        memory_bytes: child.memory_bytes,
                         in_group: false,
                     });
                 } else {
                     let group_key: Arc<str> = Arc::from(group.group_key);
                     let group_expanded =
                         expanded_user_groups.contains(&(u.session_id, Arc::clone(&group_key)));
-                    let display_name = group.children[0].1.to_owned();
+                    let display_name = group.children[0].name.clone();
                     flat.push(UserFlatEntry::ProcessGroup {
                         session_id: u.session_id,
                         group_key,
                         name: display_name,
+                        icon_exe_path: group.icon_exe_path,
                         count: group.children.len(),
                         expanded: group_expanded,
                         cpu_percent: group.total_cpu,
                         memory_bytes: group.total_mem,
                     });
                     if group_expanded {
-                        for (pid, name, cpu_percent, memory_bytes) in group.children {
+                        for child in group.children {
                             flat.push(UserFlatEntry::Process {
-                                pid,
-                                name: name.to_owned(),
-                                cpu_percent,
-                                memory_bytes,
+                                pid: child.pid,
+                                name: child.name,
+                                icon_exe_path: child.icon_exe_path,
+                                cpu_percent: child.cpu_percent,
+                                memory_bytes: child.memory_bytes,
                                 in_group: true,
                             });
                         }
@@ -418,6 +466,7 @@ impl VeltUi {
                     session_id,
                     group_key,
                     name,
+                    icon_exe_path,
                     count,
                     expanded,
                     cpu_percent,
@@ -438,7 +487,10 @@ impl VeltUi {
                         UiAction::ToggleExpandUserGroup(*session_id, Arc::clone(group_key)),
                     );
 
-                    let name_x = rr.x + 52.0;
+                    let icon_r = Rect::new(rr.x + 52.0, rr.y + (rr.h - 16.0) * 0.5, 16.0, 16.0);
+                    self.draw_process_icon(icon_exe_path, icon_r);
+
+                    let name_x = icon_r.x + icon_r.w + 6.0;
                     let cnt_str = format_text(&mut label_buf, format_args!("{count}"));
                     let badge_w = (self
                         .painter
@@ -493,6 +545,7 @@ impl VeltUi {
                 UserFlatEntry::Process {
                     pid,
                     name,
+                    icon_exe_path,
                     cpu_percent,
                     memory_bytes,
                     in_group,
@@ -500,10 +553,25 @@ impl VeltUi {
                     if hovered {
                         self.painter.fill_rounded_rect(rr, 6.0, &t.hover);
                     }
-                    let (tree_x, name_x, name_w_pad, name_style, name_color) = if *in_group {
-                        (rr.x + 52.0, rr.x + 70.0, 68.0, FontStyle::Small, &t.text_2)
+                    let (tree_x, icon_x, name_x, name_w_pad, name_style, name_color) = if *in_group
+                    {
+                        (
+                            rr.x + 52.0,
+                            rr.x + 70.0,
+                            rr.x + 92.0,
+                            90.0,
+                            FontStyle::Small,
+                            &t.text_2,
+                        )
                     } else {
-                        (rr.x + 34.0, rr.x + 52.0, 50.0, FontStyle::Body, &t.text_1)
+                        (
+                            rr.x + 34.0,
+                            rr.x + 52.0,
+                            rr.x + 74.0,
+                            72.0,
+                            FontStyle::Body,
+                            &t.text_1,
+                        )
                     };
                     self.painter.draw_text(
                         "└",
@@ -512,6 +580,8 @@ impl VeltUi {
                         TextAlign::Center,
                         &t.text_3,
                     );
+                    let icon_r = Rect::new(icon_x, rr.y + (rr.h - 16.0) * 0.5, 16.0, 16.0);
+                    self.draw_process_icon(icon_exe_path, icon_r);
                     self.painter.draw_text(
                         name,
                         Rect::new(name_x, rr.y, (user_w - name_w_pad).max(40.0), rr.h),
@@ -639,6 +709,7 @@ mod tests {
                 expanded,
                 cpu_percent,
                 memory_bytes,
+                ..
             } => {
                 assert_eq!(*session_id, 1);
                 assert_eq!(group_key.as_ref(), "msedge.exe");
@@ -717,6 +788,90 @@ mod tests {
             &state,
         );
         assert_eq!(collapsed_rows.len(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn users_tab_splits_webview2_by_host_app_with_host_icons()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut collector = velt_core::SystemCollector::new()?;
+        let mut snap: SystemSnapshot = collector.collect()?;
+        let base = snap.processes[0].clone();
+
+        let mut wv_a1 = make_proc(&base, 501, 1, "msedgewebview2.exe", 2.0, 200);
+        wv_a1.webview_host_name = Arc::from("Notion");
+        wv_a1.webview_host_exe_path = Arc::from(r"C:\Apps\Notion.exe");
+        let mut wv_a2 = make_proc(&base, 502, 1, "msedgewebview2.exe", 1.0, 100);
+        wv_a2.webview_host_name = Arc::from("Notion");
+        wv_a2.webview_host_exe_path = Arc::from(r"C:\Apps\Notion.exe");
+
+        let mut wv_b1 = make_proc(&base, 601, 1, "msedgewebview2.exe", 3.0, 300);
+        wv_b1.webview_host_name = Arc::from("Discord");
+        wv_b1.webview_host_exe_path = Arc::from(r"C:\Apps\Discord.exe");
+        let mut wv_b2 = make_proc(&base, 602, 1, "msedgewebview2.exe", 1.5, 150);
+        wv_b2.webview_host_name = Arc::from("Discord");
+        wv_b2.webview_host_exe_path = Arc::from(r"C:\Apps\Discord.exe");
+
+        snap.processes = vec![wv_a1, wv_a2, wv_b1, wv_b2];
+        let mut state = AppState::new();
+        state.apply_snapshot(Arc::new(snap));
+        let sessions = vec![UserSession {
+            session_id: 1,
+            username: "Dev".to_owned(),
+            domain: "HOST".to_owned(),
+            session_name: "Console".to_owned(),
+            state: SessionState::Active,
+            logon_time: 100,
+        }];
+        let cached_users = state.aggregate_user_sessions(&sessions);
+        let mut ui = VeltUi::new(96)?;
+        ui.expanded_sessions.insert(1);
+
+        let rows = build_users_flat_rows(
+            &cached_users,
+            &ui.expanded_sessions,
+            &ui.expanded_user_groups,
+            &state,
+        );
+        assert_eq!(
+            rows.len(),
+            3,
+            "session + Discord WebView2 + Notion WebView2"
+        );
+        match &rows[1] {
+            UserFlatEntry::ProcessGroup {
+                group_key,
+                name,
+                icon_exe_path,
+                count,
+                memory_bytes,
+                ..
+            } => {
+                assert_eq!(group_key.as_ref(), "msedgewebview2.exe::discord");
+                assert_eq!(name, "Discord (WebView2)");
+                assert_eq!(icon_exe_path.as_ref(), r"C:\Apps\Discord.exe");
+                assert_eq!(*count, 2);
+                assert_eq!(*memory_bytes, 450 * 1024 * 1024);
+            }
+            other => panic!("expected Discord WebView2 group, got {other:?}"),
+        }
+        match &rows[2] {
+            UserFlatEntry::ProcessGroup {
+                group_key,
+                name,
+                icon_exe_path,
+                count,
+                memory_bytes,
+                ..
+            } => {
+                assert_eq!(group_key.as_ref(), "msedgewebview2.exe::notion");
+                assert_eq!(name, "Notion (WebView2)");
+                assert_eq!(icon_exe_path.as_ref(), r"C:\Apps\Notion.exe");
+                assert_eq!(*count, 2);
+                assert_eq!(*memory_bytes, 300 * 1024 * 1024);
+            }
+            other => panic!("expected Notion WebView2 group, got {other:?}"),
+        }
         Ok(())
     }
 }

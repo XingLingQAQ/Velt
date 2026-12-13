@@ -229,14 +229,14 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         UiAction::ToggleExpandPid(pid) => {
             if app.state.tree_view {
                 app.state.toggle_tree_node(pid);
-            } else if let Some(name) = app
+            } else if let Some(group_key) = app
                 .state
                 .latest
                 .as_ref()
                 .and_then(|s| s.processes.iter().find(|p| p.pid == pid))
-                .map(|p| p.name.clone())
+                .map(|p| p.group_key())
             {
-                app.state.toggle_group_expanded(&name);
+                app.state.toggle_group_expanded(&group_key);
             }
         }
         UiAction::SetDrawerTab(dt) => {

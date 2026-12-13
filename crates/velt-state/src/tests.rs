@@ -721,6 +721,8 @@ pub(crate) fn process(pid: u32, name: &str, memory: u64, cpu: f32) -> ProcessSam
         gpu_shared_bytes: 0,
         command_line: std::sync::Arc::from(""),
         file_version: std::sync::Arc::from(""),
+        webview_host_name: std::sync::Arc::from(""),
+        webview_host_exe_path: std::sync::Arc::from(""),
     }
 }
 
@@ -2557,4 +2559,93 @@ fn english_mode_status_csv_and_anomaly_labels_have_no_cjk() {
             wk.label()
         );
     }
+}
+
+#[test]
+fn webview2_processes_split_by_host_app_and_aggregate_independently() {
+    let mut notion_wv1 = process(201, "msedgewebview2.exe", 120, 2.5);
+    notion_wv1.disk_bytes_per_sec = 1_000;
+    notion_wv1.exe_path = Arc::from(r"C:\EdgeWebView\msedgewebview2.exe");
+    notion_wv1.webview_host_name = Arc::from("Notion");
+    notion_wv1.webview_host_exe_path = Arc::from(r"C:\Apps\Notion\Notion.exe");
+
+    let mut notion_wv2 = process(202, "msedgewebview2.exe", 80, 1.5);
+    notion_wv2.disk_bytes_per_sec = 2_000;
+    notion_wv2.exe_path = Arc::from(r"C:\EdgeWebView\msedgewebview2.exe");
+    notion_wv2.webview_host_name = Arc::from("Notion");
+    notion_wv2.webview_host_exe_path = Arc::from(r"C:\Apps\Notion\Notion.exe");
+
+    let mut teams_wv1 = process(301, "msedgewebview2.exe", 200, 4.0);
+    teams_wv1.disk_bytes_per_sec = 5_000;
+    teams_wv1.exe_path = Arc::from(r"C:\EdgeWebView\msedgewebview2.exe");
+    teams_wv1.webview_host_name = Arc::from("Microsoft Teams");
+    teams_wv1.webview_host_exe_path = Arc::from(r"C:\Apps\Teams\ms-teams.exe");
+
+    let mut teams_wv2 = process(302, "msedgewebview2.exe", 150, 3.0);
+    teams_wv2.disk_bytes_per_sec = 3_000;
+    teams_wv2.exe_path = Arc::from(r"C:\EdgeWebView\msedgewebview2.exe");
+    teams_wv2.webview_host_name = Arc::from("Microsoft Teams");
+    teams_wv2.webview_host_exe_path = Arc::from("");
+
+    let mut unattributed = process(401, "msedgewebview2.exe", 60, 0.5);
+    unattributed.exe_path = Arc::from(r"C:\EdgeWebView\msedgewebview2.exe");
+
+    let mut state = AppState::new();
+    state.apply_snapshot(Arc::new(snapshot(vec![
+        notion_wv1,
+        notion_wv2,
+        teams_wv1,
+        teams_wv2,
+        unattributed,
+    ])));
+
+    let rows = state.visible_rows();
+    assert_eq!(
+        rows.len(),
+        3,
+        "expected Teams, Notion, and unattributed groups"
+    );
+
+    // Sorted by memory desc: Teams (350) > Notion (200) > unattributed (60).
+    let teams = &rows[0];
+    assert_eq!(teams.webview_host_name.as_ref(), "Microsoft Teams");
+    assert_eq!(teams.child_count, 2);
+    assert_eq!(teams.memory_bytes, 350);
+    assert!((teams.cpu_percent - 7.0).abs() < 1e-4);
+    assert_eq!(teams.disk_bytes_per_sec, 8_000);
+    assert_eq!(teams.icon_exe_path(), r"C:\Apps\Teams\ms-teams.exe");
+    assert_eq!(teams.name, "msedgewebview2.exe");
+
+    let notion = &rows[1];
+    assert_eq!(notion.webview_host_name.as_ref(), "Notion");
+    assert_eq!(notion.child_count, 2);
+    assert_eq!(notion.memory_bytes, 200);
+    assert!((notion.cpu_percent - 4.0).abs() < 1e-4);
+    assert_eq!(notion.disk_bytes_per_sec, 3_000);
+    assert_eq!(notion.icon_exe_path(), r"C:\Apps\Notion\Notion.exe");
+
+    let plain = &rows[2];
+    assert!(plain.webview_host_name.is_empty());
+    assert_eq!(plain.child_count, 1);
+    assert_eq!(plain.memory_bytes, 60);
+    assert_eq!(plain.icon_exe_path(), r"C:\EdgeWebView\msedgewebview2.exe");
+
+    // Expanding only Notion's WebView2 group must not expand Teams's group.
+    let notion_key = notion.group_key();
+    state.toggle_group_expanded(&notion_key);
+    let items = state.visible_process_items();
+    let child_pids: Vec<u32> = items
+        .iter()
+        .filter(|i| i.is_group_child)
+        .map(|i| i.row.pid)
+        .collect();
+    assert_eq!(child_pids, vec![201, 202]);
+
+    // Search hits by host name, "msedgewebview2", and "webview".
+    state.search_query = "notion".to_owned();
+    assert_eq!(state.visible_rows().len(), 2);
+    state.search_query = "webview".to_owned();
+    assert_eq!(state.visible_rows().len(), 5);
+    state.search_query = "msedgewebview2".to_owned();
+    assert_eq!(state.visible_rows().len(), 5);
 }

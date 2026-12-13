@@ -144,6 +144,8 @@ pub struct ProcessRow {
     pub gpu_shared_bytes: u64,
     pub command_line: Arc<str>,
     pub file_version: Arc<str>,
+    pub webview_host_name: Arc<str>,
+    pub webview_host_exe_path: Arc<str>,
 }
 
 impl ProcessRow {
@@ -191,6 +193,22 @@ impl ProcessRow {
             gpu_shared_bytes: 0,
             command_line: Arc::from(""),
             file_version: Arc::from(""),
+            webview_host_name: Arc::from(""),
+            webview_host_exe_path: Arc::from(""),
+        }
+    }
+
+    /// Canonical grouping key; splits attributed WebView2 processes by host app.
+    pub fn group_key(&self) -> String {
+        velt_core::process_group_key(&self.name, &self.webview_host_name)
+    }
+
+    /// Executable path for icon lookup; reuses host app icon for attributed WebView2.
+    pub fn icon_exe_path(&self) -> &str {
+        if !self.webview_host_exe_path.is_empty() {
+            self.webview_host_exe_path.as_ref()
+        } else {
+            self.exe_path.as_ref()
         }
     }
 
@@ -332,6 +350,8 @@ impl From<&ProcessSample> for ProcessRow {
             gpu_shared_bytes: process.gpu_shared_bytes,
             command_line: process.command_line.clone(),
             file_version: process.file_version.clone(),
+            webview_host_name: process.webview_host_name.clone(),
+            webview_host_exe_path: process.webview_host_exe_path.clone(),
         }
     }
 }
@@ -858,11 +878,12 @@ impl AppState {
             s.processes
                 .iter()
                 .filter(|p| {
-                    p.name
-                        .chars()
-                        .flat_map(char::to_lowercase)
-                        .eq(row.name.chars().flat_map(char::to_lowercase))
-                        && self.leak_detector.alert_for((*p).into()).is_some()
+                    velt_core::same_process_group(
+                        &p.name,
+                        &p.webview_host_name,
+                        &row.name,
+                        &row.webview_host_name,
+                    ) && self.leak_detector.alert_for((*p).into()).is_some()
                 })
                 .count()
         })
@@ -951,7 +972,7 @@ impl AppState {
         if !self.is_process_live(target_key) {
             return false;
         }
-        let target_name = velt_core::to_lowercase_unicode(&target.name);
+        let target_group_key = target.group_key();
         self.selected_process = Some(target_key);
         self.collapsed_categories[target.category.index()] = false;
         if self.mode == ViewMode::Normal {
@@ -959,13 +980,13 @@ impl AppState {
             if let Some(group_category) = snapshot
                 .processes
                 .iter()
-                .filter(|p| velt_core::to_lowercase_unicode(&p.name) == target_name)
+                .filter(|p| p.group_key() == target_group_key)
                 .map(|p| p.category.index())
                 .min()
             {
                 self.collapsed_categories[group_category] = false;
             }
-            self.expanded_groups.insert(target_name);
+            self.expanded_groups.insert(target_group_key);
         } else if self.tree_view {
             let mut cur_ppid = target.ppid;
             let mut child_time = target.create_time;
@@ -1388,6 +1409,9 @@ impl AppState {
         } else {
             query.is_empty()
                 || velt_core::to_lowercase_unicode(&row.name).contains(query)
+                || (!row.webview_host_name.is_empty()
+                    && (velt_core::to_lowercase_unicode(&row.webview_host_name).contains(query)
+                        || "webview2".contains(query)))
                 || row.pid.to_string().contains(query)
                 || row
                     .primary_port
@@ -1512,10 +1536,7 @@ impl AppState {
                     .or_insert(port.local_port);
             }
             for process in &snapshot.processes {
-                if let Some(group_key) = self
-                    .expanded_groups
-                    .get(&velt_core::to_lowercase_unicode(&process.name))
-                {
+                if let Some(group_key) = self.expanded_groups.get(&process.group_key()) {
                     expanded_children
                         .entry(group_key.as_str())
                         .or_default()
@@ -1531,7 +1552,7 @@ impl AppState {
                 let has_children = self.mode == ViewMode::Normal && row.child_count > 1;
                 let expanded_key = if has_children && !self.expanded_groups.is_empty() {
                     self.expanded_groups
-                        .get(&velt_core::to_lowercase_unicode(&row.name))
+                        .get(&row.group_key())
                         .map(String::as_str)
                 } else {
                     None
@@ -1711,7 +1732,13 @@ fn sort_rows(rows: &mut [ProcessRow], sort: SortColumn, asc: bool) {
     ) {
         rows.sort_by_cached_key(|row| {
             let text = velt_core::to_lowercase_unicode(match sort {
-                SortColumn::Name => row.name.as_str(),
+                SortColumn::Name => {
+                    if !row.webview_host_name.is_empty() {
+                        row.webview_host_name.as_ref()
+                    } else {
+                        row.name.as_str()
+                    }
+                }
                 SortColumn::User => row.user.as_ref(),
                 _ => row.desc.as_ref(),
             });
@@ -1808,7 +1835,7 @@ fn aggregate(
 ) -> Vec<ProcessRow> {
     let mut groups: HashMap<String, (ProcessRow, u64)> = HashMap::new();
     for process in processes {
-        match groups.entry(velt_core::to_lowercase_unicode(&process.name)) {
+        match groups.entry(process.group_key()) {
             Entry::Vacant(entry) => {
                 let mut row = ProcessRow::from(process);
                 row.primary_port = primary_ports.get(&process.pid).copied();
@@ -1835,7 +1862,24 @@ fn aggregate(
                     row.semantic_tag.clone_from(&process.semantic_tag);
                     row.command_line.clone_from(&process.command_line);
                     row.file_version.clone_from(&process.file_version);
+                    if !process.webview_host_name.is_empty() {
+                        row.webview_host_name.clone_from(&process.webview_host_name);
+                    }
+                    if !process.webview_host_exe_path.is_empty() {
+                        row.webview_host_exe_path
+                            .clone_from(&process.webview_host_exe_path);
+                    }
                     *largest_memory = process.private_working_set;
+                } else {
+                    if row.webview_host_name.is_empty() && !process.webview_host_name.is_empty() {
+                        row.webview_host_name.clone_from(&process.webview_host_name);
+                    }
+                    if row.webview_host_exe_path.is_empty()
+                        && !process.webview_host_exe_path.is_empty()
+                    {
+                        row.webview_host_exe_path
+                            .clone_from(&process.webview_host_exe_path);
+                    }
                 }
                 row.child_count += 1;
                 row.cpu_percent += process.cpu_percent;
@@ -1888,10 +1932,7 @@ fn aggregate(
             }
         }
     }
-    let pid_groups: HashMap<_, _> = processes
-        .iter()
-        .map(|p| (p.pid, velt_core::to_lowercase_unicode(&p.name)))
-        .collect();
+    let pid_groups: HashMap<_, _> = processes.iter().map(|p| (p.pid, p.group_key())).collect();
     let mut engine_totals = HashMap::<(&str, u64, u32, u32), f32>::new();
     for engine in engines {
         if let Some(name) = pid_groups.get(&engine.pid) {
@@ -1923,7 +1964,7 @@ pub fn stabilize_process_list_order(
         if let Some(header) = item.category_header {
             Key::Category(header.category.index())
         } else if item.row.child_count > 1 && !item.is_group_child {
-            Key::Group(velt_core::to_lowercase_unicode(&item.row.name))
+            Key::Group(item.row.group_key())
         } else {
             Key::Process(item.row.pid, item.row.create_time, item.is_group_child)
         }

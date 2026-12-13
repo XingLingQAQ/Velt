@@ -1714,6 +1714,8 @@ mod tests {
             gpu_shared_bytes: 0,
             command_line: Arc::from(""),
             file_version: Arc::from(""),
+            webview_host_name: Arc::from(""),
+            webview_host_exe_path: Arc::from(""),
         };
 
         let mut state = AppState::new();

@@ -4041,14 +4041,14 @@ impl WindowHandler for VeltApp {
                 }
             }
             DoubleClickAction::ToggleExpandGroup(pid) => {
-                if let Some(name) = self
+                if let Some(group_key) = self
                     .state
                     .latest
                     .as_ref()
                     .and_then(|s| s.processes.iter().find(|p| p.pid == pid))
-                    .map(|p| p.name.clone())
+                    .map(|p| p.group_key())
                 {
-                    self.state.toggle_group_expanded(&name);
+                    self.state.toggle_group_expanded(&group_key);
                 }
             }
             DoubleClickAction::ToggleTreeNode(pid) => {
@@ -4823,7 +4823,7 @@ impl WindowHandler for VeltApp {
                             if self.state.mode == ViewMode::Pro && self.state.tree_view {
                                 self.state.toggle_tree_node(pid);
                             } else {
-                                self.state.toggle_group_expanded(&item.row.name);
+                                self.state.toggle_group_expanded(&item.row.group_key());
                             }
                             self.ensure_animating(hwnd);
                             invalidate(hwnd);
@@ -6371,6 +6371,8 @@ mod tests {
             gpu_shared_bytes: 0,
             command_line: Arc::from(""),
             file_version: Arc::from(""),
+            webview_host_name: Arc::from(""),
+            webview_host_exe_path: Arc::from(""),
         }
     }
 

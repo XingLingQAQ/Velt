@@ -1592,6 +1592,8 @@ mod tests {
             gpu_shared_bytes: 0,
             command_line: String::new().into(),
             file_version: String::new().into(),
+            webview_host_name: String::new().into(),
+            webview_host_exe_path: String::new().into(),
         }
     }
 

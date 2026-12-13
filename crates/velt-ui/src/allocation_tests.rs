@@ -925,6 +925,8 @@ fn watch_process() -> velt_core::ProcessSample {
         gpu_shared_bytes: 0,
         command_line: Arc::from(""),
         file_version: Arc::from(""),
+        webview_host_name: Arc::from(""),
+        webview_host_exe_path: Arc::from(""),
     }
 }
 
@@ -1820,6 +1822,8 @@ fn scrolled_grouped_process_list_frames_do_not_allocate() -> Result<(), Box<dyn 
                 gpu_shared_bytes: 0,
                 command_line: Arc::from(""),
                 file_version: Arc::from(""),
+                webview_host_name: Arc::from(""),
+                webview_host_exe_path: Arc::from(""),
             });
         }
 
@@ -1930,6 +1934,8 @@ fn extra_process_columns_warmed_frames_do_not_allocate() -> Result<(), Box<dyn s
                 gpu_shared_bytes: 32 * 1024 * 1024,
                 command_line: Arc::from("\"C:\\App\\extra.exe\" --flag"),
                 file_version: Arc::from("1.2.3.4"),
+                webview_host_name: Arc::from(""),
+                webview_host_exe_path: Arc::from(""),
             });
         }
         let mut state = AppState::new();
@@ -1985,6 +1991,64 @@ fn onboarding_wizard_steps_have_zero_allocation_steady_frames()
             }
         }
         ui.close_onboarding();
+        Ok(())
+    })
+}
+
+#[test]
+fn webview2_host_groups_and_overview_drawer_have_zero_allocation_steady_frames()
+-> Result<(), Box<dyn std::error::Error>> {
+    with_render_window(1280, 800, |hwnd| {
+        let mut ui = VeltUi::new(96)?;
+        ui.set_render_preference(RenderPreference::Software);
+        ui.resize(1280, 800, 96);
+
+        let sample_icon = velt_core::IconPixels {
+            width: 16,
+            height: 16,
+            rgba: vec![0xD0; 16 * 16 * 4],
+        };
+        let host_a_exe = r"C:\Apps\Notion\Notion.exe";
+        let host_b_exe = r"C:\Apps\Teams\ms-teams.exe";
+        let wv_exe = r"C:\EdgeWebView\msedgewebview2.exe";
+        ui.accept_icon(host_a_exe, Some(sample_icon.clone()));
+        ui.accept_icon(host_b_exe, Some(sample_icon.clone()));
+        ui.accept_icon(wv_exe, Some(sample_icon));
+
+        let make_wv = |pid: u32, host: &str, host_exe: &str, mem_mb: u64| {
+            let mut p = watch_process();
+            p.pid = pid;
+            p.name = "msedgewebview2.exe".to_owned();
+            p.exe_path = Arc::from(wv_exe);
+            p.file_description = Arc::from("Microsoft Edge WebView2");
+            p.private_working_set = mem_mb * 1024 * 1024;
+            p.working_set_size = mem_mb * 1024 * 1024;
+            p.webview_host_name = Arc::from(host);
+            p.webview_host_exe_path = Arc::from(host_exe);
+            p
+        };
+
+        let mut state = AppState::new();
+        state.apply_snapshot(Arc::new(velt_core::SystemSnapshot {
+            timestamp_ms: 1_000,
+            summary: velt_core::SystemSummary::default(),
+            processes: vec![
+                make_wv(201, "Notion", host_a_exe, 240),
+                make_wv(202, "Notion", host_a_exe, 180),
+                make_wv(301, "Microsoft Teams", host_b_exe, 320),
+                make_wv(302, "Microsoft Teams", host_b_exe, 210),
+                make_wv(401, "", "", 90),
+            ],
+            ports: Vec::new(),
+        }));
+        state.select_process(301);
+        ui.drawer_open = true;
+        ui.drawer_progress = 1.0;
+
+        assert_warmed_no_alloc(|| {
+            let _ = ui.tick_animations(&state);
+            ui.paint(hwnd, &state);
+        });
         Ok(())
     })
 }

@@ -175,6 +175,7 @@ pub(crate) enum UserFlatEntry {
         session_id: u32,
         group_key: Arc<str>,
         name: String,
+        icon_exe_path: Arc<str>,
         count: usize,
         expanded: bool,
         cpu_percent: f32,
@@ -183,6 +184,7 @@ pub(crate) enum UserFlatEntry {
     Process {
         pid: u32,
         name: String,
+        icon_exe_path: Arc<str>,
         cpu_percent: f32,
         memory_bytes: u64,
         in_group: bool,
@@ -9270,6 +9272,8 @@ mod tests {
                 gpu_shared_bytes: 0,
                 command_line: Arc::from(""),
                 file_version: Arc::from(""),
+                webview_host_name: Arc::from(""),
+                webview_host_exe_path: Arc::from(""),
             }
         }
 
@@ -10218,6 +10222,8 @@ mod tests {
                 gpu_shared_bytes: 0,
                 command_line: Arc::from(""),
                 file_version: Arc::from(""),
+                webview_host_name: Arc::from(""),
+                webview_host_exe_path: Arc::from(""),
             });
             state.apply_snapshot(Arc::new(snap));
             state.select_process(pid);
@@ -10332,6 +10338,8 @@ mod tests {
                 gpu_shared_bytes: 0,
                 command_line: Arc::from(""),
                 file_version: Arc::from(""),
+                webview_host_name: Arc::from(""),
+                webview_host_exe_path: Arc::from(""),
             };
             let bg_proc = velt_core::ProcessSample {
                 pid: 1002,
@@ -10482,6 +10490,8 @@ mod tests {
                     gpu_shared_bytes: 0,
                     command_line: Arc::from(""),
                     file_version: Arc::from(""),
+                    webview_host_name: Arc::from(""),
+                    webview_host_exe_path: Arc::from(""),
                 });
             }
             state.apply_snapshot(Arc::new(velt_core::SystemSnapshot {
@@ -10589,6 +10599,8 @@ mod tests {
             gpu_shared_bytes: 0,
             command_line: Arc::from(""),
             file_version: Arc::from(""),
+            webview_host_name: Arc::from(""),
+            webview_host_exe_path: Arc::from(""),
         };
         let processes: Vec<_> = (1..=40).map(|i| make_proc(i, (41 - i) as f32)).collect();
         state.apply_snapshot(Arc::new(velt_core::SystemSnapshot {
