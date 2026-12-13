@@ -3502,6 +3502,7 @@ impl WindowHandler for VeltApp {
                 ui.theme_follow_system = settings_copy.theme_follow_system;
                 ui.theme = initial_theme;
                 ui.row_density = settings_copy.row_density;
+                ui.set_language(settings_copy.language, velt_core::i18n::current_lang());
                 ui.sample_interval_ms = settings_copy.sample_interval_ms;
                 ui.cpu_use_utility = settings_copy.cpu_use_utility;
                 ui.leak_detection_enabled = settings_copy.leak_detection_enabled;

@@ -162,6 +162,7 @@ pub(crate) fn dispatch(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Disp
         | UiAction::SetAccentColor(..)
         | UiAction::SetRowDensity(..)
         | UiAction::SetFontScalePct(..)
+        | UiAction::SetLanguage(..)
         | UiAction::SetSampleInterval(..)
         | UiAction::SetCloseBehavior(..)
         | UiAction::ToggleEscClosesWindow

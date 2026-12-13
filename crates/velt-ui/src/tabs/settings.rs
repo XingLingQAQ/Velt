@@ -730,6 +730,12 @@ impl VeltUi {
 
     fn draw_settings_search_results(&mut self, page: &mut Rect, state: &AppState) {
         let mut any = false;
+        if self.search_matches(
+            "语言 界面语言 简体中文 中文 english language locale i18n 跟随系统 follow system",
+        ) {
+            self.draw_appearance_language_group(page);
+            any = true;
+        }
         if self
             .search_matches("主题 浅色 深色 暗色 跟随系统 陶瓷 深碳 外观 theme light dark system")
         {
@@ -789,9 +795,50 @@ impl VeltUi {
     // =========================================================================
 
     fn draw_appearance_page(&mut self, page: &mut Rect) {
+        self.draw_appearance_language_group(page);
         self.draw_appearance_theme_group(page);
         self.draw_appearance_accent_group(page);
         self.draw_appearance_typography_group(page);
+    }
+
+    fn draw_appearance_language_group(&mut self, page: &mut Rect) {
+        use velt_core::i18n::{Language, SUPPORTED_LANGUAGES};
+        let s = velt_core::i18n::strings().ui_settings;
+        self.draw_group_header(page, s.group_language, None);
+        const MAX_LANG_OPTIONS: usize = 8;
+        let mut opts: [(&str, bool, UiAction); MAX_LANG_OPTIONS] =
+            std::array::from_fn(|_| ("", false, UiAction::SetLanguage(Language::Auto)));
+        opts[0] = (
+            s.lang_follow_system,
+            self.language == Language::Auto,
+            UiAction::SetLanguage(Language::Auto),
+        );
+        let mut count = 1usize;
+        for meta in SUPPORTED_LANGUAGES {
+            if count < MAX_LANG_OPTIONS {
+                opts[count] = (
+                    meta.native_name,
+                    self.language == meta.lang,
+                    UiAction::SetLanguage(meta.lang),
+                );
+                count += 1;
+            }
+        }
+        let ctrl_w = ((count as f32) * 96.0).min((page.w - 32.0).max(174.0));
+        let h = Self::grouped_row_height(page.w, ctrl_w);
+        let card = self.draw_grouped_card_shell(page.x, page.y, page.w, h);
+        let c = self.draw_grouped_row(
+            card.x,
+            card.y,
+            card.w,
+            h,
+            false,
+            s.row_language_title,
+            s.row_language_desc,
+            (ctrl_w, 30.0),
+        );
+        self.draw_segmented_control(c, &opts[..count]);
+        page.y += h + GROUP_GAP;
     }
 
     fn draw_appearance_theme_group(&mut self, page: &mut Rect) {

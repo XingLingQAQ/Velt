@@ -250,6 +250,7 @@ pub struct Strings {
     pub tray: TrayStrings,
     pub app: AppStrings,
     pub errors: ErrorStrings,
+    pub ui_settings: UiSettingsStrings,
 }
 
 #[cfg(test)]
@@ -262,6 +263,7 @@ impl Strings {
         self.tray.assert_non_empty("tray");
         self.app.assert_non_empty("app");
         self.errors.assert_non_empty("errors");
+        self.ui_settings.assert_non_empty("ui_settings");
     }
 
     pub(crate) fn assert_all_no_cjk(&self) {
@@ -272,6 +274,7 @@ impl Strings {
         self.tray.assert_no_cjk("tray");
         self.app.assert_no_cjk("app");
         self.errors.assert_no_cjk("errors");
+        self.ui_settings.assert_no_cjk("ui_settings");
     }
 }
 
@@ -984,6 +987,16 @@ string_group! {
         pub restart_service_failed: &'static str,
         pub change_taskmgr_failed: &'static str,
         pub export_csv_failed: &'static str,
+    }
+}
+
+string_group! {
+    /// UI strings for the Settings tab (`crates/velt-ui/src/tabs/settings.rs`).
+    pub struct UiSettingsStrings {
+        pub group_language: &'static str,
+        pub row_language_title: &'static str,
+        pub row_language_desc: &'static str,
+        pub lang_follow_system: &'static str,
     }
 }
 

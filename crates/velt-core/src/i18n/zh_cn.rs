@@ -2,7 +2,7 @@
 
 use super::{
     AppStrings, CommonStrings, CoreStrings, ErrorStrings, StateStrings, Strings, TrayStrings,
-    Win32Strings,
+    UiSettingsStrings, Win32Strings,
 };
 
 pub static ZH_CN: Strings = Strings {
@@ -660,5 +660,11 @@ pub static ZH_CN: Strings = Strings {
         restart_service_failed: "重启失败",
         change_taskmgr_failed: "更改默认任务管理器失败",
         export_csv_failed: "导出 CSV 失败",
+    },
+    ui_settings: UiSettingsStrings {
+        group_language: "语言",
+        row_language_title: "界面语言",
+        row_language_desc: "实时切换全部界面语言与系统字体，无需重启",
+        lang_follow_system: "跟随系统",
     },
 };

@@ -231,7 +231,7 @@ fn confirm_import_permission(hwnd: HWND) -> bool {
 }
 
 fn apply_full_settings(app: &mut VeltApp, hwnd: HWND, next: VeltSettings, toast_msg: &'static str) {
-    velt_core::i18n::apply_language_setting(next.language);
+    let resolved_lang = velt_core::i18n::apply_language_setting(next.language);
     app.pill_shared.borrow_mut().settings = next.clone();
     app.sync_theme(hwnd);
     set_window_topmost(hwnd, next.always_on_top);
@@ -265,6 +265,7 @@ fn apply_full_settings(app: &mut VeltApp, hwnd: HWND, next: VeltSettings, toast_
         );
         ui.row_density = next.row_density;
         ui.set_font_scale_pct(next.font_scale_pct);
+        ui.set_language(next.language, resolved_lang);
         ui.byte_unit = next.byte_unit;
         ui.sample_interval_ms = next.sample_interval_ms;
         ui.cpu_use_utility = next.cpu_use_utility;
@@ -418,6 +419,36 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             }
             if let Some(ui) = &mut app.ui {
                 ui.set_font_scale_pct(pct);
+            }
+        }
+        UiAction::SetLanguage(lang) => {
+            let resolved = velt_core::i18n::apply_language_setting(lang);
+            let (cpu_pct, mem_pct, tray_style, cpu_spark) = {
+                let mut st = app.pill_shared.borrow_mut();
+                st.settings.language = lang;
+                st.save_settings();
+                (
+                    st.cpu_pct,
+                    st.mem_pct,
+                    to_win32_tray_style(st.settings.tray_icon_style),
+                    st.cpu_spark,
+                )
+            };
+            if let Some(ui) = &mut app.ui {
+                ui.set_language(lang, resolved);
+            }
+            sync_floating_pill_layout(&app.pill_shared);
+            sync_taskbar_display_layout(&app.pill_shared);
+            if !hwnd.0.is_null() {
+                update_tray_icon_metrics(
+                    hwnd,
+                    cpu_pct,
+                    mem_pct,
+                    tray_style,
+                    &cpu_spark,
+                    app.state.leak_detector.active_process_count(),
+                );
+                invalidate(hwnd);
             }
         }
         UiAction::SetSampleInterval(ms) => {

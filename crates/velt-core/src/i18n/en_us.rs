@@ -2,7 +2,7 @@
 
 use super::{
     AppStrings, CommonStrings, CoreStrings, ErrorStrings, StateStrings, Strings, TrayStrings,
-    Win32Strings,
+    UiSettingsStrings, Win32Strings,
 };
 
 pub static EN_US: Strings = Strings {
@@ -660,5 +660,11 @@ pub static EN_US: Strings = Strings {
         restart_service_failed: "Restart failed",
         change_taskmgr_failed: "Change default Task Manager failed",
         export_csv_failed: "Export CSV failed",
+    },
+    ui_settings: UiSettingsStrings {
+        group_language: "Language",
+        row_language_title: "Interface language",
+        row_language_desc: "Switch UI language and system font immediately without restarting",
+        lang_follow_system: "Follow System",
     },
 };

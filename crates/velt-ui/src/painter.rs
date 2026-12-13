@@ -6,6 +6,7 @@ use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 use velt_core::IconPixels;
+use velt_core::i18n::ResolvedLang;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
@@ -376,6 +377,7 @@ pub struct Painter {
     render_pref: RenderPreference,
     dpi: u32,
     font_scale_pct: u8,
+    lang: ResolvedLang,
     fmt_body: IDWriteTextFormat,
     fmt_body_med: IDWriteTextFormat,
     fmt_small: IDWriteTextFormat,
@@ -386,14 +388,29 @@ pub struct Painter {
     fmt_mono: IDWriteTextFormat,
 }
 
+fn encode_wide_stack(s: &str, buf: &mut [u16; 64]) -> PCWSTR {
+    let mut len = 0usize;
+    for unit in s.encode_utf16() {
+        if len + 1 >= buf.len() {
+            break;
+        }
+        buf[len] = unit;
+        len += 1;
+    }
+    buf[len] = 0;
+    PCWSTR(buf.as_ptr())
+}
+
 fn make_format(
     dwrite: &IDWriteFactory,
     family: PCWSTR,
+    locale: PCWSTR,
     weight: DWRITE_FONT_WEIGHT,
     size: f32,
     wrap: bool,
 ) -> windows_core::Result<IDWriteTextFormat> {
-    // SAFETY: DirectWrite factory creates immutable-layout text format with static font name.
+    // SAFETY: DirectWrite factory creates an immutable-layout text format; `family` and `locale`
+    // point to valid NUL-terminated UTF-16 buffers for the duration of this call.
     unsafe {
         let fmt = dwrite.CreateTextFormat(
             family,
@@ -402,7 +419,7 @@ fn make_format(
             DWRITE_FONT_STYLE_NORMAL,
             DWRITE_FONT_STRETCH_NORMAL,
             size,
-            w!("zh-CN"),
+            locale,
         )?;
         if wrap {
             fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
@@ -425,8 +442,7 @@ fn make_format(
 #[allow(clippy::type_complexity)]
 fn build_formats(
     dwrite: &IDWriteFactory,
-    ui_font: PCWSTR,
-    mono_font: PCWSTR,
+    lang: ResolvedLang,
     scale_pct: u8,
 ) -> windows_core::Result<(
     IDWriteTextFormat,
@@ -438,14 +454,34 @@ fn build_formats(
     IDWriteTextFormat,
     IDWriteTextFormat,
 )> {
+    let meta = lang.meta();
+    let mut ui_font_buf = [0u16; 64];
+    let mut locale_buf = [0u16; 64];
+    let ui_font = encode_wide_stack(meta.ui_font, &mut ui_font_buf);
+    let locale = encode_wide_stack(meta.dwrite_locale, &mut locale_buf);
+    let mono_font = w!("Cascadia Mono");
     let s = (scale_pct as f32) / 100.0;
     Ok((
-        make_format(dwrite, ui_font, DWRITE_FONT_WEIGHT_REGULAR, 13.0 * s, false)?,
-        make_format(dwrite, ui_font, DWRITE_FONT_WEIGHT_MEDIUM, 13.0 * s, false)?,
-        make_format(dwrite, ui_font, DWRITE_FONT_WEIGHT_REGULAR, 11.0 * s, false)?,
         make_format(
             dwrite,
-            mono_font,
+            ui_font,
+            locale,
+            DWRITE_FONT_WEIGHT_REGULAR,
+            13.0 * s,
+            false,
+        )?,
+        make_format(
+            dwrite,
+            ui_font,
+            locale,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            13.0 * s,
+            false,
+        )?,
+        make_format(
+            dwrite,
+            ui_font,
+            locale,
             DWRITE_FONT_WEIGHT_REGULAR,
             11.0 * s,
             false,
@@ -453,6 +489,15 @@ fn build_formats(
         make_format(
             dwrite,
             mono_font,
+            locale,
+            DWRITE_FONT_WEIGHT_REGULAR,
+            11.0 * s,
+            false,
+        )?,
+        make_format(
+            dwrite,
+            mono_font,
+            locale,
             DWRITE_FONT_WEIGHT_REGULAR,
             11.0 * s,
             true,
@@ -460,6 +505,7 @@ fn build_formats(
         make_format(
             dwrite,
             ui_font,
+            locale,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             19.0 * s,
             false,
@@ -467,6 +513,7 @@ fn build_formats(
         make_format(
             dwrite,
             ui_font,
+            locale,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             14.0 * s,
             false,
@@ -474,6 +521,7 @@ fn build_formats(
         make_format(
             dwrite,
             mono_font,
+            locale,
             DWRITE_FONT_WEIGHT_REGULAR,
             12.0 * s,
             false,
@@ -508,8 +556,7 @@ impl Painter {
             let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
 
-            let ui_font = w!("Microsoft YaHei UI");
-            let mono_font = w!("Cascadia Mono");
+            let lang = velt_core::i18n::current_lang();
             let (
                 fmt_body,
                 fmt_body_med,
@@ -519,7 +566,7 @@ impl Painter {
                 fmt_kpi,
                 fmt_brand,
                 fmt_mono,
-            ) = build_formats(&dwrite, ui_font, mono_font, clamped_scale)?;
+            ) = build_formats(&dwrite, lang, clamped_scale)?;
 
             let dashed_props = D2D1_STROKE_STYLE_PROPERTIES {
                 dashStyle: D2D1_DASH_STYLE_CUSTOM,
@@ -563,6 +610,7 @@ impl Painter {
                 render_pref: RenderPreference::Auto,
                 dpi: dpi.max(96),
                 font_scale_pct: clamped_scale,
+                lang,
                 fmt_body,
                 fmt_body_med,
                 fmt_small,
@@ -579,20 +627,14 @@ impl Painter {
         self.font_scale_pct as f32 / 100.0
     }
 
-    pub fn set_font_scale(&mut self, scale_pct: u8) {
-        let clamped = match scale_pct {
-            95 | 100 | 110 => scale_pct,
-            _ => 100,
-        };
-        if self.font_scale_pct == clamped {
-            return;
-        }
-        let ui_font = w!("Microsoft YaHei UI");
-        let mono_font = w!("Cascadia Mono");
-        if let Ok((b, bm, s, sm, smw, kpi, br, m)) =
-            build_formats(&self.dwrite, ui_font, mono_font, clamped)
-        {
-            self.font_scale_pct = clamped;
+    pub fn language(&self) -> ResolvedLang {
+        self.lang
+    }
+
+    fn rebuild_formats(&mut self, lang: ResolvedLang, scale_pct: u8) {
+        if let Ok((b, bm, s, sm, smw, kpi, br, m)) = build_formats(&self.dwrite, lang, scale_pct) {
+            self.lang = lang;
+            self.font_scale_pct = scale_pct;
             self.fmt_body = b;
             self.fmt_body_med = bm;
             self.fmt_small = s;
@@ -611,6 +653,24 @@ impl Painter {
                 order.clear();
             }
         }
+    }
+
+    pub fn set_font_scale(&mut self, scale_pct: u8) {
+        let clamped = match scale_pct {
+            95 | 100 | 110 => scale_pct,
+            _ => 100,
+        };
+        if self.font_scale_pct == clamped {
+            return;
+        }
+        self.rebuild_formats(self.lang, clamped);
+    }
+
+    pub fn set_language(&mut self, lang: ResolvedLang) {
+        if self.lang == lang {
+            return;
+        }
+        self.rebuild_formats(lang, self.font_scale_pct);
     }
 
     #[cfg(test)]
@@ -2511,6 +2571,27 @@ impl VectorCanvas<'_> {
 mod tests {
     use super::*;
     use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+
+    #[test]
+    fn set_language_rebuilds_formats_and_clears_caches() -> windows_core::Result<()> {
+        let mut painter = Painter::new(96, 100)?;
+        let initial = painter.language();
+        let target = if initial == ResolvedLang::ZhCn {
+            ResolvedLang::EnUs
+        } else {
+            ResolvedLang::ZhCn
+        };
+        let _ = painter.text_layout("hello", FontStyle::Body, 120.0, 24.0, TextAlign::Left)?;
+        let _ = painter.measure_text_width("hello", FontStyle::Body);
+        assert!(!painter.text_layout_cache.borrow().is_empty());
+        assert!(!painter.text_width_cache.borrow()[FontStyle::Body as usize].is_empty());
+        painter.set_language(target);
+        assert_eq!(painter.language(), target);
+        assert!(painter.text_layout_cache.borrow().is_empty());
+        assert!(painter.text_width_cache.borrow()[FontStyle::Body as usize].is_empty());
+        assert!(painter.vector_icons.borrow().is_empty());
+        Ok(())
+    }
 
     #[test]
     fn telemetry_review_gaps_split_both_line_and_area() {

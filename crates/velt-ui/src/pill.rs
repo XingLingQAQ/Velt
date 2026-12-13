@@ -1271,6 +1271,7 @@ impl FloatingPillView {
     }
 
     pub fn paint(&mut self, hwnd: HWND, cfg: &PillDisplayConfig, metrics: PillMetrics) {
+        self.painter.set_language(velt_core::i18n::current_lang());
         let (disp_cpu, disp_mem, cpu, mem) = self.smooth_metrics(metrics.cpu_pct, metrics.mem_pct);
         self.pulse_phase = (self.pulse_phase + 0.22) % std::f32::consts::TAU;
         let t = resolve_pill_theme(&self.theme, cfg.surface);
@@ -1982,6 +1983,7 @@ pub fn draw_taskbar_capsule_widget(
 impl FloatingPillView {
     /// Renders a rounded taskbar capsule adapted to the Windows taskbar light/dark theme.
     pub fn paint_taskbar(&mut self, hwnd: HWND, cfg: &TaskbarDisplayConfig, metrics: PillMetrics) {
+        self.painter.set_language(velt_core::i18n::current_lang());
         let (disp_cpu, disp_mem, cpu, mem) = self.smooth_metrics(metrics.cpu_pct, metrics.mem_pct);
         let bg = if cfg.dark_taskbar {
             D2D1_COLOR_F {

@@ -404,6 +404,7 @@ pub enum UiAction {
     SetAccentColor(u8),
     SetRowDensity(u8),
     SetFontScalePct(u8),
+    SetLanguage(velt_core::i18n::Language),
     SetSampleInterval(u64),
     SetCloseBehavior(CloseBehavior),
     ToggleEscClosesWindow,
@@ -989,6 +990,7 @@ pub struct VeltUi {
     pub(crate) settings_reveal_rules: bool,
     pub row_density: u8,
     pub font_scale_pct: u8,
+    pub language: velt_core::i18n::Language,
     pub sample_interval_ms: u64,
     pub cpu_use_utility: bool,
     pub mem_clean_deep: bool,
@@ -1397,6 +1399,7 @@ impl VeltUi {
             settings_reveal_rules: false,
             row_density: 1,
             font_scale_pct: clamped_scale,
+            language: velt_core::i18n::Language::default(),
             sample_interval_ms: 1000,
             cpu_use_utility: false,
             mem_clean_deep: false,
@@ -2087,6 +2090,15 @@ impl VeltUi {
         };
         self.font_scale_pct = clamped;
         self.painter.set_font_scale(clamped);
+    }
+
+    pub fn set_language(
+        &mut self,
+        setting: velt_core::i18n::Language,
+        resolved: velt_core::i18n::ResolvedLang,
+    ) {
+        self.language = setting;
+        self.painter.set_language(resolved);
     }
 
     pub fn toggle_software_render(&mut self) {
