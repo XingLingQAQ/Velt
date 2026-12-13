@@ -28,6 +28,257 @@ pub const METRIC_NPU: u8 = 1 << 5;
 pub const METRIC_TEMP: u8 = 1 << 6;
 pub const METRIC_ALL_MASK: u8 =
     METRIC_CPU | METRIC_MEM | METRIC_NET | METRIC_GPU | METRIC_DISK | METRIC_NPU | METRIC_TEMP;
+pub const FLOATING_SUPPORTED_METRICS: u8 =
+    METRIC_CPU | METRIC_MEM | METRIC_NET | METRIC_GPU | METRIC_NPU | METRIC_TEMP;
+pub const TASKBAR_SUPPORTED_METRICS: u8 =
+    METRIC_CPU | METRIC_MEM | METRIC_NET | METRIC_GPU | METRIC_DISK;
+
+pub const WIDGET_METRIC_COUNT: usize = 7;
+pub const WIDGET_OPACITY_PRESETS: [u8; 4] = [70, 85, 95, 100];
+
+/// Ordering of dual-line upload/download speeds in the floating pill and taskbar widget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NetSpeedOrder {
+    #[default]
+    UploadTop = 0,
+    DownloadTop = 1,
+}
+
+impl NetSpeedOrder {
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::DownloadTop,
+            _ => Self::UploadTop,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UploadTop => "upload_top",
+            Self::DownloadTop => "download_top",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().trim_matches('"').to_ascii_lowercase().as_str() {
+            "download_top" | "down_top" | "1" => Self::DownloadTop,
+            _ => Self::UploadTop,
+        }
+    }
+}
+
+/// Visual density preset synchronized across floating pill and taskbar widget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WidgetDensity {
+    Compact = 0,
+    #[default]
+    Standard = 1,
+    Comfortable = 2,
+}
+
+impl WidgetDensity {
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Compact,
+            2 => Self::Comfortable,
+            _ => Self::Standard,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Compact => "compact",
+            Self::Standard => "standard",
+            Self::Comfortable => "comfortable",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().trim_matches('"').to_ascii_lowercase().as_str() {
+            "compact" | "0" => Self::Compact,
+            "comfortable" | "2" => Self::Comfortable,
+            _ => Self::Standard,
+        }
+    }
+}
+
+/// Individual hardware telemetry metric that can be enabled and ordered in monitor widgets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum WidgetMetric {
+    Cpu = 0,
+    Memory = 1,
+    Network = 2,
+    Gpu = 3,
+    Disk = 4,
+    Npu = 5,
+    Temperature = 6,
+}
+
+impl WidgetMetric {
+    pub const ALL: [Self; WIDGET_METRIC_COUNT] = [
+        Self::Cpu,
+        Self::Memory,
+        Self::Network,
+        Self::Gpu,
+        Self::Disk,
+        Self::Npu,
+        Self::Temperature,
+    ];
+
+    pub const fn bit(self) -> u8 {
+        match self {
+            Self::Cpu => METRIC_CPU,
+            Self::Memory => METRIC_MEM,
+            Self::Network => METRIC_NET,
+            Self::Gpu => METRIC_GPU,
+            Self::Disk => METRIC_DISK,
+            Self::Npu => METRIC_NPU,
+            Self::Temperature => METRIC_TEMP,
+        }
+    }
+
+    pub const fn from_bit(bit: u8) -> Option<Self> {
+        match bit {
+            METRIC_CPU => Some(Self::Cpu),
+            METRIC_MEM => Some(Self::Memory),
+            METRIC_NET => Some(Self::Network),
+            METRIC_GPU => Some(Self::Gpu),
+            METRIC_DISK => Some(Self::Disk),
+            METRIC_NPU => Some(Self::Npu),
+            METRIC_TEMP => Some(Self::Temperature),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu",
+            Self::Memory => "memory",
+            Self::Network => "network",
+            Self::Gpu => "gpu",
+            Self::Disk => "disk",
+            Self::Npu => "npu",
+            Self::Temperature => "temperature",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().trim_matches('"').to_ascii_lowercase().as_str() {
+            "cpu" => Some(Self::Cpu),
+            "memory" | "mem" | "ram" => Some(Self::Memory),
+            "network" | "net" => Some(Self::Network),
+            "gpu" => Some(Self::Gpu),
+            "disk" | "dsk" => Some(Self::Disk),
+            "npu" => Some(Self::Npu),
+            "temperature" | "temp" => Some(Self::Temperature),
+            _ => None,
+        }
+    }
+}
+
+/// Fixed-size zero-allocation ordered list of all widget metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WidgetMetricOrder(pub [WidgetMetric; WIDGET_METRIC_COUNT]);
+
+impl Default for WidgetMetricOrder {
+    fn default() -> Self {
+        Self(WidgetMetric::ALL)
+    }
+}
+
+impl WidgetMetricOrder {
+    pub const fn as_slice(&self) -> &[WidgetMetric; WIDGET_METRIC_COUNT] {
+        &self.0
+    }
+
+    /// Deduplicates `input` while preserving order and appends any missing metrics in canonical order.
+    pub fn normalize(input: &[WidgetMetric]) -> Self {
+        let mut out = WidgetMetric::ALL;
+        let mut seen = 0u8;
+        let mut len = 0usize;
+        for &m in input {
+            let bit = m.bit();
+            if (seen & bit) == 0 && len < WIDGET_METRIC_COUNT {
+                seen |= bit;
+                out[len] = m;
+                len += 1;
+            }
+        }
+        for m in WidgetMetric::ALL {
+            let bit = m.bit();
+            if (seen & bit) == 0 && len < WIDGET_METRIC_COUNT {
+                seen |= bit;
+                out[len] = m;
+                len += 1;
+            }
+        }
+        Self(out)
+    }
+
+    pub fn index_of(&self, metric: WidgetMetric) -> Option<usize> {
+        self.0.iter().position(|&m| m == metric)
+    }
+
+    pub fn move_up(&mut self, metric: WidgetMetric) -> bool {
+        self.move_up_within(metric, METRIC_ALL_MASK)
+    }
+
+    pub fn move_down(&mut self, metric: WidgetMetric) -> bool {
+        self.move_down_within(metric, METRIC_ALL_MASK)
+    }
+
+    /// Moves `metric` before the nearest preceding metric belonging to `supported_mask`.
+    pub fn move_up_within(&mut self, metric: WidgetMetric, supported_mask: u8) -> bool {
+        let Some(idx) = self.index_of(metric) else {
+            return false;
+        };
+        let Some(prev) = (0..idx)
+            .rev()
+            .find(|&i| (self.0[i].bit() & supported_mask) != 0)
+        else {
+            return false;
+        };
+        self.0.swap(prev, idx);
+        true
+    }
+
+    /// Moves `metric` after the nearest following metric belonging to `supported_mask`.
+    pub fn move_down_within(&mut self, metric: WidgetMetric, supported_mask: u8) -> bool {
+        let Some(idx) = self.index_of(metric) else {
+            return false;
+        };
+        let Some(next) =
+            ((idx + 1)..WIDGET_METRIC_COUNT).find(|&i| (self.0[i].bit() & supported_mask) != 0)
+        else {
+            return false;
+        };
+        self.0.swap(idx, next);
+        true
+    }
+
+    pub fn can_move_up_within(&self, metric: WidgetMetric, supported_mask: u8) -> bool {
+        let Some(idx) = self.index_of(metric) else {
+            return false;
+        };
+        (0..idx).any(|i| (self.0[i].bit() & supported_mask) != 0)
+    }
+
+    pub fn can_move_down_within(&self, metric: WidgetMetric, supported_mask: u8) -> bool {
+        let Some(idx) = self.index_of(metric) else {
+            return false;
+        };
+        ((idx + 1)..WIDGET_METRIC_COUNT).any(|i| (self.0[i].bit() & supported_mask) != 0)
+    }
+}
 
 /// Compact bitmask selecting which performance metrics are shown in a monitor surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,8 +300,34 @@ impl MonitorMetrics {
         (self.0 & bit) != 0
     }
 
+    pub const fn count_within(self, supported_mask: u8) -> u32 {
+        (self.0 & supported_mask).count_ones()
+    }
+
     pub fn toggle(&mut self, bit: u8) {
         self.0 = (self.0 ^ bit) & METRIC_ALL_MASK;
+    }
+
+    /// Toggles `bit` while enforcing that at least 1 metric in `supported_mask` remains enabled.
+    pub fn toggle_non_empty(&mut self, bit: u8, supported_mask: u8) -> bool {
+        let bit = bit & METRIC_ALL_MASK;
+        if bit == 0 {
+            return false;
+        }
+        if self.has(bit) && self.count_within(supported_mask) <= 1 {
+            return false;
+        }
+        self.0 = (self.0 ^ bit) & METRIC_ALL_MASK;
+        true
+    }
+
+    /// Ensures at least one metric within `supported_mask` is enabled, falling back to `fallback`.
+    pub const fn ensure_non_empty(self, supported_mask: u8, fallback: Self) -> Self {
+        if self.count_within(supported_mask) == 0 {
+            fallback
+        } else {
+            self
+        }
     }
 }
 
@@ -368,6 +645,10 @@ pub struct VeltSettings {
     pub taskbar_display_side: TaskbarDockSide,
     pub taskbar_show_tray_preview: bool,
     pub taskbar_display_auto_hide_fullscreen: bool,
+    pub widget_net_speed_order: NetSpeedOrder,
+    pub widget_metric_order: WidgetMetricOrder,
+    pub widget_density: WidgetDensity,
+    pub widget_show_labels: bool,
     pub launch_at_startup: bool,
     pub close_behavior: CloseBehavior,
     pub esc_closes_window: bool,
@@ -437,6 +718,10 @@ impl Default for VeltSettings {
             taskbar_display_side: TaskbarDockSide::Left,
             taskbar_show_tray_preview: true,
             taskbar_display_auto_hide_fullscreen: true,
+            widget_net_speed_order: NetSpeedOrder::UploadTop,
+            widget_metric_order: WidgetMetricOrder::default(),
+            widget_density: WidgetDensity::Standard,
+            widget_show_labels: true,
             launch_at_startup: false,
             close_behavior: CloseBehavior::Ask,
             esc_closes_window: true,
@@ -743,7 +1028,7 @@ pub(crate) fn serialize_settings(s: &VeltSettings) -> String {
         OptStr(Option<&'a str>),
     }
     let t = s.mem_clean_targets;
-    let fields: [(&str, Val<'_>); 68] = [
+    let fields: [(&str, Val<'_>); 71] = [
         (
             "auto_clean_mem_threshold",
             Val::OptU64(s.auto_clean_mem_threshold.map(u64::from)),
@@ -825,6 +1110,12 @@ pub(crate) fn serialize_settings(s: &VeltSettings) -> String {
             "taskbar_display_auto_hide_fullscreen",
             Val::Bool(s.taskbar_display_auto_hide_fullscreen),
         ),
+        (
+            "widget_net_speed_order",
+            Val::Str(s.widget_net_speed_order.as_str()),
+        ),
+        ("widget_density", Val::Str(s.widget_density.as_str())),
+        ("widget_show_labels", Val::Bool(s.widget_show_labels)),
         ("launch_at_startup", Val::Bool(s.launch_at_startup)),
         ("close_behavior", Val::Str(s.close_behavior.as_str())),
         ("esc_closes_window", Val::Bool(s.esc_closes_window)),
@@ -927,6 +1218,14 @@ pub(crate) fn serialize_settings(s: &VeltSettings) -> String {
         }
         out.push_str(",\n");
     }
+    out.push_str("  \"widget_metric_order\": [");
+    for (idx, metric) in s.widget_metric_order.as_slice().iter().enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        write_json_escaped_str(&mut out, metric.as_str());
+    }
+    out.push_str("],\n");
     out.push_str("  \"leak_ignored_processes\": ");
     out.push_str(&serialize_string_array(&s.leak_ignored_processes));
     out.push_str("\n}\n");
@@ -1184,7 +1483,7 @@ pub(crate) fn parse_settings(content: &str) -> VeltSettings {
         default_run_as_admin: explicit_admin_default(content).unwrap_or(false),
         ..VeltSettings::default()
     };
-    let bool_fields: [(&str, &mut bool); 32] = [
+    let bool_fields: [(&str, &mut bool); 33] = [
         (
             "mem_target_working_sets",
             &mut s.mem_clean_targets.working_sets,
@@ -1219,6 +1518,7 @@ pub(crate) fn parse_settings(content: &str) -> VeltSettings {
             "taskbar_show_tray_preview",
             &mut s.taskbar_show_tray_preview,
         ),
+        ("widget_show_labels", &mut s.widget_show_labels),
         ("launch_at_startup", &mut s.launch_at_startup),
         ("esc_closes_window", &mut s.esc_closes_window),
         ("always_on_top", &mut s.always_on_top),
@@ -1269,6 +1569,25 @@ pub(crate) fn parse_settings(content: &str) -> VeltSettings {
     }
     if let Some(v) = extract_token(content, "taskbar_layout_mode") {
         s.taskbar_layout_mode = TaskbarLayoutMode::parse(v);
+    }
+    if let Some(v) = extract_token(content, "widget_net_speed_order") {
+        s.widget_net_speed_order = NetSpeedOrder::parse(v);
+    }
+    if let Some(v) = extract_token(content, "widget_density") {
+        s.widget_density = WidgetDensity::parse(v);
+    }
+    if let Some(raw_order) = parse_string_array(content, "widget_metric_order") {
+        let mut parsed = [WidgetMetric::Cpu; WIDGET_METRIC_COUNT];
+        let mut len = 0usize;
+        for item in &raw_order {
+            if let Some(metric) = WidgetMetric::parse(item)
+                && len < WIDGET_METRIC_COUNT
+            {
+                parsed[len] = metric;
+                len += 1;
+            }
+        }
+        s.widget_metric_order = WidgetMetricOrder::normalize(&parsed[..len]);
     }
     s.auto_clean_mem_threshold = extract_u64(content, "auto_clean_mem_threshold")
         .and_then(|v| u8::try_from(v).ok())
@@ -1722,6 +2041,14 @@ mod tests {
             taskbar_display_side: TaskbarDockSide::Center,
             taskbar_show_tray_preview: true,
             taskbar_display_auto_hide_fullscreen: false,
+            widget_net_speed_order: NetSpeedOrder::DownloadTop,
+            widget_metric_order: WidgetMetricOrder::normalize(&[
+                WidgetMetric::Network,
+                WidgetMetric::Cpu,
+                WidgetMetric::Memory,
+            ]),
+            widget_density: WidgetDensity::Compact,
+            widget_show_labels: false,
             launch_at_startup: true,
             close_behavior: CloseBehavior::Exit,
             esc_closes_window: false,
@@ -1876,6 +2203,14 @@ mod tests {
             taskbar_display_side: TaskbarDockSide::Right,
             taskbar_show_tray_preview: false,
             taskbar_display_auto_hide_fullscreen: false,
+            widget_net_speed_order: NetSpeedOrder::DownloadTop,
+            widget_metric_order: WidgetMetricOrder::normalize(&[
+                WidgetMetric::Gpu,
+                WidgetMetric::Memory,
+                WidgetMetric::Network,
+            ]),
+            widget_density: WidgetDensity::Comfortable,
+            widget_show_labels: false,
             launch_at_startup: true,
             close_behavior: CloseBehavior::MinimizeToTray,
             esc_closes_window: false,
@@ -2202,5 +2537,104 @@ mod tests {
             parse_settings(r#"{"language": "xx-YY"}"#).language,
             Language::Auto
         );
+    }
+
+    #[test]
+    fn widget_customization_defaults_roundtrip_and_normalization() {
+        let def = VeltSettings::default();
+        assert_eq!(def.widget_net_speed_order, NetSpeedOrder::UploadTop);
+        assert_eq!(def.widget_density, WidgetDensity::Standard);
+        assert!(def.widget_show_labels);
+        assert_eq!(def.widget_metric_order, WidgetMetricOrder::default());
+
+        // Legacy settings.json without new keys cleanly deserializes to defaults.
+        let legacy =
+            parse_settings(r#"{"floating_pill_enabled": true, "floating_pill_opacity": 85}"#);
+        assert_eq!(legacy.widget_net_speed_order, NetSpeedOrder::UploadTop);
+        assert_eq!(legacy.widget_density, WidgetDensity::Standard);
+        assert!(legacy.widget_show_labels);
+        assert_eq!(legacy.widget_metric_order, WidgetMetricOrder::default());
+        assert_eq!(legacy.floating_pill_opacity, 85);
+
+        // Full roundtrip with custom order, DownloadTop, Compact, labels off.
+        let custom_order = WidgetMetricOrder::normalize(&[
+            WidgetMetric::Network,
+            WidgetMetric::Gpu,
+            WidgetMetric::Cpu,
+            WidgetMetric::Network, // duplicate ignored
+        ]);
+        assert_eq!(
+            custom_order.as_slice(),
+            &[
+                WidgetMetric::Network,
+                WidgetMetric::Gpu,
+                WidgetMetric::Cpu,
+                WidgetMetric::Memory,
+                WidgetMetric::Disk,
+                WidgetMetric::Npu,
+                WidgetMetric::Temperature,
+            ]
+        );
+        let custom = VeltSettings {
+            widget_net_speed_order: NetSpeedOrder::DownloadTop,
+            widget_metric_order: custom_order,
+            widget_density: WidgetDensity::Compact,
+            widget_show_labels: false,
+            floating_pill_opacity: 95,
+            ..VeltSettings::default()
+        };
+        let raw = serialize_settings(&custom);
+        let parsed = parse_settings(&raw);
+        assert_eq!(parsed.widget_net_speed_order, NetSpeedOrder::DownloadTop);
+        assert_eq!(parsed.widget_metric_order, custom_order);
+        assert_eq!(parsed.widget_density, WidgetDensity::Compact);
+        assert!(!parsed.widget_show_labels);
+        assert_eq!(parsed.floating_pill_opacity, 95);
+
+        // Partial/unknown JSON metric array deduplicates and fills missing metrics.
+        let partial = parse_settings(
+            r#"{"widget_metric_order": ["temp", "cpu", "unknown_metric", "cpu"], "widget_density": "comfortable", "widget_net_speed_order": "download_top", "widget_show_labels": false}"#,
+        );
+        assert_eq!(partial.widget_density, WidgetDensity::Comfortable);
+        assert_eq!(partial.widget_net_speed_order, NetSpeedOrder::DownloadTop);
+        assert!(!partial.widget_show_labels);
+        assert_eq!(
+            partial.widget_metric_order.as_slice()[0],
+            WidgetMetric::Temperature
+        );
+        assert_eq!(partial.widget_metric_order.as_slice()[1], WidgetMetric::Cpu);
+        assert_eq!(
+            partial.widget_metric_order.as_slice().len(),
+            WIDGET_METRIC_COUNT
+        );
+    }
+
+    #[test]
+    fn widget_metric_move_and_non_empty_toggle_invariants() {
+        let mut order = WidgetMetricOrder::default();
+        assert!(!order.can_move_up_within(WidgetMetric::Cpu, FLOATING_SUPPORTED_METRICS));
+        assert!(!order.move_up_within(WidgetMetric::Cpu, FLOATING_SUPPORTED_METRICS));
+        assert!(order.can_move_down_within(WidgetMetric::Cpu, FLOATING_SUPPORTED_METRICS));
+        assert!(order.move_down_within(WidgetMetric::Cpu, FLOATING_SUPPORTED_METRICS));
+        assert_eq!(order.as_slice()[0], WidgetMetric::Memory);
+        assert_eq!(order.as_slice()[1], WidgetMetric::Cpu);
+        assert!(order.move_up_within(WidgetMetric::Cpu, FLOATING_SUPPORTED_METRICS));
+        assert_eq!(order.as_slice()[0], WidgetMetric::Cpu);
+
+        // Moving Npu up within FLOATING_SUPPORTED_METRICS skips unsupported Disk.
+        assert!(order.move_up_within(WidgetMetric::Npu, FLOATING_SUPPORTED_METRICS));
+        assert!(
+            order.index_of(WidgetMetric::Npu).unwrap() < order.index_of(WidgetMetric::Gpu).unwrap()
+        );
+        assert!(!order.can_move_down_within(WidgetMetric::Temperature, FLOATING_SUPPORTED_METRICS));
+
+        // Non-empty toggle refuses to disable the last enabled metric.
+        let mut metrics = MonitorMetrics::from_bits(METRIC_CPU | METRIC_MEM);
+        assert!(metrics.toggle_non_empty(METRIC_MEM, FLOATING_SUPPORTED_METRICS));
+        assert_eq!(metrics.bits(), METRIC_CPU);
+        assert!(!metrics.toggle_non_empty(METRIC_CPU, FLOATING_SUPPORTED_METRICS));
+        assert_eq!(metrics.bits(), METRIC_CPU);
+        assert!(metrics.toggle_non_empty(METRIC_NET, FLOATING_SUPPORTED_METRICS));
+        assert_eq!(metrics.bits(), METRIC_CPU | METRIC_NET);
     }
 }
