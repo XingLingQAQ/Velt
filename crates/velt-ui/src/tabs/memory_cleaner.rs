@@ -68,9 +68,12 @@ impl VeltUi {
         let ov_card = Rect::new(px, y, pw, ov_card_h);
         widgets::draw_card_frame(&self.painter, ov_card, 10.0, t.panel, t.border);
 
-        let col_w = ((pw - 32.0) / 3.0).max(120.0);
+        let inner_w = (pw - 32.0).max(360.0);
+        let c1_w = (inner_w * 0.38).round();
+        let c2_w = (inner_w * 0.32).round();
+        let c3_w = (inner_w - c1_w - c2_w).max(120.0);
         // Col 1: Physical Memory
-        let c1 = Rect::new(px + 16.0, y + 14.0, col_w - 12.0, 92.0);
+        let c1 = Rect::new(px + 16.0, y + 14.0, c1_w - 14.0, 92.0);
         self.painter.draw_text(
             ms.card_physical,
             Rect::new(c1.x, c1.y, c1.w, 16.0),
@@ -105,7 +108,7 @@ impl VeltUi {
         );
 
         // Col 2: Commit / Page File
-        let c2 = Rect::new(px + 16.0 + col_w, y + 14.0, col_w - 12.0, 92.0);
+        let c2 = Rect::new(px + 16.0 + c1_w, y + 14.0, c2_w - 14.0, 92.0);
         self.painter.draw_line(
             c2.x - 8.0,
             c2.y + 4.0,
@@ -146,7 +149,7 @@ impl VeltUi {
         );
 
         // Col 3: System Cache & Kernel Pool
-        let c3 = Rect::new(px + 16.0 + col_w * 2.0, y + 14.0, col_w - 12.0, 92.0);
+        let c3 = Rect::new(px + 16.0 + c1_w + c2_w, y + 14.0, c3_w - 8.0, 92.0);
         self.painter.draw_line(
             c3.x - 8.0,
             c3.y + 4.0,

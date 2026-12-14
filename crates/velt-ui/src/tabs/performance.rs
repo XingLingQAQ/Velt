@@ -1412,7 +1412,7 @@ impl VeltUi {
                     let mut seg_buf = std::mem::take(&mut self.fmt_buf);
                     let seg2_lbl = format_text(
                         &mut seg_buf,
-                        format_args!("{} ({logical})", p.seg_logical_cpu_prefix),
+                        format_args!("{}{logical})", p.seg_logical_cpu_prefix),
                     );
                     self.draw_segmented_two(
                         track_r,
