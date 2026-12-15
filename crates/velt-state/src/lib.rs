@@ -1470,6 +1470,13 @@ impl AppState {
         } else {
             query.is_empty()
                 || velt_core::to_lowercase_unicode(&row.name).contains(query)
+                || (!row.desc.is_empty()
+                    && velt_core::to_lowercase_unicode(&row.desc).contains(query))
+                || (!row.window_title.is_empty()
+                    && velt_core::to_lowercase_unicode(&row.window_title).contains(query))
+                || row
+                    .subprocess_role
+                    .is_some_and(|r| velt_core::to_lowercase_unicode(r.label()).contains(query))
                 || (!row.webview_host_name.is_empty()
                     && (velt_core::to_lowercase_unicode(&row.webview_host_name).contains(query)
                         || "webview2".contains(query)))
@@ -1547,6 +1554,7 @@ impl AppState {
         let Some(snapshot) = &self.latest else {
             return Vec::new();
         };
+        let has_search = !self.search_query.trim().is_empty();
         if self.mode == ViewMode::Pro && self.tree_view {
             let rows = self.visible_rows();
             let mut items = Vec::with_capacity(rows.len());
@@ -1560,7 +1568,8 @@ impl AppState {
                     skip_depth = None;
                 }
                 let has_children = rows.peek().is_some_and(|next| next.depth > row.depth);
-                let is_collapsed = has_children
+                let is_collapsed = !has_search
+                    && has_children
                     && self
                         .collapsed_tree_pids
                         .contains(&(row.pid, row.create_time));
@@ -1672,7 +1681,7 @@ impl AppState {
             if bucket.is_empty() {
                 continue;
             }
-            let collapsed = self.is_category_collapsed(cat);
+            let collapsed = !has_search && self.is_category_collapsed(cat);
             items.push(ProcessListItem {
                 row: ProcessRow::empty_header(),
                 category_header: Some(CategoryHeader {
@@ -1694,7 +1703,7 @@ impl AppState {
         let query = velt_core::to_lowercase_unicode(self.search_query.trim());
         for (exited, _) in self.exited_rows.iter().filter(|(row, _)| {
             !self.leak_filter_only
-                && !self.is_category_collapsed(row.category)
+                && (has_search || !self.is_category_collapsed(row.category))
                 && self.row_matches_filter(row, &query)
         }) {
             items.push(ProcessListItem {
@@ -1710,7 +1719,7 @@ impl AppState {
     }
 
     pub fn aggregate_user_sessions(&self, sessions: &[UserSession]) -> Vec<UserSessionRow> {
-        let query = velt_core::to_lowercase_unicode(&self.search_query);
+        let query = velt_core::to_lowercase_unicode(self.search_query.trim());
         let mut per_session: HashMap<u32, (f32, u64, u32)> = HashMap::new();
         if let Some(snapshot) = &self.latest {
             for p in &snapshot.processes {
@@ -1748,16 +1757,10 @@ impl AppState {
     }
 
     pub fn visible_services<'a>(&self, services: &'a [ServiceInfo]) -> Vec<&'a ServiceInfo> {
-        let query = velt_core::to_lowercase_unicode(&self.search_query);
+        let query = velt_core::to_lowercase_unicode(self.search_query.trim());
         services
             .iter()
-            .filter(|s| {
-                query.is_empty()
-                    || velt_core::to_lowercase_unicode(&s.name).contains(&query)
-                    || velt_core::to_lowercase_unicode(&s.display_name).contains(&query)
-                    || velt_core::to_lowercase_unicode(&s.description).contains(&query)
-                    || s.pid.is_some_and(|pid| pid.to_string().contains(&query))
-            })
+            .filter(|s| service_matches_normalized_query(s, &query))
             .collect()
     }
 
@@ -1765,7 +1768,7 @@ impl AppState {
         let Some(snapshot) = &self.latest else {
             return Vec::new();
         };
-        let query = velt_core::to_lowercase_unicode(&self.search_query);
+        let query = velt_core::to_lowercase_unicode(self.search_query.trim());
         snapshot
             .ports
             .iter()
@@ -1777,6 +1780,21 @@ impl AppState {
             })
             .collect()
     }
+}
+
+fn service_matches_normalized_query(service: &ServiceInfo, query: &str) -> bool {
+    query.is_empty()
+        || velt_core::to_lowercase_unicode(&service.name).contains(query)
+        || velt_core::to_lowercase_unicode(&service.display_name).contains(query)
+        || velt_core::to_lowercase_unicode(&service.description).contains(query)
+        || service
+            .pid
+            .is_some_and(|pid| pid.to_string().contains(query))
+}
+
+pub fn service_matches_query(service: &ServiceInfo, query: &str) -> bool {
+    let normalized = velt_core::to_lowercase_unicode(query.trim());
+    service_matches_normalized_query(service, &normalized)
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]

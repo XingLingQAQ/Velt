@@ -18,18 +18,11 @@ impl VeltUi {
             (k.0, k.1.as_str()) == (self.services.len(), state.search_query.as_str())
         }) {
             let skey = (self.services.len(), state.search_query.clone());
-            let q = state.search_query.to_ascii_lowercase();
             self.cached_svc_indices = self
                 .services
                 .iter()
                 .enumerate()
-                .filter(|(_, s)| {
-                    q.is_empty()
-                        || s.name.to_ascii_lowercase().contains(&q)
-                        || s.display_name.to_ascii_lowercase().contains(&q)
-                        || s.description.to_ascii_lowercase().contains(&q)
-                        || s.pid.is_some_and(|p| p.to_string().contains(&q))
-                })
+                .filter(|(_, s)| velt_state::service_matches_query(s, &state.search_query))
                 .map(|(i, _)| i)
                 .collect();
             self.cached_svc_running = self

@@ -6259,7 +6259,7 @@ impl VeltUi {
         {
             return cache.2.clone();
         }
-        let q = self.palette_input.trim().to_ascii_lowercase();
+        let q = velt_core::to_lowercase_unicode(self.palette_input.trim());
         let i18n = velt_core::i18n::strings();
         let snav = &i18n.ui_nav;
         let mut items = vec![
@@ -6370,9 +6370,9 @@ impl VeltUi {
             .filter(|(_, _, cmd)| !self.is_elevated || cmd != "elevate")
             .filter(|(lbl, desc, cmd)| {
                 q.is_empty()
-                    || lbl.to_ascii_lowercase().contains(&q)
-                    || desc.to_ascii_lowercase().contains(&q)
-                    || cmd.to_ascii_lowercase().contains(&q)
+                    || velt_core::to_lowercase_unicode(lbl).contains(&q)
+                    || velt_core::to_lowercase_unicode(desc).contains(&q)
+                    || velt_core::to_lowercase_unicode(cmd).contains(&q)
             })
             .take(8)
             .collect::<Vec<_>>();
@@ -11362,6 +11362,91 @@ mod tests {
         assert_eq!(ui.history_x.capacity(), 0);
         assert!(ui.cached_proc_items.is_empty());
         assert_eq!(ui.cached_proc_items.capacity(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn port_group_keys_and_palette_use_unicode_lowercase() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut ui = VeltUi::new(96)?;
+        let mut state = AppState::new();
+        let empty_arc: Arc<str> = Arc::from("");
+        let proc_sample = velt_core::ProcessSample {
+            pid: 501,
+            ppid: 4,
+            name: "Éditeur.exe".to_owned(),
+            group: velt_core::ProcessGroup::App,
+            cpu_percent: 1.0,
+            private_working_set: 1024 * 1024,
+            working_set_size: 0,
+            disk_bytes_per_sec: 0,
+            net_bps: 0,
+            threads: 1,
+            handles: 16,
+            priority_base: 8,
+            is_suspended: false,
+            session_id: 1,
+            commit_bytes: 1024 * 1024,
+            kernel_percent: 0.0,
+            user_percent: 1.0,
+            read_total_bytes: 0,
+            write_total_bytes: 0,
+            create_time: 100,
+            exe_path: Arc::clone(&empty_arc),
+            file_description: Arc::clone(&empty_arc),
+            window_title: String::new(),
+            subprocess_role: None,
+            semantic_tag: velt_core::SemanticTag::None,
+            user: Arc::clone(&empty_arc),
+            arch: "x64".to_owned(),
+            integrity: String::new(),
+            is_efficiency_mode: false,
+            is_hung: false,
+            has_visible_window: false,
+            category: velt_core::ProcessCategory::App,
+            gpu_percent: 0.0,
+            context_switches: 0,
+            hard_faults: 0,
+            paged_pool_bytes: 0,
+            non_paged_pool_bytes: 0,
+            gpu_dedicated_bytes: 0,
+            gpu_shared_bytes: 0,
+            command_line: Arc::clone(&empty_arc),
+            file_version: Arc::clone(&empty_arc),
+            webview_host_name: Arc::clone(&empty_arc),
+            webview_host_exe_path: empty_arc,
+        };
+        let snap = velt_core::SystemSnapshot {
+            timestamp_ms: 1_000,
+            summary: velt_core::SystemSummary::default(),
+            processes: vec![proc_sample],
+            ports: vec![velt_core::ListeningPort {
+                protocol: velt_core::PortProtocol::Tcp,
+                local_addr: "127.0.0.1".to_owned(),
+                local_port: 9090,
+                pid: 501,
+                process_name: "Éditeur.exe".to_owned(),
+                state: "LISTENING",
+            }],
+        };
+        state.apply_snapshot(Arc::new(snap));
+
+        ui.port_group_by_app = true;
+        ui.ensure_port_display_cache(&state);
+        assert_eq!(ui.port_group_keys.len(), 1);
+        assert_eq!(
+            ui.port_group_keys[0].as_ref(),
+            velt_core::to_lowercase_unicode("Éditeur.exe").as_str()
+        );
+
+        ui.palette_input = "  éditeur  ".to_owned();
+        let suggestions = ui.palette_suggestions(&state);
+        assert!(
+            suggestions
+                .iter()
+                .any(|(lbl, _, cmd)| lbl.contains("Éditeur.exe") && cmd == "pid 501"),
+            "expected Unicode case-insensitive palette match, got {suggestions:?}"
+        );
         Ok(())
     }
 }

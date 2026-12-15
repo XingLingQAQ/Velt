@@ -1975,22 +1975,28 @@ fn category_grouping_orders_sorts_collapses_and_hides_empty_groups() {
         ProcessCategory::Windows
     );
 
-    // Search filtering hides empty groups automatically.
+    // Search filtering hides empty groups automatically and temporarily reveals matches inside collapsed categories.
     app.search_query = "claude".to_owned();
     let filtered_items = app.visible_process_items();
-    assert_eq!(filtered_items.len(), 1);
+    assert_eq!(filtered_items.len(), 2);
     assert_eq!(
         filtered_items[0].category_header,
         Some(CategoryHeader {
             category: ProcessCategory::Background,
             count: 1,
-            collapsed: true,
+            collapsed: false,
         })
     );
+    assert_eq!(filtered_items[1].row.pid, 201);
+    assert!(app.is_category_collapsed(ProcessCategory::Background));
+
+    // Clearing search restores the saved collapsed state; uncollapsing reveals Background rows again.
+    app.search_query.clear();
+    let restored_collapsed = app.visible_process_items();
+    assert_eq!(restored_collapsed.len(), 6);
+    assert!(restored_collapsed[3].category_header.unwrap().collapsed);
     app.toggle_category_collapsed(ProcessCategory::Background);
-    let expanded_filtered = app.visible_process_items();
-    assert_eq!(expanded_filtered.len(), 2);
-    assert_eq!(expanded_filtered[1].row.pid, 201);
+    assert!(!app.is_category_collapsed(ProcessCategory::Background));
 
     // System filter keeps only Windows/System category and hides empty App/Background groups.
     app.search_query.clear();
@@ -2677,4 +2683,192 @@ fn webview2_processes_split_by_host_app_and_aggregate_independently() {
     assert_eq!(state.visible_rows().len(), 5);
     state.search_query = "msedgewebview2".to_owned();
     assert_eq!(state.visible_rows().len(), 5);
+}
+
+#[test]
+fn search_matches_process_display_fields() {
+    let mut eset = process(101, "eServiceHost.exe", 64, 1.0);
+    eset.file_description = Arc::from("ESET Service Host");
+
+    let mut snow = process(102, "snow_shot.exe", 96, 1.5);
+    snow.file_description = Arc::from("Snow Shot screenshot utility");
+
+    let mut titled = process(103, "app.exe", 128, 2.0);
+    titled.window_title = "Quarterly Roadmap".to_owned();
+
+    let mut gpu_sub = process(104, "browser.exe", 160, 2.5);
+    gpu_sub.subprocess_role = Some(velt_core::SubprocessRole::GpuProcess);
+
+    let mut state = AppState::new();
+    state.apply_snapshot(Arc::new(snapshot(vec![eset, snow, titled, gpu_sub])));
+
+    state.search_query = "eset".to_owned();
+    let rows = state.visible_rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].pid, 101);
+
+    state.search_query = "snow shot".to_owned();
+    let rows = state.visible_rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].pid, 102);
+
+    state.search_query = "roadmap".to_owned();
+    let rows = state.visible_rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].pid, 103);
+
+    let role_label = velt_core::SubprocessRole::GpuProcess.label();
+    state.search_query = format!("  {}  ", role_label.to_uppercase());
+    let rows = state.visible_rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].pid, 104);
+}
+
+#[test]
+fn search_temporarily_ignores_collapsed_tree_and_categories() {
+    let mut parent = process(200, "parent_eset.exe", 100, 1.0);
+    parent.category = ProcessCategory::Background;
+
+    let mut child = process(201, "eServiceHost.exe", 80, 1.0);
+    child.ppid = 200;
+    child.file_description = Arc::from("ESET Service Host");
+    child.category = ProcessCategory::Background;
+
+    let mut state = AppState::new();
+    state.mode = ViewMode::Pro;
+    state.tree_view = true;
+    state.apply_snapshot(Arc::new(snapshot(vec![parent.clone(), child.clone()])));
+
+    // Collapse tree parent: child is hidden when search is empty.
+    state.toggle_tree_node(200);
+    let pids: Vec<u32> = state
+        .visible_process_items()
+        .into_iter()
+        .map(|i| i.row.pid)
+        .collect();
+    assert_eq!(pids, vec![200]);
+
+    // Non-empty search temporarily ignores collapsed_tree_pids so child is visible.
+    state.search_query = "eset".to_owned();
+    let pids: Vec<u32> = state
+        .visible_process_items()
+        .into_iter()
+        .map(|i| i.row.pid)
+        .collect();
+    assert_eq!(pids, vec![200, 201]);
+
+    // Clearing search restores the saved tree collapse state.
+    state.search_query.clear();
+    let pids: Vec<u32> = state
+        .visible_process_items()
+        .into_iter()
+        .map(|i| i.row.pid)
+        .collect();
+    assert_eq!(pids, vec![200]);
+
+    // Category collapse in Normal view.
+    state.mode = ViewMode::Normal;
+    state.tree_view = false;
+    state.toggle_category_collapsed(ProcessCategory::Background);
+    assert!(state.is_category_collapsed(ProcessCategory::Background));
+    let non_header_count = state
+        .visible_process_items()
+        .into_iter()
+        .filter(|i| i.category_header.is_none())
+        .count();
+    assert_eq!(non_header_count, 0);
+
+    // Searching temporarily expands collapsed categories without mutating saved state.
+    state.search_query = "eset".to_owned();
+    let matched_pids: Vec<u32> = state
+        .visible_process_items()
+        .into_iter()
+        .filter(|i| i.category_header.is_none())
+        .map(|i| i.row.pid)
+        .collect();
+    assert!(matched_pids.contains(&200));
+    assert!(matched_pids.contains(&201));
+    assert!(state.is_category_collapsed(ProcessCategory::Background));
+
+    // Clearing search restores collapsed category.
+    state.search_query.clear();
+    let non_header_count = state
+        .visible_process_items()
+        .into_iter()
+        .filter(|i| i.category_header.is_none())
+        .count();
+    assert_eq!(non_header_count, 0);
+}
+
+#[test]
+fn search_trims_and_folds_unicode_consistently_across_views() {
+    let mut proc_unicode = process(301, "Éditeur.exe", 128, 1.0);
+    proc_unicode.file_description = Arc::from("Éditeur Principal");
+
+    let mut frame = snapshot(vec![proc_unicode]);
+    frame.ports = vec![ListeningPort {
+        protocol: velt_core::PortProtocol::Tcp,
+        local_addr: "127.0.0.1".to_owned(),
+        local_port: 8080,
+        pid: 301,
+        process_name: "Éditeur.exe".to_owned(),
+        state: "LISTENING",
+    }];
+
+    let mut state = AppState::new();
+    state.apply_snapshot(Arc::new(frame));
+
+    // Process search trims whitespace and folds non-ASCII case.
+    state.search_query = "  éditeur  ".to_owned();
+    assert_eq!(state.visible_rows().len(), 1);
+    assert_eq!(state.visible_rows()[0].pid, 301);
+
+    // Port search trims whitespace and folds non-ASCII case.
+    assert_eq!(state.visible_ports().len(), 1);
+    assert_eq!(state.visible_ports()[0].local_port, 8080);
+
+    // Port group expansion key matches Unicode-lowercased process name.
+    let mut expanded = HashSet::new();
+    expanded.insert(velt_core::to_lowercase_unicode("Éditeur.exe"));
+    let (items, count) = build_port_display_items(
+        &state.latest.as_ref().unwrap().ports,
+        "",
+        PortProtoFilter::All,
+        PortStateFilter::All,
+        true,
+        &expanded,
+    );
+    assert_eq!(count, 1);
+    assert!(matches!(
+        items.first(),
+        Some(PortDisplayItem::GroupHeader { expanded: true, .. })
+    ));
+    assert_eq!(items.len(), 2);
+
+    // Service search trims whitespace and folds non-ASCII case.
+    let svc = ServiceInfo {
+        name: "ÉclairSvc".to_owned(),
+        display_name: "Éclair Daemon".to_owned(),
+        status: velt_core::ServiceStatus::Running,
+        start_type: velt_core::ServiceStartType::Auto,
+        pid: Some(301),
+        description: "Service Éclair".to_owned(),
+    };
+    assert!(service_matches_query(&svc, "  éclair  "));
+    state.search_query = "  éclair  ".to_owned();
+    assert_eq!(state.visible_services(std::slice::from_ref(&svc)).len(), 1);
+
+    // User session search trims whitespace and folds non-ASCII case.
+    let session = UserSession {
+        session_id: 2,
+        username: "Élodie".to_owned(),
+        domain: "LOCAL".to_owned(),
+        session_name: "Console".to_owned(),
+        state: velt_core::SessionState::Active,
+        logon_time: 100,
+    };
+    state.search_query = "  élodie  ".to_owned();
+    let sessions = state.aggregate_user_sessions(std::slice::from_ref(&session));
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].username, "Élodie");
 }

@@ -3086,7 +3086,7 @@ impl VeltApp {
 
     fn resolve_target_instances(&self, target: &str) -> Vec<(u32, i64)> {
         let pid = target.trim().parse::<u32>().ok();
-        let q = target.trim().to_ascii_lowercase();
+        let q = velt_core::to_lowercase_unicode(target.trim());
         self.state
             .latest
             .as_ref()
@@ -3096,7 +3096,7 @@ impl VeltApp {
                     .filter(|p| {
                         p.pid > 4
                             && pid.map_or_else(
-                                || p.name.to_ascii_lowercase().contains(&q),
+                                || velt_core::to_lowercase_unicode(&p.name).contains(&q),
                                 |pid| p.pid == pid,
                             )
                     })

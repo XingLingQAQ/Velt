@@ -98,8 +98,9 @@ impl VeltUi {
         for item in &items {
             match item {
                 PortDisplayItem::GroupHeader { process_name, .. } => {
-                    self.port_group_keys
-                        .push(Arc::from(process_name.to_ascii_lowercase().as_str()));
+                    self.port_group_keys.push(Arc::from(
+                        velt_core::to_lowercase_unicode(process_name).as_str(),
+                    ));
                     self.cached_port_keys.push(None);
                 }
                 PortDisplayItem::Port(index) => {
