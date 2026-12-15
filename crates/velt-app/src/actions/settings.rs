@@ -640,11 +640,15 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             }
         }
         UiAction::ToggleHardwareAcceleration => {
-            let next = {
+            let (next, pill_hwnd, taskbar_hwnd) = {
                 let mut st = app.pill_shared.borrow_mut();
                 st.settings.hardware_acceleration = !st.settings.hardware_acceleration;
                 st.save_settings();
-                st.settings.hardware_acceleration
+                (
+                    st.settings.hardware_acceleration,
+                    st.pill_hwnd,
+                    st.taskbar_hwnd,
+                )
             };
             let pref = if next {
                 velt_ui::painter::RenderPreference::Auto
@@ -659,6 +663,12 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 } else {
                     s.app.settings_hw_accel_off
                 });
+            }
+            if let Some(p) = pill_hwnd {
+                invalidate(p);
+            }
+            if let Some(th) = taskbar_hwnd {
+                invalidate(th);
             }
         }
         UiAction::ToggleAutoCheckUpdate => {

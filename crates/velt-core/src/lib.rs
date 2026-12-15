@@ -1183,13 +1183,26 @@ impl SystemCollector {
                     .is_some_and(|p| p.create_time == created)
             });
         }
+        let live_paths: HashSet<&str> = processes
+            .iter()
+            .filter(|p| !p.exe_path.is_empty())
+            .map(|p| p.exe_path.as_ref())
+            .collect();
+        let live_users: HashSet<&str> = processes
+            .iter()
+            .filter(|p| !p.user.is_empty())
+            .map(|p| p.user.as_ref())
+            .collect();
         self.desc_cache
-            .retain(|path, _| Arc::strong_count(path) > 1);
+            .retain(|path, _| live_paths.contains(path.as_ref()));
         if !self.ver_cache.is_empty() {
-            self.ver_cache.retain(|path, _| Arc::strong_count(path) > 1);
+            self.ver_cache
+                .retain(|path, _| live_paths.contains(path.as_ref()));
         }
-        self.sid_cache.retain(|_, user| Arc::strong_count(user) > 1);
-        self.user_cache.retain(|user| Arc::strong_count(user) > 1);
+        self.sid_cache
+            .retain(|_, user| live_users.contains(user.as_ref()));
+        self.user_cache
+            .retain(|user| live_users.contains(user.as_ref()));
         self.checkpoint()?;
         let (ports, status) = collect_optional(include_ports, || {
             collect_ports(&mut self.port_buffer, &processes)

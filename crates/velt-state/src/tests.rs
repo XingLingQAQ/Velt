@@ -2872,3 +2872,23 @@ fn search_trims_and_folds_unicode_consistently_across_views() {
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0].username, "Élodie");
 }
+
+#[test]
+fn apply_snapshot_prunes_stale_expanded_groups() {
+    let mut state = AppState::new();
+    let keep = process(401, "keep.exe", 64, 1.0);
+    let gone = process(402, "gone.exe", 64, 1.0);
+    state.apply_snapshot(Arc::new(snapshot(vec![keep.clone(), gone.clone()])));
+
+    let keep_key = keep.group_key();
+    let gone_key = gone.group_key();
+    state.toggle_group_expanded(&keep_key);
+    state.toggle_group_expanded(&gone_key);
+    assert!(state.expanded_groups.contains(&keep_key));
+    assert!(state.expanded_groups.contains(&gone_key));
+
+    // Once gone.exe exits, apply_snapshot prunes its stale key from expanded_groups.
+    state.apply_snapshot(Arc::new(snapshot(vec![keep])));
+    assert!(state.expanded_groups.contains(&keep_key));
+    assert!(!state.expanded_groups.contains(&gone_key));
+}

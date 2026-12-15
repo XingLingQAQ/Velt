@@ -4,7 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::ops::Range;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -590,18 +590,12 @@ impl Drop for ComGuard {
     }
 }
 
-fn query_taskbar_uia_intervals(
+fn query_taskbar_uia_intervals_with(
+    uia: &IUIAutomation,
     tray_hwnd: HWND,
     tray_rect: RECT,
     notify_rc: &mut RECT,
 ) -> Option<Vec<Range<i32>>> {
-    // SAFETY: Initializes COM on this thread if needed; balanced by ComGuard::drop.
-    let com_hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-    let _guard = ComGuard(com_hr.is_ok());
-
-    // SAFETY: Creates the standard Windows CUIAutomation COM object.
-    let uia: IUIAutomation =
-        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok()?;
     // SAFETY: tray_hwnd is a valid Shell_TrayWnd window handle.
     let root = unsafe { uia.ElementFromHandle(tray_hwnd) }.ok()?;
     let cond_val = VARIANT::from(UIA_ButtonControlTypeId.0);
@@ -803,6 +797,158 @@ static TASKBAR_UIA_CACHE: Mutex<TaskbarUiaCache> = Mutex::new(TaskbarUiaCache {
     result: None,
 });
 
+#[derive(Clone, Copy)]
+struct UiaJob {
+    id: u64,
+    tray_raw: isize,
+    tray_rect: RECT,
+    notify_seed: RECT,
+    legacy_task_list: Option<RECT>,
+}
+
+struct UiaWorkerState {
+    pending: Option<UiaJob>,
+    busy: bool,
+    alive: bool,
+}
+
+struct UiaWorkerSlot {
+    state: Mutex<UiaWorkerState>,
+    cv: Condvar,
+}
+
+#[derive(Default)]
+struct UiaWorkerPool {
+    workers: Vec<Arc<UiaWorkerSlot>>,
+}
+
+impl UiaWorkerPool {
+    const MAX_WORKERS: usize = 2;
+
+    fn dispatch<F>(&mut self, job: UiaJob, spawn_worker: F) -> Result<(), ()>
+    where
+        F: FnOnce(Arc<UiaWorkerSlot>) -> Result<(), ()>,
+    {
+        self.workers
+            .retain(|slot| slot.state.lock().unwrap_or_else(|e| e.into_inner()).alive);
+        for slot in &self.workers {
+            let mut st = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.alive && !st.busy {
+                st.pending = Some(job);
+                slot.cv.notify_one();
+                return Ok(());
+            }
+        }
+        if self.workers.len() >= Self::MAX_WORKERS {
+            return Err(());
+        }
+        let slot = Arc::new(UiaWorkerSlot {
+            state: Mutex::new(UiaWorkerState {
+                pending: Some(job),
+                busy: false,
+                alive: true,
+            }),
+            cv: Condvar::new(),
+        });
+        spawn_worker(Arc::clone(&slot))?;
+        self.workers.push(slot);
+        Ok(())
+    }
+
+    fn retire_if_excess(&mut self, slot: &Arc<UiaWorkerSlot>) -> bool {
+        if self.workers.len() <= 1 {
+            return false;
+        }
+        let mut st = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.busy && st.pending.is_none() {
+            st.alive = false;
+            drop(st);
+            self.workers.retain(|w| !Arc::ptr_eq(w, slot));
+            return true;
+        }
+        false
+    }
+}
+
+static TASKBAR_UIA_WORKERS: OnceLock<Mutex<UiaWorkerPool>> = OnceLock::new();
+
+fn taskbar_uia_workers() -> &'static Mutex<UiaWorkerPool> {
+    TASKBAR_UIA_WORKERS.get_or_init(|| Mutex::new(UiaWorkerPool::default()))
+}
+
+fn spawn_taskbar_uia_worker(slot: Arc<UiaWorkerSlot>) -> Result<(), ()> {
+    std::thread::Builder::new()
+        .name("velt-taskbar-uia".to_string())
+        .spawn(move || {
+            // SAFETY: Initializes COM STA once for this persistent worker thread; balanced by ComGuard::drop.
+            let com_hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+            let _guard = ComGuard(com_hr.is_ok());
+            let mut uia: Option<IUIAutomation> = None;
+
+            loop {
+                let job = {
+                    let mut st = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if !st.alive {
+                            return;
+                        }
+                        if let Some(job) = st.pending.take() {
+                            st.busy = true;
+                            break job;
+                        }
+                        st = slot.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                    }
+                };
+
+                if uia.is_none() {
+                    // SAFETY: Creates the standard Windows CUIAutomation COM object once per worker thread.
+                    uia = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
+                        .ok();
+                }
+                let tray = HWND(job.tray_raw as *mut c_void);
+                let mut notify_copy = job.notify_seed;
+                let detected = uia.as_ref().and_then(|instance| {
+                    query_taskbar_uia_intervals_with(
+                        instance,
+                        tray,
+                        job.tray_rect,
+                        &mut notify_copy,
+                    )
+                });
+                let occupied =
+                    occupied_taskbar_intervals(job.tray_rect, detected, job.legacy_task_list);
+                {
+                    let mut cache = TASKBAR_UIA_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                    if cache.requests.finish(job.id, Instant::now())
+                        && cache.tray_hwnd == job.tray_raw
+                        && cache.tray_rect == job.tray_rect
+                        && cache.notify_seed == job.notify_seed
+                        && cache.legacy_task_list == job.legacy_task_list
+                    {
+                        cache.result = occupied.map(|intervals| (intervals, notify_copy));
+                        cache.last_query = Some(Instant::now());
+                    }
+                }
+
+                let has_pending = {
+                    let mut st = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.busy = false;
+                    st.pending.is_some()
+                };
+                if !has_pending {
+                    let mut pool = taskbar_uia_workers()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if pool.retire_if_excess(&slot) {
+                        return;
+                    }
+                }
+            }
+        })
+        .map(|_| ())
+        .map_err(|_| ())
+}
+
 fn cached_taskbar_uia_intervals(
     tray_hwnd: HWND,
     tray_rect: RECT,
@@ -844,25 +990,18 @@ fn cached_taskbar_uia_intervals(
         (cache.result.clone(), request)
     };
     if let Some(id) = request {
-        let spawned = std::thread::Builder::new()
-            .name("velt-taskbar-uia".to_string())
-            .spawn(Box::new(move || {
-                let tray = HWND(tray_raw as *mut c_void);
-                let mut notify_copy = notify_seed;
-                let detected = query_taskbar_uia_intervals(tray, tray_rect, &mut notify_copy);
-                let occupied = occupied_taskbar_intervals(tray_rect, detected, legacy_task_list);
-                let mut cache = TASKBAR_UIA_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-                if cache.requests.finish(id, Instant::now())
-                    && cache.tray_hwnd == tray_raw
-                    && cache.tray_rect == tray_rect
-                    && cache.notify_seed == notify_seed
-                    && cache.legacy_task_list == legacy_task_list
-                {
-                    cache.result = occupied.map(|intervals| (intervals, notify_copy));
-                    cache.last_query = Some(Instant::now());
-                }
-            }) as Box<dyn FnOnce() + Send>);
-        if spawned.is_err() {
+        let job = UiaJob {
+            id,
+            tray_raw,
+            tray_rect,
+            notify_seed,
+            legacy_task_list,
+        };
+        let dispatched = taskbar_uia_workers()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .dispatch(job, spawn_taskbar_uia_worker);
+        if dispatched.is_err() {
             let mut cache = TASKBAR_UIA_CACHE.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
             if cache.requests.finish(id, now) {
@@ -1413,6 +1552,97 @@ mod tests {
         assert!(q.finish(third, late));
         assert_eq!(q.running, 0);
         assert!(q.begin(late).is_some());
+    }
+
+    #[test]
+    fn uia_worker_pool_reuses_persistent_worker_and_caps_replacement() {
+        let mut pool = UiaWorkerPool::default();
+        let mut spawn_count = 0usize;
+        let mut spawned_slots: Vec<Arc<UiaWorkerSlot>> = Vec::new();
+        let make_job = |id| UiaJob {
+            id,
+            tray_raw: 1,
+            tray_rect: RECT::default(),
+            notify_seed: RECT::default(),
+            legacy_task_list: None,
+        };
+
+        // First job spawns the primary persistent worker.
+        assert!(
+            pool.dispatch(make_job(1), |slot| {
+                spawn_count += 1;
+                spawned_slots.push(slot);
+                Ok(())
+            })
+            .is_ok()
+        );
+        assert_eq!(spawn_count, 1);
+        assert_eq!(pool.workers.len(), 1);
+
+        // Once idle, subsequent jobs reuse the existing worker with 0 new spawns.
+        {
+            let mut st = spawned_slots[0].state.lock().unwrap();
+            assert_eq!(st.pending.map(|j| j.id), Some(1));
+            st.pending = None;
+            st.busy = false;
+        }
+        assert!(
+            pool.dispatch(make_job(2), |slot| {
+                spawn_count += 1;
+                spawned_slots.push(slot);
+                Ok(())
+            })
+            .is_ok()
+        );
+        assert_eq!(spawn_count, 1);
+        assert_eq!(pool.workers.len(), 1);
+        assert_eq!(
+            spawned_slots[0].state.lock().unwrap().pending.map(|j| j.id),
+            Some(2)
+        );
+
+        // If primary worker is blocked (busy == true), at most 1 replacement is spawned.
+        {
+            let mut st = spawned_slots[0].state.lock().unwrap();
+            st.pending = None;
+            st.busy = true;
+        }
+        assert!(
+            pool.dispatch(make_job(3), |slot| {
+                spawn_count += 1;
+                spawned_slots.push(slot);
+                Ok(())
+            })
+            .is_ok()
+        );
+        assert_eq!(spawn_count, 2);
+        assert_eq!(pool.workers.len(), 2);
+
+        // If both workers are busy, no 3rd worker is ever spawned.
+        {
+            let mut st = spawned_slots[1].state.lock().unwrap();
+            st.pending = None;
+            st.busy = true;
+        }
+        assert!(
+            pool.dispatch(make_job(4), |slot| {
+                spawn_count += 1;
+                spawned_slots.push(slot);
+                Ok(())
+            })
+            .is_err()
+        );
+        assert_eq!(spawn_count, 2);
+
+        // When the stuck worker eventually finishes, excess worker retires cleanly back to 1.
+        {
+            let mut st = spawned_slots[0].state.lock().unwrap();
+            st.busy = false;
+            st.pending = None;
+        }
+        assert!(pool.retire_if_excess(&spawned_slots[0]));
+        assert_eq!(pool.workers.len(), 1);
+        assert!(!spawned_slots[0].state.lock().unwrap().alive);
     }
 
     fn horizontal_geometry(

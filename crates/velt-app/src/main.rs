@@ -500,12 +500,13 @@ struct AppPillHandler {
 
 impl PillHandler for AppPillHandler {
     fn on_pill_paint(&mut self, hwnd: HWND) {
-        let (cfg, tb_cfg, theme, metrics) = {
+        let (cfg, tb_cfg, theme, hw_accel, metrics) = {
             let st = self.shared.borrow();
             (
                 pill_cfg_from_settings(&st.settings),
                 taskbar_cfg_from_settings(&st.settings, st.taskbar_vertical, st.taskbar_dark),
                 st.theme,
+                st.settings.hardware_acceleration,
                 velt_ui::pill::PillMetrics {
                     cpu_pct: st.cpu_pct,
                     mem_pct: st.mem_pct,
@@ -535,6 +536,11 @@ impl PillHandler for AppPillHandler {
         }
         if let Some(view) = &mut self.view {
             view.set_dpi((scale * 96.0).round() as u32);
+            view.set_render_preference(if hw_accel {
+                RenderPreference::Auto
+            } else {
+                RenderPreference::Software
+            });
             view.theme = theme;
             match self.role {
                 PillRole::Floating => view.paint(hwnd, &cfg, metrics),
@@ -2239,12 +2245,13 @@ impl VeltApp {
         if let Some(ph) = self.pill_shared.borrow().pill_hwnd {
             return Some(ph);
         }
-        let (pos, opacity, theme, cfg, has_gpu, has_disk) = {
+        let (pos, opacity, theme, hw_accel, cfg, has_gpu, has_disk) = {
             let st = self.pill_shared.borrow();
             (
                 st.settings.floating_pill_pos,
                 st.settings.floating_pill_opacity,
                 st.theme,
+                st.settings.hardware_acceleration,
                 pill_cfg_from_settings(&st.settings),
                 st.gpu_pct.is_some(),
                 st.disk_pct.is_some(),
@@ -2255,7 +2262,12 @@ impl VeltApp {
         let w = (lw * scale).round() as i32;
         let h = (lh * scale).round() as i32;
         let radius_px = pill_radius_px(&cfg, h, scale);
-        let view = FloatingPillView::new(self.dpi, theme).ok()?;
+        let mut view = FloatingPillView::new(self.dpi, theme).ok()?;
+        view.set_render_preference(if hw_accel {
+            RenderPreference::Auto
+        } else {
+            RenderPreference::Software
+        });
         let handler = AppPillHandler {
             shared: self.pill_shared.clone(),
             view: Some(view),
@@ -2272,10 +2284,11 @@ impl VeltApp {
         if let Some(th) = self.pill_shared.borrow().taskbar_hwnd {
             return Some(th);
         }
-        let (theme, tb_cfg, has_gpu, has_disk) = {
+        let (theme, hw_accel, tb_cfg, has_gpu, has_disk) = {
             let st = self.pill_shared.borrow();
             (
                 st.theme,
+                st.settings.hardware_acceleration,
                 taskbar_cfg_from_settings(&st.settings, st.taskbar_vertical, st.taskbar_dark),
                 st.gpu_pct.is_some(),
                 st.disk_pct.is_some(),
@@ -2286,7 +2299,12 @@ impl VeltApp {
         let (lw, lh) = taskbar_dimensions(&tb_cfg, has_gpu, has_disk);
         let w = (lw * scale).round() as i32;
         let h = (lh * scale).round() as i32;
-        let view = FloatingPillView::new(dpi, theme).ok()?;
+        let mut view = FloatingPillView::new(dpi, theme).ok()?;
+        view.set_render_preference(if hw_accel {
+            RenderPreference::Auto
+        } else {
+            RenderPreference::Software
+        });
         let handler = AppPillHandler {
             shared: self.pill_shared.clone(),
             view: Some(view),
@@ -2436,22 +2454,20 @@ impl VeltApp {
                 .mem_session_freed_bytes
                 .saturating_add(report.freed_bytes);
             refresh_memory_overview(ui, &self.state);
-            if !report.elevated_needed {
-                ui.mem_clean_logs.insert(
-                    0,
-                    MemoryCleanLogEntry {
-                        timestamp_unix: now_unix_secs(),
-                        trigger: trigger.label(),
-                        before_pct: report.before_pct,
-                        after_pct: report.after_pct,
-                        freed_bytes: report.freed_bytes,
-                    },
-                );
-                if ui.mem_clean_logs.len() > MAX_CLEAN_LOG_ENTRIES {
-                    ui.mem_clean_logs.truncate(MAX_CLEAN_LOG_ENTRIES);
-                }
-                let _ = save_clean_history(&ui.mem_clean_logs);
+            ui.mem_clean_logs.insert(
+                0,
+                MemoryCleanLogEntry {
+                    timestamp_unix: now_unix_secs(),
+                    trigger: trigger.label(),
+                    before_pct: report.before_pct,
+                    after_pct: report.after_pct,
+                    freed_bytes: report.freed_bytes,
+                },
+            );
+            if ui.mem_clean_logs.len() > MAX_CLEAN_LOG_ENTRIES {
+                ui.mem_clean_logs.truncate(MAX_CLEAN_LOG_ENTRIES);
             }
+            let _ = save_clean_history(&ui.mem_clean_logs);
         }
     }
 
@@ -2519,14 +2535,14 @@ impl VeltApp {
         mode: MemoryCleanMode,
         targets: MemoryCleanTargets,
         trigger: CleanTrigger,
-    ) {
+    ) -> bool {
         let Some(guard) = CleanInFlightGuard::try_acquire(&self.clean_in_flight) else {
             if trigger == CleanTrigger::Manual
                 && let Some(ui) = &mut self.ui
             {
                 ui.show_toast(velt_core::i18n::strings().app.mem_clean_in_progress);
             }
-            return;
+            return false;
         };
         let queue = self.pending_clean.clone();
         self.run_task(move || {
@@ -2549,6 +2565,7 @@ impl VeltApp {
             }
             message
         });
+        true
     }
 
     fn run_memory_clean_with_trigger(&mut self, mode: MemoryCleanMode, trigger: CleanTrigger) {
@@ -5450,25 +5467,26 @@ impl WindowHandler for VeltApp {
                 && self
                     .last_auto_clean
                     .is_none_or(|t| t.elapsed().as_secs() >= 300)
-            {
-                self.last_auto_clean = Some(std::time::Instant::now());
-                self.run_memory_clean_targets_with_trigger(
+                && self.run_memory_clean_targets_with_trigger(
                     MemoryCleanMode::Gentle,
                     MemoryCleanTargets::gentle(),
                     CleanTrigger::Threshold,
-                );
+                )
+            {
+                self.last_auto_clean = Some(std::time::Instant::now());
             }
             if let Some(mins) = auto_interval {
                 let due = self
                     .last_interval_clean
                     .is_none_or(|t| t.elapsed().as_secs() >= u64::from(mins) * 60);
-                if due {
-                    self.last_interval_clean = Some(std::time::Instant::now());
-                    self.run_memory_clean_targets_with_trigger(
+                if due
+                    && self.run_memory_clean_targets_with_trigger(
                         MemoryCleanMode::Gentle,
                         mem_targets,
                         CleanTrigger::Scheduled,
-                    );
+                    )
+                {
+                    self.last_interval_clean = Some(std::time::Instant::now());
                 }
             }
             if let Some(ui) = &mut self.ui

@@ -711,3 +711,62 @@ fn meter_fix_cpu_unknown_and_measured_idle() {
     summary.cpu_pending = false;
     assert_eq!(summary.cpu_rate(), Some(0.0));
 }
+
+#[test]
+fn exited_process_cache_entries_evicted_despite_cross_cache_arc_sharing() -> Result<(), CoreError> {
+    let mut collector = SystemCollector::new()?;
+    let _ = collector.collect()?;
+
+    let exited_path: Arc<str> = Arc::from(r"C:\NonExistent\exited_shared_pin.exe");
+    collector
+        .desc_cache
+        .insert(Arc::clone(&exited_path), Arc::from("Exited App"));
+    collector
+        .ver_cache
+        .insert(Arc::clone(&exited_path), Arc::from("1.0.0.0"));
+    drop(exited_path);
+
+    let exited_user: Arc<str> = Arc::from(r"EXITED_DOMAIN\ghost_pin_user");
+    let fake_sid = vec![1, 5, 0, 0, 0, 0, 0, 5, 99, 99, 99, 99];
+    collector
+        .sid_cache
+        .insert(fake_sid.clone(), Arc::clone(&exited_user));
+    collector.user_cache.insert(exited_user);
+
+    // Both pairs start with strong_count == 2, which previously pinned them forever.
+    assert!(
+        collector
+            .desc_cache
+            .contains_key(r"C:\NonExistent\exited_shared_pin.exe")
+    );
+    assert!(
+        collector
+            .ver_cache
+            .contains_key(r"C:\NonExistent\exited_shared_pin.exe")
+    );
+    assert!(collector.sid_cache.contains_key(&fake_sid));
+    assert!(
+        collector
+            .user_cache
+            .contains(r"EXITED_DOMAIN\ghost_pin_user")
+    );
+
+    let _ = collector.collect()?;
+    assert!(
+        !collector
+            .desc_cache
+            .contains_key(r"C:\NonExistent\exited_shared_pin.exe")
+    );
+    assert!(
+        !collector
+            .ver_cache
+            .contains_key(r"C:\NonExistent\exited_shared_pin.exe")
+    );
+    assert!(!collector.sid_cache.contains_key(&fake_sid));
+    assert!(
+        !collector
+            .user_cache
+            .contains(r"EXITED_DOMAIN\ghost_pin_user")
+    );
+    Ok(())
+}

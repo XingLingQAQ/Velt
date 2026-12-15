@@ -1411,6 +1411,11 @@ impl AppState {
             .map(|p| (p.pid, p.create_time))
             .collect();
         self.collapsed_tree_pids.retain(|id| curr_pids.contains(id));
+        if !self.expanded_groups.is_empty() {
+            let live_groups: HashSet<String> =
+                snapshot.processes.iter().map(|p| p.group_key()).collect();
+            self.expanded_groups.retain(|k| live_groups.contains(k));
+        }
         if self
             .selected_process
             .is_some_and(|id| !curr_pids.contains(&id))

@@ -256,7 +256,8 @@ pub(crate) fn save_clean_history_to(
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    std::fs::write(path, serialize_clean_history(entries))
+    let content = serialize_clean_history(entries);
+    crate::atomic_write_file(path, content.as_bytes())
         .map_err(|e| crate::CoreError::Win32(e.raw_os_error().unwrap_or(5) as u32))
 }
 
@@ -268,9 +269,7 @@ pub fn load_clean_history() -> Vec<MemoryCleanLogEntry> {
 }
 
 pub fn save_clean_history(entries: &[MemoryCleanLogEntry]) -> Result<(), crate::CoreError> {
-    let Some(path) = clean_history_file_path() else {
-        return Ok(());
-    };
+    let path = clean_history_file_path().ok_or(crate::CoreError::NotFound)?;
     save_clean_history_to(&path, entries)
 }
 
@@ -816,5 +815,42 @@ mod tests {
             compressed_from_processes(&[make_proc("memcompression", 128 << 20, 256 << 20)]),
             Some(128 << 20)
         );
+    }
+
+    #[test]
+    fn save_clean_history_to_writes_atomically_and_missing_appdata_returns_not_found() {
+        let dir =
+            std::env::temp_dir().join(format!("velt_clean_history_atomic_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("clean_history.json");
+        let entry = MemoryCleanLogEntry {
+            timestamp_unix: 1_765_000_000,
+            trigger: crate::i18n::strings().core.trigger_scheduled,
+            before_pct: 78,
+            after_pct: 62,
+            freed_bytes: 512 << 20,
+        };
+        save_clean_history_to(&path, std::slice::from_ref(&entry)).unwrap();
+        let loaded = load_clean_history_from(&path);
+        assert_eq!(loaded, vec![entry.clone()]);
+        assert!(!path.with_extension("json.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        struct AppDataGuard(Option<std::ffi::OsString>);
+        impl Drop for AppDataGuard {
+            fn drop(&mut self) {
+                if let Some(prev) = self.0.take() {
+                    // SAFETY: Test runs single-threaded (--test-threads=1); restores APPDATA on drop.
+                    unsafe { std::env::set_var("APPDATA", prev) };
+                }
+            }
+        }
+        let _guard = AppDataGuard(std::env::var_os("APPDATA"));
+        // SAFETY: Test runs single-threaded (--test-threads=1); restored immediately by AppDataGuard.
+        unsafe { std::env::remove_var("APPDATA") };
+        assert!(matches!(
+            save_clean_history(std::slice::from_ref(&entry)),
+            Err(crate::CoreError::NotFound)
+        ));
     }
 }
