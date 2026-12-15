@@ -148,8 +148,12 @@ fn parse_ifeo_debugger_exe(debugger: &str) -> Option<&str> {
 fn is_velt_portable_filename(name: &str) -> bool {
     name.eq_ignore_ascii_case("velt.exe")
         || (name.len() > 10
-            && name[..6].eq_ignore_ascii_case("velt-v")
-            && name[name.len() - 4..].eq_ignore_ascii_case(".exe"))
+            && name
+                .get(..6)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("velt-v"))
+            && name
+                .get(name.len() - 4..)
+                .is_some_and(|suffix| suffix.eq_ignore_ascii_case(".exe")))
 }
 
 fn same_dir_portable_sibling(debugger_exe: &str, current_exe: &str) -> bool {

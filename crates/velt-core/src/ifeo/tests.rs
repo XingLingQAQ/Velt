@@ -177,6 +177,27 @@ fn ownership_rejects_relative_paths_arguments_and_other_installations() {
 }
 
 #[test]
+fn portable_filename_and_ifeo_classification_handle_utf8_boundaries() {
+    assert!(!is_velt_portable_filename("abcde中文.exe"));
+    assert!(!is_velt_portable_filename("velt-v中文"));
+    assert!(is_velt_portable_filename("velt.exe"));
+    assert!(is_velt_portable_filename("VELT-v0.3.2-X64.EXE"));
+    assert!(is_velt_portable_filename("velt-v中文.exe"));
+
+    let current_exe = r"C:\Apps\velt.exe";
+    for debugger in [
+        r#""C:\Apps\abcde中文.exe" --ifeo-taskmgr"#,
+        r#""C:\Apps\velt-v中文" --ifeo-taskmgr"#,
+    ] {
+        assert!(!needs_ifeo_sync(debugger, current_exe));
+        assert_eq!(
+            classify_remove_existing(Some((REG_SZ.0, debugger)), current_exe),
+            IfeoRemoveOutcome::Foreign
+        );
+    }
+}
+
+#[test]
 fn elevation_and_ifeo_queries_are_read_only() {
     let _ = is_elevated();
     let _ = is_taskmgr_replaced();

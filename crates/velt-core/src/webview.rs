@@ -93,7 +93,11 @@ pub fn same_process_group(a_name: &str, a_host: &str, b_name: &str, b_host: &str
 }
 
 fn strip_exe_suffix(name: &str) -> &str {
-    if name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(".exe") {
+    if name.len() >= 4
+        && name
+            .get(name.len() - 4..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(".exe"))
+    {
         &name[..name.len() - 4]
     } else {
         name
@@ -219,7 +223,9 @@ pub fn parse_webview_user_data_dir(cmdline: &str) -> Option<(Option<String>, Str
     // Pattern 1: `.../<AppName>.exe.WebView2` (optionally followed by `/EBWebView`).
     for &seg in segments.iter().rev() {
         if seg.len() > ".exe.webview2".len()
-            && seg[seg.len() - ".exe.webview2".len()..].eq_ignore_ascii_case(".exe.webview2")
+            && seg
+                .get(seg.len() - ".exe.webview2".len()..)
+                .is_some_and(|tail| tail.eq_ignore_ascii_case(".exe.webview2"))
         {
             let stem = seg[..seg.len() - ".exe.webview2".len()].trim();
             if !stem.is_empty()
@@ -235,7 +241,9 @@ pub fn parse_webview_user_data_dir(cmdline: &str) -> Option<(Option<String>, Str
     // Pattern 2: `.../<AppName>.WebView2`.
     for &seg in segments.iter().rev() {
         if seg.len() > ".webview2".len()
-            && seg[seg.len() - ".webview2".len()..].eq_ignore_ascii_case(".webview2")
+            && seg
+                .get(seg.len() - ".webview2".len()..)
+                .is_some_and(|tail| tail.eq_ignore_ascii_case(".webview2"))
         {
             let stem = strip_exe_suffix(seg[..seg.len() - ".webview2".len()].trim());
             if !stem.is_empty()
@@ -665,5 +673,85 @@ mod tests {
 
         assert_eq!(procs[4].webview_host_name.as_ref(), "Obsidian");
         assert!(procs[4].webview_host_exe_path.is_empty());
+    }
+
+    #[test]
+    fn utf8_non_char_boundary_slicing_does_not_panic() {
+        assert_eq!(strip_exe_suffix(""), "");
+        assert_eq!(strip_exe_suffix("中"), "中");
+        assert_eq!(strip_exe_suffix("中文"), "中文");
+        assert_eq!(strip_exe_suffix("é中"), "é中");
+        assert_eq!(strip_exe_suffix("😀a"), "😀a");
+        assert_eq!(strip_exe_suffix("中文.EXE"), "中文");
+
+        assert_eq!(
+            parse_webview_exe_name("--webview-exe-name=中文"),
+            Some("中文".to_owned())
+        );
+
+        assert_eq!(
+            parse_webview_user_data_dir(
+                r"--user-data-dir=C:\Users\一二三四五六肯八九十甲\AppData\Local\Acme\EBWebView"
+            ),
+            Some((None, "Acme".to_owned()))
+        );
+        assert_eq!(
+            parse_webview_user_data_dir(r"--user-data-dir=C:\中文中文a"),
+            None
+        );
+        assert_eq!(
+            parse_webview_user_data_dir(r"--user-data-dir=C:\中文\EBWebView"),
+            Some((None, "中文".to_owned()))
+        );
+        assert_eq!(
+            parse_webview_user_data_dir(r"--user-data-dir=C:\AppData\Local\中文"),
+            Some((None, "中文".to_owned()))
+        );
+        assert_eq!(
+            parse_webview_user_data_dir(r"--user-data-dir=C:\中文.exe.WebView2\EBWebView"),
+            Some((Some("中文.exe".to_owned()), "中文".to_owned()))
+        );
+        assert_eq!(
+            parse_webview_user_data_dir(r"--user-data-dir=C:\中文.WebView2"),
+            Some((None, "中文".to_owned()))
+        );
+        assert_eq!(
+            parse_webview_user_data_dir(r#"--user-data-dir="C:\中文 .WebView2""#),
+            Some((None, "中文".to_owned()))
+        );
+        assert_eq!(
+            parse_webview_user_data_dir(r#"İ --USER-DATA-DIR="C:\中文\EBWebView""#),
+            Some((None, "中文".to_owned()))
+        );
+    }
+
+    #[test]
+    fn resolve_webview_hosts_handles_chinese_username_user_data_dir_and_cached_cmdline_fallback() {
+        const ISSUE_26_CMDLINE: &str = r#"msedgewebview2.exe --user-data-dir=C:\Users\一二三四五六肯八九十甲\AppData\Local\Acme\EBWebView"#;
+
+        let mut wv_direct = sample(500, 9999, "msedgewebview2.exe", 5000);
+        wv_direct.command_line = Arc::from(ISSUE_26_CMDLINE);
+        let wv_direct_child = sample(501, 500, "msedgewebview2.exe", 5100);
+
+        let mut procs = vec![wv_direct, wv_direct_child];
+        resolve_webview_hosts(&mut procs);
+
+        assert_eq!(procs[0].webview_host_name.as_ref(), "Acme");
+        assert!(procs[0].webview_host_exe_path.is_empty());
+        assert_eq!(procs[1].webview_host_name.as_ref(), "Acme");
+        assert!(procs[1].webview_host_exe_path.is_empty());
+
+        let wv_cached = sample(600, 9999, "msedgewebview2.exe", 6000);
+        let wv_cached_child = sample(601, 600, "msedgewebview2.exe", 6100);
+
+        let mut cached_procs = vec![wv_cached, wv_cached_child];
+        resolve_webview_hosts_with_cmdlines(&mut cached_procs, |pid, create_time| {
+            (pid == 600 && create_time == 6000).then_some(ISSUE_26_CMDLINE)
+        });
+
+        assert_eq!(cached_procs[0].webview_host_name.as_ref(), "Acme");
+        assert!(cached_procs[0].webview_host_exe_path.is_empty());
+        assert_eq!(cached_procs[1].webview_host_name.as_ref(), "Acme");
+        assert!(cached_procs[1].webview_host_exe_path.is_empty());
     }
 }
