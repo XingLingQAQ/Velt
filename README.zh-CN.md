@@ -15,7 +15,7 @@
 [![Rust](https://img.shields.io/badge/Rust-2024%20%2B%20Direct2D-DEA584?style=flat-square)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/License-MIT-16A34A?style=flat-square)](LICENSE)
 
-[下载 v0.3.2](https://github.com/XingLingQAQ/Velt/releases/latest) · [界面预览](#界面预览) · [性能基准](#性能基准) · [使用指南](docs/user-guide.md) · [从源码构建](#从源码构建)
+[下载 v0.3.3](https://github.com/XingLingQAQ/Velt/releases/latest) · [界面预览](#界面预览) · [性能基准](#性能基准) · [使用指南](docs/user-guide.md) · [从源码构建](#从源码构建)
 
 </div>
 
@@ -95,14 +95,14 @@ Velt 是一款零外部运行时依赖的 Windows 原生任务管理器，使用
 
 ## 下载与安装
 
-前往 [GitHub Releases](https://github.com/XingLingQAQ/Velt/releases/latest) 获取最新 **`v0.3.2`** 版本：
+前往 [GitHub Releases](https://github.com/XingLingQAQ/Velt/releases/latest) 获取最新 **`v0.3.3`** 版本：
 
 | 安装包 / 便携版 | 架构 | 说明 |
 | :--- | :---: | :--- |
-| `velt-v0.3.2-x64-setup.exe` | Windows x64 | 原生安装程序，支持开始菜单快捷方式、可选 IFEO 与自启配置 |
-| `velt-v0.3.2-arm64-setup.exe` | Windows ARM64 | 适用于 ARM64 Windows 设备的原生安装程序 |
-| `velt-v0.3.2-x64.exe` | Windows x64 | 单文件便携版，双击即用，无需安装 |
-| `velt-v0.3.2-arm64.exe` | Windows ARM64 | 单文件 ARM64 便携版 |
+| `velt-v0.3.3-x64-setup.exe` | Windows x64 | 原生安装程序，支持开始菜单快捷方式、可选 IFEO 与自启配置 |
+| `velt-v0.3.3-arm64-setup.exe` | Windows ARM64 | 适用于 ARM64 Windows 设备的原生安装程序 |
+| `velt-v0.3.3-x64.exe` | Windows x64 | 单文件便携版，双击即用，无需安装 |
+| `velt-v0.3.3-arm64.exe` | Windows ARM64 | 单文件 ARM64 便携版 |
 | `SHA256SUMS.txt` | 全部 | 官方发布文件 SHA-256 校验清单 |
 
 > **系统要求**：Windows 10 (1809+) 或 Windows 11，支持 x64 与 ARM64，无需 WebView2、.NET 或其他运行库。

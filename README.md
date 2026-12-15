@@ -15,7 +15,7 @@
 [![Rust](https://img.shields.io/badge/Rust-2024%20%2B%20Direct2D-DEA584?style=flat-square)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/License-MIT-16A34A?style=flat-square)](LICENSE)
 
-[Download v0.3.2](https://github.com/XingLingQAQ/Velt/releases/latest) · [Screenshots](#screenshots) · [Benchmarks](#benchmarks) · [User Guide](docs/user-guide.md) · [Build from Source](#build-from-source)
+[Download v0.3.3](https://github.com/XingLingQAQ/Velt/releases/latest) · [Screenshots](#screenshots) · [Benchmarks](#benchmarks) · [User Guide](docs/user-guide.md) · [Build from Source](#build-from-source)
 
 </div>
 
@@ -95,14 +95,14 @@ Measured on Windows Server 2025 (Intel Xeon Gold 6148 16C / 15.62 GB RAM). Full 
 
 ## Download & Install
 
-Grab the latest **`v0.3.2`** release from [GitHub Releases](https://github.com/XingLingQAQ/Velt/releases/latest):
+Grab the latest **`v0.3.3`** release from [GitHub Releases](https://github.com/XingLingQAQ/Velt/releases/latest):
 
 | Package | Architecture | Description |
 | :--- | :---: | :--- |
-| `velt-v0.3.2-x64-setup.exe` | Windows x64 | Native installer with Start Menu shortcut, optional IFEO & autostart |
-| `velt-v0.3.2-arm64-setup.exe` | Windows ARM64 | Native installer for ARM64 Windows devices |
-| `velt-v0.3.2-x64.exe` | Windows x64 | Single-file portable executable, zero installation required |
-| `velt-v0.3.2-arm64.exe` | Windows ARM64 | Single-file portable executable for ARM64 |
+| `velt-v0.3.3-x64-setup.exe` | Windows x64 | Native installer with Start Menu shortcut, optional IFEO & autostart |
+| `velt-v0.3.3-arm64-setup.exe` | Windows ARM64 | Native installer for ARM64 Windows devices |
+| `velt-v0.3.3-x64.exe` | Windows x64 | Single-file portable executable, zero installation required |
+| `velt-v0.3.3-arm64.exe` | Windows ARM64 | Single-file portable executable for ARM64 |
 | `SHA256SUMS.txt` | All | SHA-256 checksums for release verification |
 
 > **System Requirements**: Windows 10 (1809+) or Windows 11, x64 or ARM64. No WebView2, .NET, or external runtime required.
