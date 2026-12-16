@@ -1574,8 +1574,16 @@ fn add_tray_icon(hwnd: HWND) -> bool {
         for (dst, src) in nid.szTip[..max_len].iter_mut().zip(tip.encode_utf16()) {
             *dst = src;
         }
-        Shell_NotifyIconW(NIM_ADD, &nid).as_bool()
+        let added = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
+        // A second NIM_ADD for a live identifier fails with E_FAIL. A successful
+        // NIM_MODIFY proves the icon is still registered, so recovery paths such
+        // as a spurious TaskbarCreated must not treat it as lost.
+        tray_add_result(added, || Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool())
     }
+}
+
+fn tray_add_result(added: bool, modify: impl FnOnce() -> bool) -> bool {
+    added || modify()
 }
 
 fn remove_tray_icon(hwnd: HWND) {
@@ -2325,6 +2333,7 @@ pub fn run_window<H: WindowHandler>(config: WindowConfig, handler: H) -> windows
         );
         let _ = ChangeWindowMessageFilterEx(hwnd, WM_APP_ACTIVATE_INSTANCE, MSGFLT_ALLOW, None);
         let _ = ChangeWindowMessageFilterEx(hwnd, WM_APP_CHECK_UPDATE, MSGFLT_ALLOW, None);
+        let _ = ChangeWindowMessageFilterEx(hwnd, WM_APP_TRAY, MSGFLT_ALLOW, None);
         let margins = MARGINS {
             cxLeftWidth: 1,
             cxRightWidth: 1,
@@ -3256,6 +3265,13 @@ mod tests {
             tray_step(TrayEvent::Retry, 119, false, || panic!()),
             TrayStep::VisibleFallback
         );
+    }
+
+    #[test]
+    fn isolated_tray_duplicate_add_falls_back_to_modify() {
+        assert!(tray_add_result(true, || panic!()));
+        assert!(tray_add_result(false, || true));
+        assert!(!tray_add_result(false, || false));
     }
 
     #[test]
