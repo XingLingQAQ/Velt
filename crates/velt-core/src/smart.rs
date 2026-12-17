@@ -10,8 +10,8 @@ use std::ffi::c_void;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 
 use windows::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_INVALID_DATA, GENERIC_READ, GENERIC_WRITE, HANDLE,
-    INVALID_HANDLE_VALUE,
+    ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_DATA, ERROR_MORE_DATA,
+    GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -550,32 +550,55 @@ fn open_physical_drive(drive_index: u32, access: u32) -> Result<OwnedHandle, u32
 
 type DeviceInfo = (String, u32, u32, String, String);
 
+fn is_buffer_too_small(res: &windows::core::Result<()>) -> bool {
+    res.as_ref().is_err_and(|e| {
+        let code = e.code().0 as u32 & 0xffff;
+        code == ERROR_INSUFFICIENT_BUFFER.0 || code == ERROR_MORE_DATA.0
+    })
+}
+
 fn query_device_and_adapter_info(handle: HANDLE) -> Option<DeviceInfo> {
     let mut query = StoragePropertyQuery {
         property_id: STORAGE_DEVICE_PROPERTY,
         query_type: PROPERTY_STANDARD_QUERY,
         additional_parameters: [0; 4],
     };
-    let mut out_buf = [0u8; 1024];
+    const MAX_DEV_DESC_BYTES: usize = 64 * 1024;
+    const PROBE_HEADER_BYTES: usize = 8;
+    let mut out_buf = vec![0u8; 1024];
     let mut bytes_ret = 0u32;
-    // SAFETY: query and out_buf are valid stack buffers for IOCTL_STORAGE_QUERY_PROPERTY.
-    let ok = unsafe {
-        DeviceIoControl(
-            handle,
-            IOCTL_STORAGE_QUERY_PROPERTY,
-            Some((&raw mut query).cast::<c_void>()),
-            size_of::<StoragePropertyQuery>() as u32,
-            Some(out_buf.as_mut_ptr().cast::<c_void>()),
-            out_buf.len() as u32,
-            Some(&mut bytes_ret),
-            None,
-        )
-    };
-    if ok.is_err()
-        || !(size_of::<StorageDeviceDescriptorHeader>()..=out_buf.len())
-            .contains(&(bytes_ret as usize))
-    {
-        return None;
+    for attempt in 0..2 {
+        bytes_ret = 0;
+        // SAFETY: query and out_buf are valid buffers for IOCTL_STORAGE_QUERY_PROPERTY.
+        let ok = unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_STORAGE_QUERY_PROPERTY,
+                Some((&raw mut query).cast::<c_void>()),
+                size_of::<StoragePropertyQuery>() as u32,
+                Some(out_buf.as_mut_ptr().cast::<c_void>()),
+                out_buf.len() as u32,
+                Some(&mut bytes_ret),
+                None,
+            )
+        };
+        let too_small = is_buffer_too_small(&ok);
+        if (ok.is_err() && !too_small)
+            || !(PROBE_HEADER_BYTES..=out_buf.len()).contains(&(bytes_ret as usize))
+        {
+            return None;
+        }
+        // SAFETY: bytes_ret >= PROBE_HEADER_BYTES (8), so `Size` at offset 4..8 is valid.
+        let desc_size =
+            unsafe { std::ptr::read_unaligned(out_buf.as_ptr().add(4).cast::<u32>()) as usize };
+        if attempt == 0 && desc_size > out_buf.len() && desc_size <= MAX_DEV_DESC_BYTES {
+            out_buf.resize(desc_size, 0);
+            continue;
+        }
+        if too_small || (bytes_ret as usize) < size_of::<StorageDeviceDescriptorHeader>() {
+            return None;
+        }
+        break;
     }
     let (model, dev_bus, vendor, product) = {
         // SAFETY: bytes_ret >= size_of::<StorageDeviceDescriptorHeader>(), reading unaligned header.
@@ -657,61 +680,96 @@ fn query_storage_temperature(handle: HANDLE) -> Option<i32> {
         query_type: PROPERTY_STANDARD_QUERY,
         additional_parameters: [0; 4],
     };
-    let mut out = StorageTemperatureDataDescriptor {
-        version: 0,
-        size: 0,
-        critical_temperature: 0,
-        warning_temperature: 0,
-        info_count: 0,
-        reserved0: [0; 2],
-        reserved1: [0; 2],
-        temperature_info: [StorageTemperatureInfo {
-            index: 0,
-            temperature: 0,
-            over_threshold: 0,
-            under_threshold: 0,
-            over_threshold_changeable: 0,
-            under_threshold_changeable: 0,
-            event_generated: 0,
-            reserved0: 0,
-            reserved1: 0,
-        }],
-    };
-    let mut bytes_ret = 0u32;
-    // SAFETY: query and out are valid stack buffers for StorageDeviceTemperatureProperty.
-    let ok = unsafe {
-        DeviceIoControl(
-            handle,
-            IOCTL_STORAGE_QUERY_PROPERTY,
-            Some((&raw mut query).cast::<c_void>()),
-            size_of::<StoragePropertyQuery>() as u32,
-            Some((&raw mut out).cast::<c_void>()),
-            size_of::<StorageTemperatureDataDescriptor>() as u32,
-            Some(&mut bytes_ret),
-            None,
-        )
-    };
-    if ok.is_ok() {
-        return parse_temperature_response(&out, bytes_ret);
+    const MAX_TEMP_DESC_BYTES: usize = 16 * 1024;
+    const PROBE_HEADER_BYTES: usize = 8;
+    let mut buf = vec![0u8; size_of::<StorageTemperatureDataDescriptor>()];
+    for attempt in 0..2 {
+        let mut bytes_ret = 0u32;
+        // SAFETY: query and buf are valid buffers for StorageDeviceTemperatureProperty.
+        let ok = unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_STORAGE_QUERY_PROPERTY,
+                Some((&raw mut query).cast::<c_void>()),
+                size_of::<StoragePropertyQuery>() as u32,
+                Some(buf.as_mut_ptr().cast::<c_void>()),
+                buf.len() as u32,
+                Some(&mut bytes_ret),
+                None,
+            )
+        };
+        let too_small = is_buffer_too_small(&ok);
+        if (ok.is_err() && !too_small)
+            || !(PROBE_HEADER_BYTES..=buf.len()).contains(&(bytes_ret as usize))
+        {
+            return None;
+        }
+        // SAFETY: bytes_ret >= PROBE_HEADER_BYTES (8), so `Size` at offset 4..8 is valid.
+        let size = unsafe { std::ptr::read_unaligned(buf.as_ptr().add(4).cast::<u32>()) as usize };
+        if attempt == 0 && size > buf.len() && size <= MAX_TEMP_DESC_BYTES {
+            buf.resize(size, 0);
+            continue;
+        }
+        if too_small {
+            return None;
+        }
+        return parse_temperature_bytes(&buf, bytes_ret);
     }
     None
 }
 
-fn parse_temperature_response(
-    out: &StorageTemperatureDataDescriptor,
-    bytes_ret: u32,
-) -> Option<i32> {
-    if bytes_ret as usize == size_of::<StorageTemperatureDataDescriptor>()
-        && out.size == bytes_ret
-        && out.version == size_of::<StorageTemperatureDataDescriptor>() as u32
-        && out.info_count == 1
-    {
-        let temp = i32::from(out.temperature_info[0].temperature);
+fn parse_temperature_bytes(buf: &[u8], bytes_ret: u32) -> Option<i32> {
+    let header_size = std::mem::offset_of!(StorageTemperatureDataDescriptor, temperature_info);
+    let info_size = size_of::<StorageTemperatureInfo>();
+    let ret_len = bytes_ret as usize;
+    if ret_len < header_size || ret_len > buf.len() {
+        return None;
+    }
+    // SAFETY: ret_len >= header_size and header_size <= size_of::<StorageTemperatureDataDescriptor>().
+    let (version, size, info_count) = unsafe {
+        let ptr = buf.as_ptr();
+        let version = std::ptr::read_unaligned(ptr.cast::<u32>());
+        let size = std::ptr::read_unaligned(ptr.add(4).cast::<u32>());
+        let info_count = std::ptr::read_unaligned(ptr.add(12).cast::<u16>()) as usize;
+        (version, size, info_count)
+    };
+    if size as usize != ret_len || version < size_of::<StorageTemperatureDataDescriptor>() as u32 {
+        return None;
+    }
+    let needed = info_count
+        .checked_mul(info_size)
+        .and_then(|n| header_size.checked_add(n))?;
+    if needed > ret_len || info_count == 0 {
+        return None;
+    }
+    for idx in 0..info_count {
+        let offset = header_size + idx * info_size;
+        // SAFETY: offset + info_size <= needed <= ret_len <= buf.len().
+        let info = unsafe {
+            std::ptr::read_unaligned(buf.as_ptr().add(offset).cast::<StorageTemperatureInfo>())
+        };
+        let temp = i32::from(info.temperature);
         if (-40..=150).contains(&temp) {
             return Some(temp);
         }
     }
     None
+}
+
+#[cfg(test)]
+fn parse_temperature_response(
+    out: &StorageTemperatureDataDescriptor,
+    bytes_ret: u32,
+) -> Option<i32> {
+    let len = size_of::<StorageTemperatureDataDescriptor>();
+    // SAFETY: out is a valid initialized reference to StorageTemperatureDataDescriptor.
+    let bytes = unsafe {
+        std::slice::from_raw_parts(
+            (out as *const StorageTemperatureDataDescriptor).cast::<u8>(),
+            len,
+        )
+    };
+    parse_temperature_bytes(bytes, bytes_ret)
 }
 
 fn query_nvme_health_ioctl(handle: HANDLE) -> Result<NvmeHealthParsed, u32> {
@@ -1064,6 +1122,39 @@ fn query_disk_smart_health_with(drive_index: u32, io: &impl SmartIo) -> DiskSmar
         };
     }
 
+    // Try IOCTL_STORAGE_QUERY_PROPERTY (FILE_ANY_ACCESS) on the metadata handle first for NVMe
+    // health/temperature before opening a read/write handle for SMART_RCV_DRIVE_DATA.
+    if protocol == DiskBusProtocol::Nvme
+        && let Ok(nvme) = io.nvme(&meta_handle)
+    {
+        let fallback_temp = io.temperature(&meta_handle);
+        let status = if nvme.critical_warning != 0 || nvme.remaining_life_percent <= 5 {
+            SmartHealthStatus::Critical
+        } else if nvme.remaining_life_percent <= 20
+            || nvme.media_errors > 0
+            || nvme.available_spare_percent < nvme.available_spare_threshold
+        {
+            SmartHealthStatus::Warning
+        } else {
+            SmartHealthStatus::Healthy
+        };
+        return DiskSmartHealth {
+            drive_index,
+            model,
+            protocol,
+            status,
+            status_detail: status.label().to_owned(),
+            remaining_life_percent: Some(nvme.remaining_life_percent),
+            temperature_celsius: nvme.temperature_celsius.or(fallback_temp),
+            power_on_hours: Some(nvme.power_on_hours),
+            power_cycles: Some(nvme.power_cycles),
+            data_read_bytes: Some(nvme.data_read_bytes),
+            data_written_bytes: Some(nvme.data_written_bytes),
+            media_errors: Some(nvme.media_errors),
+        };
+    }
+
+    let meta_temp = io.temperature(&meta_handle);
     drop(meta_handle);
 
     // Open with read/write access for StorageDeviceProtocolSpecificProperty / SMART_RCV_DRIVE_DATA.
@@ -1077,7 +1168,7 @@ fn query_disk_smart_health_with(drive_index: u32, io: &impl SmartIo) -> DiskSmar
                 status: SmartHealthStatus::AccessDenied,
                 status_detail: s.smart_admin_for_smart.to_owned(),
                 remaining_life_percent: None,
-                temperature_celsius: None,
+                temperature_celsius: meta_temp,
                 power_on_hours: None,
                 power_cycles: None,
                 data_read_bytes: None,
@@ -1086,24 +1177,24 @@ fn query_disk_smart_health_with(drive_index: u32, io: &impl SmartIo) -> DiskSmar
             };
         }
         Err(_) => {
-            return DiskSmartHealth::unavailable(
-                drive_index,
-                model,
-                protocol,
-                s.smart_rw_unsupported,
-            );
+            let mut health =
+                DiskSmartHealth::unavailable(drive_index, model, protocol, s.smart_rw_unsupported);
+            health.temperature_celsius = meta_temp;
+            return health;
         }
     };
 
     if io.power_on(&io_handle) != Some(true) {
-        return DiskSmartHealth::unavailable(
+        let mut health = DiskSmartHealth::unavailable(
             drive_index,
             model,
             protocol,
             s.smart_active_state_unknown,
         );
+        health.temperature_celsius = meta_temp;
+        return health;
     }
-    let fallback_temp = io.temperature(&io_handle);
+    let fallback_temp = meta_temp.or_else(|| io.temperature(&io_handle));
 
     if protocol == DiskBusProtocol::Nvme {
         match io.nvme(&io_handle) {
@@ -1330,9 +1421,9 @@ mod tests {
                 "power",
                 "controller",
                 "descriptors",
+                "temperature",
                 "open-data",
                 "power",
-                "temperature",
                 "predict",
                 "ata"
             ]
@@ -1409,6 +1500,23 @@ mod tests {
         temp.size = size;
         temp.info_count = 0;
         assert_eq!(parse_temperature_response(&temp, size), None);
+
+        // Multi-sensor descriptor (info_count == 2): skips invalid first sensor, returns second.
+        let header_size = std::mem::offset_of!(StorageTemperatureDataDescriptor, temperature_info);
+        let info_size = size_of::<StorageTemperatureInfo>();
+        let total_size = header_size + 2 * info_size;
+        let mut multi = vec![0u8; total_size];
+        let desc_size = size_of::<StorageTemperatureDataDescriptor>() as u32;
+        multi[0..4].copy_from_slice(&desc_size.to_le_bytes()); // version
+        multi[4..8].copy_from_slice(&(total_size as u32).to_le_bytes()); // size
+        multi[12..14].copy_from_slice(&2u16.to_le_bytes()); // info_count = 2
+        // Sensor 0 temperature = -100 (invalid, out of -40..=150)
+        multi[header_size + 2..header_size + 4].copy_from_slice(&(-100i16).to_le_bytes());
+        // Sensor 1 temperature = 45 (valid)
+        let s1 = header_size + info_size;
+        multi[s1 + 2..s1 + 4].copy_from_slice(&45i16.to_le_bytes());
+        assert_eq!(parse_temperature_bytes(&multi, total_size as u32), Some(45));
+
         let prediction = StoragePredictFailure {
             predict_failure: 0,
             vendor_specific: [0; 512],

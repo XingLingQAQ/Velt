@@ -846,15 +846,27 @@ fn resolve_disk_file_handle_path(source_proc: HANDLE, remote_handle: usize) -> F
         .name("velt-file-path".into())
         .spawn(Box::new(move || {
             let _permit = permit;
-            let mut buf = [0u16; 1024];
+            let mut buf = vec![0u16; 1024];
+            const MAX_PATH_UNITS: usize = 32_768;
             // SAFETY: owned_dup stays alive inside this worker thread for the duration of GetFinalPathNameByHandleW.
-            let len = unsafe {
+            let mut len = unsafe {
                 GetFinalPathNameByHandleW(
                     HANDLE(owned_dup.as_raw_handle()),
                     &mut buf,
                     FILE_NAME_NORMALIZED,
                 )
             } as usize;
+            if len >= buf.len() && len <= MAX_PATH_UNITS {
+                buf.resize(len + 1, 0);
+                // SAFETY: owned_dup stays alive and buf was grown to hold the reported length plus NUL.
+                len = unsafe {
+                    GetFinalPathNameByHandleW(
+                        HANDLE(owned_dup.as_raw_handle()),
+                        &mut buf,
+                        FILE_NAME_NORMALIZED,
+                    )
+                } as usize;
+            }
             let path = if len > 0 && len < buf.len() {
                 let raw = crate::decode_utf16_nul(&buf[..len]);
                 Some(strip_win32_device_prefix(&raw).to_owned())

@@ -234,7 +234,7 @@ fn rm_query_files(
         return Err(CoreError::Win32(status.0));
     }
 
-    Ok(Vec::new())
+    Err(CoreError::Win32(ERROR_MORE_DATA.0))
 }
 
 pub fn find_file_lockers(path: &str) -> Result<Vec<FileLockerInfo>, CoreError> {

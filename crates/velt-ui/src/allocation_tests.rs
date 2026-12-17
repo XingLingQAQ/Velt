@@ -1569,13 +1569,20 @@ fn disk_performance_distinguishes_unavailable_idle_and_disconnected_samples()
         snap.summary.disks.clear();
         snap.summary.disk_throughput_available = false;
         snap.summary.disk_active_available = false;
-        state.apply_snapshot(Arc::new(snap));
-        assert!(state.selected_disk_instance.is_none());
+        state.apply_snapshot(Arc::new(snap.clone()));
+        assert_eq!(state.selected_disk_instance.as_deref(), Some("1 D:"));
         assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
         let (title, big, _, stats) = ui.perf_text.as_ref().unwrap();
         assert!(!title.contains("1 D:"));
         assert_eq!(big, "—");
         assert!(stats.iter().all(|(_, value)| value == "—"));
+        snap.timestamp_ms += 1_000;
+        snap.summary.disks.push(velt_core::DiskSample {
+            instance: "0 C:".to_owned(),
+            ..Default::default()
+        });
+        state.apply_snapshot(Arc::new(snap));
+        assert!(state.selected_disk_instance.is_none());
         Ok(())
     })
 }

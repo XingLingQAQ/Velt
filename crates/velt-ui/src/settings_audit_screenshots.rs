@@ -77,6 +77,7 @@ fn build_realistic_state() -> AppState {
                 disk_max_active_percent: 4.5,
                 disk_total_bytes_per_sec: 12_400_000,
                 disks: Vec::new(),
+                disk_catalog: None,
                 net_rx_bytes_per_sec: 1_887_436, // ~1.8 MB/s
                 net_tx_bytes_per_sec: 241_664,   // ~236 KB/s
                 cpu_name: "示例处理器 · 16 核心".to_owned(),

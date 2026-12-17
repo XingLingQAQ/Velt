@@ -1017,10 +1017,14 @@ impl VeltUi {
                         "—".to_owned()
                     };
                     let title = if let Some(d) = active_disk {
-                        fmt_prefixed(
-                            velt_core::i18n::strings().ui_performance.disk_header_prefix,
-                            &d.instance,
-                        )
+                        let p = &velt_core::i18n::strings().ui_performance;
+                        if d.drive_letters != 0 {
+                            velt_core::format_drive_letters(d.drive_letters, &mut self.label_buf);
+                            let dev_num = d.device_number.unwrap_or(0);
+                            format!("{}{dev_num} ({})", p.disk_header_prefix, self.label_buf)
+                        } else {
+                            fmt_prefixed(p.disk_header_prefix, &d.instance)
+                        }
                     } else {
                         velt_core::i18n::strings()
                             .ui_performance
@@ -1496,27 +1500,114 @@ impl VeltUi {
                     pill_x += 82.0;
                     if let Some(snap) = state.latest.as_ref() {
                         let mut pbuf = std::mem::take(&mut self.fmt_buf);
-                        for (idx, disk) in snap.summary.disks.iter().take(4).enumerate() {
-                            let lbl = format_text(
-                                &mut pbuf,
-                                format_args!("{}{idx} ({})", p.disk_item_prefix, disk.instance),
-                            );
-                            let active = state.selected_disk_instance.as_deref()
-                                == Some(disk.instance.as_str());
-                            if !self.draw_selector_pill_auto(
+                        let mut lbuf = std::mem::take(&mut self.label_buf);
+                        let total = snap.summary.disks.len();
+                        let active_idx = state.selected_disk_instance.as_deref().and_then(|sel| {
+                            snap.summary.disks.iter().position(|d| d.instance == sel)
+                        });
+                        let mut drawn = 0usize;
+                        let mut first_hidden: Option<usize> = None;
+                        let mut active_drawn = active_idx.is_none();
+                        for (idx, disk) in snap.summary.disks.iter().enumerate() {
+                            let active = active_idx == Some(idx);
+                            let dev_num = disk.device_number.unwrap_or(idx as u32);
+                            let lbl = if disk.drive_letters != 0 {
+                                velt_core::format_drive_letters(disk.drive_letters, &mut lbuf);
+                                format_text(&mut pbuf, format_args!("{dev_num} {lbuf}"))
+                            } else {
+                                format_text(&mut pbuf, format_args!("{}", disk.instance))
+                            };
+                            let reserve_overflow = if idx + 1 < total {
+                                let rem = total - (idx + 1);
+                                let compact = format_text(&mut lbuf, format_args!("+{rem}"));
+                                (self.painter.measure_text_width(compact, FontStyle::Small) + 14.0)
+                                    .clamp(28.0, 56.0)
+                                    + 6.0
+                            } else {
+                                0.0
+                            };
+                            if self.draw_selector_pill_auto(
                                 &mut pill_x,
                                 bar_y,
-                                pill_limit,
+                                pill_limit - reserve_overflow,
                                 lbl,
-                                74.0,
+                                56.0,
                                 150.0,
                                 active,
                                 UiAction::SelectDisk(Some(idx)),
                             ) {
+                                drawn += 1;
+                                if active {
+                                    active_drawn = true;
+                                }
+                            } else {
+                                first_hidden = Some(idx);
                                 break;
                             }
                         }
+                        let remaining = total.saturating_sub(drawn);
+                        if remaining > 0 {
+                            let cycle_idx = cycle_overflow_disk_index(
+                                active_idx,
+                                first_hidden.unwrap_or(0),
+                                total,
+                            );
+                            let avail = pill_limit - pill_x;
+                            let drawn_more = if avail >= 40.0 {
+                                let more_lbl = if !active_drawn
+                                    && let Some(ai) = active_idx
+                                    && let Some(ad) = snap.summary.disks.get(ai)
+                                {
+                                    let dev_num = ad.device_number.unwrap_or(ai as u32);
+                                    if ad.drive_letters != 0 {
+                                        velt_core::format_drive_letters(
+                                            ad.drive_letters,
+                                            &mut lbuf,
+                                        );
+                                        format_text(
+                                            &mut pbuf,
+                                            format_args!("{dev_num} {lbuf} +{remaining}"),
+                                        )
+                                    } else {
+                                        format_text(
+                                            &mut pbuf,
+                                            format_args!("{} +{remaining}", ad.instance),
+                                        )
+                                    }
+                                } else {
+                                    format_text(&mut pbuf, format_args!("+{remaining}"))
+                                };
+                                self.draw_selector_pill_auto(
+                                    &mut pill_x,
+                                    bar_y,
+                                    pill_limit,
+                                    more_lbl,
+                                    40.0,
+                                    110.0_f32.min(avail),
+                                    !active_drawn,
+                                    UiAction::SelectDisk(Some(cycle_idx)),
+                                )
+                            } else {
+                                false
+                            };
+                            if !drawn_more {
+                                let compact = format_text(&mut pbuf, format_args!("+{remaining}"));
+                                let cw =
+                                    (self.painter.measure_text_width(compact, FontStyle::Small)
+                                        + 14.0)
+                                        .clamp(28.0, 56.0)
+                                        .min((pill_limit - px).max(28.0));
+                                let cx = pill_x.min(pill_limit - cw).max(px);
+                                self.draw_selector_pill(
+                                    Rect::new(cx, bar_y, cw, 28.0),
+                                    compact,
+                                    !active_drawn,
+                                    UiAction::SelectDisk(Some(cycle_idx)),
+                                );
+                            }
+                        }
                         self.fmt_buf = pbuf;
+                        self.label_buf = lbuf;
                     }
 
                     widgets::draw_card_frame(&self.painter, track_r, 8.0, t.subtle, t.border);
@@ -1621,21 +1712,92 @@ impl VeltUi {
                     );
                     pill_x += all_w + 6.0;
                     if let Some(x) = s {
-                        for a in x.net_adapters.iter().take(4) {
-                            let active = state.selected_net_adapter == Some(a.luid);
-                            if !self.draw_selector_pill_auto(
+                        let total = x.net_adapters.len();
+                        let active_idx = state
+                            .selected_net_adapter
+                            .and_then(|sel| x.net_adapters.iter().position(|a| a.luid == sel));
+                        let mut pbuf = std::mem::take(&mut self.fmt_buf);
+                        let mut drawn = 0usize;
+                        let mut first_hidden: Option<usize> = None;
+                        let mut active_drawn = active_idx.is_none();
+                        for (idx, a) in x.net_adapters.iter().enumerate() {
+                            let active = active_idx == Some(idx);
+                            let reserve_overflow = if idx + 1 < total {
+                                let rem = total - (idx + 1);
+                                let compact = format_text(&mut pbuf, format_args!("+{rem}"));
+                                (self.painter.measure_text_width(compact, FontStyle::Small) + 14.0)
+                                    .clamp(28.0, 56.0)
+                                    + 6.0
+                            } else {
+                                0.0
+                            };
+                            if self.draw_selector_pill_auto(
                                 &mut pill_x,
                                 bar_y,
-                                pill_limit,
+                                pill_limit - reserve_overflow,
                                 &a.name,
                                 76.0,
                                 180.0,
                                 active,
                                 UiAction::SelectNetAdapter(Some(a.luid)),
                             ) {
+                                drawn += 1;
+                                if active {
+                                    active_drawn = true;
+                                }
+                            } else {
+                                first_hidden = Some(idx);
                                 break;
                             }
                         }
+                        let remaining = total.saturating_sub(drawn);
+                        if remaining > 0 {
+                            let cycle_idx = cycle_overflow_disk_index(
+                                active_idx,
+                                first_hidden.unwrap_or(0),
+                                total,
+                            );
+                            let cycle_luid = x.net_adapters.get(cycle_idx).map(|a| a.luid);
+                            let avail = pill_limit - pill_x;
+                            let drawn_more = if avail >= 40.0 {
+                                let more_lbl = if !active_drawn
+                                    && let Some(ai) = active_idx
+                                    && let Some(aa) = x.net_adapters.get(ai)
+                                {
+                                    format_text(&mut pbuf, format_args!("{} +{remaining}", aa.name))
+                                } else {
+                                    format_text(&mut pbuf, format_args!("+{remaining}"))
+                                };
+                                self.draw_selector_pill_auto(
+                                    &mut pill_x,
+                                    bar_y,
+                                    pill_limit,
+                                    more_lbl,
+                                    40.0,
+                                    130.0_f32.min(avail),
+                                    !active_drawn,
+                                    UiAction::SelectNetAdapter(cycle_luid),
+                                )
+                            } else {
+                                false
+                            };
+                            if !drawn_more {
+                                let compact = format_text(&mut pbuf, format_args!("+{remaining}"));
+                                let cw =
+                                    (self.painter.measure_text_width(compact, FontStyle::Small)
+                                        + 14.0)
+                                        .clamp(28.0, 56.0)
+                                        .min((pill_limit - px).max(28.0));
+                                let cx = pill_x.min(pill_limit - cw).max(px);
+                                self.draw_selector_pill(
+                                    Rect::new(cx, bar_y, cw, 28.0),
+                                    compact,
+                                    !active_drawn,
+                                    UiAction::SelectNetAdapter(cycle_luid),
+                                );
+                            }
+                        }
+                        self.fmt_buf = pbuf;
                     }
                     right_r.y + 112.0
                 }
@@ -1657,23 +1819,91 @@ impl VeltUi {
                         let mut pill_x = px;
                         let pill_limit = px + pw;
                         let mut pbuf = std::mem::take(&mut self.fmt_buf);
-                        for (idx, gpu) in snap.summary.gpus.iter().take(4).enumerate() {
+                        let mut lbuf = std::mem::take(&mut self.label_buf);
+                        let total = snap.summary.gpus.len();
+                        let active_idx = active_luid
+                            .and_then(|sel| snap.summary.gpus.iter().position(|g| g.luid == sel));
+                        let mut drawn = 0usize;
+                        let mut first_hidden: Option<usize> = None;
+                        let mut active_drawn = active_idx.is_none();
+                        for (idx, gpu) in snap.summary.gpus.iter().enumerate() {
+                            let active = active_idx == Some(idx);
                             let lbl =
                                 format_text(&mut pbuf, format_args!("GPU {idx} · {}", gpu.name));
-                            if !self.draw_selector_pill_auto(
+                            let reserve_overflow = if idx + 1 < total {
+                                let rem = total - (idx + 1);
+                                let compact = format_text(&mut lbuf, format_args!("+{rem}"));
+                                (self.painter.measure_text_width(compact, FontStyle::Small) + 14.0)
+                                    .clamp(28.0, 56.0)
+                                    + 6.0
+                            } else {
+                                0.0
+                            };
+                            if self.draw_selector_pill_auto(
                                 &mut pill_x,
                                 bar_y,
-                                pill_limit,
+                                pill_limit - reserve_overflow,
                                 lbl,
                                 92.0,
                                 220.0,
-                                Some(gpu.luid) == active_luid,
+                                active,
                                 UiAction::SelectGpu(Some(gpu.luid)),
                             ) {
+                                drawn += 1;
+                                if active {
+                                    active_drawn = true;
+                                }
+                            } else {
+                                first_hidden = Some(idx);
                                 break;
                             }
                         }
+                        let remaining = total.saturating_sub(drawn);
+                        if remaining > 0 {
+                            let cycle_idx = cycle_overflow_disk_index(
+                                active_idx,
+                                first_hidden.unwrap_or(0),
+                                total,
+                            );
+                            let cycle_luid = snap.summary.gpus.get(cycle_idx).map(|g| g.luid);
+                            let avail = pill_limit - pill_x;
+                            let drawn_more = if avail >= 40.0 {
+                                let more_lbl = if !active_drawn && let Some(ai) = active_idx {
+                                    format_text(&mut pbuf, format_args!("GPU {ai} +{remaining}"))
+                                } else {
+                                    format_text(&mut pbuf, format_args!("+{remaining}"))
+                                };
+                                self.draw_selector_pill_auto(
+                                    &mut pill_x,
+                                    bar_y,
+                                    pill_limit,
+                                    more_lbl,
+                                    40.0,
+                                    130.0_f32.min(avail),
+                                    !active_drawn,
+                                    UiAction::SelectGpu(cycle_luid),
+                                )
+                            } else {
+                                false
+                            };
+                            if !drawn_more {
+                                let compact = format_text(&mut pbuf, format_args!("+{remaining}"));
+                                let cw =
+                                    (self.painter.measure_text_width(compact, FontStyle::Small)
+                                        + 14.0)
+                                        .clamp(28.0, 56.0)
+                                        .min((pill_limit - px).max(28.0));
+                                let cx = pill_x.min(pill_limit - cw).max(px);
+                                self.draw_selector_pill(
+                                    Rect::new(cx, bar_y, cw, 28.0),
+                                    compact,
+                                    !active_drawn,
+                                    UiAction::SelectGpu(cycle_luid),
+                                );
+                            }
+                        }
                         self.fmt_buf = pbuf;
+                        self.label_buf = lbuf;
                         right_r.y + 108.0
                     } else {
                         right_r.y + 74.0
@@ -1707,10 +1937,9 @@ impl VeltUi {
             (right_r.h - (chart_y - right_r.y) - 148.0).clamp(160.0, 300.0)
         } else if self.active_metric == PerfMetric::Memory {
             (right_r.h - (chart_y - right_r.y) - 178.0).clamp(150.0, 260.0)
-        } else if matches!(
-            self.active_metric,
-            PerfMetric::Disk | PerfMetric::Network | PerfMetric::Gpu
-        ) {
+        } else if self.active_metric == PerfMetric::Disk {
+            (right_r.h - (chart_y - right_r.y) - 168.0).clamp(145.0, 260.0)
+        } else if matches!(self.active_metric, PerfMetric::Network | PerfMetric::Gpu) {
             (right_r.h - (chart_y - right_r.y) - 90.0).clamp(160.0, 320.0)
         } else {
             (right_r.h - (chart_y - right_r.y) - 96.0).clamp(180.0, 340.0)
@@ -2106,6 +2335,10 @@ impl VeltUi {
                 memory_tooltip = Some((comp_r, comp, telemetry_pending, compressed_b));
             }
             comp_r.y + comp_r.h + 12.0
+        } else if self.active_metric == PerfMetric::Disk {
+            let spec_r = Rect::new(px, chart_r.y + chart_r.h + 12.0, pw, 66.0);
+            self.draw_disk_spec_strip(spec_r, state);
+            spec_r.y + spec_r.h + 12.0
         } else {
             chart_r.y + chart_r.h + 14.0
         };
@@ -2236,6 +2469,193 @@ impl VeltUi {
             );
         }
         self.perf_text = Some((title, big_val, max_val, stats));
+    }
+
+    fn draw_disk_spec_strip(&mut self, r: Rect, state: &AppState) {
+        let t = self.theme;
+        widgets::draw_card_frame(&self.painter, r, 10.0, t.panel, t.border);
+        let p = &velt_core::i18n::strings().ui_performance;
+        let summary = state.latest.as_ref().map(|s| &s.summary);
+        let active_disk = summary.and_then(|s| {
+            state
+                .active_disk(s)
+                .or_else(|| (s.disks.len() == 1).then(|| &s.disks[0]))
+        });
+        let detail = summary.and_then(|s| {
+            let cat = s.disk_catalog.as_deref()?;
+            if let Some(d) = active_disk {
+                d.device_number.and_then(|n| cat.find_by_device_number(n))
+            } else if cat.disks.len() == 1 {
+                Some(&cat.disks[0])
+            } else {
+                None
+            }
+        });
+
+        let inner_w = (r.w - 28.0).max(0.0);
+        let col_w = [
+            inner_w * 0.25,
+            inner_w * 0.12,
+            inner_w * 0.16,
+            inner_w * 0.12,
+            inner_w * 0.35,
+        ];
+        let mut buf = std::mem::take(&mut self.fmt_buf);
+        let mut lbuf = std::mem::take(&mut self.label_buf);
+
+        // Col 0: Queue Length / Avg. Response
+        lbuf.clear();
+        let _ = write!(lbuf, "{} / {}", p.stat_queue_len, p.stat_avg_latency);
+        buf.clear();
+        if let Some(d) = active_disk {
+            match d.queue_length {
+                Some(q) => {
+                    let _ = write!(buf, "{:.1}", Fixed::new(q as f32));
+                }
+                None => buf.push('—'),
+            }
+            buf.push_str(" / ");
+            match d.avg_latency_ms {
+                Some(ms) => {
+                    let _ = write!(buf, "{:.2} ms", Fixed::new(ms as f32));
+                }
+                None => buf.push('—'),
+            }
+        } else {
+            buf.push('—');
+        }
+        let cx0 = r.x + 14.0;
+        self.painter.draw_text(
+            &lbuf,
+            Rect::new(cx0, r.y + 11.0, (col_w[0] - 10.0).max(20.0), 16.0),
+            FontStyle::Small,
+            TextAlign::Left,
+            &t.text_3,
+        );
+        self.painter.draw_text(
+            &buf,
+            Rect::new(cx0, r.y + 31.0, (col_w[0] - 10.0).max(20.0), 22.0),
+            FontStyle::SmallMono,
+            TextAlign::Left,
+            &t.text_1,
+        );
+
+        // Col 1: Interface
+        buf.clear();
+        if let Some(d) = detail {
+            d.write_interface_label(&mut buf);
+        } else {
+            buf.push('—');
+        }
+        let cx1 = cx0 + col_w[0];
+        self.painter.draw_text(
+            p.disk_spec_interface,
+            Rect::new(cx1, r.y + 11.0, (col_w[1] - 10.0).max(20.0), 16.0),
+            FontStyle::Small,
+            TextAlign::Left,
+            &t.text_3,
+        );
+        self.painter.draw_text(
+            &buf,
+            Rect::new(cx1, r.y + 31.0, (col_w[1] - 10.0).max(20.0), 22.0),
+            FontStyle::SmallMono,
+            TextAlign::Left,
+            &t.text_1,
+        );
+
+        // Col 2: Transfer Mode
+        buf.clear();
+        if let Some(d) = detail {
+            d.write_transfer_mode(&mut buf);
+        } else {
+            buf.push('—');
+        }
+        let cx2 = cx1 + col_w[1];
+        self.painter.draw_text(
+            p.disk_spec_transfer,
+            Rect::new(cx2, r.y + 11.0, (col_w[2] - 10.0).max(20.0), 16.0),
+            FontStyle::Small,
+            TextAlign::Left,
+            &t.text_3,
+        );
+        self.painter.draw_text(
+            &buf,
+            Rect::new(cx2, r.y + 31.0, (col_w[2] - 10.0).max(20.0), 22.0),
+            FontStyle::SmallMono,
+            TextAlign::Left,
+            &t.text_1,
+        );
+
+        // Col 3: Standard
+        buf.clear();
+        if let Some(d) = detail {
+            d.write_standard(&mut buf);
+        } else {
+            buf.push('—');
+        }
+        let cx3 = cx2 + col_w[2];
+        self.painter.draw_text(
+            p.disk_spec_standard,
+            Rect::new(cx3, r.y + 11.0, (col_w[3] - 10.0).max(20.0), 16.0),
+            FontStyle::Small,
+            TextAlign::Left,
+            &t.text_3,
+        );
+        self.painter.draw_text(
+            &buf,
+            Rect::new(cx3, r.y + 31.0, (col_w[3] - 10.0).max(20.0), 22.0),
+            FontStyle::SmallMono,
+            TextAlign::Left,
+            &t.text_1,
+        );
+
+        // Col 4: Supported Features
+        buf.clear();
+        if let Some(d) = detail {
+            let f = d.features;
+            let mut push_feat = |label: &str| {
+                if !buf.is_empty() {
+                    buf.push_str(", ");
+                }
+                buf.push_str(label);
+            };
+            if f.trim_enabled == Some(true) {
+                push_feat(p.feat_trim);
+            }
+            if f.write_cache_enabled == Some(true) {
+                push_feat(p.feat_write_cache);
+            }
+            if f.volatile_write_cache_present == Some(true) {
+                push_feat(p.feat_vwc);
+            }
+            if f.ata_smart_supported == Some(true) {
+                push_feat(p.feat_smart);
+            }
+            if f.ncq_supported == Some(true) {
+                push_feat(p.feat_ncq);
+            }
+        }
+        if buf.is_empty() {
+            buf.push('—');
+        }
+        let cx4 = cx3 + col_w[3];
+        self.painter.draw_text(
+            p.disk_spec_features,
+            Rect::new(cx4, r.y + 11.0, (col_w[4] - 10.0).max(20.0), 16.0),
+            FontStyle::Small,
+            TextAlign::Left,
+            &t.text_3,
+        );
+        self.painter.draw_text(
+            &buf,
+            Rect::new(cx4, r.y + 31.0, (col_w[4] - 10.0).max(20.0), 22.0),
+            FontStyle::Small,
+            TextAlign::Left,
+            &t.text_1,
+        );
+
+        self.fmt_buf = buf;
+        self.label_buf = lbuf;
     }
 
     #[inline(never)]
@@ -2811,7 +3231,21 @@ impl VeltUi {
             &t.border,
         );
 
-        let col_w = ((spec_r.w - 28.0) / 5.0).max(40.0);
+        let inner_w = (spec_r.w - 28.0).max(0.0);
+        // Weighted columns: wider slots for Power / Driver Version / DirectX / Memory Clock.
+        let col_w = [
+            inner_w * 0.21,
+            inner_w * 0.21,
+            inner_w * 0.20,
+            inner_w * 0.19,
+            inner_w * 0.19,
+        ];
+        let mut col_x = [0.0f32; 5];
+        let mut acc = spec_r.x + 14.0;
+        for (i, &w) in col_w.iter().enumerate() {
+            col_x[i] = acc;
+            acc += w;
+        }
         let row_h = spec_r.h * 0.5;
         let lbl_dy = if compact_v { 7.0 } else { 10.0 };
         let val_dy = if compact_v { 23.0 } else { 29.0 };
@@ -2837,9 +3271,9 @@ impl VeltUi {
         for (idx, label) in labels.into_iter().enumerate() {
             let col = idx % 5;
             let row = idx / 5;
-            let cx = spec_r.x + 14.0 + col as f32 * col_w;
+            let cx = col_x[col];
             let cy = spec_r.y + row as f32 * row_h;
-            let cell_w = (col_w - 8.0).max(24.0);
+            let cell_w = (col_w[col] - 8.0).max(24.0);
             self.painter.draw_text(
                 label,
                 Rect::new(cx, cy + lbl_dy, cell_w, 15.0),
@@ -2923,6 +3357,28 @@ fn cpu_kernel_user_breakdown(total_cpu_time: f32, kernel_cpu_time: f32) -> (f32,
     };
     let user = (total - kernel).max(0.0);
     (kernel, user)
+}
+
+fn cycle_overflow_disk_index(
+    active_idx: Option<usize>,
+    first_hidden: usize,
+    total: usize,
+) -> usize {
+    if total == 0 {
+        return 0;
+    }
+    let start = first_hidden.min(total - 1);
+    match active_idx {
+        Some(ai) if ai >= start && ai + 1 < total => ai + 1,
+        Some(ai) if ai >= start && ai + 1 >= total => {
+            if start == ai {
+                0
+            } else {
+                start
+            }
+        }
+        _ => start,
+    }
 }
 
 #[cfg(test)]
@@ -3105,5 +3561,22 @@ mod tests {
         // Utility total remains preserved on cpu_history.
         assert!((state.cpu_history.latest() - 72.0).abs() < 1e-4);
         Ok(())
+    }
+
+    #[test]
+    fn cycle_overflow_disk_index_advances_and_wraps() {
+        // Multi-hidden range: cycles through hidden disks [2, 3, 4] and wraps to 2.
+        assert_eq!(super::cycle_overflow_disk_index(None, 2, 5), 2);
+        assert_eq!(super::cycle_overflow_disk_index(Some(0), 2, 5), 2);
+        assert_eq!(super::cycle_overflow_disk_index(Some(1), 2, 5), 2);
+        assert_eq!(super::cycle_overflow_disk_index(Some(2), 2, 5), 3);
+        assert_eq!(super::cycle_overflow_disk_index(Some(3), 2, 5), 4);
+        assert_eq!(super::cycle_overflow_disk_index(Some(4), 2, 5), 2);
+        // Single hidden disk: clicking when that hidden disk is active advances to 0 instead of sticking.
+        assert_eq!(super::cycle_overflow_disk_index(Some(0), 1, 2), 1);
+        assert_eq!(super::cycle_overflow_disk_index(Some(1), 1, 2), 0);
+        // Edge cases.
+        assert_eq!(super::cycle_overflow_disk_index(None, 0, 0), 0);
+        assert_eq!(super::cycle_overflow_disk_index(Some(0), 0, 1), 0);
     }
 }

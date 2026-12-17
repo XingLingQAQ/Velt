@@ -880,15 +880,27 @@ pub fn inspect_process_modules_for_instance(
 
     let mut result = Vec::with_capacity(modules.len());
     let mut name_buf = [0u16; 260];
-    let mut path_buf = [0u16; 1024];
+    let mut path_buf = vec![0u16; 1024];
+    const MAX_PATH_UNITS: usize = 32_768;
     for module in modules {
         // SAFETY: handle and module are valid; name_buf is writable.
         let nlen = unsafe { GetModuleBaseNameW(handle, Some(module), &mut name_buf) } as usize;
         let name = decode_utf16_nul(&name_buf[..nlen.min(name_buf.len())]);
         // SAFETY: handle and module are valid; path_buf is writable.
-        let plen =
+        let mut plen =
             unsafe { GetModuleFileNameExW(Some(handle), Some(module), &mut path_buf) } as usize;
-        let path = decode_utf16_nul(&path_buf[..plen.min(path_buf.len())]);
+        if plen >= path_buf.len() && path_buf.len() < MAX_PATH_UNITS {
+            let grown = (path_buf.len() * 4).min(MAX_PATH_UNITS);
+            path_buf.resize(grown, 0);
+            // SAFETY: handle and module are valid; resized path_buf is writable.
+            plen =
+                unsafe { GetModuleFileNameExW(Some(handle), Some(module), &mut path_buf) } as usize;
+        }
+        let path = if plen < path_buf.len() {
+            decode_utf16_nul(&path_buf[..plen])
+        } else {
+            String::new()
+        };
         let mut info = MODULEINFO::default();
         // SAFETY: info is writable with exact struct size.
         let _ = unsafe {
@@ -1351,22 +1363,34 @@ pub(crate) fn query_process_meta(
     }
 
     let mut path_buf = vec![0u16; 1024];
-    let mut path_len = path_buf.len() as u32;
-    // SAFETY: handle has query rights; path_buf and path_len are writable.
-    let exe_path = if unsafe {
-        QueryFullProcessImageNameW(
-            handle,
-            PROCESS_NAME_WIN32,
-            PWSTR(path_buf.as_mut_ptr()),
-            &mut path_len,
-        )
+    const MAX_PATH_UNITS: usize = 32_768;
+    let mut exe_path = String::new();
+    loop {
+        let mut path_len = path_buf.len() as u32;
+        // SAFETY: handle has query rights; path_buf and path_len are writable.
+        match unsafe {
+            QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_WIN32,
+                PWSTR(path_buf.as_mut_ptr()),
+                &mut path_len,
+            )
+        } {
+            Ok(()) => {
+                exe_path = decode_utf16_nul(&path_buf[..(path_len as usize).min(path_buf.len())]);
+                break;
+            }
+            Err(err)
+                if (err.code().0 as u32 & 0xFFFF)
+                    == windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER.0
+                    && path_buf.len() < MAX_PATH_UNITS =>
+            {
+                let next_len = (path_buf.len() * 2).min(MAX_PATH_UNITS);
+                path_buf.resize(next_len, 0);
+            }
+            Err(_) => break,
+        }
     }
-    .is_ok()
-    {
-        decode_utf16_nul(&path_buf[..(path_len as usize).min(path_buf.len())])
-    } else {
-        String::new()
-    };
 
     let (exe_path, file_description) = if exe_path.is_empty() {
         (Arc::default(), Arc::default())

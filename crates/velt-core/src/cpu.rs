@@ -1,6 +1,7 @@
 //! CPU usage and estimated frequency across all processor groups.
 
 use std::ffi::c_void;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -143,6 +144,8 @@ type PdhGetFormattedCounterValueFn = unsafe extern "system" fn(
 ) -> u32;
 type PdhCloseQueryFn = unsafe extern "system" fn(query: *mut c_void) -> u32;
 
+const PDH_REINIT_BACKOFF: Duration = Duration::from_secs(10);
+
 /// Queries CPU utilization (`% Processor Time` by default, or `% Processor Utility` when
 /// `use_utility` is enabled) and live frequency (`% Processor Performance * base MHz`), with
 /// hysteresis-guarded all-processor-group NT counter fallback.
@@ -158,6 +161,7 @@ pub(crate) struct CpuCollector {
     close_fn: Option<PdhCloseQueryFn>,
     primed: bool,
     pdh_state: CpuPdhState,
+    last_init_attempt: Option<Instant>,
 }
 
 // SAFETY: PDH query handles are only accessed by the single SystemCollector owner thread.
@@ -177,6 +181,7 @@ impl CpuCollector {
             close_fn: None,
             primed: false,
             pdh_state: CpuPdhState::default(),
+            last_init_attempt: None,
         };
         collector.init_pdh();
         collector
@@ -190,11 +195,32 @@ impl CpuCollector {
     }
 
     fn init_pdh(&mut self) {
-        // SAFETY: dynamically loading pdh.dll for CPU time/utility and frequency telemetry.
-        let Ok(lib) = (unsafe { LoadLibraryW(w!("pdh.dll")) }) else {
-            return;
-        };
-        self.pdh_lib = lib;
+        self.last_init_attempt = Some(Instant::now());
+        if !self.query.is_null()
+            && let Some(close) = self.close_fn
+        {
+            // SAFETY: self.query was opened by PdhOpenQueryW and is closed before rebuilding.
+            unsafe {
+                let _ = close(self.query);
+            }
+        }
+        self.query = std::ptr::null_mut();
+        self.time_counter = std::ptr::null_mut();
+        self.utility_counter = std::ptr::null_mut();
+        self.perf_counter = std::ptr::null_mut();
+        self.collect_fn = None;
+        self.get_val_fn = None;
+        self.close_fn = None;
+        self.primed = false;
+
+        if self.pdh_lib.is_invalid() || self.pdh_lib.0.is_null() {
+            // SAFETY: dynamically loading pdh.dll for CPU time/utility and frequency telemetry.
+            let Ok(lib) = (unsafe { LoadLibraryW(w!("pdh.dll")) }) else {
+                return;
+            };
+            self.pdh_lib = lib;
+        }
+        let lib = self.pdh_lib;
         // SAFETY: resolving standard PDH functions from pdh.dll.
         unsafe {
             let (Some(open), Some(add), Some(collect), Some(get_val), Some(close)) = (
@@ -260,10 +286,27 @@ impl CpuCollector {
             self.collect_fn = Some(collect_fn);
             self.get_val_fn = Some(get_val_fn);
             self.close_fn = Some(close_fn);
+            self.primed = false;
         }
     }
 
     pub fn sample(&mut self, base_mhz: u32, fallback_pct: Option<f32>) -> CpuSample {
+        let active_counter_missing = if self.use_utility {
+            self.utility_counter.is_null()
+        } else {
+            self.time_counter.is_null()
+        };
+        let missing_required = self.collect_fn.is_none()
+            || self.get_val_fn.is_none()
+            || self.query.is_null()
+            || active_counter_missing;
+        if missing_required
+            && self
+                .last_init_attempt
+                .is_none_or(|t| t.elapsed() >= PDH_REINIT_BACKOFF)
+        {
+            self.init_pdh();
+        }
         let (Some(collect), Some(get_val)) = (self.collect_fn, self.get_val_fn) else {
             return match fallback_pct.filter(|v| v.is_finite()) {
                 Some(pct) => {
@@ -550,6 +593,7 @@ mod tests {
             close_fn: None,
             primed: true,
             pdh_state: CpuPdhState::default(),
+            last_init_attempt: Some(Instant::now()),
         };
         assert_eq!(
             cpu.sample(3000, Some(12.0)),
@@ -684,6 +728,7 @@ mod tests {
             close_fn: None,
             primed: true,
             pdh_state: CpuPdhState::default(),
+            last_init_attempt: Some(Instant::now()),
         };
         assert_eq!(
             cpu.sample(3000, Some(40.0)),

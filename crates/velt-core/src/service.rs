@@ -146,56 +146,84 @@ pub fn list_services() -> Result<Vec<ServiceInfo>, CoreError> {
         }
     }
 
-    let mut buffer = vec![0u8; needed.max(1) as usize];
-    resume = 0;
-    // SAFETY: buffer is writable for buffer.len() bytes.
-    unsafe {
-        EnumServicesStatusExW(
-            scm.0,
-            SC_ENUM_PROCESS_INFO,
-            SERVICE_WIN32,
-            SERVICE_STATE_ALL,
-            Some(&mut buffer),
-            &mut needed,
-            &mut count,
-            Some(&mut resume),
-            PCWSTR::null(),
-        )
-    }
-    .map_err(win32_error)?;
-
+    const MAX_ENUM_PAGES: usize = 64;
     let entry_size = size_of::<ENUM_SERVICE_STATUS_PROCESSW>();
-    let total_bytes = (count as usize).saturating_mul(entry_size);
-    let slice = buffer.get(..total_bytes).unwrap_or(&buffer);
-
+    let mut buffer = vec![0u8; needed.max(1) as usize];
     let mut config_buf = vec![0u8; 4096];
     let mut desc_buf = vec![0u8; 4096];
-    let mut services = Vec::with_capacity(count as usize);
+    let mut services = Vec::new();
+    resume = 0;
 
-    for chunk in slice.chunks_exact(entry_size) {
-        // SAFETY: chunk has exact size of ENUM_SERVICE_STATUS_PROCESSW.
-        let entry = unsafe {
-            chunk
-                .as_ptr()
-                .cast::<ENUM_SERVICE_STATUS_PROCESSW>()
-                .read_unaligned()
+    let mut completed = false;
+    for _ in 0..MAX_ENUM_PAGES {
+        needed = 0;
+        count = 0;
+        // SAFETY: buffer is writable for buffer.len() bytes.
+        let res = unsafe {
+            EnumServicesStatusExW(
+                scm.0,
+                SC_ENUM_PROCESS_INFO,
+                SERVICE_WIN32,
+                SERVICE_STATE_ALL,
+                Some(&mut buffer),
+                &mut needed,
+                &mut count,
+                Some(&mut resume),
+                PCWSTR::null(),
+            )
         };
-        let name = read_wide_in_buffer(&buffer, entry.lpServiceName.0);
-        let display_name = read_wide_in_buffer(&buffer, entry.lpDisplayName.0);
-        let pid = (entry.ServiceStatusProcess.dwProcessId != 0)
-            .then_some(entry.ServiceStatusProcess.dwProcessId);
-        let status = ServiceStatus::from_raw(entry.ServiceStatusProcess.dwCurrentState);
-        let (start_type, description) =
-            query_service_meta(scm.0, &name, &mut config_buf, &mut desc_buf);
+        let has_more = match res {
+            Ok(()) => false,
+            Err(err) => {
+                let code = err.code().0 as u32 & 0xffff;
+                if code == ERROR_MORE_DATA.0 {
+                    true
+                } else {
+                    return Err(win32_error(err));
+                }
+            }
+        };
 
-        services.push(ServiceInfo {
-            name,
-            display_name,
-            pid,
-            status,
-            start_type,
-            description,
-        });
+        let total_bytes = (count as usize).saturating_mul(entry_size);
+        let slice = buffer.get(..total_bytes).unwrap_or(&buffer);
+        services.reserve(count as usize);
+
+        for chunk in slice.chunks_exact(entry_size) {
+            // SAFETY: chunk has exact size of ENUM_SERVICE_STATUS_PROCESSW.
+            let entry = unsafe {
+                chunk
+                    .as_ptr()
+                    .cast::<ENUM_SERVICE_STATUS_PROCESSW>()
+                    .read_unaligned()
+            };
+            let name = read_wide_in_buffer(&buffer, entry.lpServiceName.0);
+            let display_name = read_wide_in_buffer(&buffer, entry.lpDisplayName.0);
+            let pid = (entry.ServiceStatusProcess.dwProcessId != 0)
+                .then_some(entry.ServiceStatusProcess.dwProcessId);
+            let status = ServiceStatus::from_raw(entry.ServiceStatusProcess.dwCurrentState);
+            let (start_type, description) =
+                query_service_meta(scm.0, &name, &mut config_buf, &mut desc_buf);
+
+            services.push(ServiceInfo {
+                name,
+                display_name,
+                pid,
+                status,
+                start_type,
+                description,
+            });
+        }
+
+        if !has_more {
+            completed = true;
+            break;
+        }
+        if count == 0 && needed as usize > buffer.len() {
+            buffer.resize((needed as usize).min(4 * 1024 * 1024), 0);
+        }
+    }
+    if !completed {
+        return Err(CoreError::Win32(ERROR_MORE_DATA.0));
     }
 
     services.sort_unstable_by(|a, b| {

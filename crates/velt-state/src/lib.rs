@@ -929,6 +929,7 @@ pub struct AppState {
     pub npu_history: RingBuffer<60>,
     pub npu_histories: HashMap<u64, RingBuffer<60>>,
     pub disk_histories: HashMap<String, RingBuffer<60>>,
+    disk_device_instances: HashMap<u32, String>,
     pub new_pids: HashMap<(u32, i64), u64>,
     pub exited_rows: Vec<(ProcessRow, u64)>,
     initialized_lifecycle: bool,
@@ -981,6 +982,7 @@ impl AppState {
             npu_history: RingBuffer::new(),
             npu_histories: HashMap::new(),
             disk_histories: HashMap::new(),
+            disk_device_instances: HashMap::new(),
             new_pids: HashMap::new(),
             exited_rows: Vec::new(),
             initialized_lifecycle: false,
@@ -1427,14 +1429,46 @@ impl AppState {
                     false,
                 );
             }
-            self.disk_histories
-                .retain(|instance, _| summary.disks.iter().any(|d| &d.instance == instance));
-            if self
-                .selected_disk_instance
-                .as_ref()
-                .is_some_and(|instance| !summary.disks.iter().any(|d| &d.instance == instance))
-            {
-                self.selected_disk_instance = None;
+            if !summary.disks.is_empty() {
+                for disk in &summary.disks {
+                    let Some(dev_num) = disk.device_number else {
+                        continue;
+                    };
+                    if let Some(old_instance) = self.disk_device_instances.get(&dev_num)
+                        && old_instance != &disk.instance
+                        && !summary.disks.iter().any(|d| d.instance == *old_instance)
+                    {
+                        if let Some(hist) = self.disk_histories.remove(old_instance) {
+                            self.disk_histories
+                                .entry(disk.instance.clone())
+                                .or_insert(hist);
+                        }
+                        if self.selected_disk_instance.as_deref() == Some(old_instance.as_str()) {
+                            self.selected_disk_instance = Some(disk.instance.clone());
+                        }
+                    }
+                }
+                self.disk_histories
+                    .retain(|instance, _| summary.disks.iter().any(|d| &d.instance == instance));
+                self.disk_device_instances.retain(|dev_num, _| {
+                    summary
+                        .disks
+                        .iter()
+                        .any(|d| d.device_number == Some(*dev_num))
+                });
+                for disk in &summary.disks {
+                    if let Some(dev_num) = disk.device_number {
+                        self.disk_device_instances
+                            .insert(dev_num, disk.instance.clone());
+                    }
+                }
+                if self
+                    .selected_disk_instance
+                    .as_ref()
+                    .is_some_and(|instance| !summary.disks.iter().any(|d| &d.instance == instance))
+                {
+                    self.selected_disk_instance = None;
+                }
             }
             if !summary.gpu_pending {
                 self.gpu_history
@@ -1461,7 +1495,6 @@ impl AppState {
                 let (mut rx, mut tx) = (0_u64, 0_u64);
                 for adapter in &summary.net_adapters {
                     if summary.net_pending_luids.contains(&adapter.luid) {
-                        self.net_histories.remove(&adapter.luid);
                         continue;
                     }
                     self.net_histories.entry(adapter.luid).or_default().push(
@@ -1476,12 +1509,7 @@ impl AppState {
                 }
                 if summary.network_availability_for(None) == velt_core::NetworkAvailability::Ready {
                     self.net_all_history.push(now, rx, tx);
-                } else {
-                    self.net_all_history = NetworkHistory::default();
                 }
-            } else {
-                self.net_all_history = NetworkHistory::default();
-                self.net_histories.clear();
             }
             if !summary.gpu_pending {
                 self.gpu_histories

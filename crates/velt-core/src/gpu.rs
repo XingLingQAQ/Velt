@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{ERROR_NO_MORE_ITEMS, FreeLibrary, HMODULE};
 use windows::Win32::Graphics::Dxgi::{
@@ -23,6 +24,7 @@ const PDH_FMT_DOUBLE: u32 = 0x0000_0200;
 const PDH_MORE_DATA: u32 = 0x8000_07D2;
 const PDH_CSTATUS_VALID_DATA: u32 = 0x0000_0000;
 const PDH_CSTATUS_NEW_DATA: u32 = 0x0000_0001;
+const PDH_REINIT_BACKOFF: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct PciAddress {
@@ -1422,6 +1424,7 @@ pub(crate) struct GpuCollector {
     array_buf: Vec<u8>,
     name_buf: String,
     primed: bool,
+    last_init_attempt: Option<Instant>,
 }
 
 // SAFETY: PDH query handles are only accessed by the single SystemCollector owner thread.
@@ -1493,6 +1496,7 @@ impl GpuCollector {
             array_buf: Vec::new(),
             name_buf: String::with_capacity(128),
             primed: false,
+            last_init_attempt: None,
         };
         collector.init_pdh();
         collector
@@ -1502,11 +1506,38 @@ impl GpuCollector {
         if self.adapters.is_empty() && self.npu_adapters.is_empty() {
             return;
         }
-        // SAFETY: dynamically loading pdh.dll for optional GPU utilization and VRAM telemetry.
-        let Ok(lib) = (unsafe { LoadLibraryW(w!("pdh.dll")) }) else {
-            return;
-        };
-        self.pdh_lib = lib;
+        self.last_init_attempt = Some(Instant::now());
+        if !self.query.is_null()
+            && let Some(close) = self.close_fn
+        {
+            // SAFETY: self.query was opened by PdhOpenQueryW and is closed before rebuilding.
+            unsafe {
+                let _ = close(self.query);
+            }
+        }
+        self.query = std::ptr::null_mut();
+        self.engine_counter = std::ptr::null_mut();
+        self.npu_engine_counter = std::ptr::null_mut();
+        self.dedicated_mem_counter = std::ptr::null_mut();
+        self.shared_mem_counter = std::ptr::null_mut();
+        self.proc_dedicated_mem_counter = std::ptr::null_mut();
+        self.proc_shared_mem_counter = std::ptr::null_mut();
+        self.proc_vram_mask = 0;
+        self.add_counter_fn = None;
+        self.remove_counter_fn = None;
+        self.collect_fn = None;
+        self.get_arr_fn = None;
+        self.close_fn = None;
+        self.primed = false;
+
+        if self.pdh_lib.is_invalid() || self.pdh_lib.0.is_null() {
+            // SAFETY: dynamically loading pdh.dll for optional GPU utilization and VRAM telemetry.
+            let Ok(lib) = (unsafe { LoadLibraryW(w!("pdh.dll")) }) else {
+                return;
+            };
+            self.pdh_lib = lib;
+        }
+        let lib = self.pdh_lib;
         // SAFETY: resolving standard PDH functions from pdh.dll.
         unsafe {
             let (Some(open), Some(add), Some(collect), Some(get_arr), Some(close), Some(remove)) = (
@@ -1569,6 +1600,7 @@ impl GpuCollector {
             self.collect_fn = Some(collect_fn);
             self.get_arr_fn = Some(get_arr_fn);
             self.close_fn = Some(close_fn);
+            self.primed = false;
         }
     }
 
@@ -1661,6 +1693,19 @@ impl GpuCollector {
     pub fn sample_with_pid_vram(&mut self, need_dedicated: bool, need_shared: bool) -> GpuSample {
         if self.adapters.is_empty() && self.npu_adapters.is_empty() {
             return GpuSample::default();
+        }
+        let missing_required = self.collect_fn.is_none()
+            || self.query.is_null()
+            || (self.engine_counter.is_null()
+                && (self.npu_adapters.is_empty() || self.npu_engine_counter.is_null()))
+            || self.dedicated_mem_counter.is_null()
+            || self.shared_mem_counter.is_null();
+        if missing_required
+            && self
+                .last_init_attempt
+                .is_none_or(|t| t.elapsed() >= PDH_REINIT_BACKOFF)
+        {
+            self.init_pdh();
         }
         let Some(collect) = self.collect_fn else {
             return GpuSample {
@@ -2879,6 +2924,7 @@ mod tests {
             array_buf: Vec::new(),
             name_buf: String::new(),
             primed: true,
+            last_init_attempt: Some(Instant::now()),
         };
         let failed = gpu.sample_with_pid_vram(false, false);
         assert!(failed.pending);
@@ -2950,6 +2996,7 @@ mod tests {
             array_buf: Vec::new(),
             name_buf: String::new(),
             primed: true,
+            last_init_attempt: Some(Instant::now()),
         };
 
         let errored = gpu.sample_with_pid_vram(false, false);
@@ -3029,6 +3076,7 @@ mod tests {
             array_buf: Vec::new(),
             name_buf: String::new(),
             primed: true,
+            last_init_attempt: Some(Instant::now()),
         };
 
         let ded_errored = gpu.sample_with_pid_vram(true, false);

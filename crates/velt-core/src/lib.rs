@@ -6,6 +6,7 @@
 pub mod autostart_task;
 mod cpu;
 mod disk;
+pub mod disk_info;
 mod etw;
 mod file_ops;
 mod fixed;
@@ -39,6 +40,11 @@ mod webview;
 mod window_ops;
 
 pub use cpu::{CpuSample, CpuSource};
+pub use disk_info::{
+    DiskCatalog, DiskDetails, DiskFeatures, DiskId, DiskStandard, PcieLink, StorageBus,
+    TransferMode, decode_nvme_ver, drive_letter_bit, format_drive_letters,
+    parse_disk_instance_number, probe_disk_catalog,
+};
 pub use fixed::{
     Fixed, write_bytes_mb, write_bytes_unit, write_compact_rate, write_mem_unit, write_rate_mb_s,
     write_rate_unit,
@@ -387,11 +393,16 @@ pub struct NpuAdapterSample {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DiskSample {
     pub instance: String,
+    pub device_number: Option<u32>,
+    /// Bitmask of mounted uppercase drive letters (`A` = bit 0 .. `Z` = bit 25).
+    pub drive_letters: u32,
     pub active_available: bool,
     pub throughput_available: bool,
     pub active_percent: f32,
     pub read_bytes_per_sec: u64,
     pub write_bytes_per_sec: u64,
+    pub queue_length: Option<f64>,
+    pub avg_latency_ms: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -474,6 +485,7 @@ pub struct SystemSummary {
     pub disk_max_active_percent: f32,
     pub disk_total_bytes_per_sec: u64,
     pub disks: Vec<DiskSample>,
+    pub disk_catalog: Option<Arc<DiskCatalog>>,
     pub net_rx_bytes_per_sec: u64,
     pub net_tx_bytes_per_sec: u64,
     pub cpu_name: String,
@@ -739,6 +751,8 @@ pub struct SystemCollector {
     cpu: Option<cpu::CpuCollector>,
     cpu_use_utility: bool,
     disk: Option<disk::DiskCollector>,
+    disk_catalog: Option<Arc<DiskCatalog>>,
+    last_disk_catalog_probe: Option<Instant>,
     gpu: Option<gpu::GpuCollector>,
     last_valid_gpu: Option<CachedGpuSummary>,
     previous_net_adapters: HashMap<u64, net::NetworkCounters>,
@@ -792,6 +806,8 @@ impl SystemCollector {
             cpu: None,
             cpu_use_utility: false,
             disk: None,
+            disk_catalog: None,
+            last_disk_catalog_probe: None,
             gpu: None,
             last_valid_gpu: None,
             previous_net_adapters: HashMap::new(),
@@ -833,6 +849,11 @@ impl SystemCollector {
             return;
         }
         self.disk = Some(disk::DiskCollector::new());
+        if self.checkpoint().is_err() {
+            return;
+        }
+        self.disk_catalog = Some(Arc::new(disk_info::probe_disk_catalog()));
+        self.last_disk_catalog_probe = Some(Instant::now());
         if self.checkpoint().is_err() {
             return;
         }
@@ -1026,10 +1047,18 @@ impl SystemCollector {
             },
             |c| c.sample(self.cpu_mhz, fallback_cpu),
         );
+        let refresh_catalog = self
+            .last_disk_catalog_probe
+            .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(60));
+        if refresh_catalog {
+            self.disk_catalog = Some(Arc::new(disk_info::probe_disk_catalog()));
+            self.last_disk_catalog_probe = Some(Instant::now());
+        }
+        let disk_catalog_ref = self.disk_catalog.as_deref();
         let (disk_active_percent, disk_max_active_percent, disks) = self
             .disk
             .as_mut()
-            .map_or((0.0, 0.0, Vec::new()), |d| d.sample_disks());
+            .map_or((0.0, 0.0, Vec::new()), |d| d.sample_disks(disk_catalog_ref));
         let disk_total_bytes_per_sec = disks.iter().fold(0_u64, |acc, d| {
             acc.saturating_add(d.read_bytes_per_sec.saturating_add(d.write_bytes_per_sec))
         });
@@ -1105,6 +1134,7 @@ impl SystemCollector {
             disk_max_active_percent,
             disk_total_bytes_per_sec,
             disks,
+            disk_catalog: self.disk_catalog.clone(),
             net_rx_bytes_per_sec,
             net_tx_bytes_per_sec,
             cpu_name: self.cpu_name.clone(),

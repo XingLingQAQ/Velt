@@ -1895,9 +1895,22 @@ fn unplugged_disk_clears_selection_and_does_not_reuse_old_history() {
     app.apply_snapshot(Arc::new(snap.clone()));
     app.select_disk(Some("1 D:".into()));
     assert_eq!(app.active_disk_history().latest(), 10.0);
+    // Transient empty tick preserves selection and cached history.
     snap.timestamp_ms += 1_000;
     snap.summary.disks.clear();
     snap.summary.disk_total_bytes_per_sec = 2 * 1024 * 1024;
+    app.apply_snapshot(Arc::new(snap.clone()));
+    assert_eq!(app.selected_disk_instance.as_deref(), Some("1 D:"));
+    assert!(app.disk_histories.contains_key("1 D:"));
+    // Non-empty tick confirming "1 D:" is gone clears selection and drops old history.
+    snap.timestamp_ms += 1_000;
+    snap.summary.disks.push(velt_core::DiskSample {
+        instance: "0 C:".into(),
+        active_available: true,
+        throughput_available: true,
+        read_bytes_per_sec: 2 * 1024 * 1024,
+        ..Default::default()
+    });
     app.apply_snapshot(Arc::new(snap.clone()));
     assert!(app.selected_disk_instance.is_none());
     assert!(!app.disk_histories.contains_key("1 D:"));
@@ -1982,19 +1995,25 @@ fn multi_gpu_and_multi_disk_selection_keep_independent_histories() {
     snap.summary.disks = vec![
         velt_core::DiskSample {
             instance: "0 C:".to_owned(),
+            device_number: Some(0),
+            drive_letters: velt_core::drive_letter_bit('C'),
             active_available: true,
             throughput_available: true,
             active_percent: 15.0,
             read_bytes_per_sec: 10 * 1024 * 1024,
             write_bytes_per_sec: 5 * 1024 * 1024,
+            ..Default::default()
         },
         velt_core::DiskSample {
             instance: "1 D:".to_owned(),
+            device_number: Some(1),
+            drive_letters: velt_core::drive_letter_bit('D'),
             active_available: true,
             throughput_available: true,
             active_percent: 65.0,
             read_bytes_per_sec: 40 * 1024 * 1024,
             write_bytes_per_sec: 20 * 1024 * 1024,
+            ..Default::default()
         },
     ];
     snap.summary.disk_throughput_available = true;
@@ -3116,4 +3135,155 @@ fn aggregate_group_only_marks_all_members_pending_when_every_member_is_pending()
     );
     assert_eq!(rows_all_pending.len(), 1);
     assert!(rows_all_pending[0].all_members_pending);
+}
+
+#[test]
+fn network_unavailable_preserves_history() {
+    let mut state = AppState::new();
+    let adapter = velt_core::NetworkAdapterSample {
+        luid: 42,
+        name: "Ethernet".to_owned(),
+        description: "Test Ethernet".to_owned(),
+        is_hardware: true,
+        is_default_egress: true,
+        rx_bytes_per_sec: 1024,
+        tx_bytes_per_sec: 2048,
+        link_speed_bps: 1_000_000_000,
+    };
+    let mut snap1 = snapshot(vec![]);
+    snap1.timestamp_ms = 1_000;
+    snap1.summary.network_status = velt_core::SampleStatus::Ready;
+    snap1.summary.net_adapters = vec![adapter.clone()];
+    snap1.summary.active_net_adapter_luid = Some(42);
+    state.apply_snapshot(Arc::new(snap1));
+    assert_eq!(state.net_histories.get(&42).map(|h| h.rx.len()), Some(1));
+    assert_eq!(state.net_all_history.rx.len(), 1);
+
+    // Transient Unavailable frame retains both per-adapter and aggregate history.
+    let mut snap2 = snapshot(vec![]);
+    snap2.timestamp_ms = 2_000;
+    snap2.summary.network_status = velt_core::SampleStatus::Unavailable;
+    snap2.summary.net_adapters = vec![adapter.clone()];
+    state.apply_snapshot(Arc::new(snap2));
+    assert_eq!(state.net_histories.get(&42).map(|h| h.rx.len()), Some(1));
+    assert_eq!(state.net_all_history.rx.len(), 1);
+
+    // Pending warmup frame for an existing adapter also retains its history.
+    let mut snap3 = snapshot(vec![]);
+    snap3.timestamp_ms = 3_000;
+    snap3.summary.network_status = velt_core::SampleStatus::Ready;
+    snap3.summary.net_adapters = vec![adapter];
+    snap3.summary.net_pending_luids = vec![42];
+    state.apply_snapshot(Arc::new(snap3));
+    assert_eq!(state.net_histories.get(&42).map(|h| h.rx.len()), Some(1));
+    assert_eq!(state.net_all_history.rx.len(), 1);
+
+    // Confirmed removal on Ready prunes the adapter history.
+    let mut snap4 = snapshot(vec![]);
+    snap4.timestamp_ms = 4_000;
+    snap4.summary.network_status = velt_core::SampleStatus::Ready;
+    snap4.summary.net_adapters = vec![];
+    state.apply_snapshot(Arc::new(snap4));
+    assert!(!state.net_histories.contains_key(&42));
+}
+
+#[test]
+fn disk_drive_letter_change_preserves_selection_and_history() {
+    let mut state = AppState::new();
+    let mut snap1 = snapshot(vec![]);
+    snap1.timestamp_ms = 1_000;
+    snap1.summary.disks = vec![velt_core::DiskSample {
+        instance: "1 D:".to_owned(),
+        device_number: Some(1),
+        drive_letters: 1 << 3,
+        active_available: true,
+        throughput_available: true,
+        active_percent: 25.0,
+        read_bytes_per_sec: 1024 * 1024,
+        write_bytes_per_sec: 1024 * 1024,
+        queue_length: Some(0.5),
+        avg_latency_ms: Some(1.2),
+    }];
+    state.apply_snapshot(Arc::new(snap1));
+    state.selected_disk_instance = Some("1 D:".to_owned());
+    assert_eq!(state.disk_histories.get("1 D:").map(|h| h.len()), Some(1));
+
+    // Drive letter E: mounted on same physical device_number 1.
+    let mut snap2 = snapshot(vec![]);
+    snap2.timestamp_ms = 2_000;
+    snap2.summary.disks = vec![velt_core::DiskSample {
+        instance: "1 D: E:".to_owned(),
+        device_number: Some(1),
+        drive_letters: (1 << 3) | (1 << 4),
+        active_available: true,
+        throughput_available: true,
+        active_percent: 30.0,
+        read_bytes_per_sec: 2 * 1024 * 1024,
+        write_bytes_per_sec: 0,
+        queue_length: Some(0.2),
+        avg_latency_ms: Some(0.8),
+    }];
+    state.apply_snapshot(Arc::new(snap2));
+
+    assert_eq!(state.selected_disk_instance.as_deref(), Some("1 D: E:"));
+    assert!(!state.disk_histories.contains_key("1 D:"));
+    assert_eq!(
+        state.disk_histories.get("1 D: E:").map(|h| h.len()),
+        Some(2)
+    );
+}
+
+#[test]
+fn disk_drive_letter_change_across_empty_frame_preserves_selection_and_history() {
+    let mut state = AppState::new();
+    let mut snap1 = snapshot(vec![]);
+    snap1.timestamp_ms = 1_000;
+    snap1.summary.disks = vec![velt_core::DiskSample {
+        instance: "1 D:".to_owned(),
+        device_number: Some(1),
+        drive_letters: 1 << 3,
+        active_available: true,
+        throughput_available: true,
+        active_percent: 25.0,
+        read_bytes_per_sec: 1024 * 1024,
+        write_bytes_per_sec: 1024 * 1024,
+        queue_length: Some(0.5),
+        avg_latency_ms: Some(1.2),
+    }];
+    state.apply_snapshot(Arc::new(snap1));
+    state.selected_disk_instance = Some("1 D:".to_owned());
+    assert_eq!(state.disk_histories.get("1 D:").map(|h| h.len()), Some(1));
+
+    // Transient empty disk frame must preserve device_number -> instance mapping, selection, and history.
+    let mut snap_empty = snapshot(vec![]);
+    snap_empty.timestamp_ms = 2_000;
+    snap_empty.summary.disks.clear();
+    state.apply_snapshot(Arc::new(snap_empty));
+    assert_eq!(state.selected_disk_instance.as_deref(), Some("1 D:"));
+    assert_eq!(state.disk_histories.get("1 D:").map(|h| h.len()), Some(1));
+
+    // Drive letter E: mounted on same physical device_number 1 after the empty frame.
+    let mut snap2 = snapshot(vec![]);
+    snap2.timestamp_ms = 3_000;
+    snap2.summary.disks = vec![velt_core::DiskSample {
+        instance: "1 D: E:".to_owned(),
+        device_number: Some(1),
+        drive_letters: (1 << 3) | (1 << 4),
+        active_available: true,
+        throughput_available: true,
+        active_percent: 30.0,
+        read_bytes_per_sec: 2 * 1024 * 1024,
+        write_bytes_per_sec: 0,
+        queue_length: Some(0.2),
+        avg_latency_ms: Some(0.8),
+    }];
+    state.apply_snapshot(Arc::new(snap2));
+
+    assert_eq!(state.selected_disk_instance.as_deref(), Some("1 D: E:"));
+    assert!(!state.disk_histories.contains_key("1 D:"));
+    // History spans t=1s, the 1s empty gap at t=2s, and t=3s.
+    assert_eq!(
+        state.disk_histories.get("1 D: E:").map(|h| h.len()),
+        Some(3)
+    );
 }
