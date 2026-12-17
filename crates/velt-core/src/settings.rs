@@ -1324,12 +1324,150 @@ fn serialize_string_array(items: &[String]) -> String {
     out
 }
 
+/// Validates that `content` is a syntactically valid JSON object with no trailing garbage.
+fn validate_json_object(content: &str) -> bool {
+    fn ws(s: &str) -> &str {
+        s.trim_start_matches([' ', '\r', '\n', '\t'])
+    }
+    fn parse_str(s: &str) -> Option<&str> {
+        let s = s.strip_prefix('"')?;
+        let mut chars = s.char_indices();
+        while let Some((end, c)) = chars.next() {
+            match c {
+                '"' => return Some(ws(&s[end + 1..])),
+                '\\' => match chars.next()?.1 {
+                    '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' => {}
+                    'u' => {
+                        let mut code = 0u32;
+                        for _ in 0..4 {
+                            code = code * 16 + chars.next()?.1.to_digit(16)?;
+                        }
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if chars.next()?.1 != '\\' || chars.next()?.1 != 'u' {
+                                return None;
+                            }
+                            let mut low = 0u32;
+                            for _ in 0..4 {
+                                low = low * 16 + chars.next()?.1.to_digit(16)?;
+                            }
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return None;
+                            }
+                            let scalar = 0x1_0000 + (((code - 0xD800) << 10) | (low - 0xDC00));
+                            char::from_u32(scalar)?;
+                        } else if (0xDC00..=0xDFFF).contains(&code) {
+                            return None;
+                        } else {
+                            char::from_u32(code)?;
+                        }
+                    }
+                    _ => return None,
+                },
+                '\0'..='\u{1f}' => return None,
+                _ => {}
+            }
+        }
+        None
+    }
+    fn parse_value(s: &str, depth: usize) -> Option<&str> {
+        if depth > 64 {
+            return None;
+        }
+        let s = ws(s);
+        if s.starts_with('"') {
+            parse_str(s)
+        } else if s.starts_with('{') {
+            parse_obj(s, depth + 1)
+        } else if let Some(rest) = s.strip_prefix('[') {
+            let mut rest = ws(rest);
+            if let Some(after) = rest.strip_prefix(']') {
+                return Some(ws(after));
+            }
+            loop {
+                rest = parse_value(rest, depth + 1)?;
+                if let Some(after) = rest.strip_prefix(',') {
+                    rest = ws(after);
+                } else {
+                    return Some(ws(rest.strip_prefix(']')?));
+                }
+            }
+        } else if let Some(after) = s.strip_prefix("true") {
+            Some(ws(after))
+        } else if let Some(after) = s.strip_prefix("false") {
+            Some(ws(after))
+        } else if let Some(after) = s.strip_prefix("null") {
+            Some(ws(after))
+        } else {
+            let bytes = s.as_bytes();
+            let mut i = 0;
+            if bytes.get(i) == Some(&b'-') {
+                i += 1;
+            }
+            let int_start = i;
+            if bytes.get(i) == Some(&b'0') {
+                i += 1;
+            } else if bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                    i += 1;
+                }
+            } else {
+                return None;
+            }
+            if i == int_start {
+                return None;
+            }
+            if bytes.get(i) == Some(&b'.') {
+                i += 1;
+                let frac_start = i;
+                while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                    i += 1;
+                }
+                if i == frac_start {
+                    return None;
+                }
+            }
+            if matches!(bytes.get(i), Some(b'e' | b'E')) {
+                i += 1;
+                if matches!(bytes.get(i), Some(b'+' | b'-')) {
+                    i += 1;
+                }
+                let exp_start = i;
+                while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                    i += 1;
+                }
+                if i == exp_start {
+                    return None;
+                }
+            }
+            Some(ws(&s[i..]))
+        }
+    }
+    fn parse_obj(s: &str, depth: usize) -> Option<&str> {
+        let mut rest = ws(s.strip_prefix('{')?);
+        if let Some(after) = rest.strip_prefix('}') {
+            return Some(ws(after));
+        }
+        loop {
+            rest = parse_str(rest)?;
+            rest = ws(rest.strip_prefix(':')?);
+            rest = parse_value(rest, depth)?;
+            if let Some(after) = rest.strip_prefix(',') {
+                rest = ws(after);
+            } else {
+                return Some(ws(rest.strip_prefix('}')?));
+            }
+        }
+    }
+    parse_obj(ws(content), 0).is_some_and(|rest| ws(rest).is_empty())
+}
+
 fn find_json_value_start<'a>(content: &'a str, key: &str) -> Option<&'a str> {
     let key_bytes = key.as_bytes();
     let bytes = content.as_bytes();
     let mut i = 0;
     let mut in_str = false;
     let mut escaped = false;
+    let mut depth: usize = 0;
     while i < bytes.len() {
         let b = bytes[i];
         if in_str {
@@ -1343,22 +1481,38 @@ fn find_json_value_start<'a>(content: &'a str, key: &str) -> Option<&'a str> {
             i += 1;
             continue;
         }
-        if b == b'"' {
-            let key_start = i + 1;
-            let key_end = key_start + key_bytes.len();
-            if key_end < bytes.len()
-                && &bytes[key_start..key_end] == key_bytes
-                && bytes[key_end] == b'"'
-            {
-                let mut j = key_end + 1;
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                if j < bytes.len() && bytes[j] == b':' {
-                    return Some(content[j + 1..].trim_start());
-                }
+        match b {
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+                continue;
             }
-            in_str = true;
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+            b'"' => {
+                // Only match keys at the top-level JSON object (depth == 1).
+                if depth == 1 {
+                    let key_start = i + 1;
+                    let key_end = key_start + key_bytes.len();
+                    if key_end < bytes.len()
+                        && &bytes[key_start..key_end] == key_bytes
+                        && bytes[key_end] == b'"'
+                    {
+                        let mut j = key_end + 1;
+                        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                        }
+                        if j < bytes.len() && bytes[j] == b':' {
+                            return Some(content[j + 1..].trim_start());
+                        }
+                    }
+                }
+                in_str = true;
+            }
+            _ => {}
         }
         i += 1;
     }
@@ -1413,7 +1567,11 @@ fn extract_token<'a>(content: &'a str, key: &str) -> Option<&'a str> {
 }
 
 fn extract_bool(content: &str, key: &str, default: bool) -> bool {
-    extract_token(content, key).map_or(default, |v| v == "true")
+    match extract_token(content, key) {
+        Some("true") => true,
+        Some("false") => false,
+        _ => default,
+    }
 }
 
 fn extract_u64(content: &str, key: &str) -> Option<u64> {
@@ -1876,7 +2034,7 @@ pub fn load_settings_checked_from(path: &std::path::Path) -> SettingsLoadOutcome
         Err(_) => return SettingsLoadOutcome::LoadError(VeltSettings::default()),
     };
     let trimmed = content.trim();
-    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+    if !validate_json_object(trimmed) {
         return SettingsLoadOutcome::LoadError(VeltSettings::default());
     }
     SettingsLoadOutcome::Loaded(parse_settings(trimmed))
@@ -2841,5 +2999,45 @@ mod tests {
                 WidgetMetric::Npu,
             ]
         );
+    }
+
+    #[test]
+    fn settings_parser_rejects_broken_json_invalid_bool_and_nested_duplicates() {
+        let dir = std::env::temp_dir().join(format!("velt-settings-strict-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, "{broken}").unwrap();
+        assert!(matches!(
+            load_settings_checked_from(&path),
+            SettingsLoadOutcome::LoadError(_)
+        ));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{broken}");
+
+        // Nested duplicate keys must not override or fabricate top-level fields.
+        let nested = r#"{"nested": {"always_on_top": true}, "cpu_use_utility": false}"#;
+        let parsed = parse_settings_json(nested).expect("valid json object");
+        assert!(!parsed.always_on_top);
+        assert!(!parsed.cpu_use_utility);
+
+        // Invalid boolean literal should keep the field default instead of forcing false.
+        let bad_bool = r#"{"hover_pause_sort": "not_a_bool"}"#;
+        let parsed_bad = parse_settings_json(bad_bool).expect("valid json object");
+        assert_eq!(
+            parsed_bad.hover_pause_sort,
+            VeltSettings::default().hover_pause_sort
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_json_object_handles_utf16_surrogate_pairs() {
+        assert!(validate_json_object(r#"{"note":"\uD83D\uDE00"}"#));
+        assert!(validate_json_object(r#"{"note":"a\uD83D\uDE00b"}"#));
+        assert!(!validate_json_object(r#"{"note":"\uD83D"}"#));
+        assert!(!validate_json_object(r#"{"note":"\uDE00"}"#));
+        assert!(!validate_json_object(r#"{"note":"\uD83D\u0041"}"#));
+        assert!(!validate_json_object(r#"{"note":"\uD83Dx"}"#));
     }
 }

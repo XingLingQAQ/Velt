@@ -462,18 +462,56 @@ pub(crate) fn draw_checkbox_row(
     push_hit(hit_regions, row_r, action);
 }
 
+static CPU_ALERT_THRESHOLD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(75);
+static MEM_ALERT_THRESHOLD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(75);
+
+/// Updates the shared UI alert thresholds used by metric threshold coloring (zero heap alloc).
+pub fn set_alert_thresholds(cpu: u8, mem: u8) {
+    CPU_ALERT_THRESHOLD.store(cpu.clamp(50, 99), std::sync::atomic::Ordering::Relaxed);
+    MEM_ALERT_THRESHOLD.store(mem.clamp(50, 99), std::sync::atomic::Ordering::Relaxed);
+}
+
 #[inline(never)]
-pub(crate) fn threshold_metric_color(
+pub(crate) fn threshold_metric_color_with(
     theme: &Theme,
     pct: f32,
     normal: D2D1_COLOR_F,
+    warn_pct: f32,
 ) -> D2D1_COLOR_F {
-    if pct > 90.0 {
+    let warn = warn_pct.clamp(50.0, 99.0);
+    let danger = (warn + 15.0).min(99.0);
+    if pct >= danger {
         theme.danger
-    } else if pct > 75.0 {
+    } else if pct >= warn {
         theme.amber
     } else {
         normal
+    }
+}
+
+#[inline(never)]
+pub(crate) fn threshold_cpu_color(theme: &Theme, pct: f32, normal: D2D1_COLOR_F) -> D2D1_COLOR_F {
+    let cpu = CPU_ALERT_THRESHOLD.load(std::sync::atomic::Ordering::Relaxed);
+    threshold_metric_color_with(theme, pct, normal, cpu as f32)
+}
+
+#[inline(never)]
+pub(crate) fn threshold_mem_color(theme: &Theme, pct: f32, normal: D2D1_COLOR_F) -> D2D1_COLOR_F {
+    let mem = MEM_ALERT_THRESHOLD.load(std::sync::atomic::Ordering::Relaxed);
+    threshold_metric_color_with(theme, pct, normal, mem as f32)
+}
+
+#[inline(never)]
+pub(crate) fn threshold_metric_color_for(
+    theme: &Theme,
+    metric: crate::theme::MetricKind,
+    pct: f32,
+    normal: D2D1_COLOR_F,
+) -> D2D1_COLOR_F {
+    match metric {
+        crate::theme::MetricKind::Cpu => threshold_cpu_color(theme, pct, normal),
+        crate::theme::MetricKind::Memory => threshold_mem_color(theme, pct, normal),
+        _ => normal,
     }
 }
 

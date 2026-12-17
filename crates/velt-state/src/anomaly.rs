@@ -282,6 +282,7 @@ impl Tracker {
 pub struct AnomalyDetector {
     pub enabled: bool,
     pub ignored_names: Vec<String>,
+    cpu_alert_threshold: u8,
     trackers: HashMap<ProcessKey, Tracker>,
     identities: HashMap<u32, (ProcessKey, u64)>,
     muted: HashSet<ProcessKey>,
@@ -303,6 +304,7 @@ impl AnomalyDetector {
         Self {
             enabled: true,
             ignored_names: Vec::new(),
+            cpu_alert_threshold: 80,
             trackers: HashMap::new(),
             identities: HashMap::new(),
             muted: HashSet::new(),
@@ -312,6 +314,36 @@ impl AnomalyDetector {
             memory_rules: Vec::new(),
             last_timestamp: None,
         }
+    }
+
+    pub fn set_cpu_alert_threshold(&mut self, pct: u8) {
+        let clamped = pct.clamp(50, 99);
+        if self.cpu_alert_threshold == clamped {
+            return;
+        }
+        self.cpu_alert_threshold = clamped;
+        let threshold = u64::from(clamped);
+        let recovery = u64::from(self.cpu_recovery_threshold());
+        for tracker in self.trackers.values_mut() {
+            let signal = &mut tracker.signals[3];
+            if signal.threshold == threshold {
+                continue;
+            }
+            if signal.phase.is_active() && signal.current >= threshold {
+                signal.threshold = threshold;
+                signal.recovery = recovery;
+            } else {
+                *signal = Signal::default();
+            }
+        }
+    }
+
+    pub fn cpu_alert_threshold(&self) -> u8 {
+        self.cpu_alert_threshold
+    }
+
+    pub fn cpu_recovery_threshold(&self) -> u8 {
+        self.cpu_alert_threshold.saturating_sub(20)
     }
 
     pub fn set_enabled(&mut self, enabled: bool) {
@@ -552,6 +584,8 @@ impl AnomalyDetector {
                 continue;
             }
             let key = ProcessKey::from(p);
+            let cpu_alert_threshold = self.cpu_alert_threshold;
+            let cpu_recovery_threshold = self.cpu_recovery_threshold();
             let children = self.identities.get(&p.pid).map_or(0, |(_, count)| *count);
             let rule_threshold = memory_threshold(&self.memory_rules, &p.name);
             let tracker = self
@@ -568,14 +602,17 @@ impl AnomalyDetector {
                         let (high, base, threshold) = tracker.growth(index, now, value);
                         (value, high, base, threshold, 15_000, 15_000)
                     }
-                    AnomalyKind::Cpu => (
-                        p.cpu_percent.max(0.0) as u64,
-                        p.cpu_percent >= 80.0,
-                        0,
-                        80,
-                        30_000,
-                        15_000,
-                    ),
+                    AnomalyKind::Cpu => {
+                        let threshold = u64::from(cpu_alert_threshold);
+                        (
+                            p.cpu_percent.max(0.0) as u64,
+                            p.cpu_percent >= cpu_alert_threshold as f32,
+                            0,
+                            threshold,
+                            30_000,
+                            15_000,
+                        )
+                    }
                     AnomalyKind::Hung => (
                         u64::from(p.is_hung && !p.is_suspended),
                         p.is_hung && !p.is_suspended,
@@ -604,14 +641,14 @@ impl AnomalyDetector {
                     };
                     signal.threshold = threshold;
                     signal.recovery = match kind {
-                        AnomalyKind::Cpu => 60,
+                        AnomalyKind::Cpu => u64::from(cpu_recovery_threshold),
                         AnomalyKind::Hung => 0,
                         AnomalyKind::RuleMemory => (u128::from(threshold) * 4 / 5) as u64,
                         _ => baseline + threshold.saturating_sub(baseline) / 2,
                     };
                 }
                 let low = match kind {
-                    AnomalyKind::Cpu => p.cpu_percent <= 60.0,
+                    AnomalyKind::Cpu => p.cpu_percent <= signal.recovery as f32,
                     AnomalyKind::Hung => !p.is_hung || p.is_suspended,
                     AnomalyKind::RuleMemory => rule_threshold == 0 || value <= signal.recovery,
                     _ => value <= signal.recovery,
@@ -703,5 +740,96 @@ mod capacity_tests {
         assert_eq!(detector.alerts.capacity(), 0);
         assert!(detector.events.is_empty());
         assert_eq!(detector.events.capacity(), 0);
+    }
+
+    #[test]
+    fn configured_cpu_alert_threshold_and_hysteresis() {
+        let mut detector = AnomalyDetector::new();
+        detector.set_cpu_alert_threshold(70);
+        assert_eq!(detector.cpu_alert_threshold(), 70);
+        assert_eq!(detector.cpu_recovery_threshold(), 50);
+
+        let high = crate::tests::process(42, "worker.exe", 1024, 72.0);
+        let mid = crate::tests::process(42, "worker.exe", 1024, 60.0);
+        let low = crate::tests::process(42, "worker.exe", 1024, 49.0);
+
+        // Sustained >= 70% for 30s triggers CPU anomaly.
+        for t in 0..=31 {
+            detector.update(std::slice::from_ref(&high), t * 1_000 + 1_000);
+        }
+        assert!(
+            detector
+                .alerts_for(ProcessKey::from(&high))
+                .any(|a| a.kind == AnomalyKind::Cpu)
+        );
+
+        // 60% stays above hysteresis recovery threshold (50%), so alert remains active.
+        for t in 32..=52 {
+            detector.update(std::slice::from_ref(&mid), t * 1_000 + 1_000);
+        }
+        assert!(
+            detector
+                .alerts_for(ProcessKey::from(&high))
+                .any(|a| a.kind == AnomalyKind::Cpu)
+        );
+
+        // <= 50% sustained for 15s clears alert.
+        for t in 53..=69 {
+            detector.update(std::slice::from_ref(&low), t * 1_000 + 1_000);
+        }
+        assert!(
+            !detector
+                .alerts_for(ProcessKey::from(&high))
+                .any(|a| a.kind == AnomalyKind::Cpu)
+        );
+    }
+
+    #[test]
+    fn cpu_threshold_change_reconciles_pending_and_active_state() {
+        let mut detector = AnomalyDetector::new();
+        detector.set_cpu_alert_threshold(70);
+        let p = crate::tests::process(99, "burn.exe", 1024, 75.0);
+        let key = ProcessKey::from(&p);
+
+        // Enter Pending state (not yet 30s).
+        for t in 0..=10 {
+            detector.update(std::slice::from_ref(&p), t * 1_000 + 1_000);
+        }
+        assert_eq!(
+            detector.trackers[&key].signals[3].phase,
+            AnomalyPhase::Pending
+        );
+
+        // Raising threshold clears stale Pending state.
+        detector.set_cpu_alert_threshold(85);
+        assert_eq!(
+            detector.trackers[&key].signals[3].phase,
+            AnomalyPhase::WarmingUp
+        );
+
+        // Re-activate at 75% with threshold 70%.
+        detector.set_cpu_alert_threshold(70);
+        for t in 11..=42 {
+            detector.update(std::slice::from_ref(&p), t * 1_000 + 1_000);
+        }
+        assert!(detector.trackers[&key].signals[3].phase.is_active());
+
+        // Raising threshold above current 75% clears stale Active state.
+        detector.set_cpu_alert_threshold(90);
+        assert_eq!(
+            detector.trackers[&key].signals[3].phase,
+            AnomalyPhase::WarmingUp
+        );
+
+        // Lowering threshold while active updates threshold and recovery in place.
+        detector.set_cpu_alert_threshold(70);
+        for t in 43..=75 {
+            detector.update(std::slice::from_ref(&p), t * 1_000 + 1_000);
+        }
+        assert!(detector.trackers[&key].signals[3].phase.is_active());
+        detector.set_cpu_alert_threshold(60);
+        assert!(detector.trackers[&key].signals[3].phase.is_active());
+        assert_eq!(detector.trackers[&key].signals[3].threshold, 60);
+        assert_eq!(detector.trackers[&key].signals[3].recovery, 40);
     }
 }

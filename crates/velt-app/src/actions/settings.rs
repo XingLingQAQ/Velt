@@ -256,20 +256,35 @@ fn confirm_import_permission(hwnd: HWND) -> bool {
 
 fn apply_full_settings(app: &mut VeltApp, hwnd: HWND, next: VeltSettings, toast_msg: &'static str) {
     let resolved_lang = velt_core::i18n::apply_language_setting(next.language);
+    let prev_auto_clean_interval = app.pill_shared.borrow().settings.auto_clean_interval_mins;
     app.pill_shared.borrow_mut().settings = next.clone();
+    if next.auto_clean_interval_mins.is_none_or(|mins| mins == 0) {
+        app.last_interval_clean = None;
+    } else if prev_auto_clean_interval != next.auto_clean_interval_mins
+        || app.last_interval_clean.is_none()
+    {
+        app.last_interval_clean = Some(std::time::Instant::now());
+    }
     app.sync_theme(hwnd);
     set_window_topmost(hwnd, next.always_on_top);
     app.restart_collector(next.sample_interval_ms);
     if let Some(collector) = &app.collector {
         collector.set_cpu_use_utility(next.cpu_use_utility);
         collector.set_extra_cols_mask(next.proc_extra_cols);
+        collector.set_net_adapter(next.selected_net_adapter_luid);
     }
+    app.state.select_net_adapter(next.selected_net_adapter_luid);
     app.state
         .leak_detector
         .set_enabled(next.leak_detection_enabled);
     app.state
         .leak_detector
+        .set_cpu_alert_threshold(next.cpu_alert_threshold);
+    app.state
+        .leak_detector
         .set_ignored_names(next.leak_ignored_processes.clone());
+    velt_ui::set_alert_thresholds(next.cpu_alert_threshold, next.mem_alert_threshold);
+    velt_win32::set_tray_cpu_alert_threshold(next.cpu_alert_threshold);
     app.configure_global_hotkey(hwnd, 0, next.toggle_window_hotkey, false);
     app.configure_global_hotkey(hwnd, 1, next.toggle_pill_hotkey, false);
     app.configure_memory_hotkey(hwnd, next.memory_clean_hotkey, false);
@@ -294,6 +309,11 @@ fn apply_full_settings(app: &mut VeltApp, hwnd: HWND, next: VeltSettings, toast_
         ui.sample_interval_ms = next.sample_interval_ms;
         ui.cpu_use_utility = next.cpu_use_utility;
         ui.leak_detection_enabled = next.leak_detection_enabled;
+        ui.leak_ignored_processes = next.leak_ignored_processes.clone();
+        ui.proc_extra_cols = next.proc_extra_cols;
+        ui.mem_targets = next.mem_clean_targets;
+        ui.auto_clean_mem_threshold = next.auto_clean_mem_threshold;
+        ui.auto_clean_interval_mins = next.auto_clean_interval_mins;
         ui.cpu_alert_threshold = next.cpu_alert_threshold;
         ui.mem_alert_threshold = next.mem_alert_threshold;
         ui.fullscreen_throttle_sampling = next.fullscreen_throttle_sampling;
@@ -1154,6 +1174,9 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 st.save_settings();
             }
             app.state.leak_detector.set_enabled(leak);
+            app.state.leak_detector.set_cpu_alert_threshold(cpu_th);
+            velt_ui::set_alert_thresholds(cpu_th, mem_th);
+            velt_win32::set_tray_cpu_alert_threshold(cpu_th);
             app.restart_collector(ms);
             sync_floating_pill_layout(&app.pill_shared);
             if let Some(ui) = &mut app.ui {
@@ -1174,22 +1197,28 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         }
         UiAction::SetCpuAlertThreshold(pct) => {
             let clamped = pct.clamp(50, 99);
-            {
+            let mem_th = {
                 let mut st = app.pill_shared.borrow_mut();
                 st.settings.cpu_alert_threshold = clamped;
                 st.save_settings();
-            }
+                st.settings.mem_alert_threshold
+            };
+            app.state.leak_detector.set_cpu_alert_threshold(clamped);
+            velt_ui::set_alert_thresholds(clamped, mem_th);
+            velt_win32::set_tray_cpu_alert_threshold(clamped);
             if let Some(ui) = &mut app.ui {
                 ui.cpu_alert_threshold = clamped;
             }
         }
         UiAction::SetMemAlertThreshold(pct) => {
             let clamped = pct.clamp(50, 99);
-            {
+            let cpu_th = {
                 let mut st = app.pill_shared.borrow_mut();
                 st.settings.mem_alert_threshold = clamped;
                 st.save_settings();
-            }
+                st.settings.cpu_alert_threshold
+            };
+            velt_ui::set_alert_thresholds(cpu_th, clamped);
             if let Some(ui) = &mut app.ui {
                 ui.mem_alert_threshold = clamped;
             }

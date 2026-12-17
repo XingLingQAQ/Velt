@@ -773,8 +773,36 @@ pub fn pill_dimensions(
     }
 }
 
+fn threshold_color_for_bit(theme: &Theme, bit: u8, pct: f32, normal: D2D1_COLOR_F) -> D2D1_COLOR_F {
+    match bit {
+        METRIC_CPU => crate::components::widgets::threshold_cpu_color(theme, pct, normal),
+        METRIC_MEM => crate::components::widgets::threshold_mem_color(theme, pct, normal),
+        _ => normal,
+    }
+}
+
+fn color_eq(a: D2D1_COLOR_F, b: D2D1_COLOR_F) -> bool {
+    a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a
+}
+
+fn status_severity(theme: &Theme, c: D2D1_COLOR_F) -> u8 {
+    if color_eq(c, theme.danger) {
+        2
+    } else if color_eq(c, theme.amber) {
+        1
+    } else {
+        0
+    }
+}
+
 pub fn status_dot_color(theme: &Theme, cpu_pct: f32, mem_pct: f32) -> D2D1_COLOR_F {
-    crate::components::widgets::threshold_metric_color(theme, cpu_pct.max(mem_pct), theme.accent)
+    let cpu_col = crate::components::widgets::threshold_cpu_color(theme, cpu_pct, theme.accent);
+    let mem_col = crate::components::widgets::threshold_mem_color(theme, mem_pct, theme.accent);
+    if status_severity(theme, mem_col) > status_severity(theme, cpu_col) {
+        mem_col
+    } else {
+        cpu_col
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1888,9 +1916,11 @@ fn draw_taskbar_bar_metric(
     metric_kind: MetricKind,
     text_buf: &mut String,
 ) {
-    let val_col = crate::components::widgets::threshold_metric_color(t, disp_val, t.text_1);
-    let bar_col = crate::components::widgets::threshold_metric_color(
+    let val_col =
+        crate::components::widgets::threshold_metric_color_for(t, metric_kind, disp_val, t.text_1);
+    let bar_col = crate::components::widgets::threshold_metric_color_for(
         t,
+        metric_kind,
         disp_val,
         t.metric_color(metric_kind),
     );
@@ -1952,8 +1982,12 @@ fn draw_taskbar_stack_metric(
 ) {
     let clamped = raw_pct.clamp(0.0, 100.0);
     let val = clamped.round() as u8;
-    let col =
-        crate::components::widgets::threshold_metric_color(t, clamped, t.metric_color(metric_kind));
+    let col = crate::components::widgets::threshold_metric_color_for(
+        t,
+        metric_kind,
+        clamped,
+        t.metric_color(metric_kind),
+    );
     let pct = fmt_pill_pct(text_buf, "", val, false);
     if show_labels {
         let row_h = ((h - 8.0) * 0.5).clamp(12.0, 16.0);
@@ -2043,7 +2077,7 @@ fn draw_taskbar_dual_scalar(
     else {
         return;
     };
-    let col = crate::components::widgets::threshold_metric_color(t, pct, t.text_1);
+    let col = threshold_color_for_bit(t, bit, pct, t.text_1);
     let txt = fmt_pill_pct(
         text_buf,
         "",
@@ -2211,7 +2245,7 @@ pub fn draw_taskbar_capsule_widget(
             } else if let Some((label, val, pct)) =
                 scalar_metric_value(bit, cpu, mem, metrics.gpu_pct, metrics.disk_pct)
             {
-                let col = crate::components::widgets::threshold_metric_color(&t, pct, t.text_1);
+                let col = threshold_color_for_bit(&t, bit, pct, t.text_1);
                 let txt = fmt_pill_pct(
                     text_buf,
                     "",
@@ -2933,6 +2967,42 @@ mod tests {
         assert_eq!(PillRate(Some(1024), ByteUnit::BinaryIec).to_string(), "1Ki");
         assert_eq!(PillRate(Some(1000), ByteUnit::DecimalSi).to_string(), "1K");
         assert_eq!(PillRate(Some(512), ByteUnit::Legacy).to_string(), "512B");
+    }
+
+    #[test]
+    fn independent_cpu_and_memory_alert_thresholds() {
+        let t = Theme::dark();
+        crate::components::widgets::set_alert_thresholds(90, 60);
+        assert!(color_eq(
+            crate::components::widgets::threshold_cpu_color(&t, 70.0, t.accent),
+            t.accent
+        ));
+        assert!(color_eq(
+            crate::components::widgets::threshold_mem_color(&t, 70.0, t.accent),
+            t.amber
+        ));
+        assert!(color_eq(status_dot_color(&t, 70.0, 30.0), t.accent));
+        assert!(color_eq(status_dot_color(&t, 30.0, 65.0), t.amber));
+        assert!(color_eq(status_dot_color(&t, 30.0, 80.0), t.danger));
+        assert!(color_eq(
+            crate::components::widgets::threshold_metric_color_for(
+                &t,
+                MetricKind::Cpu,
+                70.0,
+                t.accent
+            ),
+            t.accent
+        ));
+        assert!(color_eq(
+            crate::components::widgets::threshold_metric_color_for(
+                &t,
+                MetricKind::Memory,
+                70.0,
+                t.accent
+            ),
+            t.amber
+        ));
+        crate::components::widgets::set_alert_thresholds(75, 75);
     }
 
     #[test]

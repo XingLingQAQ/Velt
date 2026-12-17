@@ -37,6 +37,7 @@ pub use components::text_input::{
     prev_char_boundary, prev_word_boundary,
 };
 use components::widgets;
+pub use components::widgets::set_alert_thresholds;
 use painter::{FontStyle, Painter, Rect, RenderPreference, SidebarIcon, TextAlign};
 use shell_layout::ShellLayout;
 use theme::{AccentColor, Theme, ThemeMode};

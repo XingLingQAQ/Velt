@@ -270,12 +270,12 @@ impl DiskCollector {
     }
 
     pub fn sample_disks(&mut self, catalog: Option<&DiskCatalog>) -> (f32, f32, Vec<DiskSample>) {
-        let missing_counter = self.idle_counter.is_null()
+        // Only rebuild the entire query when required counters are missing.
+        // Optional queue/latency counters may be absent on some drivers/systems.
+        let missing_required = self.idle_counter.is_null()
             || self.read_counter.is_null()
-            || self.write_counter.is_null()
-            || self.queue_counter.is_null()
-            || self.latency_counter.is_null();
-        if self.collect_fn.is_none() || self.query.is_null() || missing_counter {
+            || self.write_counter.is_null();
+        if self.collect_fn.is_none() || self.query.is_null() || missing_required {
             let should_retry = self
                 .last_init_attempt
                 .is_none_or(|t| t.elapsed() >= PDH_REINIT_BACKOFF);
@@ -664,6 +664,36 @@ mod tests {
         assert_eq!(
             disks[0].drive_letters,
             drive_letter_bit('C') | drive_letter_bit('D')
+        );
+    }
+
+    #[test]
+    fn missing_optional_queue_and_latency_counters_do_not_rebuild_query() {
+        unsafe extern "system" fn collect(_: *mut c_void) -> u32 {
+            0
+        }
+        let handle = std::ptr::dangling_mut::<c_void>();
+        let past = Instant::now() - PDH_REINIT_BACKOFF - Duration::from_secs(1);
+        let mut collector = DiskCollector {
+            pdh_lib: HMODULE::default(),
+            query: handle,
+            idle_counter: handle,
+            read_counter: handle,
+            write_counter: handle,
+            queue_counter: std::ptr::null_mut(),
+            latency_counter: std::ptr::null_mut(),
+            collect_fn: Some(collect),
+            get_array_fn: None,
+            close_fn: None,
+            primed: true,
+            array_buf: Vec::new(),
+            last_init_attempt: Some(past),
+        };
+        let _ = collector.sample_disks(None);
+        assert_eq!(
+            collector.last_init_attempt,
+            Some(past),
+            "missing optional queue/latency counters must not trigger full PDH query rebuild"
         );
     }
 }

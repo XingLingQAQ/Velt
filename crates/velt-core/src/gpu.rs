@@ -1642,7 +1642,7 @@ impl GpuCollector {
 
     fn read_counter_array(&mut self, counter: *mut c_void) -> Option<usize> {
         if counter.is_null() {
-            return Some(0);
+            return None;
         }
         let get_arr = self.get_arr_fn?;
         let mut buf_size = self.array_buf.len() as u32;
@@ -1740,12 +1740,17 @@ impl GpuCollector {
         let mut engine_instances_by_luid: HashMap<(u32, u32), HashSet<(u32, u32)>> = HashMap::new();
         let mut process_totals = HashMap::new();
 
-        let Some(engine_len) = self.read_counter_array(self.engine_counter) else {
-            return GpuSample {
-                pending: true,
-                ..Default::default()
-            };
+        let engine_len = match self.read_counter_array(self.engine_counter) {
+            Some(len) => len,
+            None if self.adapters.is_empty() && self.engine_counter.is_null() => 0,
+            None => {
+                return GpuSample {
+                    pending: true,
+                    ..Default::default()
+                };
+            }
         };
+        let mut valid_engine_items = 0usize;
         if engine_len > 0 {
             // SAFETY: read_counter_array verified engine_len * size_of::<PdhFmtCounterValueItemW>() <= array_buf.len().
             let items = unsafe {
@@ -1766,6 +1771,7 @@ impl GpuCollector {
                     continue;
                 }
                 if let Some(inst) = parse_gpu_engine_instance(&self.name_buf) {
+                    valid_engine_items += 1;
                     engine_instances_by_luid
                         .entry((inst.luid_high, inst.luid_low))
                         .or_default()
@@ -1777,6 +1783,12 @@ impl GpuCollector {
                         *engine_totals.entry(key).or_insert(0.0) += val;
                     }
                 }
+            }
+            if valid_engine_items == 0 {
+                return GpuSample {
+                    pending: true,
+                    ..Default::default()
+                };
             }
         }
 
@@ -1792,6 +1804,7 @@ impl GpuCollector {
                 };
             }
         };
+        let mut valid_npu_items = 0usize;
         if npu_len > 0 {
             // SAFETY: read_counter_array verified npu_len * size_of::<PdhFmtCounterValueItemW>() <= array_buf.len().
             let items = unsafe {
@@ -1805,16 +1818,25 @@ impl GpuCollector {
                     continue;
                 }
                 let val = item.fmt_value.double_value;
-                if !val.is_finite() || val <= 0.0 {
+                if !val.is_finite() || val < 0.0 {
                     continue;
                 }
                 if !decode_utf16_ptr_into(item.name, &mut self.name_buf) {
                     continue;
                 }
                 if let Some(inst) = parse_gpu_engine_instance(&self.name_buf) {
-                    let key = ((inst.luid_high, inst.luid_low), inst.phys, inst.eng);
-                    *npu_engine_totals.entry(key).or_insert(0.0) += val;
+                    valid_npu_items += 1;
+                    if val > 0.0 {
+                        let key = ((inst.luid_high, inst.luid_low), inst.phys, inst.eng);
+                        *npu_engine_totals.entry(key).or_insert(0.0) += val;
+                    }
                 }
+            }
+            if !self.npu_adapters.is_empty() && valid_npu_items == 0 {
+                return GpuSample {
+                    pending: true,
+                    ..Default::default()
+                };
             }
         }
 
@@ -2257,6 +2279,8 @@ mod tests {
         });
         collector.query = handle;
         collector.npu_engine_counter = npu;
+        collector.dedicated_mem_counter = handle;
+        collector.shared_mem_counter = handle;
         collector.collect_fn = Some(collect);
         collector.get_arr_fn = Some(empty_arr);
         collector.sample();
@@ -2909,10 +2933,10 @@ mod tests {
             nvml_indices: vec![None],
             pdh_lib: HMODULE::default(),
             query: handle,
-            engine_counter: std::ptr::null_mut(),
+            engine_counter: handle,
             npu_engine_counter: std::ptr::null_mut(),
-            dedicated_mem_counter: std::ptr::null_mut(),
-            shared_mem_counter: std::ptr::null_mut(),
+            dedicated_mem_counter: handle,
+            shared_mem_counter: handle,
             proc_dedicated_mem_counter: std::ptr::null_mut(),
             proc_shared_mem_counter: std::ptr::null_mut(),
             proc_vram_mask: 0,
@@ -2931,7 +2955,21 @@ mod tests {
         assert!(!gpu.primed);
 
         // Next collect re-primes and stays pending.
+        unsafe extern "system" fn empty_arr(
+            _: *mut c_void,
+            _: u32,
+            _: *mut u32,
+            item_count: *mut u32,
+            _: *mut PdhFmtCounterValueItemW,
+        ) -> u32 {
+            // SAFETY: caller passes a valid writable item_count pointer.
+            unsafe {
+                *item_count = 0;
+            }
+            0
+        }
         gpu.collect_fn = Some(succeed);
+        gpu.get_arr_fn = Some(empty_arr);
         let reprime = gpu.sample_with_pid_vram(false, false);
         assert!(reprime.pending);
         assert!(gpu.primed);
@@ -2983,8 +3021,8 @@ mod tests {
             query: handle,
             engine_counter: handle,
             npu_engine_counter: std::ptr::null_mut(),
-            dedicated_mem_counter: std::ptr::null_mut(),
-            shared_mem_counter: std::ptr::null_mut(),
+            dedicated_mem_counter: handle,
+            shared_mem_counter: handle,
             proc_dedicated_mem_counter: std::ptr::null_mut(),
             proc_shared_mem_counter: std::ptr::null_mut(),
             proc_vram_mask: 0,
@@ -3061,10 +3099,10 @@ mod tests {
             nvml_indices: vec![None],
             pdh_lib: HMODULE::default(),
             query: handle,
-            engine_counter: std::ptr::null_mut(),
+            engine_counter: handle,
             npu_engine_counter: std::ptr::null_mut(),
-            dedicated_mem_counter: std::ptr::null_mut(),
-            shared_mem_counter: std::ptr::null_mut(),
+            dedicated_mem_counter: handle,
+            shared_mem_counter: handle,
             proc_dedicated_mem_counter: handle,
             proc_shared_mem_counter: std::ptr::null_mut(),
             proc_vram_mask: 1,
@@ -3104,5 +3142,243 @@ mod tests {
             "per-process shared VRAM format error must mark sample pending"
         );
         assert!(shared_errored.per_pid_shared.is_empty());
+    }
+
+    #[test]
+    fn null_counter_handle_returns_none_and_pending() {
+        unsafe extern "system" fn collect(_: *mut c_void) -> u32 {
+            0
+        }
+        let mut gpu = GpuCollector {
+            pdh_lib: HMODULE::default(),
+            query: std::ptr::dangling_mut::<c_void>(),
+            engine_counter: std::ptr::null_mut(),
+            npu_engine_counter: std::ptr::null_mut(),
+            dedicated_mem_counter: std::ptr::dangling_mut::<c_void>(),
+            shared_mem_counter: std::ptr::dangling_mut::<c_void>(),
+            proc_dedicated_mem_counter: std::ptr::null_mut(),
+            proc_shared_mem_counter: std::ptr::null_mut(),
+            proc_vram_mask: 0,
+            add_counter_fn: None,
+            remove_counter_fn: None,
+            collect_fn: Some(collect),
+            get_arr_fn: None,
+            close_fn: None,
+            primed: true,
+            array_buf: Vec::new(),
+            name_buf: String::new(),
+            name: "Test GPU".to_owned(),
+            dedicated_vram_bytes: 0,
+            adapters: vec![GpuAdapterInfo {
+                luid_high: 0,
+                luid_low: 1,
+                name: "Test GPU".to_owned(),
+                ..Default::default()
+            }],
+            npu_adapters: Vec::new(),
+            nvml: None,
+            nvml_indices: Vec::new(),
+            last_init_attempt: Some(Instant::now()),
+        };
+        assert!(gpu.read_counter_array(std::ptr::null_mut()).is_none());
+        assert!(gpu.sample().pending);
+    }
+
+    #[test]
+    fn all_invalid_engine_instances_mark_sample_pending() {
+        unsafe extern "system" fn collect(_: *mut c_void) -> u32 {
+            0
+        }
+        unsafe extern "system" fn invalid_engine_item(
+            _: *mut c_void,
+            _: u32,
+            buf_size: *mut u32,
+            item_count: *mut u32,
+            buf: *mut PdhFmtCounterValueItemW,
+        ) -> u32 {
+            let needed = size_of::<PdhFmtCounterValueItemW>() as u32;
+            // SAFETY: caller passes valid out pointers and buffer when buf_size >= needed.
+            unsafe {
+                if *buf_size < needed || buf.is_null() {
+                    *buf_size = needed;
+                    return PDH_MORE_DATA;
+                }
+                (*buf).name = std::ptr::null();
+                (*buf).fmt_value = PdhFmtCounterValue {
+                    status: 0,
+                    double_value: 42.0,
+                };
+                *item_count = 1;
+                *buf_size = needed;
+            }
+            0
+        }
+        let handle = std::ptr::dangling_mut::<c_void>();
+        let mut gpu = GpuCollector {
+            pdh_lib: HMODULE::default(),
+            query: handle,
+            engine_counter: handle,
+            npu_engine_counter: std::ptr::null_mut(),
+            dedicated_mem_counter: handle,
+            shared_mem_counter: handle,
+            proc_dedicated_mem_counter: std::ptr::null_mut(),
+            proc_shared_mem_counter: std::ptr::null_mut(),
+            proc_vram_mask: 0,
+            add_counter_fn: None,
+            remove_counter_fn: None,
+            collect_fn: Some(collect),
+            get_arr_fn: Some(invalid_engine_item),
+            close_fn: None,
+            primed: true,
+            array_buf: vec![0u8; 256],
+            name_buf: String::new(),
+            name: "Test GPU".to_owned(),
+            dedicated_vram_bytes: 0,
+            adapters: vec![GpuAdapterInfo {
+                luid_high: 0,
+                luid_low: 1,
+                name: "Test GPU".to_owned(),
+                ..Default::default()
+            }],
+            npu_adapters: Vec::new(),
+            nvml: None,
+            nvml_indices: Vec::new(),
+            last_init_attempt: Some(Instant::now()),
+        };
+        let sample = gpu.sample();
+        assert!(
+            sample.pending,
+            "all-invalid engine items must not publish as valid 0%"
+        );
+    }
+
+    #[test]
+    fn all_invalid_npu_instances_with_valid_gpu_mark_sample_pending() {
+        const VALID_GPU_NAME: [u16; 46] = [
+            b'p' as u16,
+            b'i' as u16,
+            b'd' as u16,
+            b'_' as u16,
+            b'1' as u16,
+            b'_' as u16,
+            b'l' as u16,
+            b'u' as u16,
+            b'i' as u16,
+            b'd' as u16,
+            b'_' as u16,
+            b'0' as u16,
+            b'x' as u16,
+            b'0' as u16,
+            b'_' as u16,
+            b'0' as u16,
+            b'x' as u16,
+            b'1' as u16,
+            b'_' as u16,
+            b'p' as u16,
+            b'h' as u16,
+            b'y' as u16,
+            b's' as u16,
+            b'_' as u16,
+            b'0' as u16,
+            b'_' as u16,
+            b'e' as u16,
+            b'n' as u16,
+            b'g' as u16,
+            b'_' as u16,
+            b'0' as u16,
+            b'_' as u16,
+            b'e' as u16,
+            b'n' as u16,
+            b'g' as u16,
+            b't' as u16,
+            b'y' as u16,
+            b'p' as u16,
+            b'e' as u16,
+            b'_' as u16,
+            b'3' as u16,
+            b'D' as u16,
+            0,
+            0,
+            0,
+            0,
+        ];
+        static NPU_SENTINEL: u8 = 0;
+        let npu_handle = std::ptr::addr_of!(NPU_SENTINEL).cast_mut().cast::<c_void>();
+        unsafe extern "system" fn collect(_: *mut c_void) -> u32 {
+            0
+        }
+        unsafe extern "system" fn gpu_valid_npu_invalid(
+            counter: *mut c_void,
+            _: u32,
+            buf_size: *mut u32,
+            item_count: *mut u32,
+            buf: *mut PdhFmtCounterValueItemW,
+        ) -> u32 {
+            let needed = size_of::<PdhFmtCounterValueItemW>() as u32;
+            // SAFETY: caller passes valid out pointers and buffer when buf_size >= needed.
+            unsafe {
+                if *buf_size < needed || buf.is_null() {
+                    *buf_size = needed;
+                    return PDH_MORE_DATA;
+                }
+                if counter == std::ptr::addr_of!(NPU_SENTINEL).cast_mut().cast::<c_void>() {
+                    (*buf).name = std::ptr::null();
+                    (*buf).fmt_value = PdhFmtCounterValue {
+                        status: 0,
+                        double_value: 0.0,
+                    };
+                } else {
+                    (*buf).name = VALID_GPU_NAME.as_ptr();
+                    (*buf).fmt_value = PdhFmtCounterValue {
+                        status: 0,
+                        double_value: 25.0,
+                    };
+                }
+                *item_count = 1;
+                *buf_size = needed;
+            }
+            0
+        }
+        let handle = std::ptr::dangling_mut::<c_void>();
+        let mut gpu = GpuCollector {
+            pdh_lib: HMODULE::default(),
+            query: handle,
+            engine_counter: handle,
+            npu_engine_counter: npu_handle,
+            dedicated_mem_counter: handle,
+            shared_mem_counter: handle,
+            proc_dedicated_mem_counter: std::ptr::null_mut(),
+            proc_shared_mem_counter: std::ptr::null_mut(),
+            proc_vram_mask: 0,
+            add_counter_fn: None,
+            remove_counter_fn: None,
+            collect_fn: Some(collect),
+            get_arr_fn: Some(gpu_valid_npu_invalid),
+            close_fn: None,
+            primed: true,
+            array_buf: vec![0u8; 256],
+            name_buf: String::new(),
+            name: "Test GPU".to_owned(),
+            dedicated_vram_bytes: 0,
+            adapters: vec![GpuAdapterInfo {
+                luid_high: 0,
+                luid_low: 1,
+                name: "Test GPU".to_owned(),
+                ..Default::default()
+            }],
+            npu_adapters: vec![GpuAdapterInfo {
+                luid_high: 0,
+                luid_low: 2,
+                name: "Test NPU".to_owned(),
+                ..Default::default()
+            }],
+            nvml: None,
+            nvml_indices: Vec::new(),
+            last_init_attempt: Some(Instant::now()),
+        };
+        assert!(
+            gpu.sample().pending,
+            "all-invalid NPU items must mark sample pending even when GPU engine items are valid"
+        );
     }
 }

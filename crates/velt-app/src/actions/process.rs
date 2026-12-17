@@ -867,19 +867,25 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             }
         }
         UiAction::CopyProcessRowPid(pid) => {
+            let byte_unit = app.pill_shared.borrow().settings.byte_unit;
             let detail = app
                 .state
                 .visible_process_items()
                 .into_iter()
                 .find(|item| item.category_header.is_none() && item.row.pid == pid)
-                .map(|item| velt_state::format_process_row_detail(&item.row))
+                .map(|item| {
+                    velt_state::csv::format_process_row_detail_with_unit(&item.row, byte_unit)
+                })
                 .or_else(|| {
                     app.state
                         .latest
                         .as_ref()
                         .and_then(|s| s.processes.iter().find(|p| p.pid == pid))
                         .map(|p| {
-                            velt_state::format_process_row_detail(&velt_state::ProcessRow::from(p))
+                            velt_state::csv::format_process_row_detail_with_unit(
+                                &velt_state::ProcessRow::from(p),
+                                byte_unit,
+                            )
                         })
                 });
             let ok = detail

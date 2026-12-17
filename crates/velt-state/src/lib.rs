@@ -915,6 +915,7 @@ pub struct AppState {
     pub collapsed_tree_pids: HashSet<(u32, i64)>,
     pub cpu_history: RingBuffer<60>,
     pub kernel_cpu_history: RingBuffer<60>,
+    last_cpu_utility_mode: Option<bool>,
     /// One-second buckets in processor-group order; storage changes only with core count.
     pub per_core_cpu_history: Vec<RingBuffer<60>>,
     pub mem_history: RingBuffer<60>,
@@ -969,6 +970,7 @@ impl AppState {
             collapsed_tree_pids: HashSet::new(),
             cpu_history: RingBuffer::new(),
             kernel_cpu_history: RingBuffer::new(),
+            last_cpu_utility_mode: None,
             per_core_cpu_history: Vec::new(),
             mem_history: RingBuffer::new(),
             disk_history: RingBuffer::new(),
@@ -1391,6 +1393,20 @@ impl AppState {
             };
             let now = snapshot.timestamp_ms;
             if let Some(cpu) = summary.cpu_rate() {
+                let next_cpu_mode = match summary.cpu_source {
+                    velt_core::CpuSource::PdhUtility => Some(true),
+                    velt_core::CpuSource::PdhTime | velt_core::CpuSource::NtFallback => Some(false),
+                    velt_core::CpuSource::Pending => None,
+                };
+                if let (Some(prev), Some(next)) = (self.last_cpu_utility_mode, next_cpu_mode)
+                    && prev != next
+                {
+                    // Avoid mixing Utility and Time/NT utilization scales in a single curve.
+                    self.cpu_history = RingBuffer::new();
+                }
+                if next_cpu_mode.is_some() {
+                    self.last_cpu_utility_mode = next_cpu_mode;
+                }
                 self.cpu_history.push_at(now, cpu, false);
                 let cpu_time = summary.cpu_time_rate().unwrap_or(cpu);
                 let kernel_sum: f32 = snapshot.processes.iter().map(|p| p.kernel_percent).sum();
@@ -1413,6 +1429,7 @@ impl AppState {
                 self.cpu_history = RingBuffer::new();
                 self.kernel_cpu_history = RingBuffer::new();
                 self.per_core_cpu_history.clear();
+                self.last_cpu_utility_mode = None;
             }
             self.mem_history.push_at(now, memory_percent, false);
             if summary.disk_throughput_available {

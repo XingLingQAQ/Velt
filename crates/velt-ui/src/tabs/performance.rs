@@ -567,12 +567,31 @@ impl VeltUi {
                             },
                             |cpu| fmt_pct0(cpu as f64),
                         ),
-                        format!(
-                            "{:.2} GHz · {}{}",
-                            Fixed::new(s.cpu_mhz as f64 / 1000.0),
-                            s.logical_cpus,
-                            velt_core::i18n::strings().ui_performance.cores_suffix
-                        ),
+                        {
+                            let p = &velt_core::i18n::strings().ui_performance;
+                            let src_lbl = match s.cpu_source {
+                                velt_core::CpuSource::PdhUtility => p.cpu_source_utility,
+                                velt_core::CpuSource::PdhTime => p.cpu_source_time,
+                                velt_core::CpuSource::NtFallback => p.cpu_source_nt,
+                                velt_core::CpuSource::Pending => "",
+                            };
+                            let freq = if s.cpu_mhz == 0 {
+                                "—".to_owned()
+                            } else if s.cpu_mhz_is_live {
+                                format!("{:.2} GHz", Fixed::new(s.cpu_mhz as f64 / 1000.0))
+                            } else {
+                                format!(
+                                    "{}{:.2} GHz",
+                                    p.base_freq_prefix,
+                                    Fixed::new(s.cpu_mhz as f64 / 1000.0)
+                                )
+                            };
+                            if src_lbl.is_empty() {
+                                format!("{freq} · {}{}", s.logical_cpus, p.cores_suffix)
+                            } else {
+                                format!("{freq} · {src_lbl} · {}{}", s.logical_cpus, p.cores_suffix)
+                            }
+                        },
                         fmt_pct0(mem_pct),
                         fmt_mem_pair(s.memory_used_bytes, s.memory_total_bytes, self.byte_unit),
                         if s.disk_throughput_available {
@@ -896,23 +915,26 @@ impl VeltUi {
                                 .to_owned()
                         });
                     let stats = if let Some(x) = s {
+                        let p = &velt_core::i18n::strings().ui_performance;
+                        let freq_val = if x.cpu_mhz == 0 {
+                            "—".to_owned()
+                        } else if x.cpu_mhz_is_live {
+                            format!("{:.2} GHz", Fixed::new(x.cpu_mhz as f64 / 1000.0))
+                        } else {
+                            format!(
+                                "{}{:.2} GHz",
+                                p.base_freq_prefix,
+                                Fixed::new(x.cpu_mhz as f64 / 1000.0)
+                            )
+                        };
                         [
+                            (p.stat_est_freq, freq_val),
                             (
-                                velt_core::i18n::strings().ui_performance.stat_est_freq,
-                                format!("{:.2} GHz", Fixed::new(x.cpu_mhz as f64 / 1000.0)),
-                            ),
-                            (
-                                velt_core::i18n::strings().ui_performance.stat_procs_threads,
+                                p.stat_procs_threads,
                                 format!("{} / {}", x.process_count, x.thread_count),
                             ),
-                            (
-                                velt_core::i18n::strings().ui_performance.stat_handles,
-                                fmt_count(x.handle_count as usize, ""),
-                            ),
-                            (
-                                velt_core::i18n::strings().ui_performance.stat_uptime,
-                                format_uptime(x.uptime_secs),
-                            ),
+                            (p.stat_handles, fmt_count(x.handle_count as usize, "")),
+                            (p.stat_uptime, format_uptime(x.uptime_secs)),
                         ]
                     } else {
                         {
@@ -933,11 +955,9 @@ impl VeltUi {
                     let title = s
                         .map(|x| {
                             format!(
-                                "{}{:.2} GB",
+                                "{}{}",
                                 velt_core::i18n::strings().ui_performance.mem_header_prefix,
-                                Fixed::new(
-                                    x.memory_total_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
-                                )
+                                format_mem_unit(x.memory_total_bytes, self.byte_unit)
                             )
                         })
                         .unwrap_or_else(|| {
@@ -1432,16 +1452,52 @@ impl VeltUi {
                     let meta_x = track_r.x + track_r.w + 12.0;
                     let meta_w = (px + pw - meta_x).max(0.0);
                     if meta_w >= 140.0 {
-                        let ghz = s.map_or(0.0, |x| x.cpu_mhz as f64 / 1000.0);
-                        let meta_txt = format_text(
-                            &mut self.fmt_buf,
-                            format_args!(
-                                "{}{:.2} GHz · {}",
-                                velt_core::i18n::strings().ui_performance.est_freq_prefix,
-                                Fixed::new(ghz),
-                                cpu_isa_label()
-                            ),
-                        );
+                        let (mhz, is_live, src) = s
+                            .map_or((0u32, false, velt_core::CpuSource::Pending), |x| {
+                                (x.cpu_mhz, x.cpu_mhz_is_live, x.cpu_source)
+                            });
+                        let src_lbl = match src {
+                            velt_core::CpuSource::PdhUtility => p.cpu_source_utility,
+                            velt_core::CpuSource::PdhTime => p.cpu_source_time,
+                            velt_core::CpuSource::NtFallback => p.cpu_source_nt,
+                            velt_core::CpuSource::Pending => "",
+                        };
+                        let freq_prefix = if is_live {
+                            p.est_freq_prefix
+                        } else {
+                            p.base_freq_prefix
+                        };
+                        let meta_txt = if mhz == 0 {
+                            if src_lbl.is_empty() {
+                                format_text(
+                                    &mut self.fmt_buf,
+                                    format_args!("— · {}", cpu_isa_label()),
+                                )
+                            } else {
+                                format_text(
+                                    &mut self.fmt_buf,
+                                    format_args!("— · {src_lbl} · {}", cpu_isa_label()),
+                                )
+                            }
+                        } else if src_lbl.is_empty() {
+                            format_text(
+                                &mut self.fmt_buf,
+                                format_args!(
+                                    "{freq_prefix}{:.2} GHz · {}",
+                                    Fixed::new(mhz as f64 / 1000.0),
+                                    cpu_isa_label()
+                                ),
+                            )
+                        } else {
+                            format_text(
+                                &mut self.fmt_buf,
+                                format_args!(
+                                    "{freq_prefix}{:.2} GHz · {src_lbl} · {}",
+                                    Fixed::new(mhz as f64 / 1000.0),
+                                    cpu_isa_label()
+                                ),
+                            )
+                        };
                         self.painter.draw_text(
                             meta_txt,
                             Rect::new(meta_x, track_r.y, meta_w, track_r.h),

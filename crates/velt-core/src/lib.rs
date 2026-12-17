@@ -490,6 +490,9 @@ pub struct SystemSummary {
     pub net_tx_bytes_per_sec: u64,
     pub cpu_name: String,
     pub cpu_mhz: u32,
+    /// True when `cpu_mhz` came from a valid live `% Processor Performance` reading;
+    /// false when it is the static registry base clock or unavailable.
+    pub cpu_mhz_is_live: bool,
     pub net_adapter_name: String,
     pub net_adapters: Vec<NetworkAdapterSample>,
     pub active_net_adapter_luid: Option<u64>,
@@ -521,17 +524,13 @@ impl SystemSummary {
             .then_some(self.total_cpu_percent)
     }
 
-    /// Time-basis total CPU utilization (`% Processor Time` or NT fallback), falling back to
-    /// `total_cpu_percent` when `cpu_time_percent` is absent.
+    /// Time-basis total CPU utilization (`% Processor Time` or NT fallback).
+    /// Returns `None` when absent rather than silently substituting Utility.
     pub fn cpu_time_rate(&self) -> Option<f32> {
         if self.telemetry_pending || self.cpu_pending {
             return None;
         }
-        self.cpu_time_percent.filter(|v| v.is_finite()).or_else(|| {
-            self.total_cpu_percent
-                .is_finite()
-                .then_some(self.total_cpu_percent)
-        })
+        self.cpu_time_percent.filter(|v| v.is_finite())
     }
 
     pub fn network_availability_for(&self, luid: Option<u64>) -> NetworkAvailability {
@@ -1039,6 +1038,7 @@ impl SystemCollector {
                 percent: fallback_cpu,
                 time_percent: fallback_cpu,
                 live_mhz: self.cpu_mhz,
+                cpu_mhz_is_live: false,
                 source: if fallback_cpu.is_some() {
                     CpuSource::NtFallback
                 } else {
@@ -1139,6 +1139,7 @@ impl SystemCollector {
             net_tx_bytes_per_sec,
             cpu_name: self.cpu_name.clone(),
             cpu_mhz: cpu_sample.live_mhz,
+            cpu_mhz_is_live: cpu_sample.cpu_mhz_is_live,
             net_adapter_name,
             net_adapters,
             active_net_adapter_luid: self.selected_net_adapter,

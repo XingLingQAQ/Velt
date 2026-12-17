@@ -517,7 +517,17 @@ impl VeltUi {
                             || sperf.pending_sample.to_owned(),
                             |cpu| format!("{:.1}%", Fixed::new(cpu)),
                         ),
-                        format!("{:.2} GHz", Fixed::new(s.cpu_mhz as f64 / 1000.0)),
+                        if s.cpu_mhz == 0 {
+                            "—".to_owned()
+                        } else if s.cpu_mhz_is_live {
+                            format!("{:.2} GHz", Fixed::new(s.cpu_mhz as f64 / 1000.0))
+                        } else {
+                            format!(
+                                "{}{:.2} GHz",
+                                sperf.base_freq_prefix,
+                                Fixed::new(s.cpu_mhz as f64 / 1000.0)
+                            )
+                        },
                         format_mem_unit(s.memory_used_bytes, self.byte_unit),
                         format!(
                             "/ {}",
@@ -700,7 +710,7 @@ impl VeltUi {
             let bar_c = if i == 3 {
                 mcol
             } else {
-                widgets::threshold_metric_color(&t, anim_pct, mcol)
+                widgets::threshold_metric_color_for(&t, mkind, anim_pct, mcol)
             };
             widgets::draw_progress_bar(
                 &self.painter,

@@ -1647,6 +1647,22 @@ fn tray_bar_rows(size: usize, percent: f32) -> u32 {
     (((percent.clamp(0.0, 100.0) / 100.0) * span as f32).round() as u32).max(scale as u32)
 }
 
+static TRAY_CPU_ALERT_THRESHOLD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(80);
+
+/// Configures the CPU% threshold at which the dynamic tray icon switches to the high-load color.
+pub fn set_tray_cpu_alert_threshold(pct: u8) {
+    TRAY_CPU_ALERT_THRESHOLD.store(pct.clamp(50, 99), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Returns the configured CPU% threshold for the dynamic tray icon high-load color.
+pub fn tray_cpu_alert_threshold() -> u8 {
+    TRAY_CPU_ALERT_THRESHOLD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn tray_icon_high_cpu(cpu_pct: f32) -> bool {
+    cpu_pct >= f32::from(tray_cpu_alert_threshold())
+}
+
 /// Renders 32bpp BGRA pixels for a `size x size` (`16` or `32`) dynamic tray icon.
 pub fn render_tray_icon_pixels(
     size: usize,
@@ -1654,6 +1670,19 @@ pub fn render_tray_icon_pixels(
     cpu_pct: f32,
     mem_pct: f32,
     spark_history: &[f32],
+) -> Vec<u32> {
+    let threshold = TRAY_CPU_ALERT_THRESHOLD.load(std::sync::atomic::Ordering::Relaxed);
+    render_tray_icon_pixels_with_threshold(size, style, cpu_pct, mem_pct, spark_history, threshold)
+}
+
+/// Renders 32bpp BGRA pixels for a dynamic tray icon with an explicit high-load CPU threshold.
+pub fn render_tray_icon_pixels_with_threshold(
+    size: usize,
+    style: TrayIconStyle,
+    cpu_pct: f32,
+    mem_pct: f32,
+    spark_history: &[f32],
+    cpu_alert_threshold: u8,
 ) -> Vec<u32> {
     let s = size.max(16);
     let scale = (s / 16).max(1);
@@ -1684,7 +1713,7 @@ pub fn render_tray_icon_pixels(
         }
     }
 
-    let high_load = cpu_pct >= 80.0;
+    let high_load = cpu_pct >= cpu_alert_threshold.clamp(50, 99) as f32;
     let primary_col = if high_load {
         TRAY_AMBER_COLOR
     } else {
@@ -1936,7 +1965,7 @@ pub fn update_tray_icon_metrics(
         mem_pct.round() as u32,
         tray_bar_rows(icon_size, cpu_pct),
         tray_bar_rows(icon_size, mem_pct),
-        cpu_pct >= 80.0,
+        tray_icon_high_cpu(cpu_pct),
         spark_heights,
         anomaly_count,
     );
@@ -3820,5 +3849,17 @@ mod tests {
         let num_hi = render_tray_icon_pixels(16, TrayIconStyle::Number, 92.0, 40.0, &[]);
         assert!(num_hi.contains(&TRAY_AMBER_COLOR));
         assert!(num_hi.contains(&0xFFFF_FFFF));
+    }
+
+    #[test]
+    fn tray_icon_high_cpu_tracks_configured_threshold() {
+        let prev = tray_cpu_alert_threshold();
+        set_tray_cpu_alert_threshold(65);
+        assert!(tray_icon_high_cpu(65.0));
+        assert!(!tray_icon_high_cpu(64.9));
+        set_tray_cpu_alert_threshold(90);
+        assert!(!tray_icon_high_cpu(80.0));
+        assert!(tray_icon_high_cpu(90.0));
+        set_tray_cpu_alert_threshold(prev);
     }
 }

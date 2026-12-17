@@ -30,6 +30,9 @@ pub struct CpuSample {
     /// per-process and kernel CPU basis even when `percent` uses `% Processor Utility`.
     pub time_percent: Option<f32>,
     pub live_mhz: u32,
+    /// True when `live_mhz` came from a valid live `% Processor Performance` reading;
+    /// false when it fell back to the static registry base clock (`base_mhz`).
+    pub cpu_mhz_is_live: bool,
     pub source: CpuSource,
 }
 
@@ -57,6 +60,7 @@ impl CpuPdhState {
         time_pdh: Option<f32>,
         fallback_pct: Option<f32>,
         live_mhz: u32,
+        cpu_mhz_is_live: bool,
     ) -> CpuSample {
         let nt_clamped = fallback_pct
             .filter(|v| v.is_finite())
@@ -75,6 +79,7 @@ impl CpuPdhState {
                 percent: Some(pct),
                 time_percent,
                 live_mhz,
+                cpu_mhz_is_live,
                 source,
             };
         }
@@ -89,12 +94,13 @@ impl CpuPdhState {
         {
             let time_percent = match self.last_valid_source {
                 CpuSource::PdhTime => Some(held),
-                _ => self.last_valid_time_pct.or(nt_clamped),
+                _ => time_pdh.or(self.last_valid_time_pct).or(nt_clamped),
             };
             return CpuSample {
                 percent: Some(held),
                 time_percent,
                 live_mhz,
+                cpu_mhz_is_live,
                 source: self.last_valid_source,
             };
         }
@@ -104,6 +110,7 @@ impl CpuPdhState {
                 percent: Some(nt),
                 time_percent: Some(nt),
                 live_mhz,
+                cpu_mhz_is_live,
                 source: CpuSource::NtFallback,
             }
         } else {
@@ -111,6 +118,7 @@ impl CpuPdhState {
                 percent: None,
                 time_percent: None,
                 live_mhz,
+                cpu_mhz_is_live,
                 source: CpuSource::Pending,
             }
         }
@@ -299,7 +307,8 @@ impl CpuCollector {
         let missing_required = self.collect_fn.is_none()
             || self.get_val_fn.is_none()
             || self.query.is_null()
-            || active_counter_missing;
+            || active_counter_missing
+            || self.perf_counter.is_null();
         if missing_required
             && self
                 .last_init_attempt
@@ -315,6 +324,7 @@ impl CpuCollector {
                         percent: Some(clamped),
                         time_percent: Some(clamped),
                         live_mhz: base_mhz,
+                        cpu_mhz_is_live: false,
                         source: CpuSource::NtFallback,
                     }
                 }
@@ -322,6 +332,7 @@ impl CpuCollector {
                     percent: None,
                     time_percent: None,
                     live_mhz: base_mhz,
+                    cpu_mhz_is_live: false,
                     source: CpuSource::Pending,
                 },
             };
@@ -334,6 +345,7 @@ impl CpuCollector {
                         percent: Some(clamped),
                         time_percent: Some(clamped),
                         live_mhz: base_mhz,
+                        cpu_mhz_is_live: false,
                         source: CpuSource::NtFallback,
                     }
                 }
@@ -341,6 +353,7 @@ impl CpuCollector {
                     percent: None,
                     time_percent: None,
                     live_mhz: base_mhz,
+                    cpu_mhz_is_live: false,
                     source: CpuSource::Pending,
                 },
             };
@@ -348,11 +361,15 @@ impl CpuCollector {
         // SAFETY: query and counters are open PDH handles owned by CpuCollector.
         if unsafe { collect(self.query) } != 0 {
             self.primed = false;
-            return self.pdh_state.resolve(None, None, fallback_pct, base_mhz);
+            return self
+                .pdh_state
+                .resolve(None, None, fallback_pct, base_mhz, false);
         }
         if !self.primed {
             self.primed = true;
-            return self.pdh_state.resolve(None, None, fallback_pct, base_mhz);
+            return self
+                .pdh_state
+                .resolve(None, None, fallback_pct, base_mhz, false);
         }
 
         const PDH_FMT_DOUBLE: u32 = 0x0000_0200;
@@ -388,7 +405,7 @@ impl CpuCollector {
             time_pct.map(|v| (v, CpuSource::PdhTime))
         };
 
-        let live_mhz = if !self.perf_counter.is_null() {
+        let (live_mhz, cpu_mhz_is_live) = if !self.perf_counter.is_null() {
             let mut perf_val = PdhFmtCounterValue::default();
             // SAFETY: perf_val is writable PdhFmtCounterValue.
             let perf_ok = unsafe {
@@ -401,16 +418,21 @@ impl CpuCollector {
             } == 0
                 && is_valid_pdh_status(perf_val.status);
             if perf_ok {
-                compute_live_mhz(base_mhz, perf_val.double_value)
+                compute_live_mhz_checked(base_mhz, perf_val.double_value)
             } else {
-                base_mhz
+                (base_mhz, false)
             }
         } else {
-            base_mhz
+            (base_mhz, false)
         };
 
-        self.pdh_state
-            .resolve(preferred_pdh, time_pct, fallback_pct, live_mhz)
+        self.pdh_state.resolve(
+            preferred_pdh,
+            time_pct,
+            fallback_pct,
+            live_mhz,
+            cpu_mhz_is_live,
+        )
     }
 }
 
@@ -467,13 +489,27 @@ pub(crate) fn clamp_cpu_utility(utility_percent: f64) -> Option<f32> {
     validate_cpu_utility(utility_percent)
 }
 
-pub(crate) fn compute_live_mhz(base_mhz: u32, perf_percent: f64) -> u32 {
+/// Computes live MHz from `base_mhz * (% Processor Performance / 100)` without capping
+/// `% Processor Performance` at 100%. Returns `(base_mhz, false)` if the result is unavailable,
+/// non-finite, non-positive, or out of `u32` range.
+pub(crate) fn compute_live_mhz_checked(base_mhz: u32, perf_percent: f64) -> (u32, bool) {
     if base_mhz == 0 || !perf_percent.is_finite() || perf_percent <= 0.0 {
-        return base_mhz;
+        return (base_mhz, false);
     }
-    ((base_mhz as f64) * (perf_percent / 100.0))
-        .round()
-        .clamp(1.0, u32::MAX as f64) as u32
+    let scaled = (base_mhz as f64) * (perf_percent / 100.0);
+    if !scaled.is_finite() || scaled <= 0.0 {
+        return (base_mhz, false);
+    }
+    let rounded = scaled.round();
+    if !(1.0..=u32::MAX as f64).contains(&rounded) {
+        return (base_mhz, false);
+    }
+    (rounded as u32, true)
+}
+
+#[cfg(test)]
+pub(crate) fn compute_live_mhz(base_mhz: u32, perf_percent: f64) -> u32 {
+    compute_live_mhz_checked(base_mhz, perf_percent).0
 }
 
 pub(crate) fn cpu_percent_from_system_times(prev: (u64, u64, u64), curr: (u64, u64, u64)) -> f32 {
@@ -601,6 +637,7 @@ mod tests {
                 percent: Some(100.0),
                 time_percent: Some(100.0),
                 live_mhz: 4500,
+                cpu_mhz_is_live: true,
                 source: CpuSource::PdhTime,
             }
         );
@@ -612,6 +649,7 @@ mod tests {
                 percent: Some(100.0),
                 time_percent: Some(100.0),
                 live_mhz: 3000,
+                cpu_mhz_is_live: false,
                 source: CpuSource::PdhTime,
             }
         );
@@ -621,6 +659,7 @@ mod tests {
                 percent: Some(100.0),
                 time_percent: Some(100.0),
                 live_mhz: 4500,
+                cpu_mhz_is_live: true,
                 source: CpuSource::PdhTime,
             }
         );
@@ -635,6 +674,7 @@ mod tests {
                 percent: Some(100.0),
                 time_percent: Some(100.0),
                 live_mhz: 3000,
+                cpu_mhz_is_live: false,
                 source: CpuSource::PdhTime,
             }
         );
@@ -645,6 +685,7 @@ mod tests {
                 percent: Some(100.0),
                 time_percent: Some(100.0),
                 live_mhz: 3000,
+                cpu_mhz_is_live: false,
                 source: CpuSource::PdhTime,
             }
         );
@@ -655,6 +696,7 @@ mod tests {
                 percent: Some(15.0),
                 time_percent: Some(15.0),
                 live_mhz: 3000,
+                cpu_mhz_is_live: false,
                 source: CpuSource::NtFallback,
             }
         );
@@ -666,6 +708,7 @@ mod tests {
                 percent: Some(18.0),
                 time_percent: Some(18.0),
                 live_mhz: 3000,
+                cpu_mhz_is_live: false,
                 source: CpuSource::NtFallback,
             }
         );
@@ -676,6 +719,7 @@ mod tests {
                 percent: Some(100.0),
                 time_percent: Some(100.0),
                 live_mhz: 4500,
+                cpu_mhz_is_live: true,
                 source: CpuSource::PdhTime,
             }
         );
@@ -736,6 +780,7 @@ mod tests {
                 percent: Some(100.0),
                 time_percent: Some(42.0),
                 live_mhz: 3600,
+                cpu_mhz_is_live: true,
                 source: CpuSource::PdhUtility,
             }
         );
@@ -746,11 +791,12 @@ mod tests {
         let mut state = CpuPdhState::default();
         // Cold start without PDH or NT -> Pending.
         assert_eq!(
-            state.resolve(None, None, None, 2400),
+            state.resolve(None, None, None, 2400, false),
             CpuSample {
                 percent: None,
                 time_percent: None,
                 live_mhz: 2400,
+                cpu_mhz_is_live: false,
                 source: CpuSource::Pending,
             }
         );
@@ -760,41 +806,47 @@ mod tests {
                 Some((42.5, CpuSource::PdhUtility)),
                 Some(28.0),
                 Some(30.0),
-                3200
+                3200,
+                true,
             ),
             CpuSample {
                 percent: Some(42.5),
                 time_percent: Some(28.0),
                 live_mhz: 3200,
+                cpu_mhz_is_live: true,
                 source: CpuSource::PdhUtility,
             }
         );
-        // 1st and 2nd transient failures hold 42.5% PdhUtility instead of jumping to 30% NT.
+        // 1st transient failure prefers fresh live time_pdh over stale held time_percent.
         assert_eq!(
-            state.resolve(None, None, Some(30.0), 3200),
+            state.resolve(None, Some(29.5), Some(30.0), 3200, false),
+            CpuSample {
+                percent: Some(42.5),
+                time_percent: Some(29.5),
+                live_mhz: 3200,
+                cpu_mhz_is_live: false,
+                source: CpuSource::PdhUtility,
+            }
+        );
+        // 2nd transient failure without live time_pdh holds previous time_percent (28.0).
+        assert_eq!(
+            state.resolve(None, None, Some(31.0), 3200, false),
             CpuSample {
                 percent: Some(42.5),
                 time_percent: Some(28.0),
                 live_mhz: 3200,
-                source: CpuSource::PdhUtility,
-            }
-        );
-        assert_eq!(
-            state.resolve(None, None, Some(31.0), 3200),
-            CpuSample {
-                percent: Some(42.5),
-                time_percent: Some(28.0),
-                live_mhz: 3200,
+                cpu_mhz_is_live: false,
                 source: CpuSource::PdhUtility,
             }
         );
         // 3rd consecutive failure transitions to NT fallback.
         assert_eq!(
-            state.resolve(None, None, Some(32.0), 3200),
+            state.resolve(None, None, Some(32.0), 3200, false),
             CpuSample {
                 percent: Some(32.0),
                 time_percent: Some(32.0),
                 live_mhz: 3200,
+                cpu_mhz_is_live: false,
                 source: CpuSource::NtFallback,
             }
         );
@@ -804,24 +856,36 @@ mod tests {
                 Some((55.0, CpuSource::PdhUtility)),
                 Some(35.0),
                 Some(33.0),
-                3500
+                3500,
+                true,
             ),
             CpuSample {
                 percent: Some(55.0),
                 time_percent: Some(35.0),
                 live_mhz: 3500,
+                cpu_mhz_is_live: true,
                 source: CpuSource::PdhUtility,
             }
         );
         assert_eq!(
-            state.resolve(None, None, Some(34.0), 3500),
+            state.resolve(None, None, Some(34.0), 3500, false),
             CpuSample {
                 percent: Some(55.0),
                 time_percent: Some(35.0),
                 live_mhz: 3500,
+                cpu_mhz_is_live: false,
                 source: CpuSource::PdhUtility,
             }
         );
+
+        // Live frequency checked helper (Issue #31):
+        assert_eq!(compute_live_mhz_checked(3200, 170.0), (5440, true));
+        assert_eq!(compute_live_mhz_checked(3200, f64::NAN), (3200, false));
+        assert_eq!(compute_live_mhz_checked(3200, f64::INFINITY), (3200, false));
+        assert_eq!(compute_live_mhz_checked(3200, -10.0), (3200, false));
+        assert_eq!(compute_live_mhz_checked(3200, 0.0), (3200, false));
+        assert_eq!(compute_live_mhz_checked(0, 150.0), (0, false));
+        assert_eq!(compute_live_mhz_checked(3200, 1e12), (3200, false));
 
         // Validation boundaries:
         assert_eq!(validate_cpu_utility(-0.4), Some(0.0));
@@ -833,6 +897,33 @@ mod tests {
         assert_eq!(validate_cpu_time(104.5), Some(100.0));
         assert_eq!(validate_cpu_time(105.1), None);
         assert_eq!(validate_cpu_time(f64::INFINITY), None);
+    }
+
+    #[test]
+    fn missing_perf_counter_triggers_reinit_after_backoff() {
+        let handle = std::ptr::dangling_mut::<c_void>();
+        let mut cpu = CpuCollector {
+            pdh_lib: HMODULE::default(),
+            query: handle,
+            time_counter: handle,
+            utility_counter: handle,
+            perf_counter: std::ptr::null_mut(),
+            use_utility: false,
+            collect_fn: None,
+            get_val_fn: None,
+            close_fn: None,
+            primed: true,
+            pdh_state: CpuPdhState::default(),
+            last_init_attempt: Some(Instant::now() - PDH_REINIT_BACKOFF - Duration::from_secs(1)),
+        };
+        let before = cpu.last_init_attempt;
+        let sample = cpu.sample(3000, Some(20.0));
+        assert_ne!(cpu.last_init_attempt, before);
+        assert_eq!(sample.percent, Some(20.0).or(sample.percent));
+        // If PDH is unavailable in test env, frequency must remain marked non-live.
+        if cpu.perf_counter.is_null() {
+            assert!(!sample.cpu_mhz_is_live);
+        }
     }
 
     #[test]

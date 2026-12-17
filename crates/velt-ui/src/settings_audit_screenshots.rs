@@ -82,6 +82,7 @@ fn build_realistic_state() -> AppState {
                 net_tx_bytes_per_sec: 241_664,   // ~236 KB/s
                 cpu_name: "示例处理器 · 16 核心".to_owned(),
                 cpu_mhz: 4300,
+                cpu_mhz_is_live: true,
                 net_adapter_name: "示例以太网适配器".to_owned(),
                 net_adapters: Vec::new(),
                 active_net_adapter_luid: None,

@@ -68,14 +68,21 @@ fn format_rate_mb_s(bps: u64) -> String {
 }
 
 pub fn format_process_row_detail(row: &ProcessRow) -> String {
+    format_process_row_detail_with_unit(row, velt_core::ByteUnit::Legacy)
+}
+
+pub fn format_process_row_detail_with_unit(row: &ProcessRow, unit: velt_core::ByteUnit) -> String {
     let i18n = velt_core::i18n::strings();
     let s = &i18n.state;
     let status = row.status_label().unwrap_or(i18n.common.running);
-    let mem_mb = row.memory_bytes as f64 / (1024.0 * 1024.0);
-    let disk_mb = row.disk_bytes_per_sec as f64 / (1024.0 * 1024.0);
-    let net_mb = row.net_bps as f64 / (1024.0 * 1024.0);
+    let mut mem = String::with_capacity(16);
+    velt_core::write_mem_unit(&mut mem, row.memory_bytes, unit);
+    let mut disk = String::with_capacity(16);
+    velt_core::write_rate_unit(&mut disk, row.disk_bytes_per_sec, unit);
+    let mut net = String::with_capacity(16);
+    velt_core::write_rate_unit(&mut net, row.net_bps, unit);
     format!(
-        "{}\tPID: {}\t{}: {}\tCPU: {:.1}%\tGPU: {:.1}%\t{}: {:.1} MB\t{}: {:.2} MB/s\t{}: {:.2} MB/s\t{}: {}\t{}: {}",
+        "{}\tPID: {}\t{}: {}\tCPU: {:.1}%\tGPU: {:.1}%\t{}: {}\t{}: {}\t{}: {}\t{}: {}\t{}: {}",
         row.name,
         row.pid,
         s.csv_col_status,
@@ -83,11 +90,11 @@ pub fn format_process_row_detail(row: &ProcessRow) -> String {
         Fixed::new(row.cpu_percent),
         Fixed::new(row.gpu_percent),
         s.csv_col_memory,
-        Fixed::new(mem_mb),
+        mem,
         s.csv_col_disk,
-        Fixed::new(disk_mb),
+        disk,
         s.csv_col_network,
-        Fixed::new(net_mb),
+        net,
         s.csv_col_threads,
         row.threads,
         s.csv_col_handles,
@@ -392,5 +399,20 @@ mod formula_tests {
         let mut out = String::new();
         write_csv_field(&mut out, "=HYPERLINK(\"x\",\"y\")");
         assert_eq!(out, "\"'=HYPERLINK(\"\"x\"\",\"\"y\"\")\"");
+    }
+
+    #[test]
+    fn format_process_row_detail_respects_byte_unit() {
+        let mut row = ProcessRow::empty_header();
+        row.name = "demo.exe".into();
+        row.pid = 42;
+        row.memory_bytes = 100 * 1024 * 1024;
+        row.disk_bytes_per_sec = 10 * 1024 * 1024;
+        row.net_bps = 2 * 1024 * 1024;
+        let iec = format_process_row_detail_with_unit(&row, velt_core::ByteUnit::BinaryIec);
+        let si = format_process_row_detail_with_unit(&row, velt_core::ByteUnit::DecimalSi);
+        assert!(iec.contains("MiB"), "expected MiB in {iec}");
+        assert!(si.contains("MB"), "expected MB in {si}");
+        assert!(!si.contains("MiB"), "did not expect MiB in {si}");
     }
 }

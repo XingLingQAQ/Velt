@@ -2645,6 +2645,8 @@ impl VeltApp {
             }
             let cpu_use_utility = self.pill_shared.borrow().settings.cpu_use_utility;
             loop_handle.set_cpu_use_utility(cpu_use_utility);
+            let extra_cols_mask = self.pill_shared.borrow().settings.proc_extra_cols;
+            loop_handle.set_extra_cols_mask(extra_cols_mask);
             self.collector = Some(loop_handle);
         }
     }
@@ -3584,9 +3586,17 @@ impl WindowHandler for VeltApp {
                     .set_enabled(settings_copy.leak_detection_enabled);
                 self.state
                     .leak_detector
+                    .set_cpu_alert_threshold(settings_copy.cpu_alert_threshold);
+                self.state
+                    .leak_detector
                     .set_ignored_names(settings_copy.leak_ignored_processes.clone());
                 self.state
                     .select_net_adapter(settings_copy.selected_net_adapter_luid);
+                velt_ui::set_alert_thresholds(
+                    settings_copy.cpu_alert_threshold,
+                    settings_copy.mem_alert_threshold,
+                );
+                velt_win32::set_tray_cpu_alert_threshold(settings_copy.cpu_alert_threshold);
                 ui.close_behavior = settings_copy.close_behavior;
                 ui.esc_closes_window = settings_copy.esc_closes_window;
                 ui.always_on_top = settings_copy.always_on_top;

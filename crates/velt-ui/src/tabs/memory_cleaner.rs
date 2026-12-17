@@ -548,7 +548,7 @@ impl VeltUi {
 
     pub(crate) fn draw_clean_progress_bar(&self, x: f32, y: f32, w: f32, h: f32, pct: f32) {
         let t = self.theme;
-        let color = widgets::threshold_metric_color(&t, pct, t.accent);
+        let color = widgets::threshold_mem_color(&t, pct, t.accent);
         widgets::draw_progress_bar(
             &self.painter,
             &t,

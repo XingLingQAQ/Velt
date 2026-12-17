@@ -3287,3 +3287,37 @@ fn disk_drive_letter_change_across_empty_frame_preserves_selection_and_history()
         Some(3)
     );
 }
+
+#[test]
+fn cpu_history_resets_when_switching_between_utility_and_time_sources() {
+    let mut state = AppState::new();
+    let make_snap = |ts: u64, pct: f32, source: velt_core::CpuSource| {
+        Arc::new(SystemSnapshot {
+            timestamp_ms: ts,
+            summary: SystemSummary {
+                telemetry_pending: false,
+                cpu_pending: false,
+                cpu_source: source,
+                total_cpu_percent: pct,
+                cpu_time_percent: Some(pct),
+                ..SystemSummary::default()
+            },
+            processes: Vec::new(),
+            ports: Vec::new(),
+        })
+    };
+
+    state.apply_snapshot(make_snap(1_000, 40.0, velt_core::CpuSource::PdhUtility));
+    state.apply_snapshot(make_snap(2_000, 50.0, velt_core::CpuSource::PdhUtility));
+    assert_eq!(state.cpu_history.len(), 2);
+
+    // Switching from Utility to Time resets cpu_history so scales are not mixed.
+    state.apply_snapshot(make_snap(3_000, 30.0, velt_core::CpuSource::PdhTime));
+    assert_eq!(state.cpu_history.len(), 1);
+    assert_eq!(state.cpu_history.latest(), 30.0);
+
+    // Switching back from Time to Utility resets again.
+    state.apply_snapshot(make_snap(4_000, 55.0, velt_core::CpuSource::PdhUtility));
+    assert_eq!(state.cpu_history.len(), 1);
+    assert_eq!(state.cpu_history.latest(), 55.0);
+}

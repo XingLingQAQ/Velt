@@ -425,16 +425,15 @@ impl VeltUi {
                 ),
             )
         } else {
-            format_text(
-                &mut tbuf,
-                format_args!(
-                    "{}{:.2} MB/s  ·  {}{:.2} MB/s",
-                    his.stats_avg,
-                    Fixed::new(avg_v),
-                    his.stats_peak,
-                    Fixed::new(max_v)
-                ),
-            )
+            let avg_bps = (avg_v.max(0.0) * 1024.0 * 1024.0) as u64;
+            let max_bps = (max_v.max(0.0) * 1024.0 * 1024.0) as u64;
+            tbuf.clear();
+            tbuf.push_str(his.stats_avg);
+            write_rate_unit(&mut tbuf, avg_bps, self.byte_unit);
+            tbuf.push_str("  ·  ");
+            tbuf.push_str(his.stats_peak);
+            write_rate_unit(&mut tbuf, max_bps, self.byte_unit);
+            tbuf.as_str()
         };
         self.painter.draw_text(
             stat_right,
