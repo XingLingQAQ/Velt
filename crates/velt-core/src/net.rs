@@ -66,7 +66,7 @@ pub(super) struct CollectedAdapter {
 }
 
 impl NetworkCounters {
-    /// A total is meaningful only when both counters cover the same interval.
+    /// A total is meaningful only when both counters cover the same interval above the minimum dt.
     pub(super) fn comparable_rates(
         &self,
         previous: Option<&Self>,
@@ -74,7 +74,7 @@ impl NetworkCounters {
     ) -> Option<(u64, u64)> {
         let p = previous?;
         (elapsed_secs.is_finite()
-            && elapsed_secs > 0.0
+            && elapsed_secs >= crate::MIN_RATE_DT_SECS
             && self.rx_bytes >= p.rx_bytes
             && self.tx_bytes >= p.tx_bytes)
             .then(|| self.rates(previous, elapsed_secs))
@@ -84,7 +84,7 @@ impl NetworkCounters {
         let Some(previous) = previous else {
             return (0, 0);
         };
-        if elapsed_secs <= 0.0 {
+        if !elapsed_secs.is_finite() || elapsed_secs < crate::MIN_RATE_DT_SECS {
             return (0, 0);
         }
         (
@@ -206,7 +206,14 @@ pub(super) struct ProcessNetTracker {
     prev_conns: HashMap<TcpConnKey, u64>,
     curr_conns: HashMap<TcpConnKey, u64>,
     rates_by_pid: HashMap<u32, u64>,
+    primed: bool,
     access_denied: bool,
+}
+
+pub(super) struct ProcessNetSample<'a> {
+    pub(super) rates: &'a HashMap<u32, u64>,
+    pub(super) pending: bool,
+    pub(super) access_denied: bool,
 }
 
 fn note_estats_status(access_denied: &mut bool, status: u32) {
@@ -214,10 +221,18 @@ fn note_estats_status(access_denied: &mut bool, status: u32) {
 }
 
 impl ProcessNetTracker {
-    pub(super) fn sample(&mut self, elapsed_secs: f64) -> (&HashMap<u32, u64>, bool) {
+    pub(super) fn reset(&mut self) {
+        self.prev_conns.clear();
         self.curr_conns.clear();
         self.rates_by_pid.clear();
-        let valid_elapsed = elapsed_secs > 0.0;
+        self.primed = false;
+    }
+
+    pub(super) fn sample(&mut self, elapsed_secs: f64) -> ProcessNetSample<'_> {
+        self.curr_conns.clear();
+        self.rates_by_pid.clear();
+        let valid_elapsed = elapsed_secs.is_finite() && elapsed_secs >= crate::MIN_RATE_DT_SECS;
+        let can_accumulate = self.primed && valid_elapsed;
         let rw_enable = TCP_ESTATS_DATA_RW_v0 {
             EnableCollection: true,
         };
@@ -232,7 +247,7 @@ impl ProcessNetTracker {
                         &self.prev_conns,
                         &mut self.curr_conns,
                         &mut self.rates_by_pid,
-                        valid_elapsed,
+                        can_accumulate,
                         &mut self.access_denied,
                     );
                 } else {
@@ -242,14 +257,18 @@ impl ProcessNetTracker {
                         &self.prev_conns,
                         &mut self.curr_conns,
                         &mut self.rates_by_pid,
-                        valid_elapsed,
+                        can_accumulate,
                         &mut self.access_denied,
                     );
                 }
             }
         }
 
-        if valid_elapsed {
+        self.finish_sample(elapsed_secs, can_accumulate)
+    }
+
+    fn finish_sample(&mut self, elapsed_secs: f64, can_accumulate: bool) -> ProcessNetSample<'_> {
+        if can_accumulate {
             for rate in self.rates_by_pid.values_mut() {
                 *rate = (*rate as f64 / elapsed_secs) as u64;
             }
@@ -257,7 +276,42 @@ impl ProcessNetTracker {
             self.rates_by_pid.clear();
         }
         std::mem::swap(&mut self.prev_conns, &mut self.curr_conns);
-        (&self.rates_by_pid, self.access_denied)
+        self.primed = true;
+        ProcessNetSample {
+            rates: &self.rates_by_pid,
+            pending: !can_accumulate,
+            access_denied: self.access_denied,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sample_entries(
+        &mut self,
+        elapsed_secs: f64,
+        entries: &[(u32, u32, u64)],
+    ) -> ProcessNetSample<'_> {
+        self.curr_conns.clear();
+        self.rates_by_pid.clear();
+        let valid_elapsed = elapsed_secs.is_finite() && elapsed_secs >= crate::MIN_RATE_DT_SECS;
+        let can_accumulate = self.primed && valid_elapsed;
+        for &(pid, local_port, total) in entries {
+            let key = TcpConnKey {
+                pid,
+                local_port,
+                remote_port: 443,
+                local_addr: [0; 16],
+                remote_addr: [0; 16],
+                is_v6: false,
+            };
+            if can_accumulate && let Some(&prev) = self.prev_conns.get(&key) {
+                let delta = total.saturating_sub(prev);
+                if delta > 0 {
+                    *self.rates_by_pid.entry(pid).or_insert(0) += delta;
+                }
+            }
+            self.curr_conns.insert(key, total);
+        }
+        self.finish_sample(elapsed_secs, can_accumulate)
     }
 
     fn collect_v4(

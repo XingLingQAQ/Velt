@@ -84,6 +84,7 @@ pub(crate) struct GpuMemoryInstance {
 
 #[derive(Debug, Default)]
 pub(crate) struct GpuSample {
+    pub pending: bool,
     pub utilization_percent: f32,
     pub dedicated_vram_used_bytes: u64,
     pub shared_vram_used_bytes: u64,
@@ -1230,20 +1231,20 @@ impl NvmlReader {
         let power_watts = self.get_power.and_then(|get_power| {
             let mut mw = 0u32;
             // SAFETY: dev.handle is a valid NVML device handle.
-            (unsafe { get_power(dev.handle, &mut mw) } == 0).then(|| mw as f32 / 1000.0)
+            (unsafe { get_power(dev.handle, &mut mw) } == 0).then_some(mw as f32 / 1000.0)
         });
         let power_limit_watts = self
             .get_enforced_power_limit
             .and_then(|f| {
                 let mut mw = 0u32;
                 // SAFETY: dev.handle is a valid NVML device handle.
-                (unsafe { f(dev.handle, &mut mw) } == 0 && mw > 0).then(|| mw as f32 / 1000.0)
+                (unsafe { f(dev.handle, &mut mw) } == 0 && mw > 0).then_some(mw as f32 / 1000.0)
             })
             .or_else(|| {
                 self.get_power_limit.and_then(|f| {
                     let mut mw = 0u32;
                     // SAFETY: dev.handle is a valid NVML device handle.
-                    (unsafe { f(dev.handle, &mut mw) } == 0 && mw > 0).then(|| mw as f32 / 1000.0)
+                    (unsafe { f(dev.handle, &mut mw) } == 0 && mw > 0).then_some(mw as f32 / 1000.0)
                 })
             });
         let core_clock_mhz = self.get_clock.and_then(|f| {
@@ -1607,13 +1608,11 @@ impl GpuCollector {
         }
     }
 
-    fn read_counter_array(&mut self, counter: *mut c_void) -> usize {
-        let Some(get_arr) = self.get_arr_fn else {
-            return 0;
-        };
+    fn read_counter_array(&mut self, counter: *mut c_void) -> Option<usize> {
         if counter.is_null() {
-            return 0;
+            return Some(0);
         }
+        let get_arr = self.get_arr_fn?;
         let mut buf_size = self.array_buf.len() as u32;
         let mut item_count = 0u32;
         // SAFETY: counter is a live PDH counter handle; buf_size matches array_buf capacity.
@@ -1643,15 +1642,15 @@ impl GpuCollector {
                 )
             };
         }
-        if status != 0 || item_count == 0 {
-            return 0;
+        if status != 0 {
+            return None;
         }
         let items_len = item_count as usize;
         let needed = items_len.saturating_mul(size_of::<PdhFmtCounterValueItemW>());
         if needed > self.array_buf.len() {
-            return 0;
+            return None;
         }
-        items_len
+        Some(items_len)
     }
 
     #[cfg(test)]
@@ -1664,26 +1663,44 @@ impl GpuCollector {
             return GpuSample::default();
         }
         let Some(collect) = self.collect_fn else {
-            return GpuSample::default();
+            return GpuSample {
+                pending: true,
+                ..Default::default()
+            };
         };
         if self.query.is_null() {
-            return GpuSample::default();
+            return GpuSample {
+                pending: true,
+                ..Default::default()
+            };
         }
         self.set_pid_vram_columns(need_dedicated, need_shared);
         // SAFETY: query is an open PDH handle.
         if unsafe { collect(self.query) } != 0 {
-            return GpuSample::default();
+            self.primed = false;
+            return GpuSample {
+                pending: true,
+                ..Default::default()
+            };
         }
         if !self.primed {
             self.primed = true;
-            return GpuSample::default();
+            return GpuSample {
+                pending: true,
+                ..Default::default()
+            };
         }
 
         let mut engine_totals: HashMap<((u32, u32), u32, u32, EngineBucket), f64> = HashMap::new();
         let mut engine_instances_by_luid: HashMap<(u32, u32), HashSet<(u32, u32)>> = HashMap::new();
         let mut process_totals = HashMap::new();
 
-        let engine_len = self.read_counter_array(self.engine_counter);
+        let Some(engine_len) = self.read_counter_array(self.engine_counter) else {
+            return GpuSample {
+                pending: true,
+                ..Default::default()
+            };
+        };
         if engine_len > 0 {
             // SAFETY: read_counter_array verified engine_len * size_of::<PdhFmtCounterValueItemW>() <= array_buf.len().
             let items = unsafe {
@@ -1720,7 +1737,16 @@ impl GpuCollector {
 
         let (per_pid, process_engines) = finish_process_engines(process_totals);
         let mut npu_engine_totals: HashMap<((u32, u32), u32, u32), f64> = HashMap::new();
-        let npu_len = self.read_counter_array(self.npu_engine_counter);
+        let npu_len = match self.read_counter_array(self.npu_engine_counter) {
+            Some(len) => len,
+            None if self.npu_adapters.is_empty() => 0,
+            None => {
+                return GpuSample {
+                    pending: true,
+                    ..Default::default()
+                };
+            }
+        };
         if npu_len > 0 {
             // SAFETY: read_counter_array verified npu_len * size_of::<PdhFmtCounterValueItemW>() <= array_buf.len().
             let items = unsafe {
@@ -1747,15 +1773,38 @@ impl GpuCollector {
             }
         }
 
-        let dedicated_by_luid = self.sample_memory_counter_map(self.dedicated_mem_counter);
-        let shared_by_luid = self.sample_memory_counter_map(self.shared_mem_counter);
+        let Some(dedicated_by_luid) = self.sample_memory_counter_map(self.dedicated_mem_counter)
+        else {
+            return GpuSample {
+                pending: true,
+                ..Default::default()
+            };
+        };
+        let Some(shared_by_luid) = self.sample_memory_counter_map(self.shared_mem_counter) else {
+            return GpuSample {
+                pending: true,
+                ..Default::default()
+            };
+        };
         let per_pid_dedicated = if need_dedicated && !self.proc_dedicated_mem_counter.is_null() {
-            self.sample_proc_memory_map(self.proc_dedicated_mem_counter)
+            let Some(map) = self.sample_proc_memory_map(self.proc_dedicated_mem_counter) else {
+                return GpuSample {
+                    pending: true,
+                    ..Default::default()
+                };
+            };
+            map
         } else {
             HashMap::new()
         };
         let per_pid_shared = if need_shared && !self.proc_shared_mem_counter.is_null() {
-            self.sample_proc_memory_map(self.proc_shared_mem_counter)
+            let Some(map) = self.sample_proc_memory_map(self.proc_shared_mem_counter) else {
+                return GpuSample {
+                    pending: true,
+                    ..Default::default()
+                };
+            };
+            map
         } else {
             HashMap::new()
         };
@@ -1877,6 +1926,7 @@ impl GpuCollector {
             });
 
         GpuSample {
+            pending: false,
             utilization_percent,
             dedicated_vram_used_bytes,
             shared_vram_used_bytes,
@@ -1889,11 +1939,11 @@ impl GpuCollector {
         }
     }
 
-    fn sample_proc_memory_map(&mut self, counter: *mut c_void) -> HashMap<u32, u64> {
+    fn sample_proc_memory_map(&mut self, counter: *mut c_void) -> Option<HashMap<u32, u64>> {
         let mut totals = HashMap::new();
-        let len = self.read_counter_array(counter);
+        let len = self.read_counter_array(counter)?;
         if len == 0 {
-            return totals;
+            return Some(totals);
         }
         // SAFETY: read_counter_array verified len * size_of::<PdhFmtCounterValueItemW>() <= array_buf.len().
         let items = unsafe {
@@ -1923,14 +1973,17 @@ impl GpuCollector {
                 *entry = entry.saturating_add(val as u64);
             }
         }
-        totals
+        Some(totals)
     }
 
-    fn sample_memory_counter_map(&mut self, counter: *mut c_void) -> HashMap<(u32, u32), u64> {
+    fn sample_memory_counter_map(
+        &mut self,
+        counter: *mut c_void,
+    ) -> Option<HashMap<(u32, u32), u64>> {
         let mut totals = HashMap::new();
-        let len = self.read_counter_array(counter);
+        let len = self.read_counter_array(counter)?;
         if len == 0 {
-            return totals;
+            return Some(totals);
         }
         // SAFETY: read_counter_array verified len * size_of::<PdhFmtCounterValueItemW>() <= array_buf.len().
         let items = unsafe {
@@ -1957,7 +2010,7 @@ impl GpuCollector {
                 *entry = entry.saturating_add(val as u64);
             }
         }
-        totals
+        Some(totals)
     }
 }
 
@@ -2138,6 +2191,19 @@ mod tests {
         unsafe extern "system" fn collect(_: *mut c_void) -> u32 {
             0
         }
+        unsafe extern "system" fn empty_arr(
+            _: *mut c_void,
+            _: u32,
+            _: *mut u32,
+            item_count: *mut u32,
+            _: *mut PdhFmtCounterValueItemW,
+        ) -> u32 {
+            // SAFETY: caller passes a valid writable item_count pointer.
+            unsafe {
+                *item_count = 0;
+            }
+            0
+        }
         let mut collector = GpuCollector::from_adapters(Vec::new(), Vec::new());
         collector.npu_adapters.push(GpuAdapterInfo {
             name: "NPU".into(),
@@ -2147,6 +2213,7 @@ mod tests {
         collector.query = handle;
         collector.npu_engine_counter = npu;
         collector.collect_fn = Some(collect);
+        collector.get_arr_fn = Some(empty_arr);
         collector.sample();
         assert_eq!(collector.sample().npus.len(), 1);
     }
@@ -2774,5 +2841,220 @@ mod tests {
         let (ver, date) = match_driver_metadata(&entries, 0x10DE, 0x2D05, 0x89AB_1043, "RTX 5060");
         assert_eq!(ver.as_deref(), Some("32.0.15.7242"));
         assert_eq!(date.as_deref(), Some("2026-02-12"));
+    }
+
+    #[test]
+    fn gpu_collect_failure_resets_primed_and_marks_pending() {
+        unsafe extern "system" fn fail(_: *mut c_void) -> u32 {
+            1
+        }
+        unsafe extern "system" fn succeed(_: *mut c_void) -> u32 {
+            0
+        }
+        let handle = std::ptr::dangling_mut::<c_void>();
+        let mut gpu = GpuCollector {
+            name: "Test GPU".to_owned(),
+            dedicated_vram_bytes: 8 * 1024 * 1024 * 1024,
+            adapters: vec![GpuAdapterInfo {
+                name: "Test GPU".to_owned(),
+                ..Default::default()
+            }],
+            npu_adapters: Vec::new(),
+            nvml: None,
+            nvml_indices: vec![None],
+            pdh_lib: HMODULE::default(),
+            query: handle,
+            engine_counter: std::ptr::null_mut(),
+            npu_engine_counter: std::ptr::null_mut(),
+            dedicated_mem_counter: std::ptr::null_mut(),
+            shared_mem_counter: std::ptr::null_mut(),
+            proc_dedicated_mem_counter: std::ptr::null_mut(),
+            proc_shared_mem_counter: std::ptr::null_mut(),
+            proc_vram_mask: 0,
+            remove_counter_fn: None,
+            add_counter_fn: None,
+            collect_fn: Some(fail),
+            get_arr_fn: None,
+            close_fn: None,
+            array_buf: Vec::new(),
+            name_buf: String::new(),
+            primed: true,
+        };
+        let failed = gpu.sample_with_pid_vram(false, false);
+        assert!(failed.pending);
+        assert!(!gpu.primed);
+
+        // Next collect re-primes and stays pending.
+        gpu.collect_fn = Some(succeed);
+        let reprime = gpu.sample_with_pid_vram(false, false);
+        assert!(reprime.pending);
+        assert!(gpu.primed);
+
+        // Following collect succeeds and is no longer pending.
+        let ready = gpu.sample_with_pid_vram(false, false);
+        assert!(!ready.pending);
+    }
+
+    #[test]
+    fn gpu_counter_array_format_error_marks_pending_while_empty_array_stays_ready() {
+        unsafe extern "system" fn succeed_collect(_: *mut c_void) -> u32 {
+            0
+        }
+        unsafe extern "system" fn fail_format(
+            _: *mut c_void,
+            _: u32,
+            _: *mut u32,
+            _: *mut u32,
+            _: *mut PdhFmtCounterValueItemW,
+        ) -> u32 {
+            0xC000_0BC6 // PDH_INVALID_DATA
+        }
+        unsafe extern "system" fn empty_format(
+            _: *mut c_void,
+            _: u32,
+            _: *mut u32,
+            item_count: *mut u32,
+            _: *mut PdhFmtCounterValueItemW,
+        ) -> u32 {
+            // SAFETY: caller passes a valid writable item_count pointer.
+            unsafe {
+                *item_count = 0;
+            }
+            0
+        }
+        let handle = std::ptr::dangling_mut::<c_void>();
+        let mut gpu = GpuCollector {
+            name: "Test GPU".to_owned(),
+            dedicated_vram_bytes: 8 * 1024 * 1024 * 1024,
+            adapters: vec![GpuAdapterInfo {
+                name: "Test GPU".to_owned(),
+                ..Default::default()
+            }],
+            npu_adapters: Vec::new(),
+            nvml: None,
+            nvml_indices: vec![None],
+            pdh_lib: HMODULE::default(),
+            query: handle,
+            engine_counter: handle,
+            npu_engine_counter: std::ptr::null_mut(),
+            dedicated_mem_counter: std::ptr::null_mut(),
+            shared_mem_counter: std::ptr::null_mut(),
+            proc_dedicated_mem_counter: std::ptr::null_mut(),
+            proc_shared_mem_counter: std::ptr::null_mut(),
+            proc_vram_mask: 0,
+            remove_counter_fn: None,
+            add_counter_fn: None,
+            collect_fn: Some(succeed_collect),
+            get_arr_fn: Some(fail_format),
+            close_fn: None,
+            array_buf: Vec::new(),
+            name_buf: String::new(),
+            primed: true,
+        };
+
+        let errored = gpu.sample_with_pid_vram(false, false);
+        assert!(
+            errored.pending,
+            "PDH formatting error must mark sample pending instead of 0%"
+        );
+
+        gpu.get_arr_fn = Some(empty_format);
+        let empty = gpu.sample_with_pid_vram(false, false);
+        assert!(
+            !empty.pending,
+            "genuinely empty counter array should produce a valid 0% sample"
+        );
+        assert_eq!(empty.utilization_percent, 0.0);
+
+        // Required adapter memory counter formatting error also marks pending.
+        gpu.engine_counter = std::ptr::null_mut();
+        gpu.dedicated_mem_counter = handle;
+        gpu.get_arr_fn = Some(fail_format);
+        let mem_errored = gpu.sample_with_pid_vram(false, false);
+        assert!(mem_errored.pending);
+    }
+
+    #[test]
+    fn gpu_proc_vram_format_error_marks_pending_while_empty_array_stays_ready() {
+        unsafe extern "system" fn succeed_collect(_: *mut c_void) -> u32 {
+            0
+        }
+        unsafe extern "system" fn fail_format(
+            _: *mut c_void,
+            _: u32,
+            _: *mut u32,
+            _: *mut u32,
+            _: *mut PdhFmtCounterValueItemW,
+        ) -> u32 {
+            0xC000_0BC6 // PDH_INVALID_DATA
+        }
+        unsafe extern "system" fn empty_format(
+            _: *mut c_void,
+            _: u32,
+            _: *mut u32,
+            item_count: *mut u32,
+            _: *mut PdhFmtCounterValueItemW,
+        ) -> u32 {
+            // SAFETY: caller passes a valid writable item_count pointer.
+            unsafe {
+                *item_count = 0;
+            }
+            0
+        }
+        let handle = std::ptr::dangling_mut::<c_void>();
+        let mut gpu = GpuCollector {
+            name: "Test GPU".to_owned(),
+            dedicated_vram_bytes: 8 * 1024 * 1024 * 1024,
+            adapters: vec![GpuAdapterInfo {
+                name: "Test GPU".to_owned(),
+                ..Default::default()
+            }],
+            npu_adapters: Vec::new(),
+            nvml: None,
+            nvml_indices: vec![None],
+            pdh_lib: HMODULE::default(),
+            query: handle,
+            engine_counter: std::ptr::null_mut(),
+            npu_engine_counter: std::ptr::null_mut(),
+            dedicated_mem_counter: std::ptr::null_mut(),
+            shared_mem_counter: std::ptr::null_mut(),
+            proc_dedicated_mem_counter: handle,
+            proc_shared_mem_counter: std::ptr::null_mut(),
+            proc_vram_mask: 1,
+            remove_counter_fn: None,
+            add_counter_fn: None,
+            collect_fn: Some(succeed_collect),
+            get_arr_fn: Some(fail_format),
+            close_fn: None,
+            array_buf: Vec::new(),
+            name_buf: String::new(),
+            primed: true,
+        };
+
+        let ded_errored = gpu.sample_with_pid_vram(true, false);
+        assert!(
+            ded_errored.pending,
+            "per-process dedicated VRAM format error must mark sample pending"
+        );
+        assert!(ded_errored.per_pid_dedicated.is_empty());
+
+        gpu.get_arr_fn = Some(empty_format);
+        let ded_empty = gpu.sample_with_pid_vram(true, false);
+        assert!(
+            !ded_empty.pending,
+            "genuinely empty per-process dedicated VRAM array should stay ready"
+        );
+        assert!(ded_empty.per_pid_dedicated.is_empty());
+
+        gpu.proc_dedicated_mem_counter = std::ptr::null_mut();
+        gpu.proc_shared_mem_counter = handle;
+        gpu.proc_vram_mask = 2;
+        gpu.get_arr_fn = Some(fail_format);
+        let shared_errored = gpu.sample_with_pid_vram(false, true);
+        assert!(
+            shared_errored.pending,
+            "per-process shared VRAM format error must mark sample pending"
+        );
+        assert!(shared_errored.per_pid_shared.is_empty());
     }
 }

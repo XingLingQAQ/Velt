@@ -310,7 +310,7 @@ fn aggregate_representative_keeps_its_identity_and_metadata() {
     b.user = Arc::from("Other");
     b.session_id = 7;
     b.arch = "x86".into();
-    let rows = aggregate(&[a, b.clone()], &HashMap::new(), &[]);
+    let rows = aggregate(&[a, b.clone()], &HashMap::new(), &[], &[]);
     let row = &rows[0];
     assert_eq!((row.pid, row.create_time), (b.pid, b.create_time));
     assert_eq!(
@@ -538,7 +538,7 @@ fn nic_histories_keep_sixty_seconds_at_half_one_and_two_second_cadences() {
                 } else {
                     second * 1000
                         + if interval == 500 && second < 120 {
-                            500
+                            250
                         } else {
                             0
                         }
@@ -559,8 +559,8 @@ fn nic_history_updates_current_second_and_bounds_long_gaps() {
     let mut history = NetworkHistory::default();
     history.push(1000, 0, 0);
     history.push(1500, 1024, 2048);
-    assert_eq!(history.rx.to_vec(), vec![1.0 / 1024.0]);
-    assert_eq!(history.tx.to_vec(), vec![2.0 / 1024.0]);
+    assert_eq!(history.rx.to_vec(), vec![0.5 / 1024.0]);
+    assert_eq!(history.tx.to_vec(), vec![1.0 / 1024.0]);
     history.push(3_600_000, 4096, 8192);
     for (ring, last) in [(&history.rx, 4.0 / 1024.0), (&history.tx, 8.0 / 1024.0)] {
         let values = ring.to_vec();
@@ -582,13 +582,15 @@ fn all_nic_history_avoids_virtual_double_counting_and_saturates_each_direction()
     assert_eq!(state.net_all_history.rx.latest(), max);
     assert_eq!(state.net_all_history.tx.latest(), max);
     assert_eq!(state.net_histories[&3].rx.latest(), 1.0 / 1024.0);
-    state.apply_snapshot(network_snapshot(vec![
-        nic(3, 1024, 2048, false),
-        nic(4, 1024, 0, false),
-    ]));
+    let mut second =
+        (*network_snapshot(vec![nic(3, 1024, 2048, false), nic(4, 1024, 0, false)])).clone();
+    second.timestamp_ms = 2_000;
+    state.apply_snapshot(Arc::new(second));
     assert_eq!(state.net_all_history.rx.latest(), 2.0 / 1024.0);
     assert_eq!(state.net_all_history.tx.latest(), 2.0 / 1024.0);
-    state.apply_snapshot(network_snapshot(vec![]));
+    let mut third = (*network_snapshot(vec![])).clone();
+    third.timestamp_ms = 3_000;
+    state.apply_snapshot(Arc::new(third));
     assert_eq!(state.net_all_history.rx.latest(), 0.0);
     assert_eq!(state.net_all_history.tx.latest(), 0.0);
 }
@@ -638,6 +640,9 @@ fn collector_demand_changes_wake_worker_and_drop_ports() -> Result<(), Box<dyn s
     rx.recv_timeout(Duration::from_secs(10))?;
     assert!(shared.take().unwrap().ports.is_empty());
     collector.set_collect_ports(true);
+    // Config commands do not prematurely step counter baselines before the scheduled deadline;
+    // an explicit refresh respects min_sample_window and then collects ports.
+    collector.refresh();
     rx.recv_timeout(Duration::from_secs(10))?;
     assert!(
         shared
@@ -648,6 +653,7 @@ fn collector_demand_changes_wake_worker_and_drop_ports() -> Result<(), Box<dyn s
             .any(|p| p.local_port == port && p.pid == std::process::id())
     );
     collector.set_collect_ports(false);
+    collector.refresh();
     rx.recv_timeout(Duration::from_secs(10))?;
     assert!(shared.take().unwrap().ports.is_empty());
     collector.refresh();
@@ -655,6 +661,120 @@ fn collector_demand_changes_wake_worker_and_drop_ports() -> Result<(), Box<dyn s
     assert!(shared.take().unwrap().ports.is_empty());
     collector.stop();
     Ok(())
+}
+
+#[test]
+fn collector_scheduling_min_window_and_refresh_deferral() {
+    assert_eq!(
+        min_sample_window(Duration::from_millis(1000)),
+        Duration::from_millis(400)
+    );
+    assert_eq!(
+        min_sample_window(Duration::from_millis(500)),
+        Duration::from_millis(250)
+    );
+    assert_eq!(
+        min_sample_window(Duration::from_millis(200)),
+        Duration::from_millis(150)
+    );
+    assert_eq!(
+        min_sample_window(Duration::from_millis(100)),
+        Duration::from_millis(100)
+    );
+
+    let t0 = std::time::Instant::now();
+    let interval = Duration::from_millis(1000);
+    // Normal cadence advances without burst catch-up.
+    let d1 = advance_sample_deadline(t0, t0 + Duration::from_millis(20), interval);
+    assert_eq!(d1, t0 + Duration::from_millis(1000));
+    // Slow tick (> interval) jumps to sampled_at + interval without burst catch-up.
+    let slow_sampled = t0 + Duration::from_millis(2500);
+    let d2 = advance_sample_deadline(t0, slow_sampled, interval);
+    assert_eq!(d2, slow_sampled + interval);
+
+    // Refresh before min_window (400ms) is deferred to last_sample_at + min_window.
+    let (deferred, now_flag) =
+        schedule_manual_refresh(t0 + Duration::from_millis(100), Some(t0), d1, interval);
+    assert!(!now_flag);
+    assert_eq!(deferred, t0 + Duration::from_millis(400));
+
+    // Refresh at or after min_window fires immediately.
+    let (immediate, now_flag) =
+        schedule_manual_refresh(t0 + Duration::from_millis(450), Some(t0), d1, interval);
+    assert!(now_flag);
+    assert_eq!(immediate, t0 + Duration::from_millis(450));
+}
+
+#[test]
+fn early_manual_refresh_does_not_push_periodic_deadline_forward() {
+    let t0 = std::time::Instant::now();
+    let interval = Duration::from_millis(1000);
+    let mut periodic_deadline = advance_sample_deadline(t0, t0, interval);
+    assert_eq!(periodic_deadline, t0 + Duration::from_millis(1000));
+
+    // Repeated early manual refreshes before periodic_deadline must not accumulate
+    // extra interval delays (min_window is 400ms for a 1000ms interval).
+    let refresh1 = t0 + Duration::from_millis(400);
+    periodic_deadline = advance_sample_deadline(periodic_deadline, refresh1, interval);
+    assert_eq!(periodic_deadline, t0 + Duration::from_millis(1000));
+
+    let refresh2 = t0 + Duration::from_millis(550);
+    periodic_deadline = advance_sample_deadline(periodic_deadline, refresh2, interval);
+    assert_eq!(periodic_deadline, t0 + Duration::from_millis(1000));
+
+    // A late-window early refresh only shifts the deadline to respect min_window,
+    // not by a full extra interval.
+    let refresh3 = t0 + Duration::from_millis(850);
+    periodic_deadline = advance_sample_deadline(periodic_deadline, refresh3, interval);
+    assert_eq!(periodic_deadline, t0 + Duration::from_millis(1250));
+
+    // Once sampled_at reaches periodic_deadline, it advances by interval normally.
+    let periodic_tick = t0 + Duration::from_millis(1260);
+    periodic_deadline = advance_sample_deadline(periodic_deadline, periodic_tick, interval);
+    assert_eq!(periodic_deadline, t0 + Duration::from_millis(2250));
+}
+
+#[test]
+fn ring_buffer_same_second_duration_weighted_average() {
+    let mut ring: RingBuffer<10> = RingBuffer::new();
+    // Base tick at 1000ms (first sample) -> 10.0.
+    ring.push_at(1_000, 10.0, false);
+    // Second sample at 1500ms -> equal weight average = 30.0.
+    ring.push_at(1_500, 50.0, false);
+    assert_eq!(ring.len(), 1);
+    assert!((ring.latest() - 30.0).abs() < 0.01);
+
+    // Advance to next second: 2200ms (dt = 700ms, value = 20.0), then 2500ms (dt = 300ms, value = 100.0).
+    // Weighted average = (20*700 + 100*300) / 1000 = 44.0.
+    ring.push_at(2_200, 20.0, false);
+    ring.push_at(2_500, 100.0, false);
+    assert_eq!(ring.len(), 2);
+    assert!((ring.latest() - 44.0).abs() < 0.01);
+}
+
+#[test]
+fn gpu_pending_holds_history_without_zero_drop_and_disk_active_history_tracks_pct() {
+    let mut app = AppState::new();
+    let mut s1 = snapshot(vec![]);
+    s1.timestamp_ms = 1_000;
+    s1.summary.gpu_pending = false;
+    s1.summary.gpu_utilization_percent = 64.0;
+    s1.summary.disk_active_available = true;
+    s1.summary.disk_active_percent = 37.5;
+    app.apply_snapshot(Arc::new(s1));
+    assert_eq!(app.gpu_history.to_vec(), vec![64.0]);
+    assert_eq!(app.disk_active_history.to_vec(), vec![37.5]);
+
+    // A transient GPU failure (gpu_pending = true) must not push 0% into gpu_history.
+    let mut s2 = snapshot(vec![]);
+    s2.timestamp_ms = 2_000;
+    s2.summary.gpu_pending = true;
+    s2.summary.gpu_utilization_percent = 0.0;
+    s2.summary.disk_active_available = true;
+    s2.summary.disk_active_percent = 50.0;
+    app.apply_snapshot(Arc::new(s2));
+    assert_eq!(app.gpu_history.to_vec(), vec![64.0]);
+    assert_eq!(app.disk_active_history.to_vec(), vec![37.5, 50.0]);
 }
 
 #[test]
@@ -1775,12 +1895,14 @@ fn unplugged_disk_clears_selection_and_does_not_reuse_old_history() {
     app.apply_snapshot(Arc::new(snap.clone()));
     app.select_disk(Some("1 D:".into()));
     assert_eq!(app.active_disk_history().latest(), 10.0);
+    snap.timestamp_ms += 1_000;
     snap.summary.disks.clear();
     snap.summary.disk_total_bytes_per_sec = 2 * 1024 * 1024;
     app.apply_snapshot(Arc::new(snap.clone()));
     assert!(app.selected_disk_instance.is_none());
     assert!(!app.disk_histories.contains_key("1 D:"));
     assert_eq!(app.active_disk_history().latest(), 2.0);
+    snap.timestamp_ms += 1_000;
     snap.summary.disks.push(velt_core::DiskSample {
         instance: "1 D:".into(),
         throughput_available: true,
@@ -1829,12 +1951,12 @@ fn grouped_gpu_uses_busiest_summed_device_engine_not_sum_of_pid_maxima() {
         sample(999, 1, 0, 0, 100.0),
     ];
     assert_eq!(
-        aggregate(&processes, &HashMap::new(), &engines)[0].gpu_percent,
+        aggregate(&processes, &HashMap::new(), &engines, &[])[0].gpu_percent,
         70.0
     );
     engines.push(sample(20, 1, 0, 0, 50.0));
     assert_eq!(
-        aggregate(&processes, &HashMap::new(), &engines)[0].gpu_percent,
+        aggregate(&processes, &HashMap::new(), &engines, &[])[0].gpu_percent,
         100.0
     );
 }
@@ -2891,4 +3013,107 @@ fn apply_snapshot_prunes_stale_expanded_groups() {
     state.apply_snapshot(Arc::new(snapshot(vec![keep])));
     assert!(state.expanded_groups.contains(&keep_key));
     assert!(!state.expanded_groups.contains(&gone_key));
+}
+
+#[test]
+fn set_interval_does_not_delay_queued_manual_refresh_past_min_window() {
+    let last_sample = std::time::Instant::now();
+    let initial_interval = Duration::from_millis(1000);
+    let periodic = last_sample + initial_interval;
+    let refresh_at = last_sample + Duration::from_millis(50);
+
+    // Queue a manual refresh before min_window has elapsed.
+    let (queued_manual, sample_now) =
+        schedule_manual_refresh(refresh_at, Some(last_sample), periodic, initial_interval);
+    assert!(!sample_now);
+    let mut manual_refresh = Some(queued_manual);
+
+    // Changing interval to 2000ms updates periodic deadline to last + 2000ms,
+    // but preserves the queued manual refresh at min_sample_window(2000ms).
+    let new_interval = Duration::from_millis(2000);
+    let (new_periodic, updated_manual) =
+        reschedule_interval(last_sample, new_interval, manual_refresh);
+    manual_refresh = updated_manual;
+    assert_eq!(new_periodic, last_sample + new_interval);
+    let expected_min = last_sample + min_sample_window(new_interval);
+    assert_eq!(manual_refresh, Some(expected_min));
+    assert_eq!(
+        effective_sample_deadline(new_periodic, manual_refresh),
+        expected_min
+    );
+    assert!(expected_min < new_periodic);
+
+    // Without a queued manual refresh, SetInterval(2000) waits for the full periodic deadline.
+    let (periodic_only, no_manual) = reschedule_interval(last_sample, new_interval, None);
+    assert_eq!(no_manual, None);
+    assert_eq!(
+        effective_sample_deadline(periodic_only, no_manual),
+        last_sample + new_interval
+    );
+}
+
+#[test]
+fn ring_buffer_identical_timestamps_produce_zero_drift() {
+    let mut ring = RingBuffer::<16>::new();
+    ring.push_at(1000, 50.0, false);
+    assert_eq!(ring.to_vec(), vec![50.0]);
+    assert_eq!(ring.bucket_weight_ms, 0);
+
+    // Pushing duplicate identical timestamps must not inject synthetic 1ms weight or drift the value.
+    ring.push_at(1000, 90.0, false);
+    ring.push_at(1000, 10.0, false);
+    assert_eq!(ring.to_vec(), vec![50.0]);
+    assert_eq!(ring.bucket_weight_ms, 0);
+
+    // Subsequent same-second sample at +500ms blends with exact 500/500 weighting -> 60.0.
+    ring.push_at(1500, 70.0, false);
+    assert_eq!(ring.len(), 1);
+    assert!((ring.latest() - 60.0).abs() < 0.01);
+}
+
+#[test]
+fn aggregate_group_only_marks_all_members_pending_when_every_member_is_pending() {
+    let mut existing = process(100, "chrome.exe", 100, 12.5);
+    existing.create_time = 1000;
+    existing.disk_bytes_per_sec = 4096;
+    existing.net_bps = 2048;
+
+    let mut newly_spawned = process(200, "chrome.exe", 500, 0.0);
+    newly_spawned.create_time = 2000;
+    newly_spawned.disk_bytes_per_sec = 0;
+    newly_spawned.net_bps = 0;
+
+    // Newly spawned child has larger memory so it becomes the representative,
+    // but existing member has valid rates -> group row must NOT be marked all_members_pending.
+    let pending = vec![velt_core::ProcessKey::new(
+        newly_spawned.pid,
+        newly_spawned.create_time,
+    )];
+    let rows = aggregate(
+        &[existing.clone(), newly_spawned.clone()],
+        &HashMap::new(),
+        &[],
+        &pending,
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].pid, newly_spawned.pid);
+    assert_eq!(rows[0].child_count, 2);
+    assert_eq!(rows[0].cpu_percent, 12.5);
+    assert_eq!(rows[0].disk_bytes_per_sec, 4096);
+    assert_eq!(rows[0].net_bps, 2048);
+    assert!(!rows[0].all_members_pending);
+
+    // When every member of the group is pending, all_members_pending is true.
+    let all_pending = vec![
+        velt_core::ProcessKey::new(existing.pid, existing.create_time),
+        velt_core::ProcessKey::new(newly_spawned.pid, newly_spawned.create_time),
+    ];
+    let rows_all_pending = aggregate(
+        &[existing, newly_spawned],
+        &HashMap::new(),
+        &[],
+        &all_pending,
+    );
+    assert_eq!(rows_all_pending.len(), 1);
+    assert!(rows_all_pending[0].all_members_pending);
 }

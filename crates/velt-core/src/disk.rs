@@ -43,7 +43,8 @@ type PdhGetFormattedCounterArrayWFn = unsafe extern "system" fn(
 ) -> u32;
 type PdhCloseQueryFn = unsafe extern "system" fn(query: *mut c_void) -> u32;
 
-/// Queries physical disk active time (`max(100.0 - % Idle Time)`) and read/write throughput
+/// Queries physical disk active time (both arithmetic mean `disk_active_percent` and busiest
+/// single-disk `disk_max_active_percent` from `100.0 - % Idle Time`) and read/write throughput
 /// across physical disks (excluding `_Total`) via English PDH counters.
 pub(crate) struct DiskCollector {
     pdh_lib: HMODULE,
@@ -224,21 +225,21 @@ impl DiskCollector {
             .collect()
     }
 
-    pub fn sample_disks(&mut self) -> (f32, Vec<DiskSample>) {
+    pub fn sample_disks(&mut self) -> (f32, f32, Vec<DiskSample>) {
         let Some(collect) = self.collect_fn else {
-            return (0.0, Vec::new());
+            return (0.0, 0.0, Vec::new());
         };
         if self.query.is_null() || self.idle_counter.is_null() {
-            return (0.0, Vec::new());
+            return (0.0, 0.0, Vec::new());
         }
         // SAFETY: query and counter are open PDH handles.
         if unsafe { collect(self.query) } != 0 {
             self.primed = false;
-            return (0.0, Vec::new());
+            return (0.0, 0.0, Vec::new());
         }
         if !self.primed {
             self.primed = true;
-            return (0.0, Vec::new());
+            return (0.0, 0.0, Vec::new());
         }
 
         let idle_vals = self.read_counter_values(self.idle_counter);
@@ -252,18 +253,21 @@ pub(crate) fn merge_disk_samples(
     idle_vals: &[(String, f64)],
     read_vals: &[(String, f64)],
     write_vals: &[(String, f64)],
-) -> (f32, Vec<DiskSample>) {
+) -> (f32, f32, Vec<DiskSample>) {
     let mut by_instance: BTreeMap<String, DiskSample> = BTreeMap::new();
+    let mut active_sum = 0.0_f64;
+    let mut active_count = 0usize;
     let mut max_active = 0.0_f32;
 
     for (name, idle_pct) in idle_vals {
         if name.eq_ignore_ascii_case("_Total") {
             continue;
         }
-        if !idle_pct.is_finite() {
+        let Some(active) = valid_active_percent_from_idle(*idle_pct) else {
             continue;
-        }
-        let active = active_percent_from_idle(*idle_pct);
+        };
+        active_sum += active as f64;
+        active_count += 1;
         max_active = max_active.max(active);
         by_instance
             .entry(name.clone())
@@ -311,14 +315,19 @@ pub(crate) fn merge_disk_samples(
     for disk in by_instance.values_mut() {
         disk.active_available = idle_vals
             .iter()
-            .any(|(n, v)| n == &disk.instance && v.is_finite());
+            .any(|(n, v)| n == &disk.instance && valid_active_percent_from_idle(*v).is_some());
         disk.throughput_available = [read_vals, write_vals].iter().all(|values| {
             values
                 .iter()
                 .any(|(n, v)| n == &disk.instance && v.is_finite() && *v >= 0.0)
         });
     }
-    (max_active, by_instance.into_values().collect())
+    let mean_active = if active_count > 0 {
+        (active_sum / active_count as f64).clamp(0.0, 100.0) as f32
+    } else {
+        0.0
+    };
+    (mean_active, max_active, by_instance.into_values().collect())
 }
 
 fn read_pdh_item_name(ptr: *const u16, buf_start: usize, buf_end: usize) -> String {
@@ -393,12 +402,20 @@ pub(crate) fn aggregate_physical_disk_bytes_per_sec<S: AsRef<str>>(
     total.round().clamp(0.0, u64::MAX as f64) as u64
 }
 
-/// Converts `% Idle Time` to Task Manager-equivalent active time (`0.0..=100.0`).
-pub(crate) fn active_percent_from_idle(idle_percent: f64) -> f32 {
-    if !idle_percent.is_finite() {
-        return 0.0;
+/// Validates `% Idle Time` within `[-0.5, 100.5]` and converts it to Task Manager-equivalent
+/// active time (`0.0..=100.0`). Values outside `[-0.5, 100.5]` or non-finite values are rejected.
+pub(crate) fn valid_active_percent_from_idle(idle_percent: f64) -> Option<f32> {
+    if !idle_percent.is_finite() || !(-0.5..=100.5).contains(&idle_percent) {
+        return None;
     }
-    (100.0 - idle_percent).clamp(0.0, 100.0) as f32
+    Some((100.0 - idle_percent).clamp(0.0, 100.0) as f32)
+}
+
+/// Converts `% Idle Time` to Task Manager-equivalent active time (`0.0..=100.0`), returning `0.0`
+/// for rejected out-of-range or non-finite inputs.
+#[cfg(test)]
+pub(crate) fn active_percent_from_idle(idle_percent: f64) -> f32 {
+    valid_active_percent_from_idle(idle_percent).unwrap_or(0.0)
 }
 
 #[cfg(test)]
@@ -426,12 +443,12 @@ mod tests {
             array_buf: Vec::new(),
             primed: true,
         };
-        assert!(disk.sample_disks().1.is_empty());
+        assert!(disk.sample_disks().2.is_empty());
         assert!(!disk.primed);
         disk.collect_fn = Some(succeed);
-        assert!(disk.sample_disks().1.is_empty());
+        assert!(disk.sample_disks().2.is_empty());
         assert!(disk.primed);
         disk.collect_fn = None;
-        assert!(disk.sample_disks().1.is_empty());
+        assert!(disk.sample_disks().2.is_empty());
     }
 }

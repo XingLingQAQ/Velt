@@ -11,6 +11,111 @@ use windows::core::{PCWSTR, s, w};
 
 use crate::decode_utf16_nul;
 
+/// Identifies which counter backend produced the current CPU utilization reading.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CpuSource {
+    #[default]
+    Pending,
+    PdhUtility,
+    PdhTime,
+    NtFallback,
+}
+
+/// Result of a single CPU telemetry sample.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CpuSample {
+    pub percent: Option<f32>,
+    /// Time-basis total CPU utilization (`% Processor Time` or NT fallback), matching
+    /// per-process and kernel CPU basis even when `percent` uses `% Processor Utility`.
+    pub time_percent: Option<f32>,
+    pub live_mhz: u32,
+    pub source: CpuSource,
+}
+
+const PDH_FALLBACK_THRESHOLD: u8 = 3;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct CpuPdhState {
+    last_valid_pct: Option<f32>,
+    last_valid_time_pct: Option<f32>,
+    last_valid_source: CpuSource,
+    consecutive_pdh_failures: u8,
+}
+
+impl CpuPdhState {
+    pub fn reset_for_mode_change(&mut self) {
+        self.last_valid_pct = None;
+        self.last_valid_time_pct = None;
+        self.last_valid_source = CpuSource::Pending;
+        self.consecutive_pdh_failures = 0;
+    }
+
+    pub fn resolve(
+        &mut self,
+        pdh_reading: Option<(f32, CpuSource)>,
+        time_pdh: Option<f32>,
+        fallback_pct: Option<f32>,
+        live_mhz: u32,
+    ) -> CpuSample {
+        let nt_clamped = fallback_pct
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 100.0));
+
+        if let Some((pct, source)) = pdh_reading {
+            let time_percent = match source {
+                CpuSource::PdhTime => Some(pct),
+                _ => time_pdh.or(nt_clamped),
+            };
+            self.consecutive_pdh_failures = 0;
+            self.last_valid_pct = Some(pct);
+            self.last_valid_time_pct = time_percent;
+            self.last_valid_source = source;
+            return CpuSample {
+                percent: Some(pct),
+                time_percent,
+                live_mhz,
+                source,
+            };
+        }
+
+        self.consecutive_pdh_failures = self.consecutive_pdh_failures.saturating_add(1);
+        if self.consecutive_pdh_failures < PDH_FALLBACK_THRESHOLD
+            && let Some(held) = self.last_valid_pct
+            && matches!(
+                self.last_valid_source,
+                CpuSource::PdhUtility | CpuSource::PdhTime
+            )
+        {
+            let time_percent = match self.last_valid_source {
+                CpuSource::PdhTime => Some(held),
+                _ => self.last_valid_time_pct.or(nt_clamped),
+            };
+            return CpuSample {
+                percent: Some(held),
+                time_percent,
+                live_mhz,
+                source: self.last_valid_source,
+            };
+        }
+
+        if let Some(nt) = nt_clamped {
+            CpuSample {
+                percent: Some(nt),
+                time_percent: Some(nt),
+                live_mhz,
+                source: CpuSource::NtFallback,
+            }
+        } else {
+            CpuSample {
+                percent: None,
+                time_percent: None,
+                live_mhz,
+                source: CpuSource::Pending,
+            }
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Default)]
 struct PdhFmtCounterValue {
@@ -40,7 +145,7 @@ type PdhCloseQueryFn = unsafe extern "system" fn(query: *mut c_void) -> u32;
 
 /// Queries CPU utilization (`% Processor Time` by default, or `% Processor Utility` when
 /// `use_utility` is enabled) and live frequency (`% Processor Performance * base MHz`), with
-/// all-processor-group NT counter fallback.
+/// hysteresis-guarded all-processor-group NT counter fallback.
 pub(crate) struct CpuCollector {
     pdh_lib: HMODULE,
     query: *mut c_void,
@@ -52,6 +157,7 @@ pub(crate) struct CpuCollector {
     get_val_fn: Option<PdhGetFormattedCounterValueFn>,
     close_fn: Option<PdhCloseQueryFn>,
     primed: bool,
+    pdh_state: CpuPdhState,
 }
 
 // SAFETY: PDH query handles are only accessed by the single SystemCollector owner thread.
@@ -70,13 +176,17 @@ impl CpuCollector {
             get_val_fn: None,
             close_fn: None,
             primed: false,
+            pdh_state: CpuPdhState::default(),
         };
         collector.init_pdh();
         collector
     }
 
     pub fn set_use_utility(&mut self, use_utility: bool) {
-        self.use_utility = use_utility;
+        if self.use_utility != use_utility {
+            self.use_utility = use_utility;
+            self.pdh_state.reset_for_mode_change();
+        }
     }
 
     fn init_pdh(&mut self) {
@@ -153,44 +263,87 @@ impl CpuCollector {
         }
     }
 
-    pub fn sample(&mut self, base_mhz: u32, fallback_pct: Option<f32>) -> (Option<f32>, u32) {
+    pub fn sample(&mut self, base_mhz: u32, fallback_pct: Option<f32>) -> CpuSample {
         let (Some(collect), Some(get_val)) = (self.collect_fn, self.get_val_fn) else {
-            return (fallback_pct, base_mhz);
+            return match fallback_pct.filter(|v| v.is_finite()) {
+                Some(pct) => {
+                    let clamped = pct.clamp(0.0, 100.0);
+                    CpuSample {
+                        percent: Some(clamped),
+                        time_percent: Some(clamped),
+                        live_mhz: base_mhz,
+                        source: CpuSource::NtFallback,
+                    }
+                }
+                None => CpuSample {
+                    percent: None,
+                    time_percent: None,
+                    live_mhz: base_mhz,
+                    source: CpuSource::Pending,
+                },
+            };
         };
         if self.query.is_null() || (self.time_counter.is_null() && self.utility_counter.is_null()) {
-            return (fallback_pct, base_mhz);
+            return match fallback_pct.filter(|v| v.is_finite()) {
+                Some(pct) => {
+                    let clamped = pct.clamp(0.0, 100.0);
+                    CpuSample {
+                        percent: Some(clamped),
+                        time_percent: Some(clamped),
+                        live_mhz: base_mhz,
+                        source: CpuSource::NtFallback,
+                    }
+                }
+                None => CpuSample {
+                    percent: None,
+                    time_percent: None,
+                    live_mhz: base_mhz,
+                    source: CpuSource::Pending,
+                },
+            };
         }
         // SAFETY: query and counters are open PDH handles owned by CpuCollector.
         if unsafe { collect(self.query) } != 0 {
             self.primed = false;
-            return (fallback_pct, base_mhz);
+            return self.pdh_state.resolve(None, None, fallback_pct, base_mhz);
         }
         if !self.primed {
             self.primed = true;
-            return (fallback_pct, base_mhz);
+            return self.pdh_state.resolve(None, None, fallback_pct, base_mhz);
         }
 
         const PDH_FMT_DOUBLE: u32 = 0x0000_0200;
         const PDH_FMT_NOCAP100: u32 = 0x0000_8000;
-        let read_counter = |counter: *mut c_void| -> Option<f32> {
+        let read_counter = |counter: *mut c_void, is_utility: bool| -> Option<f32> {
             if counter.is_null() {
                 return None;
             }
             let mut val = PdhFmtCounterValue::default();
-            // SAFETY: val is writable PdhFmtCounterValue and counter is an open PDH handle.
-            let ok = unsafe { get_val(counter, PDH_FMT_DOUBLE, std::ptr::null_mut(), &mut val) }
-                == 0
-                && is_valid_pdh_status(val.status);
-            if ok {
-                clamp_cpu_utility(val.double_value)
+            let format = if is_utility {
+                PDH_FMT_DOUBLE | PDH_FMT_NOCAP100
             } else {
-                None
+                PDH_FMT_DOUBLE
+            };
+            // SAFETY: val is writable PdhFmtCounterValue and counter is an open PDH handle.
+            let ok = unsafe { get_val(counter, format, std::ptr::null_mut(), &mut val) } == 0
+                && is_valid_pdh_status(val.status);
+            if !ok {
+                return None;
+            }
+            if is_utility {
+                validate_cpu_utility(val.double_value)
+            } else {
+                validate_cpu_time(val.double_value)
             }
         };
 
-        let time_pct = read_counter(self.time_counter);
-        let utility_pct = read_counter(self.utility_counter);
-        let cpu_pct = select_cpu_percent(self.use_utility, time_pct, utility_pct, fallback_pct);
+        let time_pct = read_counter(self.time_counter, false);
+        let utility_pct = read_counter(self.utility_counter, true);
+        let preferred_pdh = if self.use_utility {
+            utility_pct.map(|v| (v, CpuSource::PdhUtility))
+        } else {
+            time_pct.map(|v| (v, CpuSource::PdhTime))
+        };
 
         let live_mhz = if !self.perf_counter.is_null() {
             let mut perf_val = PdhFmtCounterValue::default();
@@ -213,7 +366,8 @@ impl CpuCollector {
             base_mhz
         };
 
-        (cpu_pct, live_mhz)
+        self.pdh_state
+            .resolve(preferred_pdh, time_pct, fallback_pct, live_mhz)
     }
 }
 
@@ -236,6 +390,26 @@ pub(crate) const fn is_valid_pdh_status(status: u32) -> bool {
     status == 0 || status == 1
 }
 
+/// Validates `% Processor Utility` (allowing turbo boost > 100%, clamping to `0.0..=100.0`).
+/// Rejects non-finite and clearly invalid negative values (`< -0.5`).
+pub(crate) fn validate_cpu_utility(utility_percent: f64) -> Option<f32> {
+    if utility_percent.is_finite() && utility_percent >= -0.5 {
+        Some(utility_percent.clamp(0.0, 100.0) as f32)
+    } else {
+        None
+    }
+}
+
+/// Validates `% Processor Time`, rejecting non-finite, `< -0.5`, and bogus `> 105.0` values.
+pub(crate) fn validate_cpu_time(time_percent: f64) -> Option<f32> {
+    if time_percent.is_finite() && (-0.5..=105.0).contains(&time_percent) {
+        Some(time_percent.clamp(0.0, 100.0) as f32)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn select_cpu_percent(
     use_utility: bool,
     time_pct: Option<f32>,
@@ -245,12 +419,9 @@ pub(crate) fn select_cpu_percent(
     (if use_utility { utility_pct } else { time_pct }).or(fallback_pct)
 }
 
+#[cfg(test)]
 pub(crate) fn clamp_cpu_utility(utility_percent: f64) -> Option<f32> {
-    if utility_percent.is_finite() {
-        Some(utility_percent.clamp(0.0, 100.0) as f32)
-    } else {
-        None
-    }
+    validate_cpu_utility(utility_percent)
 }
 
 pub(crate) fn compute_live_mhz(base_mhz: u32, perf_percent: f64) -> u32 {
@@ -378,20 +549,245 @@ mod tests {
             get_val_fn: Some(read),
             close_fn: None,
             primed: true,
+            pdh_state: CpuPdhState::default(),
         };
-        assert_eq!(cpu.sample(3000, Some(12.0)), (Some(100.0), 4500));
+        assert_eq!(
+            cpu.sample(3000, Some(12.0)),
+            CpuSample {
+                percent: Some(100.0),
+                time_percent: Some(100.0),
+                live_mhz: 4500,
+                source: CpuSource::PdhTime,
+            }
+        );
+        // Transient re-prime holds last valid PDH value instead of dropping to None/NT.
         cpu.primed = false;
-        assert_eq!(cpu.sample(3000, None), (None, 3000));
-        assert_eq!(cpu.sample(3000, None), (Some(100.0), 4500));
+        assert_eq!(
+            cpu.sample(3000, None),
+            CpuSample {
+                percent: Some(100.0),
+                time_percent: Some(100.0),
+                live_mhz: 3000,
+                source: CpuSource::PdhTime,
+            }
+        );
+        assert_eq!(
+            cpu.sample(3000, None),
+            CpuSample {
+                percent: Some(100.0),
+                time_percent: Some(100.0),
+                live_mhz: 4500,
+                source: CpuSource::PdhTime,
+            }
+        );
         unsafe extern "system" fn unavailable(_: *mut c_void) -> u32 {
             1
         }
         cpu.collect_fn = Some(unavailable);
-        assert_eq!(cpu.sample(3000, Some(0.0)), (Some(0.0), 3000));
+        // 1st and 2nd consecutive PDH failures hold the last valid PDH reading (hysteresis).
+        assert_eq!(
+            cpu.sample(3000, Some(0.0)),
+            CpuSample {
+                percent: Some(100.0),
+                time_percent: Some(100.0),
+                live_mhz: 3000,
+                source: CpuSource::PdhTime,
+            }
+        );
         assert!(!cpu.primed);
+        assert_eq!(
+            cpu.sample(3000, Some(15.0)),
+            CpuSample {
+                percent: Some(100.0),
+                time_percent: Some(100.0),
+                live_mhz: 3000,
+                source: CpuSource::PdhTime,
+            }
+        );
+        // 3rd consecutive PDH failure falls back to NT Time.
+        assert_eq!(
+            cpu.sample(3000, Some(15.0)),
+            CpuSample {
+                percent: Some(15.0),
+                time_percent: Some(15.0),
+                live_mhz: 3000,
+                source: CpuSource::NtFallback,
+            }
+        );
+        // Recovery: re-prime tick still stays on NT fallback until PDH returns a valid reading.
         cpu.collect_fn = Some(collect);
-        assert_eq!(cpu.sample(3000, None), (None, 3000));
-        assert_eq!(cpu.sample(3000, None), (Some(100.0), 4500));
+        assert_eq!(
+            cpu.sample(3000, Some(18.0)),
+            CpuSample {
+                percent: Some(18.0),
+                time_percent: Some(18.0),
+                live_mhz: 3000,
+                source: CpuSource::NtFallback,
+            }
+        );
+        assert!(cpu.primed);
+        assert_eq!(
+            cpu.sample(3000, Some(18.0)),
+            CpuSample {
+                percent: Some(100.0),
+                time_percent: Some(100.0),
+                live_mhz: 4500,
+                source: CpuSource::PdhTime,
+            }
+        );
+    }
+
+    #[test]
+    fn utility_counter_uses_nocap100_and_preserves_time_basis() {
+        unsafe extern "system" fn collect(_: *mut c_void) -> u32 {
+            0
+        }
+        unsafe extern "system" fn read(
+            counter: *mut c_void,
+            flags: u32,
+            _: *mut u32,
+            value: *mut PdhFmtCounterValue,
+        ) -> u32 {
+            // SAFETY: sample passes a valid tag pointer and writable PdhFmtCounterValue for this synchronous call.
+            unsafe {
+                (*value).status = 0;
+                match *(counter.cast::<u8>()) {
+                    1 => {
+                        // time_counter must NOT pass PDH_FMT_NOCAP100
+                        assert_eq!(flags & 0x8000, 0);
+                        (*value).double_value = 42.0;
+                    }
+                    2 => {
+                        // utility_counter MUST pass PDH_FMT_NOCAP100 and clamps turbo > 100%
+                        assert_ne!(flags & 0x8000, 0);
+                        (*value).double_value = 135.0;
+                    }
+                    3 => {
+                        assert_ne!(flags & 0x8000, 0);
+                        (*value).double_value = 120.0;
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            0
+        }
+        let mut tags = [1u8, 2, 3];
+        let mut cpu = CpuCollector {
+            pdh_lib: HMODULE::default(),
+            query: std::ptr::dangling_mut::<c_void>(),
+            time_counter: (&raw mut tags[0]).cast::<c_void>(),
+            utility_counter: (&raw mut tags[1]).cast::<c_void>(),
+            perf_counter: (&raw mut tags[2]).cast::<c_void>(),
+            use_utility: true,
+            collect_fn: Some(collect),
+            get_val_fn: Some(read),
+            close_fn: None,
+            primed: true,
+            pdh_state: CpuPdhState::default(),
+        };
+        assert_eq!(
+            cpu.sample(3000, Some(40.0)),
+            CpuSample {
+                percent: Some(100.0),
+                time_percent: Some(42.0),
+                live_mhz: 3600,
+                source: CpuSource::PdhUtility,
+            }
+        );
+    }
+
+    #[test]
+    fn pdh_state_hysteresis_and_validation() {
+        let mut state = CpuPdhState::default();
+        // Cold start without PDH or NT -> Pending.
+        assert_eq!(
+            state.resolve(None, None, None, 2400),
+            CpuSample {
+                percent: None,
+                time_percent: None,
+                live_mhz: 2400,
+                source: CpuSource::Pending,
+            }
+        );
+        // Valid PDH Utility reading preserves Time-basis percent alongside Utility percent.
+        assert_eq!(
+            state.resolve(
+                Some((42.5, CpuSource::PdhUtility)),
+                Some(28.0),
+                Some(30.0),
+                3200
+            ),
+            CpuSample {
+                percent: Some(42.5),
+                time_percent: Some(28.0),
+                live_mhz: 3200,
+                source: CpuSource::PdhUtility,
+            }
+        );
+        // 1st and 2nd transient failures hold 42.5% PdhUtility instead of jumping to 30% NT.
+        assert_eq!(
+            state.resolve(None, None, Some(30.0), 3200),
+            CpuSample {
+                percent: Some(42.5),
+                time_percent: Some(28.0),
+                live_mhz: 3200,
+                source: CpuSource::PdhUtility,
+            }
+        );
+        assert_eq!(
+            state.resolve(None, None, Some(31.0), 3200),
+            CpuSample {
+                percent: Some(42.5),
+                time_percent: Some(28.0),
+                live_mhz: 3200,
+                source: CpuSource::PdhUtility,
+            }
+        );
+        // 3rd consecutive failure transitions to NT fallback.
+        assert_eq!(
+            state.resolve(None, None, Some(32.0), 3200),
+            CpuSample {
+                percent: Some(32.0),
+                time_percent: Some(32.0),
+                live_mhz: 3200,
+                source: CpuSource::NtFallback,
+            }
+        );
+        // Clean PDH reading restores PdhUtility and resets failure counter.
+        assert_eq!(
+            state.resolve(
+                Some((55.0, CpuSource::PdhUtility)),
+                Some(35.0),
+                Some(33.0),
+                3500
+            ),
+            CpuSample {
+                percent: Some(55.0),
+                time_percent: Some(35.0),
+                live_mhz: 3500,
+                source: CpuSource::PdhUtility,
+            }
+        );
+        assert_eq!(
+            state.resolve(None, None, Some(34.0), 3500),
+            CpuSample {
+                percent: Some(55.0),
+                time_percent: Some(35.0),
+                live_mhz: 3500,
+                source: CpuSource::PdhUtility,
+            }
+        );
+
+        // Validation boundaries:
+        assert_eq!(validate_cpu_utility(-0.4), Some(0.0));
+        assert_eq!(validate_cpu_utility(-0.6), None);
+        assert_eq!(validate_cpu_utility(135.0), Some(100.0));
+        assert_eq!(validate_cpu_utility(f64::NAN), None);
+        assert_eq!(validate_cpu_time(-0.4), Some(0.0));
+        assert_eq!(validate_cpu_time(-0.6), None);
+        assert_eq!(validate_cpu_time(104.5), Some(100.0));
+        assert_eq!(validate_cpu_time(105.1), None);
+        assert_eq!(validate_cpu_time(f64::INFINITY), None);
     }
 
     #[test]

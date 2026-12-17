@@ -306,7 +306,7 @@ fn select_network_summary_aggregates_all_or_filters_single_adapter() {
 
     assert_eq!(
         select_network_summary(&adapters, None),
-        (2_000, 800, "全部网卡 (2)".to_owned(), 2_400_000_000)
+        (2_000, 800, "全部网卡 (2)".to_owned(), 3_400_000_000)
     );
     assert_eq!(
         select_network_summary(&adapters[..1], None),
@@ -324,14 +324,41 @@ fn select_network_summary_aggregates_all_or_filters_single_adapter() {
 }
 
 #[test]
-fn disk_active_percent_clamps_idle_time_and_handles_non_finite() {
-    assert_eq!(disk::active_percent_from_idle(0.0), 100.0);
-    assert_eq!(disk::active_percent_from_idle(100.0), 0.0);
-    assert_eq!(disk::active_percent_from_idle(108.5), 0.0);
-    assert_eq!(disk::active_percent_from_idle(-4.0), 100.0);
-    assert!((disk::active_percent_from_idle(72.5) - 27.5).abs() < 0.001);
-    assert_eq!(disk::active_percent_from_idle(f64::NAN), 0.0);
-    assert_eq!(disk::active_percent_from_idle(f64::INFINITY), 0.0);
+fn disk_active_percent_validates_idle_range_and_handles_non_finite() {
+    assert_eq!(disk::valid_active_percent_from_idle(0.0), Some(100.0));
+    assert_eq!(disk::valid_active_percent_from_idle(100.0), Some(0.0));
+    // Minor tolerance within [-0.5, 100.5] clamps cleanly to [0.0, 100.0].
+    assert_eq!(disk::valid_active_percent_from_idle(-0.2), Some(100.0));
+    assert_eq!(disk::valid_active_percent_from_idle(100.3), Some(0.0));
+    // Strongly negative or over-range values are rejected instead of clamping to 100%/0%.
+    assert_eq!(disk::valid_active_percent_from_idle(-4.0), None);
+    assert_eq!(disk::valid_active_percent_from_idle(108.5), None);
+    assert!((disk::valid_active_percent_from_idle(72.5).unwrap() - 27.5).abs() < 0.001);
+    assert_eq!(disk::valid_active_percent_from_idle(f64::NAN), None);
+    assert_eq!(disk::valid_active_percent_from_idle(f64::INFINITY), None);
+
+    // Multi-disk mean vs max aggregation: 100% + 0% => mean 50%, max 100%; invalid disk rejected.
+    let idle = vec![
+        ("0 C:".to_owned(), 0.0),
+        ("1 D:".to_owned(), 100.0),
+        ("2 E:".to_owned(), -4.0),
+        ("_Total".to_owned(), 50.0),
+    ];
+    let reads = vec![
+        ("0 C:".to_owned(), 1000.0),
+        ("1 D:".to_owned(), 0.0),
+        ("2 E:".to_owned(), 0.0),
+    ];
+    let writes = vec![
+        ("0 C:".to_owned(), 500.0),
+        ("1 D:".to_owned(), 0.0),
+        ("2 E:".to_owned(), 0.0),
+    ];
+    let (mean_active, max_active, disks) = disk::merge_disk_samples(&idle, &reads, &writes);
+    assert!((mean_active - 50.0).abs() < 0.01);
+    assert!((max_active - 100.0).abs() < 0.01);
+    let e_disk = disks.iter().find(|d| d.instance == "2 E:").unwrap();
+    assert!(!e_disk.active_available);
 }
 
 #[test]
@@ -355,11 +382,36 @@ fn multi_disk_active_percent_excludes_total_and_accepts_valid_or_new_pdh_data() 
 
 #[test]
 fn cpu_utility_and_live_frequency_boundaries() {
-    assert_eq!(cpu::clamp_cpu_utility(-5.0), Some(0.0));
+    assert_eq!(cpu::clamp_cpu_utility(-5.0), None);
+    assert_eq!(cpu::clamp_cpu_utility(-0.2), Some(0.0));
     assert_eq!(cpu::clamp_cpu_utility(59.375), Some(59.375));
     assert_eq!(cpu::clamp_cpu_utility(142.8), Some(100.0));
     assert_eq!(cpu::clamp_cpu_utility(f64::NAN), None);
     assert_eq!(cpu::clamp_cpu_utility(f64::INFINITY), None);
+    assert_eq!(cpu::validate_cpu_time(-0.2), Some(0.0));
+    assert_eq!(cpu::validate_cpu_time(-1.0), None);
+    assert_eq!(cpu::validate_cpu_time(102.0), Some(100.0));
+    assert_eq!(cpu::validate_cpu_time(106.0), None);
+
+    // ProcessCounters::rates minimum dt guard prevents micro-window CPU spikes.
+    let prev = ProcessCounters {
+        create_time: 100,
+        kernel_time: 0,
+        user_time: 0,
+        read_bytes: 0,
+        write_bytes: 0,
+    };
+    let curr = ProcessCounters {
+        create_time: 100,
+        kernel_time: 100_000,
+        user_time: 100_000,
+        read_bytes: 10_000,
+        write_bytes: 10_000,
+    };
+    assert_eq!(curr.rates(Some(&prev), 0.01, 4), (0.0, 0.0, 0.0, 0));
+    let (cpu_ok, _, _, io_ok) = curr.rates(Some(&prev), 1.0, 4);
+    assert!(cpu_ok > 0.0);
+    assert_eq!(io_ok, 20_000);
 
     assert_eq!(cpu::compute_live_mhz(2400, 100.0), 2400);
     assert_eq!(cpu::compute_live_mhz(2400, 150.0), 3600);
@@ -426,7 +478,8 @@ fn merges_multi_disk_active_and_throughput_samples() {
         ("0 C:".to_owned(), 40.0),
         ("1 D:".to_owned(), 50.0),
     ];
-    let (max_active, disks) = disk::merge_disk_samples(&idle, &read, &write);
+    let (mean_active, max_active, disks) = disk::merge_disk_samples(&idle, &read, &write);
+    assert!((mean_active - 40.0).abs() < 1e-4);
     assert!((max_active - 60.0).abs() < 1e-4);
     assert_eq!(disks.len(), 2);
     assert_eq!(disks[0].instance, "0 C:");

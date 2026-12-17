@@ -93,20 +93,99 @@ fn native_per_core_query_covers_every_active_group() -> Result<(), CoreError> {
 fn disk_missing_counters_are_not_idle_zero_samples() {
     let idle = vec![("0 C:".to_owned(), 100.0)];
     let zero = vec![("0 C:".to_owned(), 0.0)];
-    let (_, disks) = disk::merge_disk_samples(&idle, &zero, &zero);
+    let (_, _, disks) = disk::merge_disk_samples(&idle, &zero, &zero);
     assert!(disks[0].active_available && disks[0].throughput_available);
     assert_eq!(disks[0].active_percent, 0.0);
     assert_eq!(disks[0].read_bytes_per_sec, 0);
-    let (_, disks) = disk::merge_disk_samples(&[], &zero, &zero);
+    let (_, _, disks) = disk::merge_disk_samples(&[], &zero, &zero);
     assert!(!disks[0].active_available);
     assert!(disks[0].throughput_available);
-    let (_, disks) = disk::merge_disk_samples(&idle, &zero, &[]);
+    let (_, _, disks) = disk::merge_disk_samples(&idle, &zero, &[]);
     assert!(disks[0].active_available);
     assert!(!disks[0].throughput_available);
     let invalid = vec![("0 C:".to_owned(), f64::NAN)];
-    let (_, disks) = disk::merge_disk_samples(&invalid, &zero, &invalid);
+    let (_, _, disks) = disk::merge_disk_samples(&invalid, &zero, &invalid);
     assert!(!disks[0].active_available && !disks[0].throughput_available);
-    assert!(disk::merge_disk_samples(&[], &[], &[]).1.is_empty());
+    assert!(!disk_active_available(&disks));
+    assert!(disk::merge_disk_samples(&[], &[], &[]).2.is_empty());
+    assert!(!disk_active_available(&[]));
+}
+
+#[test]
+fn disk_active_available_stays_true_when_one_disk_valid_and_one_invalid() {
+    let idle = vec![
+        ("0 C:".to_owned(), 40.0), // valid -> 60% active
+        ("1 D:".to_owned(), -4.0), // invalid negative idle
+    ];
+    let read = vec![("0 C:".to_owned(), 1000.0), ("1 D:".to_owned(), 0.0)];
+    let write = vec![("0 C:".to_owned(), 500.0), ("1 D:".to_owned(), 0.0)];
+    let (mean_active, max_active, disks) = disk::merge_disk_samples(&idle, &read, &write);
+    assert_eq!(disks.len(), 2);
+    assert!(disks[0].active_available);
+    assert!(!disks[1].active_available);
+    assert!(
+        disk_active_available(&disks),
+        "at least one valid disk should keep disk_active_available true"
+    );
+    assert!((mean_active - 60.0).abs() < 0.01);
+    assert!((max_active - 60.0).abs() < 0.01);
+
+    // Zero valid disks -> disk_active_available is false.
+    let all_invalid = vec![("0 C:".to_owned(), -4.0), ("1 D:".to_owned(), 150.0)];
+    let (_, _, invalid_disks) = disk::merge_disk_samples(&all_invalid, &read, &write);
+    assert!(!disk_active_available(&invalid_disks));
+}
+
+#[test]
+fn gpu_pending_holds_adapter_summary_without_carrying_stale_pid_engines_across_pid_reuse() {
+    let mut last_valid_gpu = None;
+    let adapter = GpuAdapterSample {
+        luid: 0x1234,
+        name: "Test GPU".to_owned(),
+        utilization_percent: 42.0,
+        vram_used_bytes: 1_000_000,
+        shared_vram_used_bytes: 500_000,
+        ..Default::default()
+    };
+    let valid_sample = gpu::GpuSample {
+        pending: false,
+        utilization_percent: 42.0,
+        dedicated_vram_used_bytes: 1_000_000,
+        shared_vram_used_bytes: 500_000,
+        adapters: vec![adapter.clone()],
+        process_engines: vec![GpuProcessEngine {
+            pid: 1234,
+            luid: 0x1234,
+            physical: 0,
+            engine: 0,
+            utilization_percent: 42.0,
+        }],
+        ..Default::default()
+    };
+    let (util, vram, shared, adapters, engines, _) =
+        resolve_gpu_summary(&mut last_valid_gpu, valid_sample);
+    assert_eq!(util, 42.0);
+    assert_eq!(vram, 1_000_000);
+    assert_eq!(shared, 500_000);
+    assert_eq!(adapters.len(), 1);
+    assert_eq!(engines.len(), 1);
+
+    // On a subsequent pending tick (e.g., while PID 1234 exited and was reused by a new process),
+    // adapter summary is preserved, but per-PID process_engines are cleared to prevent misattribution.
+    let pending_sample = gpu::GpuSample {
+        pending: true,
+        ..Default::default()
+    };
+    let (util, vram, shared, adapters, engines, _) =
+        resolve_gpu_summary(&mut last_valid_gpu, pending_sample);
+    assert_eq!(util, 42.0);
+    assert_eq!(vram, 1_000_000);
+    assert_eq!(shared, 500_000);
+    assert_eq!(adapters.len(), 1);
+    assert!(
+        engines.is_empty(),
+        "cached process_engines must be cleared during gpu_pending"
+    );
 }
 
 #[test]
@@ -127,5 +206,47 @@ fn optional_ports_failure_keeps_snapshot_and_rate_baselines() -> Result<(), Core
     );
     let next = collector.collect_with_options(false, Some(0), |_, _| panic!("ports disabled"))?;
     assert!(next.timestamp_ms >= snap.timestamp_ms);
+    Ok(())
+}
+
+#[test]
+#[ignore = "live 6-tick telemetry sanity check"]
+fn live_telemetry_sanity_check() -> Result<(), CoreError> {
+    let mut collector = SystemCollector::new()?;
+    let mut prev_at = Instant::now();
+    for tick in 1..=6 {
+        if tick > 1 {
+            std::thread::sleep(std::time::Duration::from_millis(1000));
+        }
+        let now = Instant::now();
+        let dt_ms = if tick == 1 {
+            0
+        } else {
+            now.duration_since(prev_at).as_millis()
+        };
+        prev_at = now;
+        let snap = collector.collect_with_ports_batched(false, Some(64))?;
+        let s = &snap.summary;
+        println!(
+            "tick={tick} dt_ms={dt_ms} cpu_pct={:.2} cpu_pending={} cpu_source={:?} disk_active_pct={:.2} disk_max_active_pct={:.2} disk_throughput_bps={} etw_active={} etw_disk_valid={} gpu_pct={:.2} gpu_pending={}",
+            s.total_cpu_percent,
+            s.cpu_pending,
+            s.cpu_source,
+            s.disk_active_percent,
+            s.disk_max_active_percent,
+            s.disk_total_bytes_per_sec,
+            collector.etw.as_ref().is_some_and(|e| e.is_active()),
+            collector.last_etw_disk_valid,
+            s.gpu_utilization_percent,
+            s.gpu_pending,
+        );
+        if tick >= 2 {
+            assert!(dt_ms >= 900, "unexpected micro-window dt_ms={dt_ms}");
+            assert!(!s.cpu_pending, "CPU should be ready on tick {tick}");
+            assert!((0.0..=100.0).contains(&s.total_cpu_percent));
+            assert!((0.0..=100.0).contains(&s.disk_active_percent));
+            assert!(s.disk_max_active_percent >= s.disk_active_percent - 0.01);
+        }
+    }
     Ok(())
 }

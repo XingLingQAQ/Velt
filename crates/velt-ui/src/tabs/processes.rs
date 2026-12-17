@@ -623,12 +623,12 @@ impl VeltUi {
         let mut net_hist_buf = [0.0f32; 60];
         let cpu_hist = state.cpu_history.copy_values(&mut cpu_hist_buf);
         let mem_hist = state.mem_history.copy_values(&mut mem_hist_buf);
-        let dsk_hist = state.disk_history.copy_values(&mut dsk_hist_buf);
+        let dsk_hist = state.disk_active_history.copy_values(&mut dsk_hist_buf);
         let net_hist = state.net_history.copy_values(&mut net_hist_buf);
         let kpi_series: [(&[f32], f32); 4] = [
             (cpu_hist, 100.0),
             (mem_hist, 100.0),
-            (dsk_hist, 50.0),
+            (dsk_hist, 100.0),
             (net_hist, 10.0),
         ];
         let pad_x = 16.0;
@@ -1898,15 +1898,32 @@ impl VeltUi {
                 }
                 vx += status_w;
             }
-            self.painter.draw_text(
+            let row_rates_pending = state.latest.as_ref().is_some_and(|s| {
+                s.summary.telemetry_pending
+                    || if item.has_children {
+                        row.all_members_pending
+                    } else {
+                        s.summary
+                            .pid_rates_pending
+                            .contains(&velt_core::ProcessKey::new(row.pid, row.create_time))
+                    }
+            });
+            let cpu_txt = if row_rates_pending {
+                sperf.pending_sample
+            } else {
                 format_text(
                     &mut self.fmt_buf,
                     format_args!("{:.1}%", Fixed::new(row.cpu_percent)),
-                ),
+                )
+            };
+            self.painter.draw_text(
+                cpu_txt,
                 Rect::new(vx, rr.y, cpu_w, rr.h),
                 FontStyle::Mono,
                 TextAlign::Center,
-                &if row.cpu_percent >= 5.0 {
+                &if row_rates_pending {
+                    t.text_3
+                } else if row.cpu_percent >= 5.0 {
                     t.text_1
                 } else {
                     t.text_2
@@ -1944,11 +1961,11 @@ impl VeltUi {
             );
             vx += mem_w;
             if self.show_col_disk {
-                let dsk_txt = format_rate_unit_into(
-                    &mut self.fmt_buf,
-                    row.disk_bytes_per_sec,
-                    self.byte_unit,
-                );
+                let dsk_txt = if row_rates_pending {
+                    sperf.pending_sample
+                } else {
+                    format_rate_unit_into(&mut self.fmt_buf, row.disk_bytes_per_sec, self.byte_unit)
+                };
                 self.painter.draw_text(
                     dsk_txt,
                     Rect::new(vx, rr.y, disk_w, rr.h),
@@ -1959,12 +1976,12 @@ impl VeltUi {
                 vx += disk_w;
             }
             if self.show_col_net {
-                let net_txt = if state.latest.as_ref().is_some_and(|s| {
-                    s.summary.telemetry_pending
-                        || s.summary
-                            .pid_rates_pending
-                            .contains(&velt_core::ProcessKey::new(row.pid, row.create_time))
-                }) {
+                let net_pending = row_rates_pending
+                    || state
+                        .latest
+                        .as_ref()
+                        .is_some_and(|s| s.summary.process_net_pending);
+                let net_txt = if row_rates_pending {
                     sperf.pending_sample
                 } else if row.net_bps > 0 {
                     format_rate_unit_into(&mut self.fmt_buf, row.net_bps, self.byte_unit)
@@ -1974,6 +1991,8 @@ impl VeltUi {
                     .is_some_and(|s| s.summary.process_net_access_denied)
                 {
                     sp.need_admin_short
+                } else if net_pending {
+                    sperf.pending_sample
                 } else {
                     "—"
                 };
@@ -1982,7 +2001,11 @@ impl VeltUi {
                     Rect::new(vx, rr.y, net_w, rr.h),
                     FontStyle::Mono,
                     TextAlign::Center,
-                    &if row.net_bps > 0 { t.text_1 } else { t.text_3 },
+                    &if !net_pending && row.net_bps > 0 {
+                        t.text_1
+                    } else {
+                        t.text_3
+                    },
                 );
                 vx += net_w;
             }
@@ -2707,10 +2730,9 @@ impl VeltUi {
                 0.0
             }
         };
-        let pending_rates = state
-            .latest
-            .as_ref()
-            .is_some_and(|s| s.summary.pid_rates_pending.contains(&key));
+        let pending_rates = state.latest.as_ref().is_some_and(|s| {
+            s.summary.pid_rates_pending.contains(&key) || s.summary.process_net_pending
+        });
         let leak_card_h = state
             .leak_detector
             .alerts_for(key)

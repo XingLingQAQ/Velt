@@ -1723,6 +1723,17 @@ pub fn draw_floating_pill_widget(
     }
 }
 
+const PILL_EMA_TAU_SECS: f32 = 0.18;
+
+pub(crate) fn pill_ema_alpha(dt_secs: f32) -> f32 {
+    let dt = if dt_secs.is_finite() {
+        dt_secs.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    1.0 - (-dt / PILL_EMA_TAU_SECS).exp()
+}
+
 pub struct FloatingPillView {
     painter: Painter,
     pub theme: Theme,
@@ -1733,6 +1744,7 @@ pub struct FloatingPillView {
     anim_cpu: f32,
     anim_mem: f32,
     anim_init: bool,
+    last_smooth_at: Option<std::time::Instant>,
     pulse_phase: f32,
     text_buf: String,
     dpi: u32,
@@ -1750,6 +1762,7 @@ impl FloatingPillView {
             anim_cpu: 0.0,
             anim_mem: 0.0,
             anim_init: false,
+            last_smooth_at: None,
             pulse_phase: 0.0,
             text_buf: String::with_capacity(96),
             dpi: dpi.max(96),
@@ -1782,14 +1795,29 @@ impl FloatingPillView {
     }
 
     fn smooth_metrics(&mut self, current_cpu: Option<f32>, mem_pct: f32) -> (f32, f32, u8, u8) {
+        self.smooth_metrics_at(std::time::Instant::now(), current_cpu, mem_pct)
+    }
+
+    fn smooth_metrics_at(
+        &mut self,
+        now: std::time::Instant,
+        current_cpu: Option<f32>,
+        mem_pct: f32,
+    ) -> (f32, f32, u8, u8) {
         let cpu_pct = current_cpu.unwrap_or_default();
         if !self.anim_init || current_cpu.is_none() {
             self.anim_cpu = cpu_pct;
             self.anim_mem = mem_pct;
             self.anim_init = current_cpu.is_some();
+            self.last_smooth_at = Some(now);
         } else {
-            self.anim_cpu += (cpu_pct - self.anim_cpu) * 0.35;
-            self.anim_mem += (mem_pct - self.anim_mem) * 0.35;
+            let dt = self.last_smooth_at.map_or(0.0, |last| {
+                now.saturating_duration_since(last).as_secs_f32()
+            });
+            self.last_smooth_at = Some(now);
+            let alpha = pill_ema_alpha(dt);
+            self.anim_cpu += (cpu_pct - self.anim_cpu) * alpha;
+            self.anim_mem += (mem_pct - self.anim_mem) * alpha;
         }
         let disp_cpu = self.anim_cpu.clamp(0.0, 100.0);
         let disp_mem = self.anim_mem.clamp(0.0, 100.0);
@@ -3484,4 +3512,25 @@ fn meter_fix_pill_unknown_not_zero() {
     assert_eq!(fmt_pill_pct(&mut out, "C ", None, false), "C —");
     assert_eq!(fmt_pill_pct(&mut out, "", Some(0), false), "0%");
     assert_eq!(fmt_pill_pct(&mut out, "", Some(100), false), "100%");
+}
+
+#[test]
+fn pill_time_constant_ema_is_frame_rate_invariant_and_clamped() {
+    assert_eq!(pill_ema_alpha(0.0), 0.0);
+    assert_eq!(pill_ema_alpha(-0.5), 0.0);
+    assert_eq!(pill_ema_alpha(f32::NAN), 0.0);
+    // At dt = tau (0.18s), alpha = 1 - e^-1 ≈ 0.6321.
+    let at_tau = pill_ema_alpha(PILL_EMA_TAU_SECS);
+    assert!((at_tau - (1.0 - (-1.0_f32).exp())).abs() < 1e-4);
+    // Clamping dt > 1.0s yields identical alpha to dt = 1.0s.
+    assert!((pill_ema_alpha(5.0) - pill_ema_alpha(1.0)).abs() < 1e-6);
+
+    // 10 steps of 0.018s (total 0.18s) should converge identically to 1 step of 0.18s.
+    let mut multi_step = 0.0_f32;
+    let a_small = pill_ema_alpha(0.018);
+    for _ in 0..10 {
+        multi_step += (100.0 - multi_step) * a_small;
+    }
+    let single_step = 100.0 * pill_ema_alpha(0.18);
+    assert!((multi_step - single_step).abs() < 1e-3);
 }

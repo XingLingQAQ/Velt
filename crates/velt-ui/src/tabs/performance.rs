@@ -582,7 +582,7 @@ impl VeltUi {
                         },
                         missing_network(state).map_or_else(
                             || {
-                                format_rate_mbps(
+                                format_rate_mbs(
                                     state
                                         .active_net_history()
                                         .map_or(0.0, |h| (h.rx.latest() + h.tx.latest()) as f64),
@@ -1138,7 +1138,7 @@ impl VeltUi {
                     let tx_latest = history.map_or(0.0, |h| h.tx.latest());
                     let missing = missing_network(state);
                     let big = missing.map_or_else(
-                        || format_rate_mbps((rx_latest + tx_latest) as f64, self.byte_unit, 1),
+                        || format_rate_mbs((rx_latest + tx_latest) as f64, self.byte_unit, 1),
                         str::to_owned,
                     );
                     let port_cnt = state.latest.as_ref().map_or(0, |snap| snap.ports.len());
@@ -1150,14 +1150,14 @@ impl VeltUi {
                             (
                                 velt_core::i18n::strings().ui_performance.stat_download,
                                 missing.map_or_else(
-                                    || format_rate_mbps(rx_latest as f64, self.byte_unit, 2),
+                                    || format_rate_mbs(rx_latest as f64, self.byte_unit, 2),
                                     str::to_owned,
                                 ),
                             ),
                             (
                                 velt_core::i18n::strings().ui_performance.stat_upload,
                                 missing.map_or_else(
-                                    || format_rate_mbps(tx_latest as f64, self.byte_unit, 2),
+                                    || format_rate_mbs(tx_latest as f64, self.byte_unit, 2),
                                     str::to_owned,
                                 ),
                             ),
@@ -1767,7 +1767,7 @@ impl VeltUi {
                             format_args!(
                                 "{}{}",
                                 velt_core::i18n::strings().ui_performance.chart_peak_prefix,
-                                format_rate_mbps_into(
+                                format_rate_mbs_into(
                                     &mut self.label_buf,
                                     max_val as f64,
                                     self.byte_unit,
@@ -1789,14 +1789,14 @@ impl VeltUi {
                             rbuf.push_str(reason);
                         } else {
                             rbuf.push_str("↓ ");
-                            rbuf.push_str(format_rate_mbps_into(
+                            rbuf.push_str(format_rate_mbs_into(
                                 &mut self.label_buf,
                                 rx_l as f64,
                                 self.byte_unit,
                                 1,
                             ));
                             rbuf.push_str(" · ↑ ");
-                            rbuf.push_str(format_rate_mbps_into(
+                            rbuf.push_str(format_rate_mbs_into(
                                 &mut self.label_buf,
                                 tx_l as f64,
                                 self.byte_unit,
@@ -2124,8 +2124,10 @@ impl VeltUi {
             let col_w = (pw - 28.0) / 3.0;
             let s = state.latest.as_ref().map(|x| &x.summary);
             let k_pct = state.kernel_cpu_history.latest();
-            let tot_pct = state.cpu_history.latest();
-            let u_pct = (tot_pct - k_pct).max(0.0);
+            let tot_time_pct = s
+                .and_then(|x| x.cpu_time_rate())
+                .unwrap_or_else(|| state.cpu_history.latest());
+            let (k_pct, u_pct) = cpu_kernel_user_breakdown(tot_time_pct, k_pct);
             let logical = s.map_or(0, |x| (x.logical_cpus as usize).max(x.per_core_cpu.len()));
             let ku_txt = if s.and_then(|x| x.cpu_rate()).is_some() {
                 format_text(
@@ -2908,6 +2910,21 @@ impl VeltUi {
     }
 }
 
+fn cpu_kernel_user_breakdown(total_cpu_time: f32, kernel_cpu_time: f32) -> (f32, f32) {
+    let total = if total_cpu_time.is_finite() {
+        total_cpu_time.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let kernel = if kernel_cpu_time.is_finite() {
+        kernel_cpu_time.clamp(0.0, total)
+    } else {
+        0.0
+    };
+    let user = (total - kernel).max(0.0);
+    (kernel, user)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{CpuGrid, compute_memory_composition, memory_bar_segments};
@@ -3048,5 +3065,45 @@ mod tests {
             velt_core::ByteUnit::Legacy,
         );
         assert_eq!(buf, "512 MB");
+    }
+
+    #[test]
+    fn cpu_kernel_user_breakdown_uses_time_basis_when_utility_enabled()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // When cpu_use_utility == true, total_cpu_percent (e.g. 72% Utility) diverges from
+        // cpu_time_percent (e.g. 40% Time). Kernel/User breakdown must use the Time basis.
+        let mut collector = velt_core::SystemCollector::new_fast()?;
+        let mut snap = collector.collect()?;
+        let mut proc_item = snap.processes[0].clone();
+        proc_item.pid = 100;
+        proc_item.name = "work.exe".to_owned();
+        proc_item.cpu_percent = 40.0;
+        proc_item.kernel_percent = 15.0;
+        proc_item.user_percent = 25.0;
+        snap.timestamp_ms = 1000;
+        snap.summary = velt_core::SystemSummary {
+            total_cpu_percent: 72.0,
+            cpu_time_percent: Some(40.0),
+            cpu_source: velt_core::CpuSource::PdhUtility,
+            ..Default::default()
+        };
+        snap.processes = vec![proc_item];
+        snap.ports.clear();
+
+        let mut state = velt_state::AppState::new();
+        state.apply_snapshot(std::sync::Arc::new(snap));
+
+        let tot_time = state
+            .latest
+            .as_ref()
+            .and_then(|s| s.summary.cpu_time_rate())
+            .unwrap();
+        let (k_pct, u_pct) =
+            super::cpu_kernel_user_breakdown(tot_time, state.kernel_cpu_history.latest());
+        assert!((k_pct - 15.0).abs() < 1e-4);
+        assert!((u_pct - 25.0).abs() < 1e-4);
+        // Utility total remains preserved on cpu_history.
+        assert!((state.cpu_history.latest() - 72.0).abs() < 1e-4);
+        Ok(())
     }
 }

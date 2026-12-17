@@ -2644,9 +2644,7 @@ impl VeltApp {
                 loop_handle.set_net_adapter(net_luid);
             }
             let cpu_use_utility = self.pill_shared.borrow().settings.cpu_use_utility;
-            if cpu_use_utility {
-                loop_handle.set_cpu_use_utility(true);
-            }
+            loop_handle.set_cpu_use_utility(cpu_use_utility);
             self.collector = Some(loop_handle);
         }
     }

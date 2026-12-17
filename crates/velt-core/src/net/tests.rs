@@ -362,3 +362,69 @@ fn meter_fix_real_network_path() {
         None
     );
 }
+
+#[test]
+fn estats_fallback_resets_during_healthy_etw_and_marks_first_lost_tick_pending() {
+    use std::time::{Duration, Instant};
+
+    let mut tracker = ProcessNetTracker::default();
+    let mut last_sample: Option<Instant> = None;
+    let t0 = Instant::now();
+
+    // Establish an earlier EStats fallback baseline (two ticks before ETW becomes healthy).
+    let prime =
+        crate::step_process_net_fallback(false, &mut tracker, &mut last_sample, t0, |t, dt| {
+            t.sample_entries(dt, &[(42, 5000, 1_000)])
+        })
+        .expect("fallback runs when ETW is not valid");
+    assert!(prime.pending);
+    assert!(prime.rates.is_empty());
+
+    let before_etw = crate::step_process_net_fallback(
+        false,
+        &mut tracker,
+        &mut last_sample,
+        t0 + Duration::from_secs(1),
+        |t, dt| t.sample_entries(dt, &[(42, 5000, 5_000)]),
+    )
+    .expect("fallback runs when ETW is not valid");
+    assert!(!before_etw.pending);
+    assert_eq!(before_etw.rates.get(&42), Some(&4_000));
+
+    // Healthy ETW clears stale EStats baselines and resets last_sample.
+    let healthy = crate::step_process_net_fallback(
+        true,
+        &mut tracker,
+        &mut last_sample,
+        t0 + Duration::from_secs(2),
+        |t, dt| t.sample_entries(dt, &[(42, 5000, 5_000)]),
+    );
+    assert!(healthy.is_none());
+    assert!(last_sample.is_none());
+
+    // Isolated ETW lost-event tick 60s later after 1 MB of traffic during healthy ETW:
+    // must NOT produce a stale multi-tick average or publish fake 0 B/s as valid.
+    let first_fallback = crate::step_process_net_fallback(
+        false,
+        &mut tracker,
+        &mut last_sample,
+        t0 + Duration::from_secs(62),
+        |t, dt| t.sample_entries(dt, &[(42, 5000, 1_005_000)]),
+    )
+    .expect("fallback primes on isolated ETW lost-event tick");
+    assert!(first_fallback.pending);
+    assert!(first_fallback.rates.is_empty());
+
+    // Second consecutive fallback tick 1s later has a fresh 1-tick baseline and publishes
+    // the accurate current-window rate (10_000 B/s).
+    let second_fallback = crate::step_process_net_fallback(
+        false,
+        &mut tracker,
+        &mut last_sample,
+        t0 + Duration::from_secs(63),
+        |t, dt| t.sample_entries(dt, &[(42, 5000, 1_015_000)]),
+    )
+    .expect("second consecutive fallback tick computes current-window rate");
+    assert!(!second_fallback.pending);
+    assert_eq!(second_fallback.rates.get(&42), Some(&10_000));
+}

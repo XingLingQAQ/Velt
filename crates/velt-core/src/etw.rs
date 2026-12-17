@@ -10,11 +10,12 @@ use std::thread::{self, JoinHandle};
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Diagnostics::Etw::{
     CONTROLTRACE_HANDLE, CloseTrace, ControlTraceW, EVENT_HEADER_FLAG_32_BIT_HEADER, EVENT_RECORD,
-    EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_FLAG_DISK_IO, EVENT_TRACE_FLAG_DISK_IO_INIT,
-    EVENT_TRACE_FLAG_NETWORK_TCPIP, EVENT_TRACE_FLAG_THREAD, EVENT_TRACE_LOGFILEW,
-    EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE, EVENT_TRACE_SYSTEM_LOGGER_MODE, OpenTraceW,
-    PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_REAL_TIME, PROCESSTRACE_HANDLE,
-    ProcessTrace, StartTraceW, WNODE_FLAG_TRACED_GUID,
+    EVENT_TRACE_CONTROL_QUERY, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_FLAG_DISK_IO,
+    EVENT_TRACE_FLAG_DISK_IO_INIT, EVENT_TRACE_FLAG_NETWORK_TCPIP, EVENT_TRACE_FLAG_THREAD,
+    EVENT_TRACE_LOGFILEW, EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE,
+    EVENT_TRACE_SYSTEM_LOGGER_MODE, OpenTraceW, PROCESS_TRACE_MODE_EVENT_RECORD,
+    PROCESS_TRACE_MODE_REAL_TIME, PROCESSTRACE_HANDLE, ProcessTrace, StartTraceW,
+    WNODE_FLAG_TRACED_GUID,
 };
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::core::{GUID, PCWSTR, PWSTR};
@@ -50,17 +51,39 @@ pub(crate) struct EtwAccumulator {
     active: AtomicBool,
 }
 
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct EtwLostCounters {
+    pub events_lost: u32,
+    pub log_buffers_lost: u32,
+    pub real_time_buffers_lost: u32,
+}
+
+impl EtwLostCounters {
+    fn any_lost(self) -> bool {
+        self.events_lost > 0 || self.log_buffers_lost > 0 || self.real_time_buffers_lost > 0
+    }
+
+    fn increased_since(self, prev: Self) -> bool {
+        self.events_lost > prev.events_lost
+            || self.log_buffers_lost > prev.log_buffers_lost
+            || self.real_time_buffers_lost > prev.real_time_buffers_lost
+    }
+}
+
 #[derive(Default)]
 struct EtwData {
     by_pid: HashMap<u32, EtwProcessBytes>,
     threads: HashMap<u32, u32>,
     pending_irps: HashMap<u64, u32>,
     disk_unattributed: bool,
+    primed: bool,
+    last_lost: Option<EtwLostCounters>,
 }
 
 pub(crate) struct EtwRates {
     pub by_pid: HashMap<u32, (u64, u64)>,
     pub disk_valid: bool,
+    pub net_valid: bool,
 }
 
 impl EtwRates {
@@ -69,6 +92,14 @@ impl EtwRates {
             self.by_pid.get(&pid).map_or(0, |rates| rates.0)
         } else {
             nt_rate
+        }
+    }
+
+    pub fn net_rate(&self, pid: u32, fallback_rate: u64) -> u64 {
+        if self.net_valid {
+            self.by_pid.get(&pid).map_or(0, |rates| rates.1)
+        } else {
+            fallback_rate
         }
     }
 }
@@ -131,21 +162,46 @@ impl EtwAccumulator {
         }
     }
 
+    #[cfg(test)]
     fn take_rates(&self, elapsed_secs: f64) -> EtwRates {
+        self.take_rates_with_lost(elapsed_secs, None)
+    }
+
+    fn take_rates_with_lost(&self, elapsed_secs: f64, lost: Option<EtwLostCounters>) -> EtwRates {
         let Ok(mut data) = self.data.lock() else {
             return EtwRates {
                 by_pid: HashMap::new(),
                 disk_valid: false,
+                net_valid: false,
             };
         };
         let drained = std::mem::take(&mut data.by_pid);
-        let disk_valid = !std::mem::take(&mut data.disk_unattributed)
-            && elapsed_secs > 0.0
-            && elapsed_secs.is_finite()
-            && drained.values().any(|b| b.disk_bytes > 0);
+        let unattributed = std::mem::take(&mut data.disk_unattributed);
+        let lost_increased = match lost {
+            Some(curr) => {
+                let increased = data
+                    .last_lost
+                    .map_or_else(|| curr.any_lost(), |prev| curr.increased_since(prev));
+                data.last_lost = Some(curr);
+                increased
+            }
+            None => false,
+        };
+        if lost_increased {
+            data.pending_irps.clear();
+            data.threads.clear();
+        }
+        let is_active = self.active.load(Ordering::Acquire);
+        let was_primed = data.primed;
+        data.primed = is_active;
+        let valid_dt = elapsed_secs.is_finite() && elapsed_secs >= crate::MIN_RATE_DT_SECS;
+        let base_valid = is_active && was_primed && !lost_increased && valid_dt;
+        let disk_valid = base_valid && !unattributed;
+        let net_valid = base_valid;
         EtwRates {
             by_pid: compute_rates_from_bytes(&drained, elapsed_secs),
             disk_valid,
+            net_valid,
         }
     }
 }
@@ -154,7 +210,7 @@ pub(crate) fn compute_rates_from_bytes(
     bytes_by_pid: &HashMap<u32, EtwProcessBytes>,
     elapsed_secs: f64,
 ) -> HashMap<u32, (u64, u64)> {
-    if elapsed_secs <= 0.0 || !elapsed_secs.is_finite() {
+    if !elapsed_secs.is_finite() || elapsed_secs < crate::MIN_RATE_DT_SECS {
         return HashMap::new();
     }
     bytes_by_pid
@@ -446,8 +502,34 @@ impl EtwCollector {
         self.accumulator.active.load(Ordering::Acquire)
     }
 
+    fn query_lost_counters(&self) -> Option<EtwLostCounters> {
+        let mut query_buf = build_trace_properties(&self.name);
+        // SAFETY: trace_handle is an active owned session handle and query_buf holds a valid EVENT_TRACE_PROPERTIES buffer.
+        let err = unsafe {
+            ControlTraceW(
+                self.trace_handle,
+                PCWSTR::null(),
+                query_buf.as_mut_ptr().cast(),
+                EVENT_TRACE_CONTROL_QUERY,
+            )
+        };
+        if err != ERROR_SUCCESS {
+            return None;
+        }
+        // SAFETY: query_buf is at least size_of::<EVENT_TRACE_PROPERTIES>() bytes and was populated by ControlTraceW.
+        let props = unsafe {
+            std::ptr::read_unaligned(query_buf.as_ptr().cast::<EVENT_TRACE_PROPERTIES>())
+        };
+        Some(EtwLostCounters {
+            events_lost: props.EventsLost,
+            log_buffers_lost: props.LogBuffersLost,
+            real_time_buffers_lost: props.RealTimeBuffersLost,
+        })
+    }
+
     pub fn take_rates(&self, elapsed_secs: f64) -> EtwRates {
-        self.accumulator.take_rates(elapsed_secs)
+        let lost = self.query_lost_counters();
+        self.accumulator.take_rates_with_lost(elapsed_secs, lost)
     }
 }
 
@@ -531,6 +613,8 @@ mod tests {
                     }
                 );
                 let acc = EtwAccumulator::default();
+                acc.active.store(true, Ordering::Release);
+                let _ = acc.take_rates(0.0);
                 acc.record(EtwMetricEvent::Thread {
                     tid: 77,
                     pid: 4242,
@@ -562,6 +646,8 @@ mod tests {
     #[test]
     fn disk_init_correlates_older_completion_and_outlives_thread_exit() {
         let acc = EtwAccumulator::default();
+        acc.active.store(true, Ordering::Release);
+        let _ = acc.take_rates(0.0);
         let init = parse_event_payload(&DISK_IO_GUID, 12, 2, false, 42, 77, &123_u64.to_le_bytes())
             .unwrap();
         acc.record(init);
@@ -585,6 +671,8 @@ mod tests {
             [(2, false, 77), (3, false, u32::MAX), (3, true, u32::MAX)]
         {
             let acc = EtwAccumulator::default();
+            acc.active.store(true, Ordering::Release);
+            let _ = acc.take_rates(0.0);
             acc.record(EtwMetricEvent::Thread {
                 tid: 77,
                 pid: 42,
@@ -622,6 +710,8 @@ mod tests {
     #[test]
     fn unknown_init_does_not_reuse_an_old_irp_owner() {
         let acc = EtwAccumulator::default();
+        acc.active.store(true, Ordering::Release);
+        let _ = acc.take_rates(0.0);
         acc.record(EtwMetricEvent::DiskInit {
             irp: 123,
             pid: 42,
@@ -643,17 +733,35 @@ mod tests {
     }
 
     #[test]
-    fn disk_validity_is_independent_of_session_and_network_activity() {
+    fn disk_validity_depends_on_session_health_and_priming_not_current_tick_bytes() {
         let acc = EtwAccumulator::default();
+        // Inactive session is never disk_valid.
+        assert!(!acc.take_rates(1.0).disk_valid);
+
+        // Active session: first drain primes it and returns disk_valid = false.
         acc.active.store(true, Ordering::Release);
         acc.record(EtwMetricEvent::NetIo {
             pid: 42,
             bytes: 1000,
         });
         assert_eq!(acc.take_rates(1.0).disk_rate(42, 123), 123);
+
+        // Primed active session: active disk tick is valid.
         acc.record_disk(42, 1000);
-        assert!(acc.take_rates(1.0).disk_valid);
-        assert!(!acc.take_rates(1.0).disk_valid);
+        let active_tick = acc.take_rates(1.0);
+        assert!(active_tick.disk_valid);
+        assert_eq!(active_tick.disk_rate(42, 123), 1000);
+
+        // Quiet tick with 0 disk bytes STILL stays disk_valid = true (no fallback to NT 123).
+        let quiet_tick = acc.take_rates(1.0);
+        assert!(quiet_tick.disk_valid);
+        assert_eq!(quiet_tick.disk_rate(42, 123), 0);
+
+        // Micro-window dt (< MIN_RATE_DT_SECS) is rejected.
+        acc.record_disk(42, 1000);
+        assert!(!acc.take_rates(0.01).disk_valid);
+
+        // Unattributed disk I/O invalidates only that tick.
         acc.record_disk(42, 1000);
         acc.record(EtwMetricEvent::DiskIo {
             tid: Some(999),
@@ -661,13 +769,21 @@ mod tests {
             bytes: 100,
         });
         assert_eq!(acc.take_rates(1.0).disk_rate(42, 123), 123);
+
+        // Non-finite dt is rejected.
         acc.record_disk(42, 1000);
         assert!(!acc.take_rates(f64::NAN).disk_valid);
+
+        // Stopped session becomes invalid again.
+        acc.active.store(false, Ordering::Release);
+        assert!(!acc.take_rates(1.0).disk_valid);
     }
 
     #[test]
     fn thread_lifecycle_handles_versions_and_tid_reuse() {
         let acc = EtwAccumulator::default();
+        acc.active.store(true, Ordering::Release);
+        let _ = acc.take_rates(0.0);
         for version in [0, 1, 2, 3] {
             let values = if version == 0 { [77_u32, 42] } else { [42, 77] };
             let payload: Vec<_> = values.into_iter().flat_map(u32::to_le_bytes).collect();
@@ -766,5 +882,122 @@ mod tests {
         assert_eq!(rates.get(&100), Some(&(1_000_000, 250_000)));
         assert!(compute_rates_from_bytes(&map, 0.0).is_empty());
         assert!(compute_rates_from_bytes(&map, -1.0).is_empty());
+    }
+
+    #[test]
+    fn lost_events_invalidate_window_purge_pending_irps_and_recover_cleanly() {
+        let acc = EtwAccumulator::default();
+        acc.active.store(true, Ordering::Release);
+        let zero = EtwLostCounters::default();
+        // Prime window.
+        let _ = acc.take_rates_with_lost(0.0, Some(zero));
+
+        // Record an in-flight IRP and a completed disk event.
+        acc.record(EtwMetricEvent::DiskInit {
+            irp: 0xDEAD,
+            pid: 42,
+            tid: None,
+        });
+        acc.record(EtwMetricEvent::DiskInit {
+            irp: 0xBEEF,
+            pid: 42,
+            tid: None,
+        });
+        acc.record(EtwMetricEvent::DiskIo {
+            tid: None,
+            irp: 0xBEEF,
+            bytes: 4096,
+        });
+
+        // Lost events increase in this window -> disk_valid and net_valid become false (fallback),
+        // and stale in-flight IRP 0xDEAD is purged.
+        acc.record(EtwMetricEvent::NetIo {
+            pid: 42,
+            bytes: 2048,
+        });
+        let lost_one = EtwLostCounters {
+            events_lost: 1,
+            ..zero
+        };
+        let rates = acc.take_rates_with_lost(1.0, Some(lost_one));
+        assert!(!rates.disk_valid);
+        assert!(!rates.net_valid);
+        assert_eq!(rates.disk_rate(42, 999), 999);
+        assert_eq!(rates.net_rate(42, 777), 777);
+        assert!(acc.data.lock().unwrap().pending_irps.is_empty());
+
+        // Next clean window with unchanged lost counter recovers cleanly.
+        acc.record(EtwMetricEvent::DiskInit {
+            irp: 0xCAFE,
+            pid: 42,
+            tid: None,
+        });
+        acc.record(EtwMetricEvent::DiskIo {
+            tid: None,
+            irp: 0xCAFE,
+            bytes: 8192,
+        });
+        acc.record(EtwMetricEvent::NetIo {
+            pid: 42,
+            bytes: 4096,
+        });
+        let recovered = acc.take_rates_with_lost(1.0, Some(lost_one));
+        assert!(recovered.disk_valid);
+        assert!(recovered.net_valid);
+        assert_eq!(recovered.disk_rate(42, 999), 8192);
+        assert_eq!(recovered.net_rate(42, 777), 4096);
+
+        // RealTimeBuffersLost or LogBuffersLost increments also trigger fallback for both disk and net.
+        let lost_rt = EtwLostCounters {
+            real_time_buffers_lost: 1,
+            ..lost_one
+        };
+        let rt_rates = acc.take_rates_with_lost(1.0, Some(lost_rt));
+        assert!(!rt_rates.disk_valid);
+        assert!(!rt_rates.net_valid);
+        let lost_log = EtwLostCounters {
+            log_buffers_lost: 1,
+            ..lost_rt
+        };
+        let log_rates = acc.take_rates_with_lost(1.0, Some(lost_log));
+        assert!(!log_rates.disk_valid);
+        assert!(!log_rates.net_valid);
+    }
+
+    #[test]
+    fn lost_events_clear_threads_map_so_recycled_tid_falls_back_instead_of_crediting_old_pid() {
+        let acc = EtwAccumulator::default();
+        acc.active.store(true, Ordering::Release);
+        let zero = EtwLostCounters::default();
+        // Prime window and map TID 99 -> PID 42.
+        let _ = acc.take_rates_with_lost(0.0, Some(zero));
+        acc.record(EtwMetricEvent::Thread {
+            tid: 99,
+            pid: 42,
+            ended: false,
+        });
+        assert_eq!(acc.data.lock().unwrap().threads.get(&99), Some(&42));
+
+        // Lost events increase -> threads map must be cleared alongside pending_irps.
+        let lost_one = EtwLostCounters {
+            events_lost: 1,
+            ..zero
+        };
+        let lost_rates = acc.take_rates_with_lost(1.0, Some(lost_one));
+        assert!(!lost_rates.disk_valid);
+        assert!(acc.data.lock().unwrap().threads.is_empty());
+
+        // In the next window, TID 99 is recycled by another process whose ThreadEnd/ThreadStart
+        // were lost. DiskIo without DiskInit must trigger unattributed fallback instead of
+        // misattributing I/O to stale PID 42.
+        acc.record(EtwMetricEvent::DiskIo {
+            tid: Some(99),
+            irp: 0x1111,
+            bytes: 4096,
+        });
+        let next_rates = acc.take_rates_with_lost(1.0, Some(lost_one));
+        assert!(!next_rates.disk_valid);
+        assert!(!next_rates.by_pid.contains_key(&42));
+        assert_eq!(next_rates.disk_rate(42, 555), 555);
     }
 }

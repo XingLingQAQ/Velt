@@ -146,6 +146,7 @@ pub struct ProcessRow {
     pub file_version: Arc<str>,
     pub webview_host_name: Arc<str>,
     pub webview_host_exe_path: Arc<str>,
+    pub all_members_pending: bool,
 }
 
 impl ProcessRow {
@@ -195,6 +196,7 @@ impl ProcessRow {
             file_version: Arc::from(""),
             webview_host_name: Arc::from(""),
             webview_host_exe_path: Arc::from(""),
+            all_members_pending: false,
         }
     }
 
@@ -352,6 +354,7 @@ impl From<&ProcessSample> for ProcessRow {
             file_version: process.file_version.clone(),
             webview_host_name: process.webview_host_name.clone(),
             webview_host_exe_path: process.webview_host_exe_path.clone(),
+            all_members_pending: false,
         }
     }
 }
@@ -362,6 +365,7 @@ pub struct RingBuffer<const N: usize> {
     next: usize,
     len: usize,
     last_ms: Option<u64>,
+    bucket_weight_ms: u64,
 }
 
 impl<const N: usize> Default for RingBuffer<N> {
@@ -377,6 +381,7 @@ impl<const N: usize> RingBuffer<N> {
             last_ms: None,
             next: 0,
             len: 0,
+            bucket_weight_ms: 0,
         }
     }
 
@@ -390,9 +395,9 @@ impl<const N: usize> RingBuffer<N> {
         self.len = (self.len + 1).min(N);
     }
 
-    /// One slot per elapsed second. Same-second readings replace, normal
-    /// two-second cadence uses an interpolated segment (or the measured
-    /// interval average for rate counters). Real gaps have no measured value.
+    /// One slot per elapsed second. Same-second readings are duration-weighted
+    /// averaged, normal two-second cadence uses an interpolated segment (or the
+    /// measured interval average for rate counters). Real gaps have no measured value.
     fn push_at(&mut self, now_ms: u64, value: f32, interval_rate: bool) {
         let last = self.last_ms.replace(now_ms);
         if N == 0 {
@@ -401,12 +406,33 @@ impl<const N: usize> RingBuffer<N> {
         let Some(last) = last.filter(|last| *last <= now_ms) else {
             self.len = 0;
             self.next = 0;
+            self.bucket_weight_ms = 0;
             self.push(value);
             return;
         };
+        if now_ms == last && !self.is_empty() {
+            return;
+        }
         let steps = (now_ms / 1000 - last / 1000).min(N as u64);
+        let dt_ms = now_ms.saturating_sub(last).clamp(1, 1000);
         if steps == 0 && !self.is_empty() {
-            self.values[(self.next + N - 1) % N] = value;
+            let idx = (self.next + N - 1) % N;
+            let prev = self.values[idx];
+            if prev.is_finite() && value.is_finite() {
+                let prev_w = if self.bucket_weight_ms == 0 {
+                    dt_ms
+                } else {
+                    self.bucket_weight_ms
+                };
+                let total_w = prev_w.saturating_add(dt_ms);
+                let blended =
+                    (prev as f64 * prev_w as f64 + value as f64 * dt_ms as f64) / total_w as f64;
+                self.values[idx] = blended as f32;
+                self.bucket_weight_ms = total_w;
+            } else {
+                self.values[idx] = value;
+                self.bucket_weight_ms = dt_ms;
+            }
             return;
         }
         let previous = self.latest();
@@ -420,6 +446,7 @@ impl<const N: usize> RingBuffer<N> {
             };
             self.push(slot);
         }
+        self.bucket_weight_ms = dt_ms;
         self.push(value);
     }
 
@@ -630,6 +657,7 @@ impl CollectorLoop {
                     }
                 }
                 collector.init_telemetry();
+                let mut periodic_deadline = std::time::Instant::now();
                 loop {
                     loop {
                         match command_receiver.try_recv() {
@@ -662,23 +690,56 @@ impl CollectorLoop {
                         shared.publish(snapshot);
                         on_update();
                     }
-                    match command_receiver.recv_timeout(interval) {
-                        Ok(CollectorCommand::Ports(enabled)) => collect_ports = enabled,
-                        Ok(CollectorCommand::SetInterval(ms)) => {
-                            interval = Duration::from_millis(ms.max(100));
-                        }
-                        Ok(CollectorCommand::SetNetAdapter(luid)) => {
-                            collector.set_net_adapter(luid);
-                        }
-                        Ok(CollectorCommand::SetCpuUseUtility(use_utility)) => {
-                            collector.set_cpu_use_utility(use_utility);
-                        }
-                        Ok(CollectorCommand::SetExtraColsMask(mask)) => {
-                            collector.set_extra_cols_mask(mask);
-                        }
-                        Ok(CollectorCommand::Refresh) | Err(mpsc::RecvTimeoutError::Timeout) => {}
-                        Ok(CollectorCommand::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    let sampled_at = std::time::Instant::now();
+                    let last_sample_at = Some(sampled_at);
+                    periodic_deadline =
+                        advance_sample_deadline(periodic_deadline, sampled_at, interval);
+                    let mut manual_refresh_at: Option<std::time::Instant> = None;
+
+                    loop {
+                        let now = std::time::Instant::now();
+                        let next_sample_at =
+                            effective_sample_deadline(periodic_deadline, manual_refresh_at);
+                        if now >= next_sample_at {
                             break;
+                        }
+                        let wait = next_sample_at.saturating_duration_since(now);
+                        match command_receiver.recv_timeout(wait) {
+                            Ok(CollectorCommand::Ports(enabled)) => collect_ports = enabled,
+                            Ok(CollectorCommand::SetInterval(ms)) => {
+                                interval = Duration::from_millis(ms.max(100));
+                                if let Some(last) = last_sample_at {
+                                    (periodic_deadline, manual_refresh_at) =
+                                        reschedule_interval(last, interval, manual_refresh_at);
+                                }
+                            }
+                            Ok(CollectorCommand::SetNetAdapter(luid)) => {
+                                collector.set_net_adapter(luid);
+                            }
+                            Ok(CollectorCommand::SetCpuUseUtility(use_utility)) => {
+                                collector.set_cpu_use_utility(use_utility);
+                            }
+                            Ok(CollectorCommand::SetExtraColsMask(mask)) => {
+                                collector.set_extra_cols_mask(mask);
+                            }
+                            Ok(CollectorCommand::Refresh) => {
+                                let now = std::time::Instant::now();
+                                let (updated_manual, sample_now) = schedule_manual_refresh(
+                                    now,
+                                    last_sample_at,
+                                    periodic_deadline,
+                                    interval,
+                                );
+                                if sample_now {
+                                    break;
+                                }
+                                manual_refresh_at = Some(updated_manual);
+                            }
+                            Err(mpsc::RecvTimeoutError::Timeout) => break,
+                            Ok(CollectorCommand::Stop)
+                            | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                return;
+                            }
                         }
                     }
                 }
@@ -709,14 +770,12 @@ impl CollectorLoop {
         let _ = self
             .command_sender
             .send(CollectorCommand::SetNetAdapter(luid));
-        let _ = self.command_sender.send(CollectorCommand::Refresh);
     }
 
     pub fn set_cpu_use_utility(&self, use_utility: bool) {
         let _ = self
             .command_sender
             .send(CollectorCommand::SetCpuUseUtility(use_utility));
-        let _ = self.command_sender.send(CollectorCommand::Refresh);
     }
 
     pub fn set_extra_cols_mask(&self, mask: u32) {
@@ -753,6 +812,65 @@ impl CollectorLoop {
             eprintln!("Velt: telemetry shutdown still pending or worker failed");
         }
     }
+}
+
+pub(crate) fn min_sample_window(interval: Duration) -> Duration {
+    let interval_ms = (interval.as_millis() as u64).max(100);
+    let min_ms = (interval_ms / 2).clamp(150, 400).min(interval_ms);
+    Duration::from_millis(min_ms)
+}
+
+pub(crate) fn advance_sample_deadline(
+    prev_deadline: std::time::Instant,
+    sampled_at: std::time::Instant,
+    interval: Duration,
+) -> std::time::Instant {
+    let min_next = sampled_at + min_sample_window(interval);
+    if sampled_at < prev_deadline {
+        return prev_deadline.max(min_next);
+    }
+    let candidate = prev_deadline + interval;
+    let next = if candidate > sampled_at {
+        candidate
+    } else {
+        sampled_at + interval
+    };
+    next.max(min_next)
+}
+
+pub(crate) fn schedule_manual_refresh(
+    now: std::time::Instant,
+    last_sample_at: Option<std::time::Instant>,
+    next_sample_at: std::time::Instant,
+    interval: Duration,
+) -> (std::time::Instant, bool) {
+    let Some(last) = last_sample_at else {
+        return (now, true);
+    };
+    let earliest = last + min_sample_window(interval);
+    if now >= earliest {
+        (now, true)
+    } else {
+        (next_sample_at.min(earliest), false)
+    }
+}
+
+pub(crate) fn reschedule_interval(
+    last_sample_at: std::time::Instant,
+    interval: Duration,
+    manual_refresh_at: Option<std::time::Instant>,
+) -> (std::time::Instant, Option<std::time::Instant>) {
+    let min_at = last_sample_at + min_sample_window(interval);
+    let periodic = (last_sample_at + interval).max(min_at);
+    let manual = manual_refresh_at.map(|_| min_at);
+    (periodic, manual)
+}
+
+pub(crate) fn effective_sample_deadline(
+    periodic_deadline: std::time::Instant,
+    manual_refresh_at: Option<std::time::Instant>,
+) -> std::time::Instant {
+    manual_refresh_at.map_or(periodic_deadline, |m| periodic_deadline.min(m))
 }
 
 fn wait_for_worker(handle: &JoinHandle<()>, timeout: Duration) -> bool {
@@ -801,6 +919,7 @@ pub struct AppState {
     pub per_core_cpu_history: Vec<RingBuffer<60>>,
     pub mem_history: RingBuffer<60>,
     pub disk_history: RingBuffer<60>,
+    pub disk_active_history: RingBuffer<60>,
     pub net_history: RingBuffer<60>,
     pub net_histories: HashMap<u64, NetworkHistory>,
     pub net_all_history: NetworkHistory,
@@ -852,6 +971,7 @@ impl AppState {
             per_core_cpu_history: Vec::new(),
             mem_history: RingBuffer::new(),
             disk_history: RingBuffer::new(),
+            disk_active_history: RingBuffer::new(),
             net_history: RingBuffer::new(),
             net_histories: HashMap::new(),
             net_all_history: NetworkHistory::default(),
@@ -1270,9 +1390,10 @@ impl AppState {
             let now = snapshot.timestamp_ms;
             if let Some(cpu) = summary.cpu_rate() {
                 self.cpu_history.push_at(now, cpu, false);
+                let cpu_time = summary.cpu_time_rate().unwrap_or(cpu);
                 let kernel_sum: f32 = snapshot.processes.iter().map(|p| p.kernel_percent).sum();
                 self.kernel_cpu_history
-                    .push_at(now, kernel_sum.clamp(0.0, cpu), false);
+                    .push_at(now, kernel_sum.clamp(0.0, cpu_time), false);
                 if !summary.per_core_cpu.is_empty() {
                     self.per_core_cpu_history
                         .resize_with(summary.per_core_cpu.len(), RingBuffer::new);
@@ -1299,6 +1420,13 @@ impl AppState {
                     true,
                 );
             }
+            if summary.disk_active_available {
+                self.disk_active_history.push_at(
+                    now,
+                    summary.disk_active_percent.clamp(0.0, 100.0),
+                    false,
+                );
+            }
             self.disk_histories
                 .retain(|instance, _| summary.disks.iter().any(|d| &d.instance == instance));
             if self
@@ -1308,8 +1436,10 @@ impl AppState {
             {
                 self.selected_disk_instance = None;
             }
-            self.gpu_history
-                .push_at(now, summary.gpu_utilization_percent, false);
+            if !summary.gpu_pending {
+                self.gpu_history
+                    .push_at(now, summary.gpu_utilization_percent, false);
+            }
             if let Some((rx, tx)) = summary.network_rates() {
                 if self.latest.as_ref().is_some_and(|old| {
                     old.summary.active_net_adapter_luid != summary.active_net_adapter_luid
@@ -1353,31 +1483,33 @@ impl AppState {
                 self.net_all_history = NetworkHistory::default();
                 self.net_histories.clear();
             }
-            self.gpu_histories
-                .retain(|luid, _| summary.gpus.iter().any(|g| g.luid == *luid));
-            self.gpu_detail_histories
-                .retain(|luid, _| summary.gpus.iter().any(|g| g.luid == *luid));
-            for gpu in &summary.gpus {
-                self.gpu_histories.entry(gpu.luid).or_default().push_at(
-                    now,
-                    gpu.utilization_percent,
-                    false,
-                );
+            if !summary.gpu_pending {
+                self.gpu_histories
+                    .retain(|luid, _| summary.gpus.iter().any(|g| g.luid == *luid));
                 self.gpu_detail_histories
-                    .entry(gpu.luid)
-                    .or_default()
-                    .push(now, gpu);
-            }
-            let primary_npu_util = summary.npus.first().map_or(0.0, |n| n.utilization_percent);
-            self.npu_history.push_at(now, primary_npu_util, false);
-            self.npu_histories
-                .retain(|luid, _| summary.npus.iter().any(|n| n.luid == *luid));
-            for npu in &summary.npus {
-                self.npu_histories.entry(npu.luid).or_default().push_at(
-                    now,
-                    npu.utilization_percent,
-                    false,
-                );
+                    .retain(|luid, _| summary.gpus.iter().any(|g| g.luid == *luid));
+                for gpu in &summary.gpus {
+                    self.gpu_histories.entry(gpu.luid).or_default().push_at(
+                        now,
+                        gpu.utilization_percent,
+                        false,
+                    );
+                    self.gpu_detail_histories
+                        .entry(gpu.luid)
+                        .or_default()
+                        .push(now, gpu);
+                }
+                let primary_npu_util = summary.npus.first().map_or(0.0, |n| n.utilization_percent);
+                self.npu_history.push_at(now, primary_npu_util, false);
+                self.npu_histories
+                    .retain(|luid, _| summary.npus.iter().any(|n| n.luid == *luid));
+                for npu in &summary.npus {
+                    self.npu_histories.entry(npu.luid).or_default().push_at(
+                        now,
+                        npu.utilization_percent,
+                        false,
+                    );
+                }
             }
             for disk in &summary.disks {
                 if !disk.throughput_available {
@@ -1535,6 +1667,7 @@ impl AppState {
                 &snapshot.processes,
                 &primary_ports,
                 &snapshot.summary.gpu_process_engines,
+                &snapshot.summary.pid_rates_pending,
             )
         } else {
             snapshot
@@ -1916,17 +2049,21 @@ fn aggregate(
     processes: &[ProcessSample],
     primary_ports: &HashMap<u32, u16>,
     engines: &[velt_core::GpuProcessEngine],
+    pid_rates_pending: &[velt_core::ProcessKey],
 ) -> Vec<ProcessRow> {
     let mut groups: HashMap<String, (ProcessRow, u64)> = HashMap::new();
     for process in processes {
+        let is_pending = pid_rates_pending.contains(&velt_core::ProcessKey::from(process));
         match groups.entry(process.group_key()) {
             Entry::Vacant(entry) => {
                 let mut row = ProcessRow::from(process);
                 row.primary_port = primary_ports.get(&process.pid).copied();
+                row.all_members_pending = is_pending;
                 entry.insert((row, process.private_working_set));
             }
             Entry::Occupied(mut entry) => {
                 let (row, largest_memory) = entry.get_mut();
+                row.all_members_pending &= is_pending;
                 if process.private_working_set > *largest_memory
                     || (process.private_working_set == *largest_memory && process.pid < row.pid)
                 {

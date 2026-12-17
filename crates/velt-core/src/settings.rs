@@ -1952,6 +1952,12 @@ mod tests {
         assert_eq!(parse_apps_use_light_theme(1), Some(false));
         assert_eq!(parse_apps_use_light_theme(2), None);
         assert!(legacy.effective_theme_dark(Some(false)));
+        // New configs default cpu_use_utility to false (% Processor Time), while explicit true/false in saved JSON is preserved.
+        assert!(!legacy.cpu_use_utility);
+        let explicit_false = parse_settings(r#"{"cpu_use_utility": false}"#);
+        assert!(!explicit_false.cpu_use_utility);
+        let explicit_true = parse_settings(r#"{"cpu_use_utility": true}"#);
+        assert!(explicit_true.cpu_use_utility);
         let follow = parse_settings(r#"{"theme_dark": false, "theme_follow_system": true}"#);
         assert!(follow.theme_follow_system);
         assert!(follow.effective_theme_dark(Some(true)));

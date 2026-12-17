@@ -7803,7 +7803,9 @@ pub(crate) fn write_rate_unit(buf: &mut String, bps: u64, unit: ByteUnit) {
     velt_core::write_rate_unit(buf, bps, unit);
 }
 
-pub(crate) fn format_rate_mbps_into(
+/// Formats a byte-throughput rate expressed in MiB/s (`bytes_per_sec / 1_048_576`)
+/// into `MB/s` or `MiB/s` (bytes per second, not bits per second) according to `unit`.
+pub(crate) fn format_rate_mbs_into(
     buf: &mut String,
     mb_per_sec_1024: f64,
     unit: ByteUnit,
@@ -7817,9 +7819,10 @@ pub(crate) fn format_rate_mbps_into(
     buf
 }
 
-pub(crate) fn format_rate_mbps(mb_per_sec_1024: f64, unit: ByteUnit, decimals: usize) -> String {
+/// Formats a byte-throughput rate expressed in MiB/s into `MB/s` or `MiB/s`.
+pub(crate) fn format_rate_mbs(mb_per_sec_1024: f64, unit: ByteUnit, decimals: usize) -> String {
     let mut buf = String::new();
-    format_rate_mbps_into(&mut buf, mb_per_sec_1024, unit, decimals);
+    format_rate_mbs_into(&mut buf, mb_per_sec_1024, unit, decimals);
     buf
 }
 
@@ -8557,15 +8560,15 @@ mod tests {
         );
 
         assert_eq!(
-            format_rate_mbps_into(&mut buf, 1.0, ByteUnit::Legacy, 2),
+            format_rate_mbs_into(&mut buf, 1.0, ByteUnit::Legacy, 2),
             "1.00 MB/s"
         );
         assert_eq!(
-            format_rate_mbps_into(&mut buf, 1.0, ByteUnit::BinaryIec, 2),
+            format_rate_mbs_into(&mut buf, 1.0, ByteUnit::BinaryIec, 2),
             "1.00 MiB/s"
         );
         assert_eq!(
-            format_rate_mbps_into(&mut buf, 1.0, ByteUnit::DecimalSi, 2),
+            format_rate_mbs_into(&mut buf, 1.0, ByteUnit::DecimalSi, 2),
             "1.05 MB/s"
         );
         assert_eq!(buf.as_ptr(), ptr);

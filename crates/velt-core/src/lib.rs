@@ -38,6 +38,7 @@ mod wait_chain;
 mod webview;
 mod window_ops;
 
+pub use cpu::{CpuSample, CpuSource};
 pub use fixed::{
     Fixed, write_bytes_mb, write_bytes_unit, write_compact_rate, write_mem_unit, write_rate_mb_s,
     write_rate_unit,
@@ -438,6 +439,9 @@ fn collect_optional<T, E>(
     }
 }
 
+/// Minimum elapsed sampling window (seconds) accepted for delta-based rate calculations.
+pub(crate) const MIN_RATE_DT_SECS: f64 = 0.05;
+
 #[derive(Debug, Clone, Default)]
 pub struct SystemSummary {
     /// Enumeration status only. Use network_rates() for the selected series.
@@ -446,10 +450,17 @@ pub struct SystemSummary {
     pub net_pending_luids: Vec<u64>,
     /// A CPU time delta could not be measured, independently of other metrics.
     pub cpu_pending: bool,
+    /// Counter backend that produced `total_cpu_percent`.
+    pub cpu_source: CpuSource,
+    /// GPU/NPU PDH sample was not ready or failed on this tick (previous valid values held if any).
+    pub gpu_pending: bool,
     pub port_status: SampleStatus,
     /// PID-only deltas have no safe baseline for these process instances.
     pub pid_rates_pending: Vec<ProcessKey>,
     pub total_cpu_percent: f32,
+    /// Time-basis total CPU utilization (`% Processor Time` or NT fallback), matching
+    /// per-process and kernel CPU basis even when `total_cpu_percent` uses `% Processor Utility`.
+    pub cpu_time_percent: Option<f32>,
     pub memory_used_bytes: u64,
     pub memory_total_bytes: u64,
     pub memory_committed_bytes: u64,
@@ -457,7 +468,10 @@ pub struct SystemSummary {
     pub memory_compressed_bytes: Option<u64>,
     pub disk_active_available: bool,
     pub disk_throughput_available: bool,
+    /// Arithmetic mean of valid physical disks' active % (aligns with Task Manager Processes tab).
     pub disk_active_percent: f32,
+    /// Maximum active % across valid physical disks (busiest single disk).
+    pub disk_max_active_percent: f32,
     pub disk_total_bytes_per_sec: u64,
     pub disks: Vec<DiskSample>,
     pub net_rx_bytes_per_sec: u64,
@@ -469,6 +483,8 @@ pub struct SystemSummary {
     pub active_net_adapter_luid: Option<u64>,
     pub net_link_speed_bps: u64,
     pub process_net_access_denied: bool,
+    /// Per-process network fallback (TCP EStats) is priming a fresh baseline on this tick.
+    pub process_net_pending: bool,
     pub process_count: u32,
     pub thread_count: u32,
     pub handle_count: u32,
@@ -491,6 +507,19 @@ impl SystemSummary {
     pub fn cpu_rate(&self) -> Option<f32> {
         (!self.telemetry_pending && !self.cpu_pending && self.total_cpu_percent.is_finite())
             .then_some(self.total_cpu_percent)
+    }
+
+    /// Time-basis total CPU utilization (`% Processor Time` or NT fallback), falling back to
+    /// `total_cpu_percent` when `cpu_time_percent` is absent.
+    pub fn cpu_time_rate(&self) -> Option<f32> {
+        if self.telemetry_pending || self.cpu_pending {
+            return None;
+        }
+        self.cpu_time_percent.filter(|v| v.is_finite()).or_else(|| {
+            self.total_cpu_percent
+                .is_finite()
+                .then_some(self.total_cpu_percent)
+        })
     }
 
     pub fn network_availability_for(&self, luid: Option<u64>) -> NetworkAvailability {
@@ -605,7 +634,7 @@ impl ProcessCounters {
         let Some(previous) = previous.filter(|p| p.create_time == self.create_time) else {
             return (0.0, 0.0, 0.0, 0);
         };
-        if elapsed_secs <= 0.0 {
+        if !elapsed_secs.is_finite() || elapsed_secs < MIN_RATE_DT_SECS {
             return (0.0, 0.0, 0.0, 0);
         }
         let denom = elapsed_secs * 100_000.0 * logical_cpus as f64;
@@ -626,6 +655,63 @@ impl ProcessCounters {
     }
 }
 
+#[derive(Clone, Default)]
+struct CachedGpuSummary {
+    utilization_percent: f32,
+    dedicated_vram_used_bytes: u64,
+    shared_vram_used_bytes: u64,
+    adapters: Vec<GpuAdapterSample>,
+    npus: Vec<NpuAdapterSample>,
+}
+
+pub(crate) fn disk_active_available(disks: &[DiskSample]) -> bool {
+    disks.iter().any(|d| d.active_available)
+}
+
+#[allow(clippy::type_complexity)]
+fn resolve_gpu_summary(
+    last_valid_gpu: &mut Option<CachedGpuSummary>,
+    gpu_sample: gpu::GpuSample,
+) -> (
+    f32,
+    u64,
+    u64,
+    Vec<GpuAdapterSample>,
+    Vec<GpuProcessEngine>,
+    Vec<NpuAdapterSample>,
+) {
+    if !gpu_sample.pending {
+        *last_valid_gpu = Some(CachedGpuSummary {
+            utilization_percent: gpu_sample.utilization_percent,
+            dedicated_vram_used_bytes: gpu_sample.dedicated_vram_used_bytes,
+            shared_vram_used_bytes: gpu_sample.shared_vram_used_bytes,
+            adapters: gpu_sample.adapters.clone(),
+            npus: gpu_sample.npus.clone(),
+        });
+        (
+            gpu_sample.utilization_percent,
+            gpu_sample.dedicated_vram_used_bytes,
+            gpu_sample.shared_vram_used_bytes,
+            gpu_sample.adapters,
+            gpu_sample.process_engines,
+            gpu_sample.npus,
+        )
+    } else if let Some(cached) = last_valid_gpu.as_ref() {
+        // Keep adapter-level summary across pending ticks, but never carry stale
+        // per-PID engine rows that could be misattributed on PID reuse.
+        (
+            cached.utilization_percent,
+            cached.dedicated_vram_used_bytes,
+            cached.shared_vram_used_bytes,
+            cached.adapters.clone(),
+            Vec::new(),
+            cached.npus.clone(),
+        )
+    } else {
+        (0.0, 0, 0, Vec::new(), Vec::new(), Vec::new())
+    }
+}
+
 /// Stateful system telemetry collector that reuses its NT/IP Helper scratch buffers across ticks.
 pub struct SystemCollector {
     buffer: Vec<u8>,
@@ -643,6 +729,9 @@ pub struct SystemCollector {
     empty_str: Arc<str>,
     extra_cols_mask: u32,
     last_sample: Option<Instant>,
+    last_net_sample: Option<Instant>,
+    last_etw_sample: Option<Instant>,
+    last_net_tracker_sample: Option<Instant>,
     logical_cpus: u32,
     cpu_name: String,
     cpu_mhz: u32,
@@ -651,10 +740,12 @@ pub struct SystemCollector {
     cpu_use_utility: bool,
     disk: Option<disk::DiskCollector>,
     gpu: Option<gpu::GpuCollector>,
+    last_valid_gpu: Option<CachedGpuSummary>,
     previous_net_adapters: HashMap<u64, net::NetworkCounters>,
     selected_net_adapter: Option<u64>,
     net_tracker: net::ProcessNetTracker,
     etw: Option<etw::EtwCollector>,
+    last_etw_disk_valid: bool,
     telemetry_ready: bool,
     stop_flag: Arc<AtomicBool>,
 }
@@ -691,6 +782,9 @@ impl SystemCollector {
             empty_str: Arc::from(""),
             extra_cols_mask: 0,
             last_sample: None,
+            last_net_sample: None,
+            last_etw_sample: None,
+            last_net_tracker_sample: None,
             logical_cpus,
             cpu_name,
             cpu_mhz,
@@ -699,10 +793,12 @@ impl SystemCollector {
             cpu_use_utility: false,
             disk: None,
             gpu: None,
+            last_valid_gpu: None,
             previous_net_adapters: HashMap::new(),
             selected_net_adapter: None,
             net_tracker: net::ProcessNetTracker::default(),
             etw: None,
+            last_etw_disk_valid: false,
             telemetry_ready: false,
             stop_flag: Arc::new(AtomicBool::new(false)),
         })
@@ -898,11 +994,16 @@ impl SystemCollector {
             .map_or(0.0, |last| sampled_at.duration_since(last).as_secs_f64());
         self.checkpoint()?;
         let (raw_adapters, network_status) = collect_optional(true, net::collect_adapters);
+        let net_sampled_at = Instant::now();
+        let net_elapsed_secs = self.last_net_sample.map_or(0.0, |last| {
+            net_sampled_at.duration_since(last).as_secs_f64()
+        });
+        self.last_net_sample = Some(net_sampled_at);
         let AdapterFrame {
             net_adapters,
             next_net_adapters,
             net_pending_luids,
-        } = sample_network(raw_adapters, &self.previous_net_adapters, elapsed_secs);
+        } = sample_network(raw_adapters, &self.previous_net_adapters, net_elapsed_secs);
         let (net_rx_bytes_per_sec, net_tx_bytes_per_sec, net_adapter_name, net_link_speed_bps) =
             select_network_summary(&net_adapters, self.selected_net_adapter);
         self.checkpoint()?;
@@ -912,43 +1013,88 @@ impl SystemCollector {
             .map(|_| nt::compute_per_core_cpu(&self.previous_cores, &curr_cores))
             .unwrap_or_default();
         self.previous_cores = curr_cores;
-        let (total_cpu_percent, live_cpu_mhz) =
-            self.cpu.as_mut().map_or((fallback_cpu, self.cpu_mhz), |c| {
-                c.sample(self.cpu_mhz, fallback_cpu)
-            });
-        let (disk_active_percent, disks) = self
+        let cpu_sample = self.cpu.as_mut().map_or_else(
+            || CpuSample {
+                percent: fallback_cpu,
+                time_percent: fallback_cpu,
+                live_mhz: self.cpu_mhz,
+                source: if fallback_cpu.is_some() {
+                    CpuSource::NtFallback
+                } else {
+                    CpuSource::Pending
+                },
+            },
+            |c| c.sample(self.cpu_mhz, fallback_cpu),
+        );
+        let (disk_active_percent, disk_max_active_percent, disks) = self
             .disk
             .as_mut()
-            .map_or((0.0, Vec::new()), |d| d.sample_disks());
+            .map_or((0.0, 0.0, Vec::new()), |d| d.sample_disks());
         let disk_total_bytes_per_sec = disks.iter().fold(0_u64, |acc, d| {
             acc.saturating_add(d.read_bytes_per_sec.saturating_add(d.write_bytes_per_sec))
         });
         let need_dedicated = self.extra_cols_mask & EXTRA_COL_GPU_DEDICATED != 0;
         let need_shared = self.extra_cols_mask & EXTRA_COL_GPU_SHARED != 0;
         self.checkpoint()?;
-        let gpu_sample = self.gpu.as_mut().map_or_else(Default::default, |g| {
+        let mut gpu_sample = self.gpu.as_mut().map_or_else(Default::default, |g| {
             g.sample_with_pid_vram(need_dedicated, need_shared)
         });
-        self.checkpoint()?;
-        let etw_rates = self
-            .etw
-            .as_ref()
-            .filter(|e| e.is_active())
-            .map(|e| e.take_rates(elapsed_secs));
-        let net_per_pid = if etw_rates.is_none() {
-            Some(self.net_tracker.sample(elapsed_secs))
+        let gpu_pending = gpu_sample.pending;
+        let gpu_per_pid = if gpu_pending {
+            HashMap::new()
         } else {
-            None
+            std::mem::take(&mut gpu_sample.per_pid)
         };
+        let gpu_per_pid_dedicated = if gpu_pending {
+            HashMap::new()
+        } else {
+            std::mem::take(&mut gpu_sample.per_pid_dedicated)
+        };
+        let gpu_per_pid_shared = if gpu_pending {
+            HashMap::new()
+        } else {
+            std::mem::take(&mut gpu_sample.per_pid_shared)
+        };
+        let (
+            gpu_utilization_percent,
+            gpu_vram_used_bytes,
+            gpu_shared_vram_used_bytes,
+            gpus,
+            gpu_process_engines,
+            npus,
+        ) = resolve_gpu_summary(&mut self.last_valid_gpu, gpu_sample);
+        self.checkpoint()?;
+        let etw_rates = self.etw.as_ref().filter(|e| e.is_active()).map(|e| {
+            let etw_sampled_at = Instant::now();
+            let etw_elapsed_secs = self.last_etw_sample.map_or(0.0, |last| {
+                etw_sampled_at.duration_since(last).as_secs_f64()
+            });
+            self.last_etw_sample = Some(etw_sampled_at);
+            e.take_rates(etw_elapsed_secs)
+        });
+        self.last_etw_disk_valid = etw_rates.as_ref().is_some_and(|r| r.disk_valid);
+        let etw_net_valid = etw_rates.as_ref().is_some_and(|r| r.net_valid);
+        let net_per_pid = step_process_net_fallback(
+            etw_net_valid,
+            &mut self.net_tracker,
+            &mut self.last_net_tracker_sample,
+            Instant::now(),
+            net::ProcessNetTracker::sample,
+        );
         let overview = memory::query_memory_overview();
-        let process_net_access_denied = net_per_pid.as_ref().is_some_and(|(_, denied)| *denied);
+        let process_net_access_denied = net_per_pid.as_ref().is_some_and(|s| s.access_denied);
+        let process_net_pending = net_per_pid.as_ref().is_some_and(|s| s.pending);
         let mut summary = SystemSummary {
-            cpu_pending: total_cpu_percent.is_none(),
-            total_cpu_percent: total_cpu_percent.unwrap_or_default(),
+            cpu_pending: cpu_sample.percent.is_none(),
+            cpu_source: cpu_sample.source,
+            gpu_pending,
+            total_cpu_percent: cpu_sample.percent.unwrap_or_default(),
+            cpu_time_percent: cpu_sample.time_percent,
             network_status,
             net_pending_luids,
             process_net_access_denied,
-            disk_active_available: !disks.is_empty() && disks.iter().all(|d| d.active_available),
+            process_net_pending,
+            disk_active_available: disk_active_available(&disks),
             disk_throughput_available: !disks.is_empty()
                 && disks.iter().all(|d| d.throughput_available),
             memory_used_bytes: memory.ullTotalPhys.saturating_sub(memory.ullAvailPhys),
@@ -956,12 +1102,13 @@ impl SystemCollector {
             memory_committed_bytes: overview.commit_total_bytes,
             memory_commit_limit_bytes: overview.commit_limit_bytes,
             disk_active_percent,
+            disk_max_active_percent,
             disk_total_bytes_per_sec,
             disks,
             net_rx_bytes_per_sec,
             net_tx_bytes_per_sec,
             cpu_name: self.cpu_name.clone(),
-            cpu_mhz: live_cpu_mhz,
+            cpu_mhz: cpu_sample.live_mhz,
             net_adapter_name,
             net_adapters,
             active_net_adapter_luid: self.selected_net_adapter,
@@ -975,12 +1122,12 @@ impl SystemCollector {
                 .map(|g| g.name.clone())
                 .unwrap_or_default(),
             gpu_vram_total_bytes: self.gpu.as_ref().map_or(0, |g| g.dedicated_vram_bytes),
-            gpu_vram_used_bytes: gpu_sample.dedicated_vram_used_bytes,
-            gpu_shared_vram_used_bytes: gpu_sample.shared_vram_used_bytes,
-            gpu_utilization_percent: gpu_sample.utilization_percent,
-            gpus: gpu_sample.adapters,
-            gpu_process_engines: gpu_sample.process_engines,
-            npus: gpu_sample.npus,
+            gpu_vram_used_bytes,
+            gpu_shared_vram_used_bytes,
+            gpu_utilization_percent,
+            gpus,
+            gpu_process_engines,
+            npus,
             uptime_secs: timestamp_ms / 1000,
             ..Default::default()
         };
@@ -1008,34 +1155,24 @@ impl SystemCollector {
             }
             let continuous = counters.continuous_with(self.previous.get(&process.pid));
             if continuous {
-                let (_, etw_net) = etw_rates
-                    .as_ref()
-                    .and_then(|rates| rates.by_pid.get(&process.pid))
-                    .copied()
-                    .unwrap_or((0, 0));
                 process.disk_bytes_per_sec = etw_rates
                     .as_ref()
                     .map_or(disk, |r| r.disk_rate(process.pid, disk));
-                process.net_bps = if etw_rates.is_some() {
-                    etw_net
-                } else {
-                    net_per_pid
-                        .as_ref()
-                        .and_then(|(m, _)| m.get(&process.pid).copied())
-                        .unwrap_or(0)
-                };
-                process.gpu_percent = gpu_sample.per_pid.get(&process.pid).copied().unwrap_or(0.0);
+                let fallback_net = net_per_pid
+                    .as_ref()
+                    .and_then(|s| s.rates.get(&process.pid).copied())
+                    .unwrap_or(0);
+                process.net_bps = etw_rates
+                    .as_ref()
+                    .map_or(fallback_net, |r| r.net_rate(process.pid, fallback_net));
+                process.gpu_percent = gpu_per_pid.get(&process.pid).copied().unwrap_or(0.0);
                 if need_dedicated || need_shared {
-                    process.gpu_dedicated_bytes = gpu_sample
-                        .per_pid_dedicated
+                    process.gpu_dedicated_bytes = gpu_per_pid_dedicated
                         .get(&process.pid)
                         .copied()
                         .unwrap_or(0);
-                    process.gpu_shared_bytes = gpu_sample
-                        .per_pid_shared
-                        .get(&process.pid)
-                        .copied()
-                        .unwrap_or(0);
+                    process.gpu_shared_bytes =
+                        gpu_per_pid_shared.get(&process.pid).copied().unwrap_or(0);
                 }
             } else {
                 summary.pid_rates_pending.push(ProcessKey::from(&process));
@@ -1226,6 +1363,23 @@ fn collect_memory_compressed_bytes(processes: &[ProcessSample]) -> Option<u64> {
     memory::choose_compressed_bytes(store_bytes, process_bytes)
 }
 
+pub(crate) fn step_process_net_fallback<'a>(
+    etw_net_valid: bool,
+    tracker: &'a mut net::ProcessNetTracker,
+    last_sample: &mut Option<Instant>,
+    now: Instant,
+    sample_fn: impl FnOnce(&'a mut net::ProcessNetTracker, f64) -> net::ProcessNetSample<'a>,
+) -> Option<net::ProcessNetSample<'a>> {
+    if etw_net_valid {
+        tracker.reset();
+        *last_sample = None;
+        return None;
+    }
+    let elapsed = last_sample.map_or(0.0, |last| now.duration_since(last).as_secs_f64());
+    *last_sample = Some(now);
+    Some(sample_fn(tracker, elapsed))
+}
+
 struct AdapterFrame {
     net_adapters: Vec<NetworkAdapterSample>,
     next_net_adapters: HashMap<u64, net::NetworkCounters>,
@@ -1299,11 +1453,11 @@ fn select_network_summary(
     };
     let mut rx = 0_u64;
     let mut tx = 0_u64;
-    let mut max_link = 0_u64;
+    let mut total_link = 0_u64;
     for a in &active {
         rx = rx.saturating_add(a.rx_bytes_per_sec);
         tx = tx.saturating_add(a.tx_bytes_per_sec);
-        max_link = max_link.max(a.link_speed_bps);
+        total_link = total_link.saturating_add(a.link_speed_bps);
     }
     let label = match active.as_slice() {
         [] => String::new(),
@@ -1318,7 +1472,7 @@ fn select_network_summary(
             )
         }
     };
-    (rx, tx, label, max_link)
+    (rx, tx, label, total_link)
 }
 
 pub fn list_listening_ports(processes: &[ProcessSample]) -> Result<Vec<ListeningPort>, CoreError> {

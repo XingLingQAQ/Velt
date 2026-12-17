@@ -1554,7 +1554,6 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             };
             if let Some(collector) = &app.collector {
                 collector.set_extra_cols_mask(next_mask);
-                collector.refresh();
             }
             if let Some(ui) = &mut app.ui {
                 ui.proc_extra_cols = next_mask;

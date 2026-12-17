@@ -61,8 +61,11 @@ fn build_realistic_state() -> AppState {
             timestamp_ms: 1_765_000_000_000 + (idx as u64) * 1000,
             summary: SystemSummary {
                 cpu_pending: false,
+                cpu_source: velt_core::CpuSource::PdhUtility,
+                gpu_pending: false,
                 net_pending_luids: Vec::new(),
                 total_cpu_percent: cpu,
+                cpu_time_percent: Some(cpu),
                 memory_used_bytes: used_mem - (19 - idx as u64) * 96 * 1024 * 1024,
                 memory_total_bytes: total_mem,
                 memory_committed_bytes: 18_400_000_000,
@@ -71,6 +74,7 @@ fn build_realistic_state() -> AppState {
                 disk_active_available: true,
                 disk_throughput_available: true,
                 disk_active_percent: 4.5,
+                disk_max_active_percent: 4.5,
                 disk_total_bytes_per_sec: 12_400_000,
                 disks: Vec::new(),
                 net_rx_bytes_per_sec: 1_887_436, // ~1.8 MB/s
@@ -82,6 +86,7 @@ fn build_realistic_state() -> AppState {
                 active_net_adapter_luid: None,
                 net_link_speed_bps: 2_500_000_000,
                 process_net_access_denied: false,
+                process_net_pending: false,
                 process_count: 186,
                 thread_count: 2940,
                 handle_count: 118_420,

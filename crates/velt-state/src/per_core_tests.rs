@@ -46,9 +46,9 @@ fn per_core_history_uses_seconds_not_sample_count() {
     let mut state = AppState::new();
     state.apply_snapshot(sample(1000, vec![10.0, 20.0]));
     state.apply_snapshot(sample(1500, vec![30.0, 40.0]));
-    assert_eq!(state.per_core_cpu_history[0].to_vec(), [30.0]);
+    assert_eq!(state.per_core_cpu_history[0].to_vec(), [20.0]);
     state.apply_snapshot(sample(3500, vec![50.0, 60.0]));
-    assert_eq!(state.per_core_cpu_history[1].to_vec(), [40.0, 50.0, 60.0]);
+    assert_eq!(state.per_core_cpu_history[1].to_vec(), [30.0, 45.0, 60.0]);
     state.apply_snapshot(sample(100_000, vec![70.0, 80.0]));
     let readings = state.per_core_cpu_history[0].to_vec();
     assert_eq!(readings.len(), 60);
