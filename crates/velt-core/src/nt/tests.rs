@@ -118,60 +118,90 @@ fn process_status_preserves_nt_errors_and_maps_access_and_exit() {
 }
 
 #[test]
-fn memory_compression_store_result_validates_status_length_and_version() {
+fn memory_compression_store_result_validates_abi_layout_status_and_version() {
+    assert_eq!(MEM_COMPRESSION_INFO_REQUEST, 22);
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!(size_of::<SystemStoreInformation>(), 24);
+        assert_eq!(size_of::<SmStoreCompressionInformation>(), 40);
+        assert_eq!(
+            std::mem::offset_of!(SmStoreCompressionInformation, version_and_spare),
+            0
+        );
+        assert_eq!(
+            std::mem::offset_of!(SmStoreCompressionInformation, compression_pid),
+            4
+        );
+        assert_eq!(
+            std::mem::offset_of!(SmStoreCompressionInformation, working_set_bytes),
+            8
+        );
+        assert_eq!(
+            std::mem::offset_of!(SmStoreCompressionInformation, total_data_compressed),
+            16
+        );
+        assert_eq!(
+            std::mem::offset_of!(SmStoreCompressionInformation, total_compressed_size),
+            24
+        );
+        assert_eq!(
+            std::mem::offset_of!(SmStoreCompressionInformation, total_unique_data_compressed),
+            32
+        );
+
+        // Independently constructed 40-byte Windows x64 v3 ABI fixture.
+        let mut raw = [0u8; 40];
+        let expected_bytes: u32 = 262_144_000; // 250 MiB in bytes (NOT pages)
+        raw[0..4].copy_from_slice(&SM_MEM_COMPRESSION_INFO_VERSION.to_le_bytes());
+        raw[4..8].copy_from_slice(&2864u32.to_le_bytes());
+        raw[8..12].copy_from_slice(&expected_bytes.to_le_bytes());
+        raw[16..24].copy_from_slice(&1_000_000_000u64.to_le_bytes());
+        raw[24..32].copy_from_slice(&300_000_000u64.to_le_bytes());
+        raw[32..40].copy_from_slice(&900_000_000u64.to_le_bytes());
+        // SAFETY: raw has the exact 40-byte x64 ABI layout of SmStoreCompressionInformation.
+        let from_raw: SmStoreCompressionInformation =
+            unsafe { std::ptr::read_unaligned(raw.as_ptr().cast()) };
+        assert_eq!(from_raw.compression_pid, 2864);
+        assert_eq!(
+            parse_memory_compression_store_result(0, &from_raw, SM_MEM_COMPRESSION_INFO_VERSION)
+                .unwrap(),
+            u64::from(expected_bytes)
+        );
+    }
+
     let valid = SmStoreCompressionInformation {
-        version: SM_MEM_COMPRESSION_INFO_VERSION,
-        compression_pid: 4,
-        working_set_size: 640 << 20,
+        version_and_spare: SM_MEM_COMPRESSION_INFO_VERSION,
+        compression_pid: 2864,
+        working_set_bytes: 262_144_000,
         ..Default::default()
     };
-    let info_len = size_of::<SmStoreCompressionInformation>() as u32;
-    let store_len = size_of::<SystemStoreInformation>() as u32;
     assert_eq!(
-        parse_memory_compression_store_result(0, &valid, info_len, SM_MEM_COMPRESSION_INFO_VERSION)
-            .unwrap(),
-        640 << 20
-    );
-    assert_eq!(
-        parse_memory_compression_store_result(
-            0,
-            &valid,
-            store_len,
-            SM_MEM_COMPRESSION_INFO_VERSION
-        )
-        .unwrap(),
-        640 << 20
-    );
-    assert_eq!(
-        parse_memory_compression_store_result(0, &valid, 0, SM_MEM_COMPRESSION_INFO_VERSION)
-            .unwrap(),
-        640 << 20
-    );
-    assert!(
-        parse_memory_compression_store_result(0, &valid, 4, SM_MEM_COMPRESSION_INFO_VERSION)
-            .is_err()
+        parse_memory_compression_store_result(0, &valid, SM_MEM_COMPRESSION_INFO_VERSION).unwrap(),
+        262_144_000
     );
     let wrong_version = SmStoreCompressionInformation {
-        version: 99,
+        version_and_spare: 99,
         ..valid
     };
     assert!(
-        parse_memory_compression_store_result(
-            0,
-            &wrong_version,
-            info_len,
-            SM_MEM_COMPRESSION_INFO_VERSION
-        )
-        .is_err()
+        parse_memory_compression_store_result(0, &wrong_version, SM_MEM_COMPRESSION_INFO_VERSION)
+            .is_err()
     );
     assert!(matches!(
         parse_memory_compression_store_result(
             0xc0000022u32 as i32,
             &valid,
-            info_len,
-            SM_MEM_COMPRESSION_INFO_VERSION
+            SM_MEM_COMPRESSION_INFO_VERSION,
         ),
         Err(CoreError::AccessDenied)
+    ));
+    assert!(matches!(
+        parse_memory_compression_store_result(
+            0xc0000061u32 as i32,
+            &valid,
+            SM_MEM_COMPRESSION_INFO_VERSION,
+        ),
+        Err(CoreError::NtStatus(s)) if s == 0xc0000061u32 as i32
     ));
 }
 

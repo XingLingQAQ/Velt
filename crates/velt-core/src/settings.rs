@@ -706,6 +706,7 @@ pub struct VeltSettings {
     pub taskbar_display_side: TaskbarDockSide,
     pub taskbar_show_tray_preview: bool,
     pub taskbar_display_auto_hide_fullscreen: bool,
+    pub taskbar_font_scale_pct: u8,
     pub widget_net_speed_order: NetSpeedOrder,
     pub widget_metric_order: WidgetMetricOrder,
     pub widget_density: WidgetDensity,
@@ -779,6 +780,7 @@ impl Default for VeltSettings {
             taskbar_display_side: TaskbarDockSide::Left,
             taskbar_show_tray_preview: true,
             taskbar_display_auto_hide_fullscreen: true,
+            taskbar_font_scale_pct: 100,
             widget_net_speed_order: NetSpeedOrder::UploadTop,
             widget_metric_order: WidgetMetricOrder::default(),
             widget_density: WidgetDensity::Standard,
@@ -1089,7 +1091,7 @@ pub(crate) fn serialize_settings(s: &VeltSettings) -> String {
         OptStr(Option<&'a str>),
     }
     let t = s.mem_clean_targets;
-    let fields: [(&str, Val<'_>); 71] = [
+    let fields: [(&str, Val<'_>); 72] = [
         (
             "auto_clean_mem_threshold",
             Val::OptU64(s.auto_clean_mem_threshold.map(u64::from)),
@@ -1170,6 +1172,10 @@ pub(crate) fn serialize_settings(s: &VeltSettings) -> String {
         (
             "taskbar_display_auto_hide_fullscreen",
             Val::Bool(s.taskbar_display_auto_hide_fullscreen),
+        ),
+        (
+            "taskbar_font_scale_pct",
+            Val::U64(s.taskbar_font_scale_pct as u64),
         ),
         (
             "widget_net_speed_order",
@@ -1921,6 +1927,12 @@ pub(crate) fn parse_settings(content: &str) -> VeltSettings {
     {
         s.font_scale_pct = v;
     }
+    if let Some(v) = extract_u64(content, "taskbar_font_scale_pct")
+        .and_then(|v| u8::try_from(v).ok())
+        .filter(|&v| (85..=160).contains(&v))
+    {
+        s.taskbar_font_scale_pct = v;
+    }
     if let Some(v) =
         extract_u64(content, "sample_interval_ms").filter(|&v| matches!(v, 500 | 1000 | 2000))
     {
@@ -2278,6 +2290,7 @@ mod tests {
             taskbar_display_side: TaskbarDockSide::Center,
             taskbar_show_tray_preview: true,
             taskbar_display_auto_hide_fullscreen: false,
+            taskbar_font_scale_pct: 130,
             widget_net_speed_order: NetSpeedOrder::DownloadTop,
             widget_metric_order: WidgetMetricOrder::normalize(&[
                 WidgetMetric::Network,
@@ -2440,6 +2453,7 @@ mod tests {
             taskbar_display_side: TaskbarDockSide::Right,
             taskbar_show_tray_preview: false,
             taskbar_display_auto_hide_fullscreen: false,
+            taskbar_font_scale_pct: 150,
             widget_net_speed_order: NetSpeedOrder::DownloadTop,
             widget_metric_order: WidgetMetricOrder::normalize(&[
                 WidgetMetric::Gpu,

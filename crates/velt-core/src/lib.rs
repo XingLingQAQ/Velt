@@ -71,9 +71,9 @@ pub use lock::{
 };
 pub use memory::{
     MAX_CLEAN_LOG_ENTRIES, MemoryCleanLogEntry, MemoryCleanMode, MemoryCleanReport,
-    MemoryCleanTargets, MemoryOverview, clean_system_memory, clean_system_memory_with_targets,
-    format_freed_bytes, load_clean_history, memory_usage_percent, query_memory_overview,
-    save_clean_history, write_freed_bytes,
+    MemoryCleanTargets, MemoryCompressionStatus, MemoryOverview, clean_system_memory,
+    clean_system_memory_with_targets, format_freed_bytes, load_clean_history, memory_usage_percent,
+    query_memory_overview, save_clean_history, write_freed_bytes,
 };
 pub use net::flush_dns_cache;
 pub use peb::{ProcessEnvInfo, inspect_process_env};
@@ -477,6 +477,7 @@ pub struct SystemSummary {
     pub memory_committed_bytes: u64,
     pub memory_commit_limit_bytes: u64,
     pub memory_compressed_bytes: Option<u64>,
+    pub memory_compression_status: MemoryCompressionStatus,
     pub disk_active_available: bool,
     pub disk_throughput_available: bool,
     /// Arithmetic mean of valid physical disks' active % (aligns with Task Manager Processes tab).
@@ -954,7 +955,9 @@ impl SystemCollector {
             processes.push(process);
         }
         webview::resolve_webview_hosts(&mut processes);
-        summary.memory_compressed_bytes = collect_memory_compressed_bytes(&processes);
+        let (compressed_bytes, compression_status) = collect_memory_compression(&processes);
+        summary.memory_compressed_bytes = compressed_bytes;
+        summary.memory_compression_status = compression_status;
         std::mem::swap(&mut self.previous, &mut self.current);
         self.last_sample = Some(sampled_at);
         Ok(SystemSnapshot {
@@ -1326,7 +1329,9 @@ impl SystemCollector {
                 .get(&(pid, created))
                 .map(|m| m.webview_cmdline.as_ref())
         });
-        summary.memory_compressed_bytes = collect_memory_compressed_bytes(&processes);
+        let (compressed_bytes, compression_status) = collect_memory_compression(&processes);
+        summary.memory_compressed_bytes = compressed_bytes;
+        summary.memory_compression_status = compression_status;
         summary.gpu_process_engines.retain(|engine| {
             self.current
                 .get(&engine.pid)
@@ -1388,10 +1393,24 @@ impl SystemCollector {
     }
 }
 
-fn collect_memory_compressed_bytes(processes: &[ProcessSample]) -> Option<u64> {
-    let store_bytes = nt::query_memory_compression_store_bytes().ok();
+fn collect_memory_compression(
+    processes: &[ProcessSample],
+) -> (Option<u64>, MemoryCompressionStatus) {
+    const STATUS_PRIVILEGE_NOT_HELD: i32 = 0xc0000061_u32 as i32;
+    let store_res = nt::query_memory_compression_store_bytes();
+    let store_bytes = store_res.as_ref().ok().copied();
     let process_bytes = memory::compressed_from_processes(processes);
-    memory::choose_compressed_bytes(store_bytes, process_bytes)
+    if let Some(bytes) = memory::choose_compressed_bytes(store_bytes, process_bytes) {
+        return (Some(bytes), MemoryCompressionStatus::Measured(bytes));
+    }
+    let status = match store_res {
+        Err(CoreError::AccessDenied) => MemoryCompressionStatus::PermissionDenied,
+        Err(CoreError::NtStatus(code)) if code == STATUS_PRIVILEGE_NOT_HELD => {
+            MemoryCompressionStatus::PermissionDenied
+        }
+        _ => MemoryCompressionStatus::Unavailable,
+    };
+    (None, status)
 }
 
 pub(crate) fn step_process_net_fallback<'a>(

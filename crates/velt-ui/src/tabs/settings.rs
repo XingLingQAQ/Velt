@@ -2635,10 +2635,12 @@ impl VeltUi {
         let t = self.theme;
         let h1 = Self::grouped_row_height(page.w, 34.0);
         let h2 = Self::grouped_row_height(page.w, 240.0);
+        let h2b = Self::grouped_row_height(page.w, 224.0);
         let h3 = Self::grouped_row_height(page.w, 174.0);
         let h4 = Self::grouped_row_height(page.w, 212.0);
         let h5 = Self::grouped_row_height(page.w, 34.0);
-        let card = self.draw_grouped_card_shell(page.x, page.y, page.w, h1 + h2 + h3 + h4 + h5);
+        let card =
+            self.draw_grouped_card_shell(page.x, page.y, page.w, h1 + h2 + h2b + h3 + h4 + h5);
 
         let mut ry = card.y;
         let c1 = self.draw_grouped_row(
@@ -2689,6 +2691,43 @@ impl VeltUi {
             ],
         );
         ry += h2;
+
+        let c2b = self.draw_grouped_row(
+            card.x,
+            ry,
+            card.w,
+            h2b,
+            true,
+            ss.row_taskbar_font_scale_title,
+            ss.row_taskbar_font_scale_desc,
+            (224.0, 30.0),
+        );
+        self.draw_segmented_control(
+            c2b,
+            &[
+                (
+                    "100%",
+                    self.taskbar_font_scale_pct == 100,
+                    UiAction::SetTaskbarFontScale(100),
+                ),
+                (
+                    "115%",
+                    self.taskbar_font_scale_pct == 115,
+                    UiAction::SetTaskbarFontScale(115),
+                ),
+                (
+                    "130%",
+                    self.taskbar_font_scale_pct == 130,
+                    UiAction::SetTaskbarFontScale(130),
+                ),
+                (
+                    "150%",
+                    self.taskbar_font_scale_pct == 150,
+                    UiAction::SetTaskbarFontScale(150),
+                ),
+            ],
+        );
+        ry += h2b;
 
         let c3 = self.draw_grouped_row(
             card.x,
@@ -2765,7 +2804,7 @@ impl VeltUi {
             self.taskbar_show_tray_preview,
             UiAction::ToggleTaskbarShowTrayPreview,
         );
-        page.y += h1 + h2 + h3 + h4 + h5 + GROUP_GAP;
+        page.y += h1 + h2 + h2b + h3 + h4 + h5 + GROUP_GAP;
 
         self.draw_widget_metric_order_card(page, true, state);
 

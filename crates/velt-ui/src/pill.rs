@@ -156,6 +156,7 @@ pub struct TaskbarDisplayConfig {
     pub density: WidgetDensity,
     pub opacity_pct: u8,
     pub show_labels: bool,
+    pub font_scale_pct: u8,
 }
 
 impl Default for TaskbarDisplayConfig {
@@ -172,6 +173,7 @@ impl Default for TaskbarDisplayConfig {
             density: WidgetDensity::Standard,
             opacity_pct: 100,
             show_labels: true,
+            font_scale_pct: 100,
         }
     }
 }
@@ -185,10 +187,16 @@ struct TaskbarMetricsSpec {
     pair_w: f32,
     net_w: f32,
     label_w: f32,
+    line_h: f32,
 }
 
-const fn taskbar_spec(density: WidgetDensity, show_labels: bool) -> TaskbarMetricsSpec {
-    let (band_h, sep_w, bar_lbl, stack_lbl, pair_lbl, net_w, label_w) = match density {
+fn taskbar_spec(
+    density: WidgetDensity,
+    show_labels: bool,
+    font_scale_pct: u8,
+) -> TaskbarMetricsSpec {
+    let fs = (font_scale_pct.clamp(85, 160) as f32) / 100.0;
+    let (base_band_h, sep_w, bar_lbl, stack_lbl, pair_lbl, net_w, label_w) = match density {
         WidgetDensity::Compact => (32.0, 8.0, 62.0, 42.0, 62.0, 64.0, 28.0),
         WidgetDensity::Standard => (
             TASKBAR_BAND_H,
@@ -210,14 +218,82 @@ const fn taskbar_spec(density: WidgetDensity, show_labels: bool) -> TaskbarMetri
             WidgetDensity::Comfortable => (48.0, 42.0, 48.0),
         }
     };
+    let band_h = if fs > 1.0 {
+        (base_band_h * (1.0 + (fs - 1.0) * 0.45)).round().min(44.0)
+    } else {
+        base_band_h
+    };
     TaskbarMetricsSpec {
         band_h,
         sep_w,
-        bar_w,
-        stack_w,
-        pair_w,
-        net_w,
-        label_w,
+        bar_w: (bar_w * fs).round(),
+        stack_w: (stack_w * fs).round(),
+        pair_w: (pair_w * fs).round(),
+        net_w: (net_w * fs).round(),
+        label_w: (label_w * fs).round(),
+        line_h: (16.0 * fs).round().max(14.0),
+    }
+}
+
+fn vertical_taskbar_spec_scaled(density: WidgetDensity, font_scale_pct: u8) -> VerticalTaskbarSpec {
+    let fs = (font_scale_pct.clamp(85, 160) as f32) / 100.0;
+    let base = vertical_taskbar_spec(density);
+    VerticalTaskbarSpec {
+        width: (base.width * fs).round(),
+        pad_y: base.pad_y,
+        gap: base.gap,
+        scalar_label_h: (base.scalar_label_h * fs).round(),
+        scalar_nolabel_h: (base.scalar_nolabel_h * fs).round(),
+        net_h: (base.net_h * fs).round(),
+    }
+}
+
+fn taskbar_effective_layout_mode(cfg: &TaskbarDisplayConfig, avail_h: f32) -> TaskbarLayoutMode {
+    if cfg.vertical {
+        return cfg.layout_mode;
+    }
+    if cfg.layout_mode == TaskbarLayoutMode::DualRow {
+        let fs = (cfg.font_scale_pct.clamp(85, 160) as f32) / 100.0;
+        let two_row_min_h = (14.5 * fs).max(12.0) * 2.0 + 4.0;
+        if avail_h + 0.5 < two_row_min_h {
+            return TaskbarLayoutMode::CompactSingle;
+        }
+    }
+    cfg.layout_mode
+}
+
+fn taskbar_should_use_constrained(
+    cfg: &TaskbarDisplayConfig,
+    has_gpu_sample: bool,
+    has_disk_sample: bool,
+    w: f32,
+    h: f32,
+) -> bool {
+    if cfg.vertical {
+        let ideal = taskbar_dimensions(cfg, has_gpu_sample, has_disk_sample);
+        return w + 0.5 < ideal.0 || h + 0.5 < ideal.1;
+    }
+    if h + 0.5 < 28.0 {
+        return true;
+    }
+    let effective_mode = taskbar_effective_layout_mode(cfg, h);
+    let effective_cfg = TaskbarDisplayConfig {
+        layout_mode: effective_mode,
+        ..*cfg
+    };
+    let ideal = taskbar_dimensions(&effective_cfg, has_gpu_sample, has_disk_sample);
+    w + 0.5 < ideal.0
+}
+
+fn fmt_pill_temp<'a>(
+    buf: &'a mut String,
+    prefix: &str,
+    temp_celsius: Option<u32>,
+    suffix: &str,
+) -> &'a str {
+    match temp_celsius {
+        Some(temp) => crate::format_text(buf, format_args!("{prefix}{temp}{suffix}")),
+        None => crate::format_text(buf, format_args!("{prefix}—")),
     }
 }
 
@@ -585,9 +661,9 @@ pub fn taskbar_dimensions(
     has_gpu_sample: bool,
     has_disk_sample: bool,
 ) -> (f32, f32) {
-    let spec = taskbar_spec(cfg.density, cfg.show_labels);
+    let spec = taskbar_spec(cfg.density, cfg.show_labels, cfg.font_scale_pct);
     if cfg.vertical {
-        let vspec = vertical_taskbar_spec(cfg.density);
+        let vspec = vertical_taskbar_spec_scaled(cfg.density, cfg.font_scale_pct);
         let mut h = vspec.pad_y * 2.0;
         let mut segs = 0;
         let scalar_h = if cfg.show_labels {
@@ -595,10 +671,11 @@ pub fn taskbar_dimensions(
         } else {
             vspec.scalar_nolabel_h
         };
+        let net_h = vspec.net_h;
         for &metric in cfg.metric_order.as_slice() {
             let (avail, seg_h) = match metric {
                 WidgetMetric::Cpu | WidgetMetric::Memory => (true, scalar_h),
-                WidgetMetric::Network => (true, vspec.net_h),
+                WidgetMetric::Network => (true, net_h),
                 WidgetMetric::Gpu => (has_gpu_sample, scalar_h),
                 WidgetMetric::Disk => (has_disk_sample, scalar_h),
                 _ => (false, 0.0),
@@ -1219,8 +1296,7 @@ pub fn draw_floating_pill_widget(
                         }
                     }
                     WidgetMetric::Temperature => {
-                        let temp = metrics.temp_celsius.unwrap_or(51);
-                        let txt = crate::format_text(text_buf, format_args!("{temp}°"));
+                        let txt = fmt_pill_temp(text_buf, "", metrics.temp_celsius, "°");
                         painter.draw_text(
                             txt,
                             Rect::new(x, oy, bw, h),
@@ -1278,8 +1354,7 @@ pub fn draw_floating_pill_widget(
                 &t.text_1,
             );
             if cfg.metrics.has(METRIC_TEMP) || metrics.temp_celsius.is_some() {
-                let temp = metrics.temp_celsius.unwrap_or(52);
-                let txt = crate::format_text(text_buf, format_args!("· {temp}°C"));
+                let txt = fmt_pill_temp(text_buf, "· ", metrics.temp_celsius, "°C");
                 painter.draw_text(
                     txt,
                     Rect::new(ox + 82.0, oy + 10.0, 56.0, 16.0),
@@ -1580,8 +1655,7 @@ pub fn draw_floating_pill_widget(
                         }
                     }
                     WidgetMetric::Temperature => {
-                        let temp = metrics.temp_celsius.unwrap_or(53);
-                        let txt = crate::format_text(text_buf, format_args!("{temp}°C"));
+                        let txt = fmt_pill_temp(text_buf, "", metrics.temp_celsius, "°C");
                         painter.draw_text(
                             txt,
                             Rect::new(x, oy, mw, h - 2.0),
@@ -1632,8 +1706,7 @@ pub fn draw_floating_pill_widget(
                 TextAlign::Left,
                 &t.text_1,
             );
-            let temp = metrics.temp_celsius.unwrap_or(53);
-            let t_txt = crate::format_text(text_buf, format_args!("{temp}°C"));
+            let t_txt = fmt_pill_temp(text_buf, "", metrics.temp_celsius, "°C");
             painter.draw_text(
                 t_txt,
                 Rect::new(ox + w - 64.0, oy + 9.0, 34.0, 16.0),
@@ -1876,6 +1949,7 @@ impl FloatingPillView {
                 cfg.show_labels,
                 cfg.byte_unit,
                 false,
+                true,
                 metrics,
                 cpu,
                 mem,
@@ -1924,12 +1998,13 @@ fn draw_taskbar_bar_metric(
         disp_val,
         t.metric_color(metric_kind),
     );
-    let top_y = oy + ((h - 26.0) * 0.5).max(3.0);
+    let text_h = spec.line_h.min((h - 10.0).max(12.0));
+    let top_y = oy + ((h - text_h - 8.0) * 0.5).max(1.0);
     let pct = fmt_pill_pct(text_buf, "", val, false);
     if show_labels {
         painter.draw_text(
             label,
-            Rect::new(x, top_y, spec.label_w, 15.0),
+            Rect::new(x, top_y, spec.label_w, text_h),
             FontStyle::Small,
             TextAlign::Left,
             &t.text_3,
@@ -1940,7 +2015,7 @@ fn draw_taskbar_bar_metric(
                 x + spec.label_w,
                 top_y - 1.0,
                 spec.bar_w - spec.label_w,
-                16.0,
+                text_h,
             ),
             FontStyle::Mono,
             TextAlign::Right,
@@ -1949,7 +2024,7 @@ fn draw_taskbar_bar_metric(
     } else {
         painter.draw_text(
             pct,
-            Rect::new(x, top_y - 1.0, spec.bar_w, 16.0),
+            Rect::new(x, top_y - 1.0, spec.bar_w, text_h),
             FontStyle::Mono,
             TextAlign::Center,
             &val_col,
@@ -1990,7 +2065,7 @@ fn draw_taskbar_stack_metric(
     );
     let pct = fmt_pill_pct(text_buf, "", val, false);
     if show_labels {
-        let row_h = ((h - 8.0) * 0.5).clamp(12.0, 16.0);
+        let row_h = ((h - 4.0) * 0.5).max(12.0);
         let sy = oy + (h - row_h * 2.0) * 0.5;
         painter.draw_text(
             label,
@@ -2165,7 +2240,7 @@ pub fn draw_taskbar_capsule_widget(
         }
     };
 
-    let spec = taskbar_spec(cfg.density, cfg.show_labels);
+    let spec = taskbar_spec(cfg.density, cfg.show_labels, cfg.font_scale_pct);
     let capsule = Rect::new(ox + 0.5, oy + 0.5, (w - 1.0).max(1.0), (h - 1.0).max(1.0));
     let radius = if cfg.vertical {
         10.0
@@ -2181,7 +2256,7 @@ pub fn draw_taskbar_capsule_widget(
     painter.stroke_rounded_rect(capsule, radius, 1.0, &t.border_strong);
 
     if cfg.vertical {
-        let vspec = vertical_taskbar_spec(cfg.density);
+        let vspec = vertical_taskbar_spec_scaled(cfg.density, cfg.font_scale_pct);
         let mut y = oy + vspec.pad_y;
         let mut drawn = 0usize;
         let ((first_arrow, first_bps), (second_arrow, second_bps)) =
@@ -2506,10 +2581,11 @@ pub fn draw_taskbar_capsule_widget(
                                 text_buf,
                             );
                         } else {
+                            let single_h = spec.line_h.min((h - 4.0).max(12.0));
                             draw_taskbar_dual_scalar(
                                 painter,
                                 &t,
-                                Rect::new(x, oy + (h - 15.0) * 0.5, cw, 15.0),
+                                Rect::new(x, oy + (h - single_h) * 0.5, cw, single_h),
                                 spec,
                                 cfg.show_labels,
                                 top_bit,
@@ -2703,6 +2779,7 @@ impl FloatingPillView {
     /// Renders a rounded taskbar capsule adapted to the Windows taskbar light/dark theme.
     pub fn paint_taskbar(&mut self, hwnd: HWND, cfg: &TaskbarDisplayConfig, metrics: PillMetrics) {
         self.painter.set_language(velt_core::i18n::current_lang());
+        self.painter.set_widget_font_scale(cfg.font_scale_pct);
         let (disp_cpu, disp_mem, cpu, mem) = self.smooth_metrics(metrics.cpu_pct, metrics.mem_pct);
         let bg = if cfg.dark_taskbar {
             D2D1_COLOR_F {
@@ -2723,13 +2800,18 @@ impl FloatingPillView {
         if self.painter.begin(hwnd, bg).is_err() {
             return;
         }
-        let ideal = taskbar_dimensions(cfg, metrics.gpu_pct.is_some(), metrics.disk_pct.is_some());
         let (w, h) = self.painter.viewport_dip();
         self.width = w;
         self.height = h;
         self.clean_btn_rect = None;
 
-        if w + 0.5 < ideal.0 || h + 0.5 < ideal.1 {
+        if taskbar_should_use_constrained(
+            cfg,
+            metrics.gpu_pct.is_some(),
+            metrics.disk_pct.is_some(),
+            w,
+            h,
+        ) {
             let mode = if cfg.dark_taskbar {
                 ThemeMode::Dark
             } else {
@@ -2758,6 +2840,7 @@ impl FloatingPillView {
                 cfg.show_labels,
                 cfg.byte_unit,
                 cfg.vertical,
+                false,
                 metrics,
                 cpu,
                 mem,
@@ -2767,11 +2850,15 @@ impl FloatingPillView {
             return;
         }
 
+        let effective_cfg = TaskbarDisplayConfig {
+            layout_mode: taskbar_effective_layout_mode(cfg, h),
+            ..*cfg
+        };
         draw_taskbar_capsule_widget(
             &self.painter,
             &self.theme,
             Rect::new(0.0, 0.0, w, h),
-            cfg,
+            &effective_cfg,
             metrics,
             disp_cpu,
             disp_mem,
@@ -2790,12 +2877,13 @@ impl FloatingPillView {
         show_labels: bool,
         byte_unit: velt_core::ByteUnit,
         vertical: bool,
+        allow_extended_metrics: bool,
         metrics: PillMetrics,
         cpu: u8,
         mem: u8,
         text_color: D2D1_COLOR_F,
     ) {
-        let mut active = [WidgetMetric::Cpu; 5];
+        let mut active = [WidgetMetric::Cpu; 7];
         let mut count = 0usize;
         for &m in metric_order.as_slice() {
             let on = match m {
@@ -2806,7 +2894,14 @@ impl FloatingPillView {
                 WidgetMetric::Disk => {
                     enabled_metrics.has(METRIC_DISK) && metrics.disk_pct.is_some()
                 }
-                _ => false,
+                WidgetMetric::Npu => {
+                    allow_extended_metrics
+                        && enabled_metrics.has(velt_core::METRIC_NPU)
+                        && metrics.npu_pct.is_some()
+                }
+                WidgetMetric::Temperature => {
+                    allow_extended_metrics && enabled_metrics.has(METRIC_TEMP)
+                }
             };
             if on && count < active.len() {
                 active[count] = m;
@@ -2816,9 +2911,10 @@ impl FloatingPillView {
         if count == 0 {
             return;
         }
+        let line_h = (14.5 * self.painter.font_scale()).max(12.0);
         let rows = if vertical {
             count
-        } else if self.height >= 28.0 {
+        } else if self.height >= (line_h * 2.0 + 4.0) {
             2.min(count)
         } else {
             1
@@ -2864,7 +2960,18 @@ impl FloatingPillView {
                         Fixed::new(metrics.gpu_pct.unwrap_or(0.0).clamp(0.0, 100.0))
                     ),
                 ),
-                _ => crate::format_text(
+                WidgetMetric::Npu => crate::format_text(
+                    &mut self.text_buf,
+                    format_args!(
+                        "{}{:.0}%",
+                        if show_labels { "N " } else { "" },
+                        Fixed::new(metrics.npu_pct.unwrap_or(0.0).clamp(0.0, 100.0))
+                    ),
+                ),
+                WidgetMetric::Temperature => {
+                    fmt_pill_temp(&mut self.text_buf, "", metrics.temp_celsius, "°C")
+                }
+                WidgetMetric::Disk => crate::format_text(
                     &mut self.text_buf,
                     format_args!(
                         "{}{:.0}%",
@@ -3603,4 +3710,94 @@ fn pill_time_constant_ema_is_frame_rate_invariant_and_clamped() {
     }
     let single_step = 100.0 * pill_ema_alpha(0.18);
     assert!((multi_step - single_step).abs() < 1e-3);
+}
+
+#[test]
+fn taskbar_font_scale_grows_dimensions_across_layouts_and_caps_height() {
+    for mode in [
+        TaskbarLayoutMode::CompactSingle,
+        TaskbarLayoutMode::DualRow,
+        TaskbarLayoutMode::SplitDual,
+    ] {
+        let base = TaskbarDisplayConfig {
+            layout_mode: mode,
+            font_scale_pct: 100,
+            ..TaskbarDisplayConfig::default()
+        };
+        let medium = TaskbarDisplayConfig {
+            font_scale_pct: 130,
+            ..base
+        };
+        let large = TaskbarDisplayConfig {
+            font_scale_pct: 150,
+            ..base
+        };
+        let (w100, h100) = taskbar_dimensions(&base, true, true);
+        let (w130, h130) = taskbar_dimensions(&medium, true, true);
+        let (w150, h150) = taskbar_dimensions(&large, true, true);
+        assert!(w130 > w100 && w150 > w130);
+        assert!(h130 >= h100 && h150 >= h130 && h150 <= 44.0);
+    }
+
+    let v100 = taskbar_dimensions(
+        &TaskbarDisplayConfig {
+            vertical: true,
+            font_scale_pct: 100,
+            ..TaskbarDisplayConfig::default()
+        },
+        true,
+        false,
+    );
+    let v150 = taskbar_dimensions(
+        &TaskbarDisplayConfig {
+            vertical: true,
+            font_scale_pct: 150,
+            ..TaskbarDisplayConfig::default()
+        },
+        true,
+        false,
+    );
+    assert!(v150.0 > v100.0 && v150.1 > v100.1);
+}
+
+#[test]
+fn taskbar_40dip_height_with_scaled_font_avoids_unnecessary_constrained_fallback() {
+    for scale in [100u8, 130, 150] {
+        for mode in [
+            TaskbarLayoutMode::CompactSingle,
+            TaskbarLayoutMode::DualRow,
+            TaskbarLayoutMode::SplitDual,
+        ] {
+            let cfg = TaskbarDisplayConfig {
+                layout_mode: mode,
+                font_scale_pct: scale,
+                show_tray_preview: true,
+                ..TaskbarDisplayConfig::default()
+            };
+            let effective = taskbar_effective_layout_mode(&cfg, 40.0);
+            if mode == TaskbarLayoutMode::DualRow && scale >= 130 {
+                // 2 scaled rows exceed 40 DIP, so DualRow cleanly degrades to CompactSingle
+                // while keeping normal layout and tray preview.
+                assert_eq!(effective, TaskbarLayoutMode::CompactSingle);
+            } else {
+                assert_eq!(effective, mode);
+            }
+            // With sufficient width at standard 40 DIP taskbar height, must NOT drop into constrained.
+            assert!(!taskbar_should_use_constrained(
+                &cfg, true, true, 600.0, 40.0
+            ));
+            // With insufficient width, MUST use constrained.
+            assert!(taskbar_should_use_constrained(&cfg, true, true, 80.0, 40.0));
+        }
+    }
+}
+
+#[test]
+fn pill_temp_formatter_shows_dash_when_missing_instead_of_fake_value() {
+    let mut buf = String::new();
+    assert_eq!(fmt_pill_temp(&mut buf, "", None, "°"), "—");
+    assert_eq!(fmt_pill_temp(&mut buf, "· ", None, "°C"), "· —");
+    assert_eq!(fmt_pill_temp(&mut buf, "", None, "°C"), "—");
+    assert_eq!(fmt_pill_temp(&mut buf, "", Some(64), "°C"), "64°C");
+    assert_eq!(fmt_pill_temp(&mut buf, "· ", Some(64), "°C"), "· 64°C");
 }

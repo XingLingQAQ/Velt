@@ -5,12 +5,337 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::Power::{
+    CallNtPowerInformation, POWER_INFORMATION_LEVEL, ProcessorInformation,
+};
 use windows::Win32::System::Registry::{
     HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW,
 };
+use windows::Win32::System::Threading::{GetActiveProcessorCount, GetActiveProcessorGroupCount};
 use windows::core::{PCWSTR, s, w};
 
 use crate::decode_utf16_nul;
+
+const SYSTEM_PROCESSOR_PERFORMANCE_DISTRIBUTION: u32 = 100;
+const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xc0000004_u32 as i32;
+const PROCESSOR_INFORMATION_EX: POWER_INFORMATION_LEVEL = POWER_INFORMATION_LEVEL(46);
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtQuerySystemInformationEx(
+        information_class: u32,
+        input: *const c_void,
+        input_length: u32,
+        information: *mut c_void,
+        information_length: u32,
+        return_length: *mut u32,
+    ) -> i32;
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ProcessorPowerInfo {
+    number: u32,
+    max_mhz: u32,
+    current_mhz: u32,
+    mhz_limit: u32,
+    max_idle_state: u32,
+    current_idle_state: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct SystemProcessorPerformanceHitcount {
+    hits: u64,
+    percent_frequency: u8,
+}
+
+type PpmProcessorStates = (u32, Vec<(u64, u8)>);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PpmGroupSnapshot {
+    group: u16,
+    /// `(processor_number, Vec<(hits, percent_frequency)>)`
+    processors: Vec<PpmProcessorStates>,
+}
+
+/// Tracks Windows PPM per-processor performance state distributions across all processor groups
+/// and pairs each logical processor with its own `ProcessorPowerInfo::max_mhz` reference.
+struct PpmFrequencyTracker {
+    enabled: bool,
+    prev: Vec<PpmGroupSnapshot>,
+    scratch: Vec<u8>,
+}
+
+impl PpmFrequencyTracker {
+    fn new() -> Self {
+        Self {
+            enabled: true,
+            prev: Vec::new(),
+            scratch: Vec::with_capacity(4096),
+        }
+    }
+
+    #[cfg(test)]
+    fn disabled() -> Self {
+        Self {
+            enabled: false,
+            prev: Vec::new(),
+            scratch: Vec::new(),
+        }
+    }
+
+    /// Queries per-logical-processor power info for `group`.
+    /// Single-group systems use `ProcessorInformation`; multi-group systems use
+    /// `ProcessorInformationEx` (46) with the `u16` group number input so each group's
+    /// logical processors are queried explicitly without assuming legacy concatenation.
+    fn query_group_power_info(group: u16, group_count: u16) -> Option<Vec<ProcessorPowerInfo>> {
+        // SAFETY: Win32 processor count query requires no pointers.
+        let count = unsafe { GetActiveProcessorCount(group) } as usize;
+        if count == 0 {
+            return None;
+        }
+        let mut info = vec![ProcessorPowerInfo::default(); count];
+        let byte_len = u32::try_from(count.saturating_mul(size_of::<ProcessorPowerInfo>())).ok()?;
+        if byte_len == 0 {
+            return None;
+        }
+        let status = if group_count == 1 {
+            // SAFETY: info provides byte_len writable bytes for ProcessorInformation.
+            unsafe {
+                CallNtPowerInformation(
+                    ProcessorInformation,
+                    None,
+                    0,
+                    Some(info.as_mut_ptr().cast()),
+                    byte_len,
+                )
+            }
+        } else {
+            // SAFETY: group is a valid u16 input (2 bytes) and info provides byte_len writable bytes
+            // for ProcessorInformationEx (46).
+            unsafe {
+                CallNtPowerInformation(
+                    PROCESSOR_INFORMATION_EX,
+                    Some((&raw const group).cast()),
+                    size_of::<u16>() as u32,
+                    Some(info.as_mut_ptr().cast()),
+                    byte_len,
+                )
+            }
+        };
+        if status.0 < 0 {
+            return None;
+        }
+        Some(info)
+    }
+
+    fn query_group_distribution(&mut self, group: u16) -> Option<PpmGroupSnapshot> {
+        if self.scratch.len() < 4096 {
+            self.scratch.resize(4096, 0);
+        }
+        for _ in 0..4 {
+            let len = u32::try_from(self.scratch.len()).ok()?;
+            let mut returned = 0u32;
+            // SAFETY: group is a valid u16 input and scratch has len writable bytes.
+            let status = unsafe {
+                NtQuerySystemInformationEx(
+                    SYSTEM_PROCESSOR_PERFORMANCE_DISTRIBUTION,
+                    (&raw const group).cast(),
+                    size_of::<u16>() as u32,
+                    self.scratch.as_mut_ptr().cast(),
+                    len,
+                    &mut returned,
+                )
+            };
+            if status == STATUS_INFO_LENGTH_MISMATCH {
+                let next_len = (returned as usize).max(self.scratch.len().saturating_mul(2));
+                if next_len == 0 || next_len > 4 * 1024 * 1024 {
+                    return None;
+                }
+                self.scratch.resize(next_len, 0);
+                continue;
+            }
+            if status < 0 || returned == 0 || (returned as usize) > self.scratch.len() {
+                return None;
+            }
+            let processors = parse_ppm_distribution(&self.scratch[..returned as usize])?;
+            return Some(PpmGroupSnapshot { group, processors });
+        }
+        None
+    }
+
+    /// Samples effective CPU frequency (MHz) from PPM state hit deltas across all processor
+    /// groups, or falls back to average OS-reported `current_mhz` when valid.
+    fn sample(&mut self) -> Option<u32> {
+        if !self.enabled {
+            return None;
+        }
+        // SAFETY: Win32 processor group count query requires no pointers.
+        let group_count = unsafe { GetActiveProcessorGroupCount() }.max(1);
+        let mut all_power_info = Vec::new();
+        let mut ref_mhz_by_group_proc = Vec::new();
+        for g in 0..group_count {
+            let Some(group_power) = Self::query_group_power_info(g, group_count) else {
+                self.prev.clear();
+                return None;
+            };
+            for p in &group_power {
+                if p.max_mhz > 0 {
+                    ref_mhz_by_group_proc.push((g, p.number, p.max_mhz));
+                }
+            }
+            all_power_info.extend(group_power);
+        }
+
+        let mut curr_groups = Vec::with_capacity(group_count as usize);
+        let mut all_groups_ok = true;
+        for g in 0..group_count {
+            if let Some(snap) = self.query_group_distribution(g) {
+                curr_groups.push(snap);
+            } else {
+                all_groups_ok = false;
+                break;
+            }
+        }
+
+        let had_prev = !self.prev.is_empty();
+        let effective = if all_groups_ok && had_prev {
+            compute_ppm_effective_mhz(&self.prev, &curr_groups, &ref_mhz_by_group_proc)
+        } else {
+            None
+        };
+        if all_groups_ok {
+            self.prev = curr_groups;
+        } else {
+            self.prev.clear();
+        }
+        if effective.is_some() {
+            return effective;
+        }
+        if !had_prev {
+            return None;
+        }
+
+        // Post-priming zero-hit interval or missed PPM snapshot: fall back to average OS-reported CurrentMhz.
+        let mut sum = 0u64;
+        let mut count = 0u64;
+        for p in &all_power_info {
+            if p.current_mhz > 0 {
+                sum = sum.saturating_add(u64::from(p.current_mhz));
+                count += 1;
+            }
+        }
+        if count > 0 {
+            let avg = (sum as f64 / count as f64).round();
+            if (1.0..=u32::MAX as f64).contains(&avg) {
+                return Some(avg as u32);
+            }
+        }
+        None
+    }
+}
+
+pub(crate) fn parse_ppm_distribution(buf: &[u8]) -> Option<Vec<PpmProcessorStates>> {
+    if buf.len() < 4 {
+        return None;
+    }
+    let proc_count = u32::from_le_bytes(buf[0..4].try_into().ok()?) as usize;
+    if proc_count == 0 || proc_count > 4096 {
+        return None;
+    }
+    let offsets_end = 4usize.checked_add(proc_count.checked_mul(4)?)?;
+    if offsets_end > buf.len() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(proc_count);
+    for i in 0..proc_count {
+        let off_pos = 4 + i * 4;
+        let offset = u32::from_le_bytes(buf[off_pos..off_pos + 4].try_into().ok()?) as usize;
+        let header_end = offset.checked_add(8)?;
+        if header_end > buf.len() {
+            return None;
+        }
+        let proc_num = u32::from_le_bytes(buf[offset..offset + 4].try_into().ok()?);
+        let state_count = u32::from_le_bytes(buf[offset + 4..offset + 8].try_into().ok()?) as usize;
+        if state_count > 1024 {
+            return None;
+        }
+        let hit_size = size_of::<SystemProcessorPerformanceHitcount>();
+        let states_end = header_end.checked_add(state_count.checked_mul(hit_size)?)?;
+        if states_end > buf.len() {
+            return None;
+        }
+        let mut states = Vec::with_capacity(state_count);
+        for s in 0..state_count {
+            let pos = header_end + s * hit_size;
+            let hits = u64::from_le_bytes(buf[pos..pos + 8].try_into().ok()?);
+            let pct_freq = buf[pos + 8];
+            states.push((hits, pct_freq));
+        }
+        out.push((proc_num, states));
+    }
+    Some(out)
+}
+
+fn compute_ppm_effective_mhz(
+    prev_groups: &[PpmGroupSnapshot],
+    curr_groups: &[PpmGroupSnapshot],
+    ref_mhz_by_group_proc: &[(u16, u32, u32)],
+) -> Option<u32> {
+    if prev_groups.is_empty() || prev_groups.len() != curr_groups.len() {
+        return None;
+    }
+    let mut weighted_mhz = 0.0f64;
+    let mut total_hits = 0u128;
+
+    for curr_g in curr_groups {
+        let prev_g = prev_groups.iter().find(|g| g.group == curr_g.group)?;
+        if prev_g.processors.len() != curr_g.processors.len() {
+            return None;
+        }
+        for (proc_num, curr_states) in &curr_g.processors {
+            let (_, prev_states) = prev_g.processors.iter().find(|(p, _)| p == proc_num)?;
+            let &(_, _, ref_mhz) = ref_mhz_by_group_proc
+                .iter()
+                .find(|&&(g, p, _)| g == curr_g.group && p == *proc_num)?;
+            if ref_mhz == 0 || prev_states.len() != curr_states.len() {
+                return None;
+            }
+            // Verify state table stability and non-decreasing hit counters for this processor.
+            // Note: PercentFrequency == 0 hits MUST be included in the denominator because
+            // Windows 10 encodes fractional performance using 0% / 255% state pairs.
+            let mut proc_weighted = 0.0f64;
+            let mut proc_hits = 0u128;
+            for (&(prev_hits, prev_pct), &(curr_hits, curr_pct)) in
+                prev_states.iter().zip(curr_states.iter())
+            {
+                if prev_pct != curr_pct {
+                    return None;
+                }
+                let delta = u128::from(curr_hits.checked_sub(prev_hits)?);
+                if delta > 0 {
+                    let state_mhz = f64::from(ref_mhz) * (f64::from(curr_pct) / 100.0);
+                    proc_weighted += (delta as f64) * state_mhz;
+                    proc_hits = proc_hits.saturating_add(delta);
+                }
+            }
+            if proc_hits > 0 {
+                weighted_mhz += proc_weighted;
+                total_hits = total_hits.saturating_add(proc_hits);
+            }
+        }
+    }
+
+    if total_hits == 0 || !weighted_mhz.is_finite() {
+        return None;
+    }
+    let avg = (weighted_mhz / total_hits as f64).round();
+    if !(1.0..=u32::MAX as f64).contains(&avg) {
+        return None;
+    }
+    Some(avg as u32)
+}
 
 /// Identifies which counter backend produced the current CPU utilization reading.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -155,14 +480,16 @@ type PdhCloseQueryFn = unsafe extern "system" fn(query: *mut c_void) -> u32;
 const PDH_REINIT_BACKOFF: Duration = Duration::from_secs(10);
 
 /// Queries CPU utilization (`% Processor Time` by default, or `% Processor Utility` when
-/// `use_utility` is enabled) and live frequency (`% Processor Performance * base MHz`), with
-/// hysteresis-guarded all-processor-group NT counter fallback.
+/// `use_utility` is enabled) and live effective frequency via Windows PPM per-processor
+/// performance distribution (paired with each logical processor's `ProcessorInformation` reference
+/// clock), falling back to PDH `Processor Frequency` or static registry base clock.
 pub(crate) struct CpuCollector {
     pdh_lib: HMODULE,
     query: *mut c_void,
     time_counter: *mut c_void,
     utility_counter: *mut c_void,
-    perf_counter: *mut c_void,
+    freq_counter: *mut c_void,
+    ppm: PpmFrequencyTracker,
     use_utility: bool,
     collect_fn: Option<PdhCollectQueryDataFn>,
     get_val_fn: Option<PdhGetFormattedCounterValueFn>,
@@ -182,7 +509,8 @@ impl CpuCollector {
             query: std::ptr::null_mut(),
             time_counter: std::ptr::null_mut(),
             utility_counter: std::ptr::null_mut(),
-            perf_counter: std::ptr::null_mut(),
+            freq_counter: std::ptr::null_mut(),
+            ppm: PpmFrequencyTracker::new(),
             use_utility: false,
             collect_fn: None,
             get_val_fn: None,
@@ -215,7 +543,7 @@ impl CpuCollector {
         self.query = std::ptr::null_mut();
         self.time_counter = std::ptr::null_mut();
         self.utility_counter = std::ptr::null_mut();
-        self.perf_counter = std::ptr::null_mut();
+        self.freq_counter = std::ptr::null_mut();
         self.collect_fn = None;
         self.get_val_fn = None;
         self.close_fn = None;
@@ -276,21 +604,21 @@ impl CpuCollector {
                 let _ = close_fn(query);
                 return;
             }
-            let mut perf_counter: *mut c_void = std::ptr::null_mut();
+            let mut freq_counter: *mut c_void = std::ptr::null_mut();
             if add_fn(
                 query,
-                w!("\\Processor Information(_Total)\\% Processor Performance"),
+                w!("\\Processor Information(_Total)\\Processor Frequency"),
                 0,
-                &mut perf_counter,
+                &mut freq_counter,
             ) != 0
-                || perf_counter.is_null()
+                || freq_counter.is_null()
             {
-                perf_counter = std::ptr::null_mut();
+                freq_counter = std::ptr::null_mut();
             }
             self.query = query;
             self.time_counter = time_counter;
             self.utility_counter = utility_counter;
-            self.perf_counter = perf_counter;
+            self.freq_counter = freq_counter;
             self.collect_fn = Some(collect_fn);
             self.get_val_fn = Some(get_val_fn);
             self.close_fn = Some(close_fn);
@@ -308,7 +636,7 @@ impl CpuCollector {
             || self.get_val_fn.is_none()
             || self.query.is_null()
             || active_counter_missing
-            || self.perf_counter.is_null();
+            || self.freq_counter.is_null();
         if missing_required
             && self
                 .last_init_attempt
@@ -316,6 +644,9 @@ impl CpuCollector {
         {
             self.init_pdh();
         }
+        let ppm_mhz = self.ppm.sample();
+        let (ppm_live_mhz, ppm_is_live) = ppm_mhz.map_or((base_mhz, false), |mhz| (mhz, true));
+
         let (Some(collect), Some(get_val)) = (self.collect_fn, self.get_val_fn) else {
             return match fallback_pct.filter(|v| v.is_finite()) {
                 Some(pct) => {
@@ -323,16 +654,16 @@ impl CpuCollector {
                     CpuSample {
                         percent: Some(clamped),
                         time_percent: Some(clamped),
-                        live_mhz: base_mhz,
-                        cpu_mhz_is_live: false,
+                        live_mhz: ppm_live_mhz,
+                        cpu_mhz_is_live: ppm_is_live,
                         source: CpuSource::NtFallback,
                     }
                 }
                 None => CpuSample {
                     percent: None,
                     time_percent: None,
-                    live_mhz: base_mhz,
-                    cpu_mhz_is_live: false,
+                    live_mhz: ppm_live_mhz,
+                    cpu_mhz_is_live: ppm_is_live,
                     source: CpuSource::Pending,
                 },
             };
@@ -344,16 +675,16 @@ impl CpuCollector {
                     CpuSample {
                         percent: Some(clamped),
                         time_percent: Some(clamped),
-                        live_mhz: base_mhz,
-                        cpu_mhz_is_live: false,
+                        live_mhz: ppm_live_mhz,
+                        cpu_mhz_is_live: ppm_is_live,
                         source: CpuSource::NtFallback,
                     }
                 }
                 None => CpuSample {
                     percent: None,
                     time_percent: None,
-                    live_mhz: base_mhz,
-                    cpu_mhz_is_live: false,
+                    live_mhz: ppm_live_mhz,
+                    cpu_mhz_is_live: ppm_is_live,
                     source: CpuSource::Pending,
                 },
             };
@@ -363,13 +694,13 @@ impl CpuCollector {
             self.primed = false;
             return self
                 .pdh_state
-                .resolve(None, None, fallback_pct, base_mhz, false);
+                .resolve(None, None, fallback_pct, ppm_live_mhz, ppm_is_live);
         }
         if !self.primed {
             self.primed = true;
             return self
                 .pdh_state
-                .resolve(None, None, fallback_pct, base_mhz, false);
+                .resolve(None, None, fallback_pct, ppm_live_mhz, ppm_is_live);
         }
 
         const PDH_FMT_DOUBLE: u32 = 0x0000_0200;
@@ -405,20 +736,27 @@ impl CpuCollector {
             time_pct.map(|v| (v, CpuSource::PdhTime))
         };
 
-        let (live_mhz, cpu_mhz_is_live) = if !self.perf_counter.is_null() {
-            let mut perf_val = PdhFmtCounterValue::default();
-            // SAFETY: perf_val is writable PdhFmtCounterValue.
-            let perf_ok = unsafe {
+        let (live_mhz, cpu_mhz_is_live) = if let Some(mhz) = ppm_mhz {
+            (mhz, true)
+        } else if !self.freq_counter.is_null() {
+            let mut freq_val = PdhFmtCounterValue::default();
+            // SAFETY: freq_val is writable PdhFmtCounterValue.
+            let freq_ok = unsafe {
                 get_val(
-                    self.perf_counter,
-                    PDH_FMT_DOUBLE | PDH_FMT_NOCAP100,
+                    self.freq_counter,
+                    PDH_FMT_DOUBLE,
                     std::ptr::null_mut(),
-                    &mut perf_val,
+                    &mut freq_val,
                 )
             } == 0
-                && is_valid_pdh_status(perf_val.status);
-            if perf_ok {
-                compute_live_mhz_checked(base_mhz, perf_val.double_value)
+                && is_valid_pdh_status(freq_val.status);
+            if freq_ok && freq_val.double_value.is_finite() && freq_val.double_value > 0.0 {
+                let rounded = freq_val.double_value.round();
+                if (1.0..=u32::MAX as f64).contains(&rounded) {
+                    (rounded as u32, true)
+                } else {
+                    (base_mhz, false)
+                }
             } else {
                 (base_mhz, false)
             }
@@ -492,6 +830,7 @@ pub(crate) fn clamp_cpu_utility(utility_percent: f64) -> Option<f32> {
 /// Computes live MHz from `base_mhz * (% Processor Performance / 100)` without capping
 /// `% Processor Performance` at 100%. Returns `(base_mhz, false)` if the result is unavailable,
 /// non-finite, non-positive, or out of `u32` range.
+#[cfg(test)]
 pub(crate) fn compute_live_mhz_checked(base_mhz: u32, perf_percent: f64) -> (u32, bool) {
     if base_mhz == 0 || !perf_percent.is_finite() || perf_percent <= 0.0 {
         return (base_mhz, false);
@@ -599,30 +938,35 @@ mod tests {
     }
 
     #[test]
-    fn live_frequency_reads_uncapped_performance() {
+    fn live_frequency_reads_pdh_frequency_fallback_and_hysteresis() {
         unsafe extern "system" fn collect(_: *mut c_void) -> u32 {
             0
         }
         unsafe extern "system" fn read(
-            _: *mut c_void,
-            flags: u32,
+            counter: *mut c_void,
+            _flags: u32,
             _: *mut u32,
             value: *mut PdhFmtCounterValue,
         ) -> u32 {
-            // SAFETY: sample passes a writable PdhFmtCounterValue for this synchronous call.
+            // SAFETY: sample passes a valid tag pointer and writable PdhFmtCounterValue.
             unsafe {
                 (*value).status = 0;
-                (*value).double_value = if flags & 0x8000 != 0 { 150.0 } else { 100.0 };
+                (*value).double_value = match *(counter.cast::<u8>()) {
+                    1 => 100.0,
+                    2 => 4500.0,
+                    _ => unreachable!(),
+                };
             }
             0
         }
-        let handle = std::ptr::dangling_mut::<c_void>();
+        let mut tags = [1u8, 2u8];
         let mut cpu = CpuCollector {
             pdh_lib: HMODULE::default(),
-            query: handle,
-            time_counter: handle,
-            utility_counter: handle,
-            perf_counter: handle,
+            query: std::ptr::dangling_mut::<c_void>(),
+            time_counter: (&raw mut tags[0]).cast::<c_void>(),
+            utility_counter: (&raw mut tags[0]).cast::<c_void>(),
+            freq_counter: (&raw mut tags[1]).cast::<c_void>(),
+            ppm: PpmFrequencyTracker::disabled(),
             use_utility: false,
             collect_fn: Some(collect),
             get_val_fn: Some(read),
@@ -751,8 +1095,9 @@ mod tests {
                         (*value).double_value = 135.0;
                     }
                     3 => {
-                        assert_ne!(flags & 0x8000, 0);
-                        (*value).double_value = 120.0;
+                        // freq_counter reads MHz directly without PDH_FMT_NOCAP100
+                        assert_eq!(flags & 0x8000, 0);
+                        (*value).double_value = 3600.0;
                     }
                     _ => unreachable!(),
                 }
@@ -765,7 +1110,8 @@ mod tests {
             query: std::ptr::dangling_mut::<c_void>(),
             time_counter: (&raw mut tags[0]).cast::<c_void>(),
             utility_counter: (&raw mut tags[1]).cast::<c_void>(),
-            perf_counter: (&raw mut tags[2]).cast::<c_void>(),
+            freq_counter: (&raw mut tags[2]).cast::<c_void>(),
+            ppm: PpmFrequencyTracker::disabled(),
             use_utility: true,
             collect_fn: Some(collect),
             get_val_fn: Some(read),
@@ -900,14 +1246,15 @@ mod tests {
     }
 
     #[test]
-    fn missing_perf_counter_triggers_reinit_after_backoff() {
+    fn missing_freq_counter_triggers_reinit_after_backoff() {
         let handle = std::ptr::dangling_mut::<c_void>();
         let mut cpu = CpuCollector {
             pdh_lib: HMODULE::default(),
             query: handle,
             time_counter: handle,
             utility_counter: handle,
-            perf_counter: std::ptr::null_mut(),
+            freq_counter: std::ptr::null_mut(),
+            ppm: PpmFrequencyTracker::disabled(),
             use_utility: false,
             collect_fn: None,
             get_val_fn: None,
@@ -921,9 +1268,117 @@ mod tests {
         assert_ne!(cpu.last_init_attempt, before);
         assert_eq!(sample.percent, Some(20.0).or(sample.percent));
         // If PDH is unavailable in test env, frequency must remain marked non-live.
-        if cpu.perf_counter.is_null() {
+        if cpu.freq_counter.is_null() {
             assert!(!sample.cpu_mhz_is_live);
         }
+    }
+
+    #[test]
+    fn ppm_effective_frequency_handles_hybrid_cores_turbo_and_resets() {
+        assert_eq!(size_of::<ProcessorPowerInfo>(), 24);
+        assert_eq!(size_of::<SystemProcessorPerformanceHitcount>(), 16);
+
+        // Hybrid 12 P-threads (ref 2600 MHz @ 200% = 5200 MHz) + 8 E-threads (ref 2100 MHz @ 200% = 4200 MHz).
+        // Hit-weighted average across equal hits per thread: (12 * 5200 + 8 * 4200) / 20 = 4800 MHz.
+        let mut prev_procs = Vec::new();
+        let mut curr_procs = Vec::new();
+        let mut refs = Vec::new();
+        for p in 0..12u32 {
+            prev_procs.push((p, vec![(100, 100), (50, 200)]));
+            curr_procs.push((p, vec![(100, 100), (150, 200)]));
+            refs.push((0u16, p, 2600));
+        }
+        for e in 12..20u32 {
+            prev_procs.push((e, vec![(100, 100), (50, 200)]));
+            curr_procs.push((e, vec![(100, 100), (150, 200)]));
+            refs.push((0u16, e, 2100));
+        }
+        let prev = vec![PpmGroupSnapshot {
+            group: 0,
+            processors: prev_procs,
+        }];
+        let curr = vec![PpmGroupSnapshot {
+            group: 0,
+            processors: curr_procs,
+        }];
+        assert_eq!(compute_ppm_effective_mhz(&prev, &curr, &refs), Some(4800));
+
+        // Zero delta hits -> None (no division by zero).
+        assert_eq!(compute_ppm_effective_mhz(&curr, &curr, &refs), None);
+
+        // Counter decrease / reset -> None.
+        assert_eq!(compute_ppm_effective_mhz(&curr, &prev, &refs), None);
+
+        // Legal turbo > 100% (3200 MHz * 170% = 5440 MHz) across multi-group processors.
+        let prev_mg = vec![
+            PpmGroupSnapshot {
+                group: 0,
+                processors: vec![(0, vec![(10, 170)])],
+            },
+            PpmGroupSnapshot {
+                group: 1,
+                processors: vec![(0, vec![(20, 170)])],
+            },
+        ];
+        let curr_mg = vec![
+            PpmGroupSnapshot {
+                group: 0,
+                processors: vec![(0, vec![(110, 170)])],
+            },
+            PpmGroupSnapshot {
+                group: 1,
+                processors: vec![(0, vec![(120, 170)])],
+            },
+        ];
+        let refs_mg = vec![(0, 0, 3200), (1, 0, 3200)];
+        assert_eq!(
+            compute_ppm_effective_mhz(&prev_mg, &curr_mg, &refs_mg),
+            Some(5440)
+        );
+
+        // Windows 10 0%/255% two-state encoding: 0% hits MUST count in the denominator.
+        // Ref 3000 MHz: 80 hits @ 0% + 20 hits @ 255% (7650 MHz) => 1530 MHz (NOT 7650 MHz).
+        let prev_zero = vec![PpmGroupSnapshot {
+            group: 0,
+            processors: vec![(0, vec![(10, 0), (5, 255)])],
+        }];
+        let curr_zero = vec![PpmGroupSnapshot {
+            group: 0,
+            processors: vec![(0, vec![(90, 0), (25, 255)])],
+        }];
+        assert_eq!(
+            compute_ppm_effective_mhz(&prev_zero, &curr_zero, &[(0, 0, 3000)]),
+            Some(1530)
+        );
+
+        // Partial group mismatch -> None (must not report partial-CPU frequency).
+        let partial_curr = vec![curr_mg[0].clone()];
+        assert_eq!(
+            compute_ppm_effective_mhz(&prev_mg, &partial_curr, &refs_mg),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_ppm_distribution_decodes_valid_buffer_and_rejects_truncated() {
+        // 1 processor (proc_num=3), 2 states: (hits=100, pct=100), (hits=250, pct=200)
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&1u32.to_le_bytes()); // ProcessorCount = 1
+        buf.extend_from_slice(&8u32.to_le_bytes()); // Offsets[0] = 8
+        buf.extend_from_slice(&3u32.to_le_bytes()); // ProcessorNumber = 3
+        buf.extend_from_slice(&2u32.to_le_bytes()); // StateCount = 2
+        // State 0 (16 bytes)
+        buf.extend_from_slice(&100i64.to_le_bytes());
+        buf.push(100u8);
+        buf.extend_from_slice(&[0u8; 7]);
+        // State 1 (16 bytes)
+        buf.extend_from_slice(&250i64.to_le_bytes());
+        buf.push(200u8);
+        buf.extend_from_slice(&[0u8; 7]);
+
+        let parsed = parse_ppm_distribution(&buf).expect("valid PPM buffer");
+        assert_eq!(parsed, vec![(3, vec![(100, 100), (250, 200)])]);
+        assert!(parse_ppm_distribution(&buf[..buf.len() - 1]).is_none());
     }
 
     #[test]

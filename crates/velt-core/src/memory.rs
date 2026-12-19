@@ -117,17 +117,34 @@ pub struct MemoryOverview {
     pub compressed_bytes: Option<u64>,
 }
 
-/// Extracts compressed memory bytes from the `MemCompression` pseudo-process,
-/// falling back to `working_set_size` when `private_working_set` reports 0.
+/// Status of compressed memory telemetry so UI never mislabels query failures as "Disabled".
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MemoryCompressionStatus {
+    #[default]
+    Unavailable,
+    PermissionDenied,
+    Measured(u64),
+}
+
+/// Extracts compressed memory bytes from the Windows memory compression pseudo-process
+/// (`MemCompression` or `Memory Compression`), falling back to `working_set_size` when
+/// `private_working_set` reports 0. Returns `None` when both counters are 0 so permission-hidden
+/// zero values are not mistaken for a verified 0 B store.
 pub fn compressed_from_processes(processes: &[crate::ProcessSample]) -> Option<u64> {
     processes
         .iter()
-        .find(|p| p.name.eq_ignore_ascii_case("MemCompression"))
-        .map(|p| {
+        .find(|p| {
+            let name = p.name.trim();
+            name.eq_ignore_ascii_case("MemCompression")
+                || name.eq_ignore_ascii_case("Memory Compression")
+        })
+        .and_then(|p| {
             if p.private_working_set > 0 {
-                p.private_working_set
+                Some(p.private_working_set)
+            } else if p.working_set_size > 0 {
+                Some(p.working_set_size)
             } else {
-                p.working_set_size
+                None
             }
         })
 }
@@ -814,6 +831,14 @@ mod tests {
         assert_eq!(
             compressed_from_processes(&[make_proc("memcompression", 128 << 20, 256 << 20)]),
             Some(128 << 20)
+        );
+        assert_eq!(
+            compressed_from_processes(&[make_proc("Memory Compression", 250 << 20, 260 << 20)]),
+            Some(250 << 20)
+        );
+        assert_eq!(
+            compressed_from_processes(&[make_proc("MemCompression", 0, 0)]),
+            None
         );
     }
 

@@ -49,6 +49,7 @@ fn write_compressed_memory_value(
     out: &mut String,
     telemetry_pending: bool,
     compressed_bytes: Option<u64>,
+    status: velt_core::MemoryCompressionStatus,
     byte_unit: velt_core::ByteUnit,
 ) {
     if telemetry_pending {
@@ -56,7 +57,18 @@ fn write_compressed_memory_value(
     } else if let Some(bytes) = compressed_bytes {
         write_mem_unit(out, bytes, byte_unit);
     } else {
-        out.push_str(velt_core::i18n::strings().ui_performance.disabled);
+        let p = &velt_core::i18n::strings().ui_performance;
+        match status {
+            velt_core::MemoryCompressionStatus::Measured(bytes) => {
+                write_mem_unit(out, bytes, byte_unit);
+            }
+            velt_core::MemoryCompressionStatus::PermissionDenied => {
+                out.push_str(p.unavailable_needs_privilege);
+            }
+            velt_core::MemoryCompressionStatus::Unavailable => {
+                out.push_str(p.unavailable);
+            }
+        }
     }
 }
 
@@ -534,7 +546,7 @@ impl VeltUi {
                     } else {
                         s.memory_used_bytes as f64 / s.memory_total_bytes as f64 * 100.0
                     };
-                    let gpu_v = if s.telemetry_pending {
+                    let gpu_v = if s.telemetry_pending || s.gpu_pending {
                         velt_core::i18n::strings()
                             .ui_performance
                             .pending_sample
@@ -544,7 +556,8 @@ impl VeltUi {
                     } else {
                         fmt_pct0(s.gpu_utilization_percent as f64)
                     };
-                    let gpu_sub = if s.telemetry_pending {
+                    let gpu_sub = if s.telemetry_pending || (s.gpu_pending && s.gpu_name.is_empty())
+                    {
                         velt_core::i18n::strings()
                             .ui_performance
                             .initializing
@@ -1224,13 +1237,18 @@ impl VeltUi {
                         && !x.gpu_name.is_empty()
                     {
                         fmt_prefixed("GPU 0 · ", &x.gpu_name)
+                    } else if s.is_some_and(|x| x.telemetry_pending || x.gpu_pending) {
+                        velt_core::i18n::strings()
+                            .ui_performance
+                            .initializing
+                            .to_owned()
                     } else {
                         velt_core::i18n::strings()
                             .ui_performance
                             .gpu_none_detected
                             .to_owned()
                     };
-                    let big = if s.is_some_and(|x| x.telemetry_pending) {
+                    let big = if s.is_some_and(|x| x.telemetry_pending || x.gpu_pending) {
                         velt_core::i18n::strings()
                             .ui_performance
                             .pending_sample
@@ -2254,6 +2272,13 @@ impl VeltUi {
                 .as_ref()
                 .filter(|s| !s.summary.telemetry_pending)
                 .and_then(|s| s.summary.memory_compressed_bytes);
+            let compression_status = state
+                .latest
+                .as_ref()
+                .filter(|s| !s.summary.telemetry_pending)
+                .map_or(velt_core::MemoryCompressionStatus::Unavailable, |s| {
+                    s.summary.memory_compression_status
+                });
             let comp =
                 compute_memory_composition(total_b, used_b, compressed_b.unwrap_or(0), cache_b);
             self.painter.draw_text(
@@ -2362,6 +2387,7 @@ impl VeltUi {
                         &mut self.fmt_buf,
                         telemetry_pending,
                         bytes,
+                        compression_status,
                         self.byte_unit,
                     );
                 } else if let Some(b) = bytes {
@@ -2388,7 +2414,13 @@ impl VeltUi {
                 && !self.any_overlay_open()
                 && comp_r.contains(self.hover_pos.0, self.hover_pos.1)
             {
-                memory_tooltip = Some((comp_r, comp, telemetry_pending, compressed_b));
+                memory_tooltip = Some((
+                    comp_r,
+                    comp,
+                    telemetry_pending,
+                    compressed_b,
+                    compression_status,
+                ));
             }
             comp_r.y + comp_r.h + 12.0
         } else if self.active_metric == PerfMetric::Disk {
@@ -2464,7 +2496,9 @@ impl VeltUi {
                 self.net_adapter_panel_y = stats_y + stat_h + 14.0;
             }
         }
-        if let Some((comp_r, comp, telemetry_pending, compressed_b)) = memory_tooltip {
+        if let Some((comp_r, comp, telemetry_pending, compressed_b, compression_status)) =
+            memory_tooltip
+        {
             let tip_w = (comp_r.w).min(360.0);
             let tip_h = 84.0;
             let tip_r = Rect::new(
@@ -2501,6 +2535,7 @@ impl VeltUi {
                 &mut self.fmt_buf,
                 telemetry_pending,
                 compressed_b.map(|_| comp.compressed_bytes),
+                compression_status,
                 self.byte_unit,
             );
             self.fmt_buf
@@ -3155,7 +3190,16 @@ impl VeltUi {
                 TextAlign::Left,
                 &t.text_2,
             );
-            let pct_txt = format_text(&mut self.fmt_buf, format_args!("{:.1}%", Fixed::new(pct)));
+            let pct_txt = if active_gpu.is_none()
+                && state
+                    .latest
+                    .as_ref()
+                    .is_some_and(|x| x.summary.telemetry_pending || x.summary.gpu_pending)
+            {
+                "—"
+            } else {
+                format_text(&mut self.fmt_buf, format_args!("{:.1}%", Fixed::new(pct)))
+            };
             self.painter.draw_text(
                 pct_txt,
                 Rect::new(cr.x + cr.w - 72.0, cr.y + 8.0, 60.0, 16.0),
@@ -3551,22 +3595,50 @@ mod tests {
     }
 
     #[test]
-    fn compressed_memory_label_distinguishes_pending_disabled_and_sampled() {
+    fn compressed_memory_label_distinguishes_pending_unavailable_permission_and_sampled() {
         let mut buf = String::new();
         super::write_compressed_memory_value(
             &mut buf,
             true,
             Some(512 << 20),
+            velt_core::MemoryCompressionStatus::Measured(512 << 20),
             velt_core::ByteUnit::Legacy,
         );
         assert_eq!(buf, "—");
 
         buf.clear();
-        super::write_compressed_memory_value(&mut buf, false, None, velt_core::ByteUnit::Legacy);
-        assert_eq!(buf, velt_core::i18n::strings().ui_performance.disabled);
+        super::write_compressed_memory_value(
+            &mut buf,
+            false,
+            None,
+            velt_core::MemoryCompressionStatus::Unavailable,
+            velt_core::ByteUnit::Legacy,
+        );
+        assert_eq!(buf, velt_core::i18n::strings().ui_performance.unavailable);
 
         buf.clear();
-        super::write_compressed_memory_value(&mut buf, false, Some(0), velt_core::ByteUnit::Legacy);
+        super::write_compressed_memory_value(
+            &mut buf,
+            false,
+            None,
+            velt_core::MemoryCompressionStatus::PermissionDenied,
+            velt_core::ByteUnit::Legacy,
+        );
+        assert_eq!(
+            buf,
+            velt_core::i18n::strings()
+                .ui_performance
+                .unavailable_needs_privilege
+        );
+
+        buf.clear();
+        super::write_compressed_memory_value(
+            &mut buf,
+            false,
+            Some(0),
+            velt_core::MemoryCompressionStatus::Measured(0),
+            velt_core::ByteUnit::Legacy,
+        );
         assert_eq!(buf, "0.0 MB");
 
         buf.clear();
@@ -3574,6 +3646,7 @@ mod tests {
             &mut buf,
             false,
             Some(512 << 20),
+            velt_core::MemoryCompressionStatus::Measured(512 << 20),
             velt_core::ByteUnit::Legacy,
         );
         assert_eq!(buf, "512 MB");

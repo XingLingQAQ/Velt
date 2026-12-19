@@ -71,6 +71,9 @@ fn build_realistic_state() -> AppState {
                 memory_committed_bytes: 18_400_000_000,
                 memory_commit_limit_bytes: 36_800_000_000,
                 memory_compressed_bytes: Some(1_120_000_000),
+                memory_compression_status: velt_core::MemoryCompressionStatus::Measured(
+                    1_120_000_000,
+                ),
                 disk_active_available: true,
                 disk_throughput_available: true,
                 disk_active_percent: 4.5,

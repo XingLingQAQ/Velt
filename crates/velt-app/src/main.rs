@@ -135,6 +135,7 @@ fn taskbar_cfg_from_settings(
         density: s.widget_density,
         opacity_pct: s.floating_pill_opacity,
         show_labels: s.widget_show_labels,
+        font_scale_pct: s.taskbar_font_scale_pct,
     }
 }
 
@@ -3626,6 +3627,7 @@ impl WindowHandler for VeltApp {
                 ui.taskbar_display_enabled = settings_copy.taskbar_display_enabled;
                 ui.taskbar_display_metrics = settings_copy.taskbar_display_metrics;
                 ui.taskbar_layout_mode = settings_copy.taskbar_layout_mode;
+                ui.taskbar_font_scale_pct = settings_copy.taskbar_font_scale_pct;
                 ui.taskbar_display_side = match settings_copy.taskbar_display_side {
                     TaskbarDockSide::Left => 0,
                     TaskbarDockSide::Center => 1,
@@ -3736,6 +3738,7 @@ impl WindowHandler for VeltApp {
             ui.taskbar_display_enabled = pill_settings.taskbar_display_enabled;
             ui.taskbar_display_metrics = pill_settings.taskbar_display_metrics;
             ui.taskbar_layout_mode = pill_settings.taskbar_layout_mode;
+            ui.taskbar_font_scale_pct = pill_settings.taskbar_font_scale_pct;
             ui.taskbar_show_tray_preview = pill_settings.taskbar_show_tray_preview;
             ui.taskbar_display_side = match pill_settings.taskbar_display_side {
                 TaskbarDockSide::Left => 0,

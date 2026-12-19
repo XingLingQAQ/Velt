@@ -176,6 +176,7 @@ pub(crate) fn dispatch(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Disp
         | UiAction::SetFloatingPillDblClick(..)
         | UiAction::SetPillPreviewDark(..)
         | UiAction::SetTaskbarLayoutMode(..)
+        | UiAction::SetTaskbarFontScale(..)
         | UiAction::ToggleTaskbarShowTrayPreview
         | UiAction::ApplyMonitorPreset(..)
         | UiAction::SetCpuAlertThreshold(..)

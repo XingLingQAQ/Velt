@@ -667,6 +667,15 @@ impl Painter {
         self.rebuild_formats(self.lang, clamped);
     }
 
+    /// Sets a broader font scale (85%..=160%) used by the taskbar monitor widget.
+    pub fn set_widget_font_scale(&mut self, scale_pct: u8) {
+        let clamped = scale_pct.clamp(85, 160);
+        if self.font_scale_pct == clamped {
+            return;
+        }
+        self.rebuild_formats(self.lang, clamped);
+    }
+
     pub fn set_language(&mut self, lang: ResolvedLang) {
         if self.lang == lang {
             return;
@@ -1512,7 +1521,7 @@ impl Painter {
     #[inline(never)]
     pub(crate) fn draw_fitted_text(&self, text: &str, rect: Rect, color: D2D1_COLOR_F) {
         let width = (self.measure_text_width(text, FontStyle::SmallMono) + 2.0).max(1.0);
-        let height = 18.0;
+        let height = (14.5 * self.font_scale()).max(12.0);
         let scale = (rect.w / width).min(rect.h / height).min(1.0);
         if scale <= 0.0 {
             return;

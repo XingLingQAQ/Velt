@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{ERROR_NO_MORE_ITEMS, FreeLibrary, HMODULE};
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_REMOTE, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter1,
-    IDXGIFactory1,
+    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_REMOTE, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_NOT_FOUND,
+    IDXGIAdapter1, IDXGIFactory1,
 };
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW, LoadLibraryW,
@@ -914,11 +914,9 @@ pub(crate) fn deduplicate_gpu_adapters(adapters: Vec<GpuAdapterInfo>) -> Vec<Gpu
     merged
 }
 
-pub(crate) fn query_all_hardware_gpus() -> Vec<GpuAdapterInfo> {
+pub(crate) fn query_all_hardware_gpus() -> Result<Vec<GpuAdapterInfo>, ()> {
     // SAFETY: CreateDXGIFactory1 initializes a standard DXGI 1.1 factory.
-    let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
-        return Vec::new();
-    };
+    let factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }.map_err(|_| ())?;
     let d3dkmt = D3dkmtAddressProber::try_load();
     let d3d12 = D3d12Prober::try_load();
     let driver_entries = query_display_driver_registry_entries();
@@ -926,9 +924,10 @@ pub(crate) fn query_all_hardware_gpus() -> Vec<GpuAdapterInfo> {
     let mut index = 0u32;
     loop {
         // SAFETY: EnumAdapters1 enumerates adapters up to DXGI_ERROR_NOT_FOUND.
-        let Ok(adapter): Result<IDXGIAdapter1, _> = (unsafe { factory.EnumAdapters1(index) })
-        else {
-            break;
+        let adapter: IDXGIAdapter1 = match unsafe { factory.EnumAdapters1(index) } {
+            Ok(a) => a,
+            Err(err) if err.code() == DXGI_ERROR_NOT_FOUND => break,
+            Err(_) => return Err(()),
         };
         index += 1;
         // SAFETY: GetDesc1 fills DXGI_ADAPTER_DESC1 for the live adapter.
@@ -974,7 +973,7 @@ pub(crate) fn query_all_hardware_gpus() -> Vec<GpuAdapterInfo> {
             directx_version,
         });
     }
-    deduplicate_gpu_adapters(candidates)
+    Ok(deduplicate_gpu_adapters(candidates))
 }
 
 #[repr(C)]
@@ -1424,6 +1423,8 @@ pub(crate) struct GpuCollector {
     array_buf: Vec<u8>,
     name_buf: String,
     primed: bool,
+    enum_failed: bool,
+    last_enum_attempt: Option<Instant>,
     last_init_attempt: Option<Instant>,
 }
 
@@ -1451,10 +1452,19 @@ impl Drop for GpuCollector {
 
 impl GpuCollector {
     pub fn new() -> Self {
-        let dxgi = query_all_hardware_gpus();
         let dxcore_npus = query_dxcore_npus();
-        let (adapters, npu_adapters) = split_gpu_and_npu_adapters(dxgi, dxcore_npus);
-        Self::from_adapters(adapters, npu_adapters)
+        match query_all_hardware_gpus() {
+            Ok(dxgi) => {
+                let (adapters, npu_adapters) = split_gpu_and_npu_adapters(dxgi, dxcore_npus);
+                Self::from_adapters(adapters, npu_adapters)
+            }
+            Err(()) => {
+                let mut collector = Self::from_adapters(Vec::new(), dxcore_npus);
+                collector.enum_failed = true;
+                collector.last_enum_attempt = Some(Instant::now());
+                collector
+            }
+        }
     }
 
     fn from_adapters(adapters: Vec<GpuAdapterInfo>, npu_adapters: Vec<GpuAdapterInfo>) -> Self {
@@ -1496,6 +1506,8 @@ impl GpuCollector {
             array_buf: Vec::new(),
             name_buf: String::with_capacity(128),
             primed: false,
+            enum_failed: false,
+            last_enum_attempt: None,
             last_init_attempt: None,
         };
         collector.init_pdh();
@@ -1691,6 +1703,41 @@ impl GpuCollector {
     }
 
     pub fn sample_with_pid_vram(&mut self, need_dedicated: bool, need_shared: bool) -> GpuSample {
+        if self.enum_failed {
+            if self
+                .last_enum_attempt
+                .is_none_or(|t| t.elapsed() >= PDH_REINIT_BACKOFF)
+            {
+                self.last_enum_attempt = Some(Instant::now());
+                if let Ok(dxgi) = query_all_hardware_gpus() {
+                    let dxcore_npus = query_dxcore_npus();
+                    let (adapters, npu_adapters) = split_gpu_and_npu_adapters(dxgi, dxcore_npus);
+                    self.adapters = deduplicate_gpu_adapters(adapters);
+                    self.npu_adapters = npu_adapters;
+                    (self.name, self.dedicated_vram_bytes) = match self.adapters.first() {
+                        Some(info) => (info.name.clone(), info.dedicated_vram_bytes),
+                        None => (String::new(), 0),
+                    };
+                    self.nvml = if self.adapters.iter().any(|a| a.vendor_id == 0x10DE) {
+                        NvmlReader::try_load()
+                    } else {
+                        None
+                    };
+                    self.nvml_indices = self.nvml.as_ref().map_or_else(
+                        || vec![None; self.adapters.len()],
+                        |n| assign_nvml_devices(&self.adapters, &n.devices),
+                    );
+                    self.enum_failed = false;
+                    self.init_pdh();
+                }
+            }
+            if self.enum_failed {
+                return GpuSample {
+                    pending: true,
+                    ..Default::default()
+                };
+            }
+        }
         if self.adapters.is_empty() && self.npu_adapters.is_empty() {
             return GpuSample::default();
         }
@@ -1794,14 +1841,20 @@ impl GpuCollector {
 
         let (per_pid, process_engines) = finish_process_engines(process_totals);
         let mut npu_engine_totals: HashMap<((u32, u32), u32, u32), f64> = HashMap::new();
-        let npu_len = match self.read_counter_array(self.npu_engine_counter) {
-            Some(len) => len,
-            None if self.npu_adapters.is_empty() => 0,
-            None => {
-                return GpuSample {
-                    pending: true,
-                    ..Default::default()
-                };
+        // If the optional NPU Engine counter was never registered (null handle), do not
+        // abort valid GPU telemetry — GPU Engine already aggregates NPU LUIDs on many systems.
+        let npu_len = if self.npu_engine_counter.is_null() {
+            0
+        } else {
+            match self.read_counter_array(self.npu_engine_counter) {
+                Some(len) => len,
+                None if self.npu_adapters.is_empty() => 0,
+                None => {
+                    return GpuSample {
+                        pending: true,
+                        ..Default::default()
+                    };
+                }
             }
         };
         let mut valid_npu_items = 0usize;
@@ -2059,6 +2112,7 @@ impl GpuCollector {
                 len,
             )
         };
+        let mut valid_items = 0usize;
         for item in items {
             if !is_valid_pdh_status(item.fmt_value.status) {
                 continue;
@@ -2071,11 +2125,15 @@ impl GpuCollector {
                 continue;
             }
             if let Some(inst) = parse_gpu_memory_instance(&self.name_buf) {
+                valid_items += 1;
                 let entry = totals
                     .entry((inst.luid_high, inst.luid_low))
                     .or_insert(0u64);
                 *entry = entry.saturating_add(val as u64);
             }
+        }
+        if valid_items == 0 {
+            return None;
         }
         Some(totals)
     }
@@ -2948,6 +3006,8 @@ mod tests {
             array_buf: Vec::new(),
             name_buf: String::new(),
             primed: true,
+            enum_failed: false,
+            last_enum_attempt: None,
             last_init_attempt: Some(Instant::now()),
         };
         let failed = gpu.sample_with_pid_vram(false, false);
@@ -3034,6 +3094,8 @@ mod tests {
             array_buf: Vec::new(),
             name_buf: String::new(),
             primed: true,
+            enum_failed: false,
+            last_enum_attempt: None,
             last_init_attempt: Some(Instant::now()),
         };
 
@@ -3114,6 +3176,8 @@ mod tests {
             array_buf: Vec::new(),
             name_buf: String::new(),
             primed: true,
+            enum_failed: false,
+            last_enum_attempt: None,
             last_init_attempt: Some(Instant::now()),
         };
 
@@ -3178,6 +3242,8 @@ mod tests {
             npu_adapters: Vec::new(),
             nvml: None,
             nvml_indices: Vec::new(),
+            enum_failed: false,
+            last_enum_attempt: None,
             last_init_attempt: Some(Instant::now()),
         };
         assert!(gpu.read_counter_array(std::ptr::null_mut()).is_none());
@@ -3243,6 +3309,8 @@ mod tests {
             npu_adapters: Vec::new(),
             nvml: None,
             nvml_indices: Vec::new(),
+            enum_failed: false,
+            last_enum_attempt: None,
             last_init_attempt: Some(Instant::now()),
         };
         let sample = gpu.sample();
@@ -3374,6 +3442,8 @@ mod tests {
             }],
             nvml: None,
             nvml_indices: Vec::new(),
+            enum_failed: false,
+            last_enum_attempt: None,
             last_init_attempt: Some(Instant::now()),
         };
         assert!(

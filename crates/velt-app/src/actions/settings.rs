@@ -351,6 +351,7 @@ fn apply_full_settings(app: &mut VeltApp, hwnd: HWND, next: VeltSettings, toast_
         ui.taskbar_display_enabled = next.taskbar_display_enabled;
         ui.taskbar_display_metrics = next.taskbar_display_metrics;
         ui.taskbar_layout_mode = next.taskbar_layout_mode;
+        ui.taskbar_font_scale_pct = next.taskbar_font_scale_pct;
         ui.taskbar_display_side = match next.taskbar_display_side {
             TaskbarDockSide::Left => 0,
             TaskbarDockSide::Center => 1,
@@ -1046,6 +1047,18 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             }
             if let Some(ui) = &mut app.ui {
                 ui.taskbar_layout_mode = layout_mode;
+            }
+            sync_taskbar_display_layout(&app.pill_shared);
+        }
+        UiAction::SetTaskbarFontScale(pct) => {
+            let clamped = pct.clamp(85, 160);
+            {
+                let mut st = app.pill_shared.borrow_mut();
+                st.settings.taskbar_font_scale_pct = clamped;
+                st.save_settings();
+            }
+            if let Some(ui) = &mut app.ui {
+                ui.taskbar_font_scale_pct = clamped;
             }
             sync_taskbar_display_layout(&app.pill_shared);
         }
