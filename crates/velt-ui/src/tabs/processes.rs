@@ -1667,8 +1667,7 @@ impl VeltUi {
                 if is_watched { 18.0 } else { 0.0 } + if anomaly_count > 0 { 18.0 } else { 0.0 };
 
             let has_group_count = !is_pro && !item.is_group_child && row.child_count > 1;
-            let is_webview_attributed = !row.webview_host_name.is_empty()
-                && !(item.is_group_child && row.subprocess_role.is_some());
+            let is_webview_attributed = row.is_webview_attributed(item.is_group_child);
             let (primary, secondary_exe) = if is_webview_attributed {
                 let wv_suffix = velt_core::i18n::strings().state.webview2_suffix;
                 let text = if has_group_count {

@@ -184,7 +184,7 @@ fn text_sort_keeps_case_folding_pid_ties_and_stability() {
     for column in [SortColumn::Name, SortColumn::User, SortColumn::Description] {
         for (asc, expected) in [(true, [2, 3, 1, 5, 0, 4]), (false, [4, 5, 0, 2, 3, 1])] {
             let mut sorted = rows.clone();
-            sort_rows(&mut sorted, column, asc);
+            sort_rows(&mut sorted, column, asc, false);
             assert_eq!(
                 sorted
                     .iter()
@@ -195,6 +195,82 @@ fn text_sort_keeps_case_folding_pid_ties_and_stability() {
             );
         }
     }
+}
+
+#[test]
+fn issue35_name_sort_uses_display_name_english_az_and_chinese_pinyin_az() {
+    let make_row = |pid: u32, exe: &str, desc: &str| {
+        let mut row = ProcessRow::from(&process(pid, exe, 0, 0.0));
+        row.desc = desc.into();
+        row
+    };
+    let mut rows = vec![
+        make_row(1, "dwm.exe", "桌面窗口管理器"),
+        make_row(2, "WeChat.exe", "微信"),
+        make_row(3, "zoom.exe", "Zoom"),
+        make_row(4, "app10.exe", ""),
+        make_row(5, "app2.exe", ""),
+        make_row(6, "dingtalk.exe", "钉钉"),
+        make_row(7, "baidunetdisk.exe", "百度网盘"),
+        make_row(8, "alidrive.exe", "阿里云盘"),
+        make_row(9, "chrome.exe", "Chrome"),
+    ];
+
+    sort_rows(&mut rows, SortColumn::Name, true, false);
+    let ordered: Vec<&str> = rows.iter().map(|r| r.display_name().0).collect();
+    assert_eq!(
+        ordered,
+        vec![
+            "app2.exe",
+            "app10.exe",
+            "Chrome",
+            "Zoom",
+            "阿里云盘",
+            "百度网盘",
+            "钉钉",
+            "微信",
+            "桌面窗口管理器",
+        ]
+    );
+}
+
+#[test]
+fn issue35_webview_group_children_sort_by_visible_role_not_host_name() {
+    use velt_core::SubprocessRole;
+
+    let mut gpu_child = ProcessRow::from(&process(200, "msedgewebview2.exe", 0, 0.0));
+    gpu_child.webview_host_name = "MyApp".into();
+    gpu_child.subprocess_role = Some(SubprocessRole::GpuProcess);
+
+    let mut renderer_child = ProcessRow::from(&process(100, "msedgewebview2.exe", 0, 0.0));
+    renderer_child.webview_host_name = "MyApp".into();
+    renderer_child.subprocess_role = Some(SubprocessRole::Renderer);
+
+    // Deliberately make PID order (100 < 200) opposite to visible role order (GPU < Renderer).
+    let base = vec![renderer_child, gpu_child];
+    let gpu_label = SubprocessRole::GpuProcess.label();
+    let renderer_label = SubprocessRole::Renderer.label();
+    let expected_asc_pids =
+        if velt_core::locale_sort_key(gpu_label) <= velt_core::locale_sort_key(renderer_label) {
+            vec![200, 100]
+        } else {
+            vec![100, 200]
+        };
+    let expected_desc_pids: Vec<u32> = expected_asc_pids.iter().copied().rev().collect();
+
+    let mut asc = base.clone();
+    sort_rows(&mut asc, SortColumn::Name, true, true);
+    assert_eq!(
+        asc.iter().map(|r| r.pid).collect::<Vec<_>>(),
+        expected_asc_pids
+    );
+
+    let mut desc = base;
+    sort_rows(&mut desc, SortColumn::Name, false, true);
+    assert_eq!(
+        desc.iter().map(|r| r.pid).collect::<Vec<_>>(),
+        expected_desc_pids
+    );
 }
 
 #[test]
@@ -225,7 +301,7 @@ fn float_sort_retains_total_order_and_ascending_pid_ties() {
         });
         for column in [SortColumn::Cpu, SortColumn::Gpu] {
             let mut sorted = rows.clone();
-            sort_rows(&mut sorted, column, asc);
+            sort_rows(&mut sorted, column, asc, false);
             assert_eq!(
                 sorted.iter().map(|row| row.pid).collect::<Vec<_>>(),
                 expected.iter().map(|row| row.pid).collect::<Vec<_>>(),
@@ -1833,9 +1909,9 @@ fn all_process_and_detail_columns_sort_accurately_in_both_directions() {
     assert_eq!(pids(&app), vec![100, 200, 300]);
 
     app.toggle_sort(SortColumn::Name);
-    assert_eq!(pids(&app), vec![300, 100, 200]);
+    assert_eq!(pids(&app), vec![300, 200, 100]); // Alpha App, Mid Tool, Zeta Service
     app.toggle_sort(SortColumn::Name);
-    assert_eq!(pids(&app), vec![200, 100, 300]);
+    assert_eq!(pids(&app), vec![100, 200, 300]);
 
     // Port keeps bound processes first in both directions, with None (300) at the end.
     app.toggle_sort(SortColumn::Port);

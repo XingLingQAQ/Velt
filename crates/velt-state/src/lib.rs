@@ -250,6 +250,18 @@ impl ProcessRow {
         (primary, secondary)
     }
 
+    pub fn is_webview_attributed(&self, is_group_child: bool) -> bool {
+        !self.webview_host_name.is_empty() && !(is_group_child && self.subprocess_role.is_some())
+    }
+
+    pub fn visible_sort_name(&self, is_group_child: bool) -> &str {
+        if self.is_webview_attributed(is_group_child) {
+            self.webview_host_name.as_ref()
+        } else {
+            self.display_name().0
+        }
+    }
+
     pub fn status_label(&self) -> Option<&'static str> {
         let s = &velt_core::i18n::strings().state;
         if self.is_hung {
@@ -1729,7 +1741,7 @@ impl AppState {
             self.row_matches_filter(row, &query)
                 && (!self.leak_filter_only || self.anomaly_count_for_row(row, grouped) > 0)
         });
-        sort_rows(&mut rows, self.sort, self.sort_asc);
+        sort_rows(&mut rows, self.sort, self.sort_asc, false);
         rows
     }
 
@@ -1835,7 +1847,7 @@ impl AppState {
                             child
                         })
                         .collect();
-                    sort_rows(&mut children, self.sort, self.sort_asc);
+                    sort_rows(&mut children, self.sort, self.sort_asc, true);
                     for child in children {
                         let child_life =
                             if self.new_pids.contains_key(&(child.pid, child.create_time)) {
@@ -1982,25 +1994,19 @@ pub fn service_matches_query(service: &ServiceInfo, query: &str) -> bool {
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum TextSortKey {
-    Ascending(String),
-    Descending(std::cmp::Reverse<String>),
+    Ascending(Vec<u8>),
+    Descending(std::cmp::Reverse<Vec<u8>>),
 }
 
 #[inline(never)]
-fn sort_rows(rows: &mut [ProcessRow], sort: SortColumn, asc: bool) {
+fn sort_rows(rows: &mut [ProcessRow], sort: SortColumn, asc: bool, is_group_child: bool) {
     if matches!(
         sort,
         SortColumn::Name | SortColumn::User | SortColumn::Description
     ) {
         rows.sort_by_cached_key(|row| {
-            let text = velt_core::to_lowercase_unicode(match sort {
-                SortColumn::Name => {
-                    if !row.webview_host_name.is_empty() {
-                        row.webview_host_name.as_ref()
-                    } else {
-                        row.name.as_str()
-                    }
-                }
+            let text = velt_core::locale_sort_key(match sort {
+                SortColumn::Name => row.visible_sort_name(is_group_child),
                 SortColumn::User => row.user.as_ref(),
                 _ => row.desc.as_ref(),
             });

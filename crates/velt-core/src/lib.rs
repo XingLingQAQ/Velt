@@ -1558,6 +1558,58 @@ pub fn to_lowercase_unicode(s: &str) -> String {
     String::from_utf16_lossy(&utf16)
 }
 
+/// Builds a binary Windows NLS collation sort key matching Windows Task Manager ordering:
+/// English/Latin sorted case-insensitively `a-z`, digits sorted numerically, and Simplified
+/// Chinese sorted by Pinyin `a-z` via `LCMapStringEx("zh-CN", LCMAP_SORTKEY | ...)`.
+#[inline(never)]
+pub fn locale_sort_key(s: &str) -> Vec<u8> {
+    use windows::Win32::Foundation::LPARAM;
+    use windows::Win32::Globalization::{LCMAP_SORTKEY, LCMapStringEx, NORM_IGNORECASE};
+    use windows::core::w;
+
+    const SORT_DIGITSASNUMBERS: u32 = 0x0000_0008;
+
+    if s.is_empty() {
+        return Vec::new();
+    }
+    let utf16: Vec<u16> = s.encode_utf16().collect();
+    if utf16.is_empty() {
+        return Vec::new();
+    }
+    let flags = LCMAP_SORTKEY | NORM_IGNORECASE.0 | SORT_DIGITSASNUMBERS;
+    // SAFETY: With `LCMAP_SORTKEY`, `LCMapStringEx` queries the required sort-key byte count
+    // when `lpdeststr` is `None`.
+    let needed_bytes =
+        unsafe { LCMapStringEx(w!("zh-CN"), flags, &utf16, None, None, None, LPARAM(0)) };
+    if needed_bytes <= 0 {
+        return to_lowercase_unicode(s).into_bytes();
+    }
+    let byte_len = needed_bytes as usize;
+    // SAFETY: With `LCMAP_SORTKEY`, `LCMapStringEx` interprets `cchDest` in bytes while the
+    // `windows` binding passes `slice.len()`. Allocate `byte_len` `u16` elements so both
+    // `cchDest == byte_len` and the underlying buffer (`byte_len * 2` bytes) are sufficient.
+    let mut wide_buf = vec![0u16; byte_len];
+    let written = unsafe {
+        LCMapStringEx(
+            w!("zh-CN"),
+            flags,
+            &utf16,
+            Some(&mut wide_buf),
+            None,
+            None,
+            LPARAM(0),
+        )
+    };
+    if written <= 0 || (written as usize) > byte_len {
+        return to_lowercase_unicode(s).into_bytes();
+    }
+    // SAFETY: `wide_buf` has `byte_len * 2` initialized bytes and `LCMapStringEx` wrote
+    // `written` sort-key bytes at its start.
+    let bytes =
+        unsafe { std::slice::from_raw_parts(wide_buf.as_ptr().cast::<u8>(), written as usize) };
+    bytes.to_vec()
+}
+
 #[cfg(test)]
 mod tests;
 
