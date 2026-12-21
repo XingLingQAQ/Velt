@@ -1506,6 +1506,10 @@ fn tray_step(event: TrayEvent, attempts: u8, added: bool, arm: impl FnOnce() -> 
     }
 }
 
+fn tray_visible_fallback_shows(step: TrayStep, window_visible: bool) -> bool {
+    step == TrayStep::VisibleFallback && !window_visible
+}
+
 fn reconcile_tray<H: WindowHandler>(hwnd: HWND, state: &WindowState<H>, event: TrayEvent) {
     let step = tray_step(
         event,
@@ -1538,10 +1542,7 @@ fn reconcile_tray<H: WindowHandler>(hwnd: HWND, state: &WindowState<H>, event: T
         // SAFETY: the handler owns this window and its retry timer.
         unsafe {
             let _ = KillTimer(Some(hwnd), TRAY_RETRY_TIMER_ID);
-            if step == TrayStep::VisibleFallback
-                && event != TrayEvent::Initial
-                && !IsWindowVisible(hwnd).as_bool()
-            {
+            if tray_visible_fallback_shows(step, IsWindowVisible(hwnd).as_bool()) {
                 let _ = ShowWindow(
                     hwnd,
                     windows::Win32::UI::WindowsAndMessaging::SW_SHOWMINNOACTIVE,
@@ -2253,6 +2254,22 @@ fn dispatch_message_status(status: i32) -> Result<bool, ()> {
     }
 }
 
+/// Keeps minimized launches hidden while tray registration retries; if all
+/// retries fail, `reconcile_tray` surfaces the window via `VisibleFallback`.
+fn startup_show_command(
+    config: &WindowConfig,
+) -> Option<windows::Win32::UI::WindowsAndMessaging::SHOW_WINDOW_CMD> {
+    if config.start_minimized {
+        None
+    } else {
+        Some(if config.maximized {
+            SW_SHOWMAXIMIZED
+        } else {
+            SW_SHOW
+        })
+    }
+}
+
 /// Creates the borderless main window, initializes DWM/tray/IME, and runs the Win32 message loop.
 pub fn run_window<H: WindowHandler>(config: WindowConfig, handler: H) -> windows_core::Result<()> {
     init_dpi_awareness();
@@ -2380,20 +2397,8 @@ pub fn run_window<H: WindowHandler>(config: WindowConfig, handler: H) -> windows
             0,
             SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
         );
-        if config.start_minimized && !state.tray_added.get() {
-            let _ = ShowWindow(
-                hwnd,
-                windows::Win32::UI::WindowsAndMessaging::SW_SHOWMINNOACTIVE,
-            );
-        } else if !config.start_minimized {
-            let _ = ShowWindow(
-                hwnd,
-                if config.maximized {
-                    SW_SHOWMAXIMIZED
-                } else {
-                    SW_SHOW
-                },
-            );
+        if let Some(command) = startup_show_command(&config) {
+            let _ = ShowWindow(hwnd, command);
         }
 
         let mut msg = MSG::default();
@@ -3301,6 +3306,45 @@ mod tests {
         assert!(tray_add_result(true, || panic!()));
         assert!(tray_add_result(false, || true));
         assert!(!tray_add_result(false, || false));
+    }
+
+    #[test]
+    fn isolated_start_minimized_never_shows_before_tray_fallback() {
+        let minimized = WindowConfig {
+            start_minimized: true,
+            ..Default::default()
+        };
+        assert!(startup_show_command(&minimized).is_none());
+        let minimized_maximized = WindowConfig {
+            start_minimized: true,
+            maximized: true,
+            ..Default::default()
+        };
+        assert!(startup_show_command(&minimized_maximized).is_none());
+
+        let normal = WindowConfig::default();
+        assert_eq!(
+            startup_show_command(&normal).map(|command| command.0),
+            Some(SW_SHOW.0)
+        );
+        let maximized = WindowConfig {
+            maximized: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            startup_show_command(&maximized).map(|command| command.0),
+            Some(SW_SHOWMAXIMIZED.0)
+        );
+
+        assert!(tray_visible_fallback_shows(
+            TrayStep::VisibleFallback,
+            false
+        ));
+        assert!(!tray_visible_fallback_shows(
+            TrayStep::VisibleFallback,
+            true
+        ));
+        assert!(!tray_visible_fallback_shows(TrayStep::Retry(0), false));
     }
 
     #[test]
