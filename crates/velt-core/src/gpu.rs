@@ -34,7 +34,7 @@ pub(crate) struct PciAddress {
 }
 
 impl PciAddress {
-    fn is_trusted(self) -> bool {
+    pub(crate) fn is_trusted(self) -> bool {
         self.bus != 0 || self.device != 0 || self.function != 0
     }
 }
@@ -1031,14 +1031,14 @@ type NvmlDeviceGetClockInfoFn =
     unsafe extern "C" fn(device: *mut c_void, clock_type: u32, clock_mhz: *mut u32) -> u32;
 
 #[derive(Debug, Default, Clone, Copy)]
-struct NvmlTelemetry {
-    temp_celsius: Option<u32>,
-    power_watts: Option<f32>,
-    core_clock_mhz: Option<u32>,
-    memory_clock_mhz: Option<u32>,
-    power_limit_watts: Option<f32>,
-    max_temp_celsius: Option<u32>,
-    max_core_clock_mhz: Option<u32>,
+pub(crate) struct GpuSensorTelemetry {
+    pub(crate) temp_celsius: Option<u32>,
+    pub(crate) power_watts: Option<f32>,
+    pub(crate) core_clock_mhz: Option<u32>,
+    pub(crate) memory_clock_mhz: Option<u32>,
+    pub(crate) power_limit_watts: Option<f32>,
+    pub(crate) max_temp_celsius: Option<u32>,
+    pub(crate) max_core_clock_mhz: Option<u32>,
 }
 
 #[repr(C)]
@@ -1213,9 +1213,9 @@ impl NvmlReader {
         Some(loaded)
     }
 
-    fn query_device(&self, device_index: usize) -> NvmlTelemetry {
+    fn query_device(&self, device_index: usize) -> GpuSensorTelemetry {
         let Some(dev) = self.devices.get(device_index) else {
-            return NvmlTelemetry::default();
+            return GpuSensorTelemetry::default();
         };
         const NVML_TEMPERATURE_GPU: u32 = 0;
         const NVML_TEMPERATURE_THRESHOLD_SHUTDOWN: u32 = 0;
@@ -1277,7 +1277,7 @@ impl NvmlReader {
             }
             None
         });
-        NvmlTelemetry {
+        GpuSensorTelemetry {
             temp_celsius,
             power_watts,
             core_clock_mhz,
@@ -1289,7 +1289,7 @@ impl NvmlReader {
     }
 }
 
-fn normalize_gpu_name(s: &str) -> String {
+pub(crate) fn normalize_gpu_name(s: &str) -> String {
     s.trim()
         .to_ascii_lowercase()
         .replace("nvidia ", "")
@@ -1406,6 +1406,8 @@ pub(crate) struct GpuCollector {
     npu_adapters: Vec<GpuAdapterInfo>,
     nvml: Option<NvmlReader>,
     nvml_indices: Vec<Option<usize>>,
+    adlx: Option<crate::gpu_adlx::AdlxReader>,
+    adlx_indices: Vec<Option<usize>>,
     pdh_lib: HMODULE,
     query: *mut c_void,
     engine_counter: *mut c_void,
@@ -1482,6 +1484,18 @@ impl GpuCollector {
             || vec![None; adapters.len()],
             |n| assign_nvml_devices(&adapters, &n.devices),
         );
+        let adlx = if adapters
+            .iter()
+            .any(|a| a.vendor_id == crate::gpu_adlx::AMD_VENDOR_ID)
+        {
+            crate::gpu_adlx::AdlxReader::try_load()
+        } else {
+            None
+        };
+        let adlx_indices = adlx.as_ref().map_or_else(
+            || vec![None; adapters.len()],
+            |a| crate::gpu_adlx::assign_adlx_devices(&adapters, &a.devices),
+        );
         let mut collector = Self {
             name,
             dedicated_vram_bytes,
@@ -1489,6 +1503,8 @@ impl GpuCollector {
             npu_adapters,
             nvml,
             nvml_indices,
+            adlx,
+            adlx_indices,
             pdh_lib: HMODULE::default(),
             query: std::ptr::null_mut(),
             engine_counter: std::ptr::null_mut(),
@@ -1726,6 +1742,19 @@ impl GpuCollector {
                     self.nvml_indices = self.nvml.as_ref().map_or_else(
                         || vec![None; self.adapters.len()],
                         |n| assign_nvml_devices(&self.adapters, &n.devices),
+                    );
+                    self.adlx = if self
+                        .adapters
+                        .iter()
+                        .any(|a| a.vendor_id == crate::gpu_adlx::AMD_VENDOR_ID)
+                    {
+                        crate::gpu_adlx::AdlxReader::try_load()
+                    } else {
+                        None
+                    };
+                    self.adlx_indices = self.adlx.as_ref().map_or_else(
+                        || vec![None; self.adapters.len()],
+                        |a| crate::gpu_adlx::assign_adlx_devices(&self.adapters, &a.devices),
                     );
                     self.enum_failed = false;
                     self.init_pdh();
@@ -1983,8 +2012,13 @@ impl GpuCollector {
                 self.nvml_indices.get(adapter_idx).copied().flatten(),
             ) {
                 nvml.query_device(dev_idx)
+            } else if let (Some(adlx), Some(dev_idx)) = (
+                &self.adlx,
+                self.adlx_indices.get(adapter_idx).copied().flatten(),
+            ) {
+                adlx.query_device(dev_idx)
             } else {
-                NvmlTelemetry::default()
+                GpuSensorTelemetry::default()
             };
 
             adapters.push(GpuAdapterSample {
@@ -2989,6 +3023,8 @@ mod tests {
             npu_adapters: Vec::new(),
             nvml: None,
             nvml_indices: vec![None],
+            adlx: None,
+            adlx_indices: vec![None],
             pdh_lib: HMODULE::default(),
             query: handle,
             engine_counter: handle,
@@ -3077,6 +3113,8 @@ mod tests {
             npu_adapters: Vec::new(),
             nvml: None,
             nvml_indices: vec![None],
+            adlx: None,
+            adlx_indices: vec![None],
             pdh_lib: HMODULE::default(),
             query: handle,
             engine_counter: handle,
@@ -3159,6 +3197,8 @@ mod tests {
             npu_adapters: Vec::new(),
             nvml: None,
             nvml_indices: vec![None],
+            adlx: None,
+            adlx_indices: vec![None],
             pdh_lib: HMODULE::default(),
             query: handle,
             engine_counter: handle,
@@ -3242,6 +3282,8 @@ mod tests {
             npu_adapters: Vec::new(),
             nvml: None,
             nvml_indices: Vec::new(),
+            adlx: None,
+            adlx_indices: Vec::new(),
             enum_failed: false,
             last_enum_attempt: None,
             last_init_attempt: Some(Instant::now()),
@@ -3309,6 +3351,8 @@ mod tests {
             npu_adapters: Vec::new(),
             nvml: None,
             nvml_indices: Vec::new(),
+            adlx: None,
+            adlx_indices: Vec::new(),
             enum_failed: false,
             last_enum_attempt: None,
             last_init_attempt: Some(Instant::now()),
@@ -3442,6 +3486,8 @@ mod tests {
             }],
             nvml: None,
             nvml_indices: Vec::new(),
+            adlx: None,
+            adlx_indices: Vec::new(),
             enum_failed: false,
             last_enum_attempt: None,
             last_init_attempt: Some(Instant::now()),
