@@ -11,6 +11,7 @@ mod etw;
 mod file_ops;
 mod fixed;
 mod gpu;
+mod gpu_adlx;
 mod history;
 mod hotkey;
 pub mod i18n;
