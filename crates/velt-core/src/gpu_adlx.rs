@@ -10,7 +10,7 @@ use windows::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
-use windows::core::{PCSTR, w};
+use windows::core::{PCSTR, PCWSTR, w};
 
 use crate::gpu::{GpuAdapterInfo, GpuSensorTelemetry, normalize_gpu_name};
 
@@ -50,7 +50,10 @@ struct IAdlxSystemVtbl {
     get_gpus_changed_handling: *const c_void,
     enable_log: *const c_void,
     get_3d_settings_services: *const c_void,
-    get_gpu_tuning_services: *const c_void,
+    get_gpu_tuning_services: unsafe extern "system" fn(
+        this: *mut IAdlxSystem,
+        pp_gpu_tuning_services: *mut *mut IAdlxGpuTuningServices,
+    ) -> i32,
     get_performance_monitoring_services: unsafe extern "system" fn(
         this: *mut IAdlxSystem,
         pp_perf: *mut *mut IAdlxPerformanceMonitoringServices,
@@ -257,6 +260,86 @@ struct IAdlxGpuMetricsVtbl {
     gpu_intake_temperature: *const c_void,
 }
 
+#[repr(C)]
+struct AdlxIntRange {
+    min_value: i32,
+    max_value: i32,
+    step: i32,
+}
+
+#[repr(C)]
+struct IAdlxInterface {
+    vtbl: *const IAdlxInterfaceVtbl,
+}
+
+#[repr(C)]
+struct IAdlxInterfaceVtbl {
+    acquire: unsafe extern "system" fn(this: *mut IAdlxInterface) -> i32,
+    release: unsafe extern "system" fn(this: *mut IAdlxInterface) -> i32,
+    query_interface: unsafe extern "system" fn(
+        this: *mut IAdlxInterface,
+        interface_id: PCWSTR,
+        pp_interface: *mut *mut c_void,
+    ) -> i32,
+}
+
+#[repr(C)]
+struct IAdlxGpuTuningServices {
+    vtbl: *const IAdlxGpuTuningServicesVtbl,
+}
+
+#[repr(C)]
+struct IAdlxGpuTuningServicesVtbl {
+    acquire: unsafe extern "system" fn(this: *mut IAdlxGpuTuningServices) -> i32,
+    release: unsafe extern "system" fn(this: *mut IAdlxGpuTuningServices) -> i32,
+    query_interface: *const c_void,
+    get_gpu_tuning_changed_handling: *const c_void,
+    is_at_factory: *const c_void,
+    reset_to_factory: *const c_void,
+    is_supported_auto_tuning: *const c_void,
+    is_supported_preset_tuning: *const c_void,
+    is_supported_manual_gfx_tuning: unsafe extern "system" fn(
+        this: *mut IAdlxGpuTuningServices,
+        gpu: *mut IAdlxGpu,
+        supported: *mut u8,
+    ) -> i32,
+    is_supported_manual_vram_tuning: *const c_void,
+    is_supported_manual_fan_tuning: *const c_void,
+    is_supported_manual_power_tuning: *const c_void,
+    get_auto_tuning: *const c_void,
+    get_preset_tuning: *const c_void,
+    get_manual_gfx_tuning: unsafe extern "system" fn(
+        this: *mut IAdlxGpuTuningServices,
+        gpu: *mut IAdlxGpu,
+        pp_manual_gfx_tuning: *mut *mut IAdlxInterface,
+    ) -> i32,
+    get_manual_vram_tuning: *const c_void,
+    get_manual_fan_tuning: *const c_void,
+    get_manual_power_tuning: *const c_void,
+}
+
+#[repr(C)]
+struct IAdlxManualGraphicsTuning2 {
+    vtbl: *const IAdlxManualGraphicsTuning2Vtbl,
+}
+
+#[repr(C)]
+struct IAdlxManualGraphicsTuning2Vtbl {
+    acquire: unsafe extern "system" fn(this: *mut IAdlxManualGraphicsTuning2) -> i32,
+    release: unsafe extern "system" fn(this: *mut IAdlxManualGraphicsTuning2) -> i32,
+    query_interface: *const c_void,
+    get_gpu_min_frequency_range: *const c_void,
+    get_gpu_min_frequency: *const c_void,
+    set_gpu_min_frequency: *const c_void,
+    get_gpu_max_frequency_range: unsafe extern "system" fn(
+        this: *mut IAdlxManualGraphicsTuning2,
+        tuning_range: *mut AdlxIntRange,
+    ) -> i32,
+    get_gpu_max_frequency:
+        unsafe extern "system" fn(this: *mut IAdlxManualGraphicsTuning2, max_freq: *mut i32) -> i32,
+    set_gpu_max_frequency: *const c_void,
+}
+
 // ---------------------------------------------------------------------------
 // AdlxDevice & AdlxReader
 // ---------------------------------------------------------------------------
@@ -368,10 +451,17 @@ impl AdlxReader {
             return None;
         }
 
+        let mut tuning_services: *mut IAdlxGpuTuningServices = ptr::null_mut();
+        let _ =
+            unsafe { ((*(*system).vtbl).get_gpu_tuning_services)(system, &mut tuning_services) };
+
         let mut gpu_list: *mut IAdlxGpuList = ptr::null_mut();
         let gpus_res = unsafe { ((*(*system).vtbl).get_gpus)(system, &mut gpu_list) };
         if gpus_res != ADLX_OK || gpu_list.is_null() {
             unsafe {
+                if !tuning_services.is_null() {
+                    ((*(*tuning_services).vtbl).release)(tuning_services);
+                }
                 ((*(*perf_services).vtbl).release)(perf_services);
                 let _ = terminate_fn();
                 let _ = FreeLibrary(lib);
@@ -420,8 +510,8 @@ impl AdlxReader {
                 None
             };
 
-            let (max_temp_celsius, max_core_clock_mhz, power_limit_watts) =
-                query_static_limits(perf_services, gpu);
+            let (max_temp_celsius, power_limit_watts) = query_static_limits(perf_services, gpu);
+            let max_core_clock_mhz = query_tuned_max_clock_mhz(tuning_services, gpu);
 
             devices.push(AdlxDevice {
                 handle: gpu,
@@ -435,6 +525,9 @@ impl AdlxReader {
 
         unsafe {
             ((*(*gpu_list).vtbl).release)(gpu_list);
+            if !tuning_services.is_null() {
+                ((*(*tuning_services).vtbl).release)(tuning_services);
+            }
         }
 
         if devices.is_empty() {
@@ -539,13 +632,13 @@ impl AdlxReader {
 fn query_static_limits(
     perf_services: *mut IAdlxPerformanceMonitoringServices,
     gpu: *mut IAdlxGpu,
-) -> (Option<u32>, Option<u32>, Option<f32>) {
+) -> (Option<u32>, Option<f32>) {
     let mut support: *mut IAdlxGpuMetricsSupport = ptr::null_mut();
     let res = unsafe {
         ((*(*perf_services).vtbl).get_supported_gpu_metrics)(perf_services, gpu, &mut support)
     };
     if res != ADLX_OK || support.is_null() {
-        return (None, None, None);
+        return (None, None);
     }
 
     let vtbl = unsafe { &*(*support).vtbl };
@@ -562,16 +655,6 @@ fn query_static_limits(
         ok.then_some(max_v as u32)
     };
 
-    let max_clock = unsafe {
-        let (mut min_v, mut max_v) = (0i32, 0i32);
-        if (vtbl.get_gpu_clock_speed_range)(support, &mut min_v, &mut max_v) == ADLX_OK && max_v > 0
-        {
-            Some(max_v as u32)
-        } else {
-            None
-        }
-    };
-
     let power_limit = unsafe {
         let (mut min_v, mut max_v) = (0i32, 0i32);
         let ok = ((vtbl.get_gpu_total_board_power_range)(support, &mut min_v, &mut max_v)
@@ -586,7 +669,80 @@ fn query_static_limits(
         (vtbl.release)(support);
     }
 
-    (max_temp, max_clock, power_limit)
+    (max_temp, power_limit)
+}
+
+/// Queries the actual configured maximum GPU core clock (MHz) via `IADLXManualGraphicsTuning2`.
+///
+/// On Navi 4+ (RDNA 4) GPUs, ADLX reports `GetGPUMaxFrequency` as a signed MHz offset from base
+/// clock (where `range.min_value < 500`) rather than an absolute frequency; in that case we return
+/// `None` instead of showing the misleading `GetGPUClockSpeedRange` telemetry chart ceiling.
+fn query_tuned_max_clock_mhz(
+    tuning_services: *mut IAdlxGpuTuningServices,
+    gpu: *mut IAdlxGpu,
+) -> Option<u32> {
+    if tuning_services.is_null() {
+        return None;
+    }
+    let mut supported: u8 = 0;
+    let sup_res = unsafe {
+        ((*(*tuning_services).vtbl).is_supported_manual_gfx_tuning)(
+            tuning_services,
+            gpu,
+            &mut supported,
+        )
+    };
+    if sup_res != ADLX_OK || supported == 0 {
+        return None;
+    }
+
+    let mut iface: *mut IAdlxInterface = ptr::null_mut();
+    let get_res = unsafe {
+        ((*(*tuning_services).vtbl).get_manual_gfx_tuning)(tuning_services, gpu, &mut iface)
+    };
+    if get_res != ADLX_OK || iface.is_null() {
+        return None;
+    }
+
+    let mut tuning2_raw: *mut c_void = ptr::null_mut();
+    let qi_res = unsafe {
+        ((*(*iface).vtbl).query_interface)(
+            iface,
+            w!("IADLXManualGraphicsTuning2"),
+            &mut tuning2_raw,
+        )
+    };
+    let result = if qi_res == ADLX_OK && !tuning2_raw.is_null() {
+        let tuning2 = tuning2_raw.cast::<IAdlxManualGraphicsTuning2>();
+        let mut range = AdlxIntRange {
+            min_value: 0,
+            max_value: 0,
+            step: 0,
+        };
+        let mut max_freq: i32 = 0;
+        let range_ok =
+            unsafe { ((*(*tuning2).vtbl).get_gpu_max_frequency_range)(tuning2, &mut range) }
+                == ADLX_OK;
+        let freq_ok = unsafe { ((*(*tuning2).vtbl).get_gpu_max_frequency)(tuning2, &mut max_freq) }
+            == ADLX_OK;
+        unsafe {
+            ((*(*tuning2).vtbl).release)(tuning2);
+        }
+        // Only accept absolute MHz frequencies (exclude Navi 4+ signed offset ranges).
+        if range_ok && freq_ok && range.min_value >= 500 && max_freq >= 500 {
+            Some(max_freq as u32)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    unsafe {
+        ((*(*iface).vtbl).release)(iface);
+    }
+
+    result
 }
 
 // ---------------------------------------------------------------------------
