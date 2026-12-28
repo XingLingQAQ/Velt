@@ -1,3 +1,4 @@
+//! Application action handlers for process details, priorities, termination, and inspector panels.
 use velt_core::{
     attach_debugger_for_instance, center_process_window, compute_file_sha256,
     default_minidump_path, empty_working_set_for_instance, inspect_process,
@@ -238,6 +239,10 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             {
                 app.state.toggle_group_expanded(&group_key);
             }
+            if let Some(ui) = &mut app.ui {
+                ui.trigger_proc_group_expand(pid);
+            }
+            app.ensure_animating(hwnd);
         }
         UiAction::SetDrawerTab(dt) => {
             app.state.drawer_tab = dt;
@@ -405,6 +410,102 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                     Err(e) => super::fmt_err(s.errors.set_eco_mode_failed, &e),
                 }
             });
+        }
+        #[cfg(feature = "theme-neutral")]
+        UiAction::NeutralToggleChecked(pid, created) => {
+            if let Some(ui) = &mut app.ui {
+                ui.neutral_toggle_checked(pid, created);
+            }
+        }
+        #[cfg(feature = "theme-neutral")]
+        UiAction::NeutralSetAllChecked(all) => {
+            if let Some(ui) = &mut app.ui {
+                let samples: &[velt_core::ProcessSample] = app
+                    .state
+                    .latest
+                    .as_ref()
+                    .map(|s| s.processes.as_slice())
+                    .unwrap_or(&[]);
+                ui.neutral_select_all(all, samples);
+            }
+        }
+        #[cfg(feature = "theme-neutral")]
+        UiAction::NeutralClearChecked => {
+            if let Some(ui) = &mut app.ui {
+                ui.neutral_clear_checked();
+            }
+        }
+        #[cfg(feature = "theme-neutral")]
+        UiAction::NeutralBatchEfficiency => {
+            let list = app
+                .ui
+                .as_mut()
+                .map(|ui| ui.neutral_take_checked())
+                .unwrap_or_default();
+            for (pid, created) in list {
+                let already = app
+                    .state
+                    .latest
+                    .as_ref()
+                    .and_then(|s| {
+                        s.processes
+                            .iter()
+                            .find(|p| p.pid == pid && p.create_time == created)
+                    })
+                    .is_some_and(|p| p.is_efficiency_mode);
+                if already {
+                    continue;
+                }
+                app.run_task(move || {
+                    let s = velt_core::i18n::strings();
+                    match set_efficiency_mode_for_instance(pid, Some(created), true) {
+                        Ok(()) => super::fmt_u64("PID ", pid as u64, s.app.eco_mode_enabled_suffix),
+                        Err(e) => super::fmt_err(s.errors.set_eco_mode_failed, &e),
+                    }
+                });
+            }
+        }
+        #[cfg(feature = "theme-neutral")]
+        UiAction::NeutralBatchEnd => {
+            let list = app
+                .ui
+                .as_mut()
+                .map(|ui| ui.neutral_take_checked())
+                .unwrap_or_default();
+            for (pid, created) in list {
+                let live = app.state.latest.as_ref().is_some_and(|s| {
+                    s.processes
+                        .iter()
+                        .any(|p| p.pid == pid && p.create_time == created)
+                });
+                if live {
+                    app.terminate_pid_with_toast(pid, created);
+                }
+            }
+        }
+        #[cfg(feature = "theme-neutral")]
+        UiAction::NeutralToggleColumn(bit) => {
+            if let Some(ui) = &mut app.ui {
+                ui.neutral_toggle_column(bit);
+            }
+        }
+        #[cfg(feature = "theme-neutral")]
+        UiAction::NeutralOpenColumnsMenu => {
+            if let Some(ui) = &mut app.ui {
+                ui.open_neutral_columns_menu();
+            }
+        }
+        UiAction::NeutralBackToLive => {
+            app.state.set_ctrl_frozen(false);
+        }
+        UiAction::NeutralClearFilters => {
+            app.state.search_query.clear();
+            app.state.filter = velt_state::ProcessFilter::All;
+            app.state.leak_filter_only = false;
+            app.clear_selection_if_hidden();
+            if let Some(ui) = &mut app.ui {
+                ui.reset_scroll();
+            }
         }
         UiAction::EmptyWorkingSetPid(pid, created) => {
             app.run_task(move || {

@@ -1,3 +1,4 @@
+//! Filesystem, service, and IFEO install/uninstall operations for the installer.
 use std::ffi::OsStr;
 use std::fs;
 use std::os::windows::ffi::OsStrExt;

@@ -278,7 +278,8 @@ fn custom_rule_threshold_edits_validates_and_renders_without_allocations()
         ui.set_settings_category(3);
         ui.rule_action_idx = 2;
         ui.set_focused_input(FocusedInput::RuleMemory);
-        ui.text_selected_all = true;
+        ui.rule_memory_input = "512".into();
+        ui.set_input_selection(FocusedInput::RuleMemory, "512", 0, 3);
         ui.insert_str_focused_text(&mut String::new(), "2048");
         assert_eq!(ui.current_rule_action(), RuleAction::MemoryAlertMb(2048));
         for invalid in ["0", "-1", "abc", "18446744073709551615"] {
@@ -288,6 +289,50 @@ fn custom_rule_threshold_edits_validates_and_renders_without_allocations()
         ui.rule_memory_input = "4096".into();
         let state = AppState::new();
         assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
+        Ok(())
+    })
+}
+
+#[test]
+fn typed_rule_input_supports_mouse_selection_and_replacement()
+-> Result<(), Box<dyn std::error::Error>> {
+    with_render_window(900, 780, |hwnd| {
+        let mut ui = VeltUi::new(96)?;
+        ui.set_render_preference(RenderPreference::Software);
+        ui.resize(900, 780, 96);
+        ui.set_active_tab(ActiveTab::Settings);
+        ui.set_settings_category(3);
+        ui.rule_action_idx = 2;
+        let state = AppState::new();
+        ui.paint(hwnd, &state);
+
+        let layout = ui.text_input_layouts[InputSlot::RuleMemory.index()];
+        assert!(
+            layout.hit_rect.w > 0.0,
+            "rule memory input was not laid out"
+        );
+
+        ui.rule_memory_input.clear();
+        ui.reset_input_state(FocusedInput::RuleMemory);
+        ui.set_focused_input(FocusedInput::RuleMemory);
+        assert!(ui.insert_str_focused_text(&mut String::new(), "1024"));
+        assert_eq!(ui.rule_memory_input, "1024");
+
+        // A mouse drag across the already typed text must select all of it,
+        // and the next typed character must replace that selection.
+        let y = layout.hit_rect.y + layout.hit_rect.h * 0.5;
+        assert!(ui.start_text_input_drag("", layout.text_x + 1.0, y));
+        assert!(ui.update_text_input_drag("", layout.text_x + layout.text_w - 1.0));
+        ui.stop_text_input_drag();
+        assert!(ui.insert_char_focused_text(&mut String::new(), '2'));
+        assert_eq!(ui.rule_memory_input, "2");
+
+        // Selecting in one input never turns on select-all in another input.
+        ui.set_focused_input(FocusedInput::Search);
+        ui.set_search_selection("chrome", 1, 4);
+        assert_eq!(ui.search_selection_range("chrome".len()), Some((1, 4)));
+        assert!(!ui.input_selected_all(FocusedInput::RuleMemory));
+        assert!(!ui.input_selected_all(FocusedInput::RuleInput));
         Ok(())
     })
 }

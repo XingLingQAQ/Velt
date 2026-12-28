@@ -4,6 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["theme-paper"]
+theme-paper = []
+theme-fluent = []
+theme-neutral = []
+theme-switcher = []
+theme-all = ["theme-paper", "theme-fluent", "theme-neutral", "theme-switcher"]
+plus = ["velt-core/plus"]
+
 [dependencies]
 velt-core = { workspace = true }
 velt-state = { workspace = true }
@@ -27,3 +36,4 @@ windows-numerics = { workspace = true }
 [dev-dependencies]
 taffy = { workspace = true, features = ["taffy_tree"] }
 windows = { workspace = true, features = ["Win32_Graphics_Imaging", "Win32_System_Com_StructuredStorage"] }
+

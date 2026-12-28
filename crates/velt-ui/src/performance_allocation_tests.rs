@@ -70,7 +70,10 @@ fn compact_performance_layout_and_all_resources_have_zero_allocation_frames()
                         for region in &ui.hit_regions {
                             if matches!(region.action, UiAction::SetCpuGrid(_)) {
                                 assert!(region.rect.y >= HEADER_H + 74.0);
-                                assert!(region.rect.y + region.rect.h <= full.y);
+                                assert!(
+                                    region.rect.y >= full.y + full.h
+                                        || region.rect.y + region.rect.h <= full.y
+                                );
                             }
                         }
                     }
@@ -89,7 +92,8 @@ fn compact_performance_layout_and_all_resources_have_zero_allocation_frames()
                     assert_eq!(body.x, 0.0);
                     assert_eq!(body.w, ui.width);
                     assert_eq!(compact.x, 26.0);
-                    assert!(compact.w > full.w);
+                    assert!(compact.w >= full.w);
+                    assert!(compact.h > full.h);
                     assert_eq!(compact.y + compact.h, ui.height - 20.0);
                     assert!(ui.is_drag_region(200.0, 20.0));
                     assert_eq!(

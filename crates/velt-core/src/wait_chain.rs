@@ -3,6 +3,7 @@
 use crate::{CoreError, ProcessKey, decode_utf16_nul, inspect_process_threads_for_instance};
 use std::ffi::c_void;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::sync::Mutex;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Threading::{
     GetProcessIdOfThread, OpenProcess, OpenThread, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -148,7 +149,15 @@ fn open_query_handle(pid: u32) -> Result<OwnedHandle, CoreError> {
 }
 
 /// Rejects PID reuse and retains process/thread handles throughout the queries.
+/// The Windows Wait Chain Traversal API can fault when multiple synchronous
+/// sessions query the same process concurrently (e.g. concurrent drawer/tests),
+/// so serialize all WCT queries.
+static WCT_QUERY_LOCK: Mutex<()> = Mutex::new(());
+
 pub fn analyze_process_wait_chain(key: ProcessKey) -> Result<WaitChainReport, CoreError> {
+    let _wct_guard = WCT_QUERY_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if key.pid == 0 || key.pid == 4 {
         return Err(CoreError::AccessDenied);
     }

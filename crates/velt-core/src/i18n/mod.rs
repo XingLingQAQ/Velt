@@ -153,6 +153,23 @@ pub fn current_lang() -> ResolvedLang {
     ResolvedLang::from_u8(CURRENT_LANG.load(Ordering::Relaxed))
 }
 
+/// Returns `true` when the active UI language is English (US).
+///
+/// Keeps call sites free of `ResolvedLang` comparisons; use this instead of
+/// `current_lang() == ResolvedLang::EnUs` for language-dependent formatting.
+#[inline]
+pub fn is_en() -> bool {
+    current_lang() == ResolvedLang::EnUs
+}
+
+/// Returns `zh` for Chinese or `en` for English according to the active UI language.
+///
+/// Argument order is always `(zh, en)` so every call site stays unambiguous.
+#[inline]
+pub fn choose(zh: &'static str, en: &'static str) -> &'static str {
+    if is_en() { en } else { zh }
+}
+
 /// Resolves and applies a [`Language`] setting, returning the active [`ResolvedLang`].
 pub fn apply_language_setting(setting: Language) -> ResolvedLang {
     let resolved = setting.resolve();
@@ -1079,6 +1096,7 @@ string_group! {
         pub tab_services: &'static str,
         pub tab_hunter: &'static str,
         pub tab_memory: &'static str,
+        pub tab_plus: &'static str,
         pub tab_settings: &'static str,
         pub section_monitoring: &'static str,
         pub section_utilities: &'static str,
@@ -1696,6 +1714,7 @@ string_group! {
         pub menu_run_new_task: &'static str,
         pub menu_restart_explorer: &'static str,
         pub menu_export_csv: &'static str,
+        pub menu_more_columns: &'static str,
         pub menu_only_anomalies_checked: &'static str,
         pub menu_only_anomalies: &'static str,
         pub inspector_empty: &'static str,
@@ -1997,6 +2016,8 @@ string_group! {
         pub metric_row_disk: &'static str,
         pub metric_row_npu: &'static str,
         pub metric_row_temp: &'static str,
+        pub metric_row_power: &'static str,
+        pub metric_row_fan: &'static str,
         pub row_pill_metrics_title: &'static str,
         pub metric_mem: &'static str,
         pub metric_net: &'static str,
@@ -2027,6 +2048,12 @@ string_group! {
         pub layout_split: &'static str,
         pub row_taskbar_dock_title: &'static str,
         pub row_taskbar_dock_desc: &'static str,
+        pub row_taskbar_monitor_title: &'static str,
+        pub row_taskbar_monitor_desc: &'static str,
+        pub monitor_slot_1: &'static str,
+        pub monitor_slot_2: &'static str,
+        pub monitor_slot_3: &'static str,
+        pub monitor_slot_4: &'static str,
         pub dock_left: &'static str,
         pub dock_center: &'static str,
         pub dock_right: &'static str,
@@ -2036,6 +2063,8 @@ string_group! {
         pub taskbar_live_net: &'static str,
         pub row_taskbar_tray_preview_title: &'static str,
         pub row_taskbar_tray_preview_desc: &'static str,
+        pub row_taskbar_auto_hide_title: &'static str,
+        pub row_taskbar_auto_hide_desc: &'static str,
         pub group_tray_icon: &'static str,
         pub group_tray_icon_hint: &'static str,
         pub tray_app_title: &'static str,
@@ -2123,6 +2152,10 @@ string_group! {
         pub close_ask: &'static str,
         pub row_always_on_top_title: &'static str,
         pub row_always_on_top_desc: &'static str,
+        pub row_esc_close_title: &'static str,
+        pub row_esc_close_desc: &'static str,
+        pub row_trim_on_hide_title: &'static str,
+        pub row_trim_on_hide_desc: &'static str,
         pub row_hover_pause_title: &'static str,
         pub row_hover_pause_desc: &'static str,
         pub group_system_integration: &'static str,
@@ -2179,7 +2212,7 @@ string_group! {
 }
 
 string_group! {
-    /// UI strings for the 3-step first-run onboarding wizard.
+    /// UI strings for the multi-step first-run onboarding wizard.
     pub struct OnboardingStrings {
         pub dialog_name: &'static str,
         pub welcome_badge: &'static str,

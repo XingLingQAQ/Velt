@@ -1,4 +1,4 @@
-use velt_state::ViewMode;
+//! Application action handlers for file-lock and port-owner inspection.
 use velt_ui::{ActiveTab, FocusedInput, HunterMode, UiAction};
 use windows::Win32::Foundation::HWND;
 
@@ -46,11 +46,11 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             }
             if let Some(ui) = &mut app.ui {
                 ui.hunter_file_input.clear();
+                ui.reset_input_state(FocusedInput::HunterFile);
                 ui.hunter_queried_path = None;
                 ui.hunter_selected_summary = None;
                 ui.hunter_lockers.clear();
                 ui.hunter_error = None;
-                ui.text_selected_all = false;
                 ui.reset_scroll();
             }
         }
@@ -89,7 +89,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         UiAction::ClearHunterPort => {
             if let Some(ui) = &mut app.ui {
                 ui.hunter_port_input.clear();
-                ui.text_selected_all = false;
+                ui.reset_input_state(FocusedInput::HunterPort);
                 ui.reset_scroll();
             }
         }
@@ -111,7 +111,9 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         UiAction::TogglePortGroup(key) => {
             if let Some(ui) = &mut app.ui {
                 ui.toggle_port_group(key);
+                ui.trigger_port_group_expand(key);
             }
+            app.ensure_animating(hwnd);
         }
         UiAction::CopyHunterPortAddress(key) => {
             let target = app
@@ -150,7 +152,6 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 }
                 return Some(DispatchFlow::Continue);
             }
-            app.state.mode = ViewMode::Pro;
             if !app.state.reveal_process(*pid) {
                 if let Some(ui) = &mut app.ui {
                     ui.show_toast(velt_core::i18n::strings().app.target_process_not_visible);

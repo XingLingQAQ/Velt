@@ -235,7 +235,7 @@ pub(crate) fn process_create_time_from_handle(handle: HANDLE) -> Result<i64, Cor
     Ok(((created.dwHighDateTime as i64) << 32) | (created.dwLowDateTime as i64))
 }
 
-fn verify_process_create_time(
+pub(crate) fn verify_process_create_time(
     handle: HANDLE,
     expected_create_time: Option<i64>,
 ) -> Result<(), CoreError> {
@@ -789,6 +789,8 @@ pub struct ProcessHandleItem {
     pub kind: String,
     pub target: String,
     pub handle_value: usize,
+    pub object_address: u64,
+    pub object_type_index: u16,
 }
 
 pub fn inspect_process_threads(pid: u32) -> Result<Vec<ThreadInfo>, CoreError> {
@@ -916,6 +918,12 @@ pub fn inspect_process_modules_for_instance(
     Ok(result)
 }
 
+/// Verifies that `pid` is currently live and matches `expected_create_time`.
+pub fn verify_process_instance(pid: u32, expected_create_time: i64) -> Result<(), CoreError> {
+    let process = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+    verify_process_create_time(HANDLE(process.as_raw_handle()), Some(expected_create_time))
+}
+
 pub fn inspect_process_handles(
     pid: u32,
     ports: &[ListeningPort],
@@ -928,9 +936,8 @@ pub fn inspect_process_handles_for_instance(
     expected_create_time: Option<i64>,
     ports: &[ListeningPort],
 ) -> Result<Vec<ProcessHandleItem>, CoreError> {
-    if expected_create_time.is_some() {
-        let process = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
-        verify_process_create_time(HANDLE(process.as_raw_handle()), expected_create_time)?;
+    if let Some(expected) = expected_create_time {
+        verify_process_instance(pid, expected)?;
     }
     let mut items: Vec<ProcessHandleItem> = ports
         .iter()
@@ -942,10 +949,17 @@ pub fn inspect_process_handles_for_instance(
             },
             target: format!("{}:{} ({})", p.local_addr, p.local_port, p.state),
             handle_value: 0,
+            object_address: 0,
+            object_type_index: 0,
         })
         .collect();
-    if let Ok(mut kernel_handles) = nt::query_process_handles(pid) {
-        items.append(&mut kernel_handles);
+    match nt::query_process_handles(pid, expected_create_time) {
+        Ok(mut kernel_handles) => items.append(&mut kernel_handles),
+        Err(CoreError::NotFound) => return Err(CoreError::NotFound),
+        Err(_) => {}
+    }
+    if let Some(expected) = expected_create_time {
+        verify_process_instance(pid, expected)?;
     }
     Ok(items)
 }

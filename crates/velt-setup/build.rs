@@ -1,3 +1,4 @@
+//! Build script that packs installer payload/resources and embeds setup metadata.
 use std::env;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};

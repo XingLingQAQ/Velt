@@ -1,3 +1,4 @@
+//! TCP/UDP port enumeration and port-owner lookup via IP Helper APIs.
 use std::collections::HashMap;
 use std::mem::offset_of;
 use std::net::{Ipv4Addr, Ipv6Addr};

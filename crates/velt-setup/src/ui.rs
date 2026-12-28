@@ -1,3 +1,4 @@
+//! Native installer window state, message routing, and page flow.
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};

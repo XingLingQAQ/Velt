@@ -1,3 +1,4 @@
+//! Coalescing background query worker: one running and one pending job, never joined on the UI thread.
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 

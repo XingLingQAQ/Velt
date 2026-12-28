@@ -1,3 +1,4 @@
+//! Embedded installer payload access and extraction helpers.
 #[cfg(test)]
 use std::ffi::c_void;
 

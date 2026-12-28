@@ -1,3 +1,4 @@
+//! Application action handlers for services, startup entries, and user sessions.
 use velt_core::{
     CoreError, StartupSource, add_startup_item, delete_service, disconnect_session,
     is_protected_startup_item, logoff_session_for_instance, remove_startup_item, restart_service,
@@ -351,6 +352,12 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                     Err(e) => super::fmt_err(s.errors.logoff_session_failed, &e),
                 }
             });
+        }
+        UiAction::SetServiceFilter(filter) => {
+            if let Some(ui) = &mut app.ui {
+                ui.service_filter = *filter;
+                ui.reset_scroll();
+            }
         }
         UiAction::ToggleService(name) => {
             if let Some(svc) = app

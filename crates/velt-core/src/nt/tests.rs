@@ -1,3 +1,4 @@
+//! Regression tests for NT system query wrappers.
 use std::mem::offset_of;
 
 use super::*;

@@ -1,3 +1,4 @@
+//! Behavioral regression tests for state snapshots, histories, filters, and projections.
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -3396,4 +3397,14 @@ fn cpu_history_resets_when_switching_between_utility_and_time_sources() {
     state.apply_snapshot(make_snap(4_000, 55.0, velt_core::CpuSource::PdhUtility));
     assert_eq!(state.cpu_history.len(), 1);
     assert_eq!(state.cpu_history.latest(), 55.0);
+}
+
+#[test]
+fn process_search_supports_glob_wildcards_without_changing_literal_search() {
+    assert!(wildcard_matches("chrome.exe", "chrome*"));
+    assert!(wildcard_matches("chrome.exe", "ch?ome.*"));
+    assert!(!wildcard_matches("chrome.exe", "edge*"));
+    assert!(process_text_matches("Microsoft Edge", "edge", false));
+    assert!(process_text_matches("Microsoft Edge", "*edge*", true));
+    assert!(!process_text_matches("", "*", true));
 }

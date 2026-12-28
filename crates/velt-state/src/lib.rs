@@ -89,8 +89,10 @@ impl SortColumn {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrawerTab {
     Overview,
+    Scheduling,
     Modules,
     ThreadsHandles,
+    Privileges,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -960,6 +962,46 @@ impl Default for AppState {
     }
 }
 
+fn wildcard_matches(text: &str, pattern: &str) -> bool {
+    let text: Vec<char> = text.chars().collect();
+    let pattern: Vec<char> = pattern.chars().collect();
+    let (mut ti, mut pi) = (0usize, 0usize);
+    let mut star: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < text.len() {
+        if pi < pattern.len() && (pattern[pi] == '?' || pattern[pi] == text[ti]) {
+            ti += 1;
+            pi += 1;
+        } else if pi < pattern.len() && pattern[pi] == '*' {
+            star = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(s) = star {
+            pi = s + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < pattern.len() && pattern[pi] == '*' {
+        pi += 1;
+    }
+    pi == pattern.len()
+}
+
+fn process_text_matches(text: &str, query: &str, glob: bool) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    let lower = velt_core::to_lowercase_unicode(text);
+    if glob {
+        wildcard_matches(&lower, query)
+    } else {
+        lower.contains(query)
+    }
+}
+
 impl AppState {
     pub fn new() -> Self {
         Self {
@@ -1032,16 +1074,6 @@ impl AppState {
         self.leak_detector.alerts()
     }
 
-    pub fn leak_alert_for(&self, pid: u32) -> Option<&LeakAlert> {
-        let p = self
-            .latest
-            .as_ref()?
-            .processes
-            .iter()
-            .find(|p| p.pid == pid)?;
-        self.leak_detector.alert_for(velt_core::ProcessKey::from(p))
-    }
-
     /// Counts affected instances, not overlapping diagnoses, on an aggregate row.
     pub fn anomaly_count_for_row(&self, row: &ProcessRow, aggregate: bool) -> usize {
         if !aggregate {
@@ -1084,7 +1116,6 @@ impl AppState {
         }
         self.paused = false;
         self.ctrl_frozen = false;
-        self.mode = ViewMode::Pro;
         if self.leak_detector.alert_for(key).is_none() {
             self.leak_filter_only = false;
         }
@@ -1092,10 +1123,6 @@ impl AppState {
             self.apply_snapshot(snapshot);
         }
         self.reveal_process(key.pid)
-    }
-
-    pub fn is_process_watched(&self, exe_path: &str, name: &str) -> bool {
-        self.process_watch.is_watching(exe_path, name)
     }
 
     pub fn record_process_watch(&mut self, now_secs: u64) -> bool {
@@ -1248,11 +1275,6 @@ impl AppState {
 
     pub const fn is_category_collapsed(&self, category: ProcessCategory) -> bool {
         self.collapsed_categories[category.index()]
-    }
-
-    pub fn clear_net_history(&mut self) {
-        self.net_history = RingBuffer::new();
-        self.view_rev = self.view_rev.wrapping_add(1);
     }
 
     /// Changes the viewed adapter without discarding any samples.
@@ -1658,22 +1680,21 @@ impl AppState {
                 row.cpu_percent >= 3.0 || row.memory_bytes >= 512 * 1024 * 1024
             }
         };
+        let glob = query.contains('*') || query.contains('?');
         let matches_query = if let Some(pq) = port_query {
             row.primary_port
                 .is_some_and(|port| pq.is_empty() || pq.parse::<u16>() == Ok(port))
         } else {
             query.is_empty()
-                || velt_core::to_lowercase_unicode(&row.name).contains(query)
-                || (!row.desc.is_empty()
-                    && velt_core::to_lowercase_unicode(&row.desc).contains(query))
-                || (!row.window_title.is_empty()
-                    && velt_core::to_lowercase_unicode(&row.window_title).contains(query))
+                || process_text_matches(&row.name, query, glob)
+                || process_text_matches(&row.desc, query, glob)
+                || process_text_matches(&row.window_title, query, glob)
                 || row
                     .subprocess_role
-                    .is_some_and(|r| velt_core::to_lowercase_unicode(r.label()).contains(query))
+                    .is_some_and(|r| process_text_matches(r.label(), query, glob))
                 || (!row.webview_host_name.is_empty()
-                    && (velt_core::to_lowercase_unicode(&row.webview_host_name).contains(query)
-                        || "webview2".contains(query)))
+                    && (process_text_matches(&row.webview_host_name, query, glob)
+                        || process_text_matches("webview2", query, glob)))
                 || row.pid.to_string().contains(query)
                 || row
                     .primary_port

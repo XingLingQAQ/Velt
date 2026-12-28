@@ -1,3 +1,4 @@
+//! Build script that embeds the Velt Windows manifest and application icon resources.
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;

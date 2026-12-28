@@ -23,6 +23,8 @@ mod net;
 mod nt;
 mod peb;
 mod persistence;
+#[cfg(feature = "plus")]
+pub mod plus;
 mod ports;
 mod process;
 mod registry;
@@ -72,7 +74,8 @@ pub use lock::{
 pub use memory::{
     MAX_CLEAN_LOG_ENTRIES, MemoryCleanLogEntry, MemoryCleanMode, MemoryCleanReport,
     MemoryCleanTargets, MemoryCompressionStatus, MemoryOverview, clean_system_memory,
-    clean_system_memory_with_targets, format_freed_bytes, load_clean_history, memory_usage_percent,
+    clean_system_memory_with_targets, clean_system_memory_with_targets_status,
+    flush_system_file_cache_result, format_freed_bytes, load_clean_history, memory_usage_percent,
     query_memory_overview, save_clean_history, write_freed_bytes,
 };
 pub use net::flush_dns_cache;
@@ -93,7 +96,7 @@ pub use process::{
     set_process_memory_priority_for_instance, set_process_priority,
     set_process_priority_for_instance, suspend_process, suspend_process_for_instance,
     suspend_thread, terminate_process, terminate_process_for_instance, terminate_process_tree,
-    trim_current_working_set, write_minidump, write_minidump_for_instance,
+    trim_current_working_set, verify_process_instance, write_minidump, write_minidump_for_instance,
 };
 pub use rules::{
     PaletteCommand, RuleAction, RuleAlert, RuleEvaluator, ServiceOp, WatchdogRule,
@@ -118,14 +121,33 @@ pub use settings::{
     EXTRA_COL_KERNEL_USER_CPU, EXTRA_COL_NON_PAGED_POOL, EXTRA_COL_PAGED_POOL,
     EXTRA_COL_POWER_USAGE, EXTRA_COL_RUNTIME, FLOATING_SUPPORTED_METRICS, METRIC_ALL_MASK,
     METRIC_CPU, METRIC_DISK, METRIC_GPU, METRIC_MEM, METRIC_NET, METRIC_NPU, METRIC_TEMP,
-    MonitorMetrics, NetSpeedOrder, PillDoubleClickAction, PillSurface, SettingsLoadOutcome,
-    TASKBAR_SUPPORTED_METRICS, TaskbarDockSide, TaskbarLayoutMode, TrayIconStyle, UpdatePolicy,
-    VeltSettings, WIDGET_METRIC_COUNT, WIDGET_OPACITY_PRESETS, WidgetDensity, WidgetMetric,
-    WidgetMetricOrder, app_data_dir, has_unmarked_login_command, is_run_at_startup, load_settings,
-    load_settings_checked_from, load_settings_from, parse_apps_use_light_theme,
-    parse_settings_json, query_system_dark_mode, query_system_taskbar_dark_mode, save_settings,
-    save_settings_to, serialize_settings_json, set_run_at_startup, sync_run_at_startup_if_needed,
+    MetricMask, MonitorMetrics, NetSpeedOrder, PillDoubleClickAction, PillSurface,
+    SettingsLoadOutcome, TASKBAR_SUPPORTED_METRICS, TaskbarDockSide, TaskbarLayoutMode,
+    TrayIconStyle, UpdatePolicy, VeltSettings, WIDGET_METRIC_COUNT, WIDGET_OPACITY_PRESETS,
+    WidgetDensity, WidgetMetric, WidgetMetricOrder, app_data_dir, has_unmarked_login_command,
+    is_run_at_startup, load_settings, load_settings_checked_from, load_settings_from,
+    parse_apps_use_light_theme, parse_settings_json, query_system_dark_mode,
+    query_system_taskbar_dark_mode, save_settings, save_settings_to, serialize_settings_json,
+    set_run_at_startup, sync_run_at_startup_if_needed,
 };
+#[cfg(feature = "plus")]
+pub use settings::{METRIC_FAN, METRIC_POWER};
+/// Returns `true` when compiled with the `plus` edition feature enabled.
+#[inline]
+pub const fn is_plus_edition() -> bool {
+    cfg!(feature = "plus")
+}
+
+/// Returns the user-facing application brand name (`"Velt+"` or `"Velt"`).
+#[inline]
+pub const fn app_brand_name() -> &'static str {
+    if cfg!(feature = "plus") {
+        "Velt+"
+    } else {
+        "Velt"
+    }
+}
+
 pub use smart::{
     DiskBusProtocol, DiskSmartHealth, SmartHealthStatus, parse_physical_drive_index,
     query_disk_smart_health,
@@ -350,6 +372,9 @@ pub struct GpuAdapterSample {
     pub luid: u64,
     pub name: String,
     pub vendor_id: u32,
+    pub pci_bus: Option<u32>,
+    pub pci_device: Option<u32>,
+    pub pci_function: Option<u32>,
     pub utilization_percent: f32,
     pub vram_used_bytes: u64,
     pub vram_total_bytes: u64,
@@ -1589,6 +1614,8 @@ pub fn locale_sort_key(s: &str) -> Vec<u8> {
     // `windows` binding passes `slice.len()`. Allocate `byte_len` `u16` elements so both
     // `cchDest == byte_len` and the underlying buffer (`byte_len * 2` bytes) are sufficient.
     let mut wide_buf = vec![0u16; byte_len];
+    // SAFETY: `utf16` is a valid NUL-terminated UTF-16 buffer and `wide_buf` has
+    // at least `byte_len` UTF-16 elements as required for `LCMAP_SORTKEY` output.
     let written = unsafe {
         LCMapStringEx(
             w!("zh-CN"),

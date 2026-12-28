@@ -1,3 +1,4 @@
+//! Regression tests for Image File Execution Options compatibility handling.
 use super::*;
 
 #[test]
