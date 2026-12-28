@@ -8,12 +8,25 @@ license.workspace = true
 name = "velt"
 path = "src/main.rs"
 
+[features]
+default = ["theme-paper"]
+theme-paper = ["velt-ui/theme-paper"]
+theme-fluent = ["velt-ui/theme-fluent"]
+theme-neutral = ["velt-ui/theme-neutral"]
+theme-switcher = ["velt-ui/theme-switcher"]
+theme-all = ["theme-paper", "theme-fluent", "theme-neutral", "theme-switcher"]
+plus = ["theme-all", "velt-core/plus", "velt-ui/plus"]
+
 [dependencies]
 velt-core = { workspace = true }
 velt-state = { workspace = true }
 velt-win32 = { workspace = true }
-velt-ui = { workspace = true }
+velt-ui = { workspace = true, default-features = false }
 windows = { workspace = true, features = [
     "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_System_Services",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+

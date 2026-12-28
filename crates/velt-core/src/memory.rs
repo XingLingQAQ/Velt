@@ -390,7 +390,7 @@ pub(crate) fn enable_privilege(name: PCWSTR) -> bool {
     adj_ok && unsafe { GetLastError() } != ERROR_NOT_ALL_ASSIGNED
 }
 
-fn set_memory_list(mut command: u32) -> Result<(), i32> {
+pub(crate) fn set_memory_list(mut command: u32) -> Result<(), i32> {
     // SAFETY: command is a valid 4-byte SYSTEM_MEMORY_LIST_COMMAND value.
     let status = unsafe {
         NtSetSystemInformation(
@@ -402,7 +402,7 @@ fn set_memory_list(mut command: u32) -> Result<(), i32> {
     if status >= 0 { Ok(()) } else { Err(status) }
 }
 
-fn combine_physical_memory() -> Result<(), i32> {
+pub(crate) fn combine_physical_memory() -> Result<(), i32> {
     let mut info = MemoryCombineInformationEx::default();
     // SAFETY: info is zero-initialized with its exact struct size.
     let status = unsafe {
@@ -505,7 +505,13 @@ fn permission_denied(code: windows::core::HRESULT) -> bool {
     code == ERROR_ACCESS_DENIED.to_hresult() || code == ERROR_PRIVILEGE_NOT_HELD.to_hresult()
 }
 
-fn empty_other_working_sets() -> windows::core::Result<()> {
+struct WorkingSetCleanOutcome {
+    succeeded: usize,
+    permission_denied: usize,
+    other_failed: usize,
+}
+
+fn empty_other_working_sets() -> windows::core::Result<WorkingSetCleanOutcome> {
     let mut pids = vec![0u32; 1024];
     let mut bytes_returned = 0u32;
     loop {
@@ -521,8 +527,12 @@ fn empty_other_working_sets() -> windows::core::Result<()> {
     }
 
     let self_pid = std::process::id();
-    let mut ok_count = 0u32;
-    let mut denied = false;
+    let invalid_param = windows::Win32::Foundation::ERROR_INVALID_PARAMETER.to_hresult();
+    let mut outcome = WorkingSetCleanOutcome {
+        succeeded: 0,
+        permission_denied: 0,
+        other_failed: 0,
+    };
     for pid in pids {
         if !should_clean_working_set_pid(pid, self_pid) {
             continue;
@@ -541,42 +551,73 @@ fn empty_other_working_sets() -> windows::core::Result<()> {
                 // SAFETY: owned holds a valid process handle with PROCESS_SET_QUOTA.
                 let res = unsafe { EmptyWorkingSet(HANDLE(owned.as_raw_handle())) };
                 match res {
-                    Ok(()) => ok_count += 1,
-                    Err(err) if permission_denied(err.code()) => denied = true,
-                    Err(_) => {}
+                    Ok(()) => outcome.succeeded += 1,
+                    Err(err) if permission_denied(err.code()) => outcome.permission_denied += 1,
+                    Err(_) => outcome.other_failed += 1,
                 }
             }
             Err(err) if permission_denied(err.code()) => {
-                denied = true;
+                outcome.permission_denied += 1;
             }
-            Err(_) => {}
+            Err(err) if err.code() == invalid_param => {
+                // Process exited between EnumProcesses and OpenProcess.
+            }
+            Err(_) => {
+                outcome.other_failed += 1;
+            }
         }
     }
-    if ok_count > 0 {
-        Ok(())
-    } else if denied {
-        Err(ERROR_ACCESS_DENIED.into())
-    } else {
-        Ok(())
-    }
+    Ok(outcome)
+}
+
+/// Flushes the Windows system file cache, returning the explicit Win32/privilege outcome.
+pub fn flush_system_file_cache_result() -> Result<(), crate::CoreError> {
+    let _ = enable_privilege(SE_INCREASE_QUOTA_NAME);
+    flush_system_file_cache().map_err(|err| {
+        if permission_denied(err.code()) {
+            crate::CoreError::AccessDenied
+        } else {
+            crate::CoreError::Win32(err.code().0 as u32 & 0xffff)
+        }
+    })
 }
 
 pub fn clean_system_memory_with_targets(
     mode: MemoryCleanMode,
     targets: MemoryCleanTargets,
 ) -> MemoryCleanReport {
+    clean_system_memory_with_targets_status(mode, targets).0
+}
+
+/// Cleans the requested system memory targets and returns `(report, all_targets_succeeded)`.
+/// `all_targets_succeeded` is `true` only when at least one target was requested and every
+/// requested target succeeded without permission denial or error.
+pub fn clean_system_memory_with_targets_status(
+    mode: MemoryCleanMode,
+    targets: MemoryCleanTargets,
+) -> (MemoryCleanReport, bool) {
     let (before_used, total_phys) = query_memory_usage();
     let _ = enable_privilege(SE_PROF_SINGLE_PROCESS_NAME);
     let _ = enable_privilege(SE_INCREASE_QUOTA_NAME);
 
+    let any_target = targets.system_file_cache
+        || targets.modified_page_list
+        || targets.standby_list
+        || targets.low_priority_standby
+        || targets.combine_pages
+        || targets.working_sets;
     let mut privilege_denied = false;
+    let mut any_failed = false;
 
     let mut apply_nt = |res: Result<(), i32>| match res {
         Ok(()) => {}
         Err(code) if code == STATUS_PRIVILEGE_NOT_HELD || code == STATUS_ACCESS_DENIED => {
             privilege_denied = true;
+            any_failed = true;
         }
-        Err(_) => {}
+        Err(_) => {
+            any_failed = true;
+        }
     };
 
     let cache_res = if targets.system_file_cache {
@@ -599,11 +640,22 @@ pub fn clean_system_memory_with_targets(
 
     if targets.working_sets {
         match empty_other_working_sets() {
-            Ok(()) => {}
+            Ok(outcome) => {
+                if outcome.permission_denied > 0 {
+                    privilege_denied = true;
+                    any_failed = true;
+                }
+                if outcome.succeeded == 0 || outcome.other_failed > 0 {
+                    any_failed = true;
+                }
+            }
             Err(err) if permission_denied(err.code()) => {
                 privilege_denied = true;
+                any_failed = true;
             }
-            Err(_) => {}
+            Err(_) => {
+                any_failed = true;
+            }
         }
     }
 
@@ -612,13 +664,17 @@ pub fn clean_system_memory_with_targets(
             Ok(()) => {}
             Err(err) if permission_denied(err.code()) => {
                 privilege_denied = true;
+                any_failed = true;
             }
-            Err(_) => {}
+            Err(_) => {
+                any_failed = true;
+            }
         }
     }
 
     let (after_used, _) = query_memory_usage();
-    compute_report(mode, before_used, after_used, total_phys, privilege_denied)
+    let report = compute_report(mode, before_used, after_used, total_phys, privilege_denied);
+    (report, any_target && !any_failed && !privilege_denied)
 }
 
 #[cfg(test)]

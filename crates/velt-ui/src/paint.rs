@@ -1,0 +1,259 @@
+//! Top-level paint entry points and paper-theme body painting for `VeltUi`.
+
+use super::*;
+
+impl VeltUi {
+    pub fn paint(&mut self, hwnd: HWND, state: &AppState) {
+        self.release_inactive_tab_data();
+        if self.perf_compact
+            && (self.active_tab != ActiveTab::Performance
+                || self.active_metric == PerfMetric::History)
+        {
+            self.set_perf_compact(false);
+        }
+        let t = self.theme;
+        let clear = if self.uses_left_nav() {
+            t.sky
+        } else {
+            t.surface
+        };
+        if self.painter.begin(hwnd, clear).is_err() {
+            return;
+        }
+        self.paint_body(state);
+        self.painter.end();
+        self.publish_accessibility(hwnd, state);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn paint_offscreen(
+        &mut self,
+        target: windows::Win32::Graphics::Direct2D::ID2D1RenderTarget,
+        width: u32,
+        height: u32,
+        state: &AppState,
+    ) -> windows_core::Result<()> {
+        self.resize(width, height, 96);
+        self.release_inactive_tab_data();
+        let t = self.theme;
+        let clear = if self.uses_left_nav() {
+            t.sky
+        } else {
+            t.surface
+        };
+        self.painter.begin_offscreen(target, width, height, clear)?;
+        self.paint_body(state);
+        self.painter.end_offscreen()
+    }
+
+    pub(crate) fn paint_body(&mut self, state: &AppState) {
+        #[cfg(feature = "theme-fluent")]
+        if self.is_fluent() {
+            self.paint_fluent_body(state);
+            return;
+        }
+        #[cfg(feature = "theme-neutral")]
+        if self.is_neutral() {
+            self.paint_neutral_body(state);
+            return;
+        }
+        self.paint_paper_body(state);
+        #[cfg(feature = "theme-switcher")]
+        self.paint_theme_switch();
+    }
+
+    pub(crate) fn paint_paper_body(&mut self, state: &AppState) {
+        let t = self.theme;
+
+        self.permission_status_rect = None;
+        self.hit_regions.clear();
+        self.dbl_regions.clear();
+        self.rclick_regions.clear();
+        self.context_titles.clear();
+        self.col_dividers.clear();
+        self.mem_comp_rect = Rect::default();
+        self.perf_chart_rect = Rect::default();
+        self.cpu_grid = tabs::performance::CpuGrid::default();
+        self.heatmap_cells.clear();
+        self.col_menu_anchor = Rect::default();
+        self.drawer_edge_x = None;
+        self.drawer_panel_rect = Rect::default();
+        self.active_ime_pos.set(None);
+        self.history_hover_idx = None;
+        self.text_input_rects.clear();
+        self.clear_text_input_layouts();
+        self.pending_icons.clear();
+        self.list_scroll.thumb = Rect::default();
+        self.list_scroll.content_h = 0.0;
+        self.drawer_scroll.viewport = Rect::default();
+        self.drawer_scroll.content_h = 0.0;
+        self.switch_anim_gen = self.switch_anim_gen.wrapping_add(1);
+
+        let (_sidebar_r, header_r, body_r) = self.compute_shell_layout();
+        self.header_rect = header_r;
+        self.metric_stage_rect = Rect::default();
+
+        if self.process_index_rev != state.view_rev {
+            self.process_indices.clear();
+            if let Some(snap) = &state.latest {
+                self.process_indices
+                    .extend(snap.processes.iter().enumerate().map(|(i, p)| (p.pid, i)));
+            }
+            self.process_index_rev = state.view_rev;
+        }
+        self.prepare_process_items(state);
+        let proc_items = std::mem::take(&mut self.cached_proc_items);
+        self.draw_header(header_r, state);
+
+        let tab_fading = self.tab_fade < 0.999;
+        let tab_t = 1.0 - (1.0 - self.tab_fade.clamp(0.0, 1.0)).powi(2);
+        let (_tab_clip, tab_body) = if tab_fading {
+            let slide_y = ((1.0 - tab_t) * 8.0).round();
+            (
+                Some(self.painter.push_clip(body_r)),
+                Rect::new(
+                    body_r.x,
+                    body_r.y + slide_y,
+                    body_r.w,
+                    (body_r.h - slide_y).max(1.0),
+                ),
+            )
+        } else {
+            (None, body_r)
+        };
+
+        if !matches!(
+            self.active_tab,
+            ActiveTab::Processes | ActiveTab::Performance
+        ) {
+            let mut cpu_buf = [0.0f32; 60];
+            let vals = if self.active_tab == ActiveTab::MemoryCleaner {
+                state.mem_history.copy_values(&mut cpu_buf)
+            } else {
+                state.cpu_history.copy_values(&mut cpu_buf)
+            };
+            self.update_horizon_target(vals, 100.0);
+        }
+
+        match self.active_tab {
+            ActiveTab::Processes => self.draw_processes_tab(tab_body, state, &proc_items),
+            ActiveTab::Performance => self.draw_performance_tab(tab_body, state),
+            ActiveTab::Startup => self.draw_startup_tab(tab_body),
+            ActiveTab::Users => self.draw_users_tab(tab_body, state),
+            ActiveTab::Services => self.draw_services_tab(tab_body, state),
+            ActiveTab::Hunter => self.draw_hunter_tab(tab_body, state),
+            ActiveTab::MemoryCleaner => self.draw_memory_cleaner_tab(tab_body, state),
+            ActiveTab::Settings => self.draw_settings_tab(tab_body, state),
+            #[cfg(feature = "plus")]
+            ActiveTab::Kernel => crate::plus::pages::draw_kernel(self, state, tab_body),
+        }
+        if tab_fading {
+            let veil_a = ((1.0 - tab_t) * 0.45).clamp(0.0, 0.45);
+            if veil_a > 0.01 {
+                self.painter
+                    .fill_rect(body_r, &fade_color(t.surface, veil_a));
+            }
+        }
+        drop(_tab_clip);
+        self.cached_proc_items = proc_items;
+
+        self.draw_scrollbar();
+
+        if self.active_tab == ActiveTab::Processes
+            && self.col_menu_open
+            && self.col_menu_anchor.w > 0.0
+        {
+            self.draw_col_menu(state.tree_view);
+        }
+
+        if self.modal_progress > 0.01 {
+            self.draw_run_modal();
+        }
+
+        if self.restart_explorer_modal_open {
+            self.draw_restart_explorer_modal();
+        }
+
+        if self.col_picker_open {
+            self.draw_col_picker_modal();
+        }
+
+        if self.delete_confirm.is_some() {
+            self.draw_delete_confirm_modal();
+        }
+
+        if self.wait_chain_modal.is_some() {
+            self.draw_wait_chain_modal();
+        }
+
+        if self.palette_open || self.palette_progress > 0.01 {
+            self.draw_command_palette(state);
+        }
+
+        if self.menu_progress > 0.01 && self.context_menu.open {
+            self.draw_context_menu();
+        }
+
+        if !self.any_overlay_open()
+            && let Some(toast) = &self.status_toast
+        {
+            let alpha = self.toast_alpha.clamp(0.0, 1.0);
+            if alpha > 0.02 {
+                let details = self.toast_target.is_none();
+                let tw = (self.painter.measure_text_width(toast, FontStyle::Small)
+                    + if details { 104. } else { 24. })
+                .clamp(264., (self.width - 36.).clamp(264., 560.));
+                let th = 34.0;
+                let tr = Rect::new(self.width - tw - 18.0, self.height - th - 16.0, tw, th);
+                let mut bg = t.ink;
+                bg.a *= alpha;
+                let mut fg = t.ink_inv;
+                fg.a *= alpha;
+                self.painter.fill_rounded_rect(tr, 8.0, &bg);
+                let text_rect =
+                    Rect::new(tr.x + 12., tr.y, tw - if details { 96. } else { 24. }, tr.h);
+                self.painter
+                    .draw_text(toast, text_rect, FontStyle::Small, TextAlign::Left, &fg);
+                if let Some((key, _)) = self.toast_target {
+                    self.push_hit(tr, UiAction::RevealAnomaly(key));
+                } else {
+                    self.painter.draw_text(
+                        velt_core::i18n::strings().ui_nav.details_f8,
+                        Rect::new(tr.x + tw - 78., tr.y, 66., tr.h),
+                        FontStyle::Small,
+                        TextAlign::Right,
+                        &fg,
+                    );
+                    self.push_hit(tr, UiAction::ToggleMessageDetails);
+                }
+            }
+        }
+
+        if self.overlay.details.is_some() {
+            self.draw_message_details();
+        }
+        if self.update_popup_visible {
+            self.draw_update_popup();
+        }
+        if self.onboarding_open {
+            self.draw_onboarding_modal();
+        }
+
+        if self.close_modal_open {
+            self.draw_close_modal();
+        }
+        self.draw_extra_focus();
+        if self.active_tab == ActiveTab::Processes
+            && self.theme.high_contrast
+            && !self.any_overlay_open()
+            && !self.col_menu_open
+            && let Some((pid, created)) = state.selected_process
+            && let Some(hit) = self
+                .hit_regions
+                .iter()
+                .find(|h| h.action == UiAction::SelectProcess(pid, created))
+        {
+            self.focus_ring(hit.rect);
+        }
+    }
+}

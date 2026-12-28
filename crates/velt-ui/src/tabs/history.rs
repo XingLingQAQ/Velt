@@ -170,11 +170,7 @@ impl VeltUi {
             TextAlign::Left,
             &t.text_1,
         );
-        let back_w = if velt_core::i18n::current_lang() == velt_core::i18n::ResolvedLang::EnUs {
-            98.0
-        } else {
-            86.0
-        };
+        let back_w = if velt_core::i18n::is_en() { 98.0 } else { 86.0 };
         self.draw_outline_btn(
             Rect::new((px + pw - back_w).round(), right_r.y + 18.0, back_w, 26.0),
             velt_core::i18n::strings().ui_history.btn_back_overview,
@@ -221,7 +217,7 @@ impl VeltUi {
         self.clamp_list_scroll(viewport.h, self.list_scroll.content_h);
         let y0 = (right_r.y + 16.0 - self.list_scroll.offset).round();
 
-        // 1. Header: title + subtitle on left; [回到最新] + [24 小时 | 7 天] + ZoomOut + ZoomIn on right
+        // 1. Header: title + subtitle on left; [Latest] + [24 hours | 7 days] + ZoomOut + ZoomIn on right
         let btn_sz = 26.0;
         let ctrl_y = if narrow { y0 + 50.0 } else { y0 + 2.0 };
         let zoom_in_r = Rect::new((px + pw - btn_sz).round(), ctrl_y, btn_sz, btn_sz);
@@ -445,11 +441,7 @@ impl VeltUi {
         self.label_buf = tbuf;
 
         // Compact metric switcher pills (subtle, inside top-right of chart header if wide enough)
-        let m_w = if velt_core::i18n::current_lang() == velt_core::i18n::ResolvedLang::EnUs {
-            38.0
-        } else {
-            34.0
-        };
+        let m_w = if velt_core::i18n::is_en() { 38.0 } else { 34.0 };
         let m_track_w = m_w * 4.0 + 12.0;
         let m_track_r = Rect::new(
             (chart_r.x + chart_r.w - 220.0 - m_track_w - 8.0).max(chart_r.x + 14.0),
@@ -581,7 +573,7 @@ impl VeltUi {
             }
         }
 
-        // 3. Card 2: 30天 × 24小时系统负载热力图 (30 cols × 12 rows, 2h/cell, monochrome scale)
+        // 3. Card 2: 30-day x 24-hour system load heatmap (30 cols x 12 rows, 2h/cell, monochrome scale)
         let heatmap_y = chart_r.y + chart_r.h + 14.0;
         let heatmap_r = Rect::new(px, heatmap_y, pw, heatmap_card_h);
         widgets::draw_card_frame(&self.painter, heatmap_r, 10.0, t.panel, t.border);
@@ -747,7 +739,7 @@ impl VeltUi {
             &t.text_3,
         );
 
-        // 4. Card 3: 跨运行进程追踪 (Process Watch)
+        // 4. Card 3: cross-run process tracking (Process Watch)
         let watch_y = heatmap_r.y + heatmap_r.h + 14.0;
         let watch_r = Rect::new(px, watch_y, pw, watch_card_h);
         widgets::draw_card_frame(&self.painter, watch_r, 10.0, t.panel, t.border);
@@ -760,8 +752,8 @@ impl VeltUi {
             self.history_top_row_y = watch_r.y;
             let cols = ((pw + 8.0) / 98.0).floor().clamp(1.0, 5.0) as usize;
             let card_w = (pw - (cols - 1) as f32 * 8.0) / cols as f32;
-            for i in 0..5 {
-                self.history_top_rects[i] = Rect::new(
+            for (i, slot) in self.history_top_rects.iter_mut().enumerate() {
+                *slot = Rect::new(
                     px + (i % cols) as f32 * (card_w + 8.0),
                     watch_r.y + 42.0 + (i / cols) as f32 * 20.0,
                     card_w,
@@ -1319,7 +1311,7 @@ impl VeltUi {
         self.watch_hscroll.draw(&self.painter, t);
 
         let his = &velt_core::i18n::strings().ui_history;
-        let act_w = if velt_core::i18n::current_lang() == velt_core::i18n::ResolvedLang::EnUs {
+        let act_w = if velt_core::i18n::is_en() {
             106.0
         } else {
             82.0
@@ -1613,12 +1605,7 @@ impl VeltUi {
 
             if !selected {
                 let is_cmp = self.watch_compare_run == Some(idx);
-                let cmp_w =
-                    if velt_core::i18n::current_lang() == velt_core::i18n::ResolvedLang::EnUs {
-                        76.0
-                    } else {
-                        54.0
-                    };
+                let cmp_w = if velt_core::i18n::is_en() { 76.0 } else { 54.0 };
                 let cmp_btn = Rect::new(rr.x + rr.w - cmp_w - 8.0, rr.y + 6.0, cmp_w, 24.0);
                 self.draw_outline_btn(
                     cmp_btn,

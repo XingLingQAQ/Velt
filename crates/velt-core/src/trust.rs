@@ -1,3 +1,4 @@
+//! Authenticode signature and trust verification helpers for executable files.
 use std::ffi::c_void;
 use std::io::Read;
 

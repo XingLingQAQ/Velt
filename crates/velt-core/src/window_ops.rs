@@ -1,3 +1,4 @@
+//! Top-level window lookup, activation, and bounds helpers around Win32 window APIs.
 use windows::Win32::Foundation::{ERROR_NOT_FOUND, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,

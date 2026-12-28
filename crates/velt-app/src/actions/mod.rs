@@ -3,6 +3,8 @@
 mod hunter;
 mod memory;
 mod navigation;
+#[cfg(feature = "plus")]
+pub(crate) mod plus;
 mod process;
 mod services;
 mod settings;
@@ -60,6 +62,7 @@ pub(crate) fn dispatch(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Disp
         UiAction::ToggleMessageDetails
         | UiAction::SelectTab(..)
         | UiAction::SelectMetric(..)
+        | UiAction::SelectHeroMetric(..)
         | UiAction::TogglePerfCompact
         | UiAction::SelectNetAdapter(..)
         | UiAction::SelectGpu(..)
@@ -107,6 +110,8 @@ pub(crate) fn dispatch(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Disp
         | UiAction::ExecutePaletteIdx(..)
         | UiAction::FocusRuleInput
         | UiAction::FocusRuleMemory => navigation::handle(app, hwnd, action),
+        #[cfg(feature = "plus")]
+        UiAction::SetRunIdentity(..) => navigation::handle(app, hwnd, action),
         UiAction::ToggleLeakFilter
         | UiAction::RevealAnomaly(..)
         | UiAction::MuteAnomaly(..)
@@ -143,6 +148,15 @@ pub(crate) fn dispatch(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Disp
         | UiAction::CopyProcessNamePid(..)
         | UiAction::CopyProcessRowPid(..)
         | UiAction::SetEfficiencyModePid(..)
+        | UiAction::NeutralToggleChecked(..)
+        | UiAction::NeutralSetAllChecked(..)
+        | UiAction::NeutralClearChecked
+        | UiAction::NeutralBatchEfficiency
+        | UiAction::NeutralBatchEnd
+        | UiAction::NeutralToggleColumn(..)
+        | UiAction::NeutralClearFilters
+        | UiAction::NeutralOpenColumnsMenu
+        | UiAction::NeutralBackToLive
         | UiAction::EmptyWorkingSetPid(..)
         | UiAction::WriteMinidumpPid(..)
         | UiAction::AttachDebuggerPid(..)
@@ -160,6 +174,16 @@ pub(crate) fn dispatch(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Disp
         | UiAction::SetThemeDark(..)
         | UiAction::SetThemeFollowSystem
         | UiAction::SetAccentColor(..)
+        | UiAction::SetThemeId(..)
+        | UiAction::FluentToggleNav
+        | UiAction::FluentCloseOverlayNav
+        | UiAction::FluentServiceView(..)
+        | UiAction::FluentSelectService(..)
+        | UiAction::FluentPortsScope(..)
+        | UiAction::FluentPortsProto(..)
+        | UiAction::FluentSettingsCat(..)
+        | UiAction::FluentSettingsHome
+        | UiAction::NeutralSettingsCat(..)
         | UiAction::SetRowDensity(..)
         | UiAction::SetFontScalePct(..)
         | UiAction::SetLanguage(..)
@@ -209,6 +233,7 @@ pub(crate) fn dispatch(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Disp
         | UiAction::ToggleTaskbarDisplay
         | UiAction::ToggleTaskbarDisplayMetric(..)
         | UiAction::SetTaskbarDisplaySide(..)
+        | UiAction::SetTaskbarDisplayMonitor(..)
         | UiAction::ToggleTaskbarDisplayAutoHide
         | UiAction::SetWidgetNetSpeedOrder(..)
         | UiAction::SetWidgetDensity(..)
@@ -279,6 +304,7 @@ pub(crate) fn dispatch(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Disp
         | UiAction::ConfirmLogoffSession(..)
         | UiAction::ToggleService(..)
         | UiAction::RestartService(..)
+        | UiAction::SetServiceFilter(..)
         | UiAction::CopyServiceName(..)
         | UiAction::CopyServiceRow(..)
         | UiAction::RequestDeleteService(..)
@@ -306,6 +332,37 @@ pub(crate) fn dispatch(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Disp
         | UiAction::CleanSystemMemory
         | UiAction::SetAutoCleanThreshold(..)
         | UiAction::SetAutoCleanInterval(..) => memory::handle(app, hwnd, action),
+        #[cfg(feature = "plus")]
+        UiAction::PlusSelectSection(..)
+        | UiAction::PlusToggleEtw
+        | UiAction::PlusRefreshEtw
+        | UiAction::PlusToggleEtwFlag(..)
+        | UiAction::PlusSelectEtwView(..)
+        | UiAction::PlusSelectAuditView(..)
+        | UiAction::PlusSelectDriverFilter(..)
+        | UiAction::PlusRefreshAudit
+        | UiAction::PlusRefreshSensors
+        | UiAction::PlusToggleAwayEngine
+        | UiAction::PlusSetAwayThreshold(..)
+        | UiAction::PlusSelectWebhookPreset(..)
+        | UiAction::PlusFocusWebhookUrl
+        | UiAction::PlusTestWebhook
+        | UiAction::PlusSelectRuleKind(..)
+        | UiAction::PlusFocusRuleTarget
+        | UiAction::PlusSelectPostAction(..)
+        | UiAction::PlusAddAlertRule
+        | UiAction::PlusToggleAlertRule(..)
+        | UiAction::PlusRemoveAlertRule(..)
+        | UiAction::PlusForceCloseHandle(..)
+        | UiAction::PlusToggleProcessPrivilege(..)
+        | UiAction::PlusInstallService
+        | UiAction::PlusUninstallService
+        | UiAction::PlusInstallPawnIo
+        | UiAction::PlusUninstallPawnIo
+        | UiAction::PlusArmForceClose(..)
+        | UiAction::PlusCancelForceClose
+        | UiAction::PlusNotifyWhenDone
+        | UiAction::PlusMemoryListCommand(..) => plus::handle(app, hwnd, action),
     };
     handled.unwrap_or_else(|| {
         if let Some(ui) = &mut app.ui {

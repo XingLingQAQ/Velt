@@ -1,3 +1,4 @@
+//! LZMS payload compression/decompression helpers for the installer payload.
 use std::ffi::c_void;
 
 const COMPRESS_ALGORITHM_LZMS: u32 = 5;

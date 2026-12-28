@@ -1,4 +1,4 @@
-//! First-run 3-step minimalist onboarding wizard modal.
+//! First-run minimalist onboarding wizard modal (3 steps, plus an optional Velt+ step).
 //!
 //! Zero heap allocation in steady state: all copy comes from static i18n tables
 //! and all state fields on `VeltUi` are `Copy`.
@@ -6,10 +6,13 @@
 use super::*;
 use velt_core::i18n::{Language, SUPPORTED_LANGUAGES};
 
+#[cfg(not(feature = "plus"))]
 pub const ONBOARDING_STEP_COUNT: u8 = 3;
+#[cfg(feature = "plus")]
+pub const ONBOARDING_STEP_COUNT: u8 = 4;
 
 impl VeltUi {
-    /// Opens the 3-step onboarding modal at Step 1.
+    /// Opens the onboarding modal at Step 1.
     pub fn open_onboarding(&mut self) {
         self.context_menu.open = false;
         self.col_menu_open = false;
@@ -52,7 +55,7 @@ impl VeltUi {
         }
     }
 
-    /// Moves back one onboarding step when on Step 2 or Step 3.
+    /// Moves back one onboarding step when on a later step.
     pub fn onboarding_prev_step(&mut self) {
         if self.onboarding_step > 0 {
             self.onboarding_step -= 1;
@@ -64,6 +67,8 @@ impl VeltUi {
         match self.onboarding_step {
             0 => 1 + SUPPORTED_LANGUAGES.len() + 3 + 2,
             1 => 2 + 3 + 1 + 3,
+            #[cfg(feature = "plus")]
+            3 => 5,
             _ => 1 + 1 + 3 + 3,
         }
     }
@@ -98,6 +103,15 @@ impl VeltUi {
                 6 => A::SkipOnboarding,
                 7 => A::OnboardingPrevStep,
                 8 => A::OnboardingNextStep,
+                _ => A::None,
+            },
+            #[cfg(feature = "plus")]
+            3 => match i {
+                0 => A::PlusInstallService,
+                1 => A::PlusInstallPawnIo,
+                2 => A::SkipOnboarding,
+                3 => A::OnboardingPrevStep,
+                4 => A::CompleteOnboarding,
                 _ => A::None,
             },
             _ => match i {
@@ -149,9 +163,47 @@ impl VeltUi {
         );
 
         let (step_title, step_subtitle, step_indicator) = match self.onboarding_step {
-            0 => (ob.step1_title, ob.step1_subtitle, ob.step_indicator_1),
-            1 => (ob.step2_title, ob.step2_subtitle, ob.step_indicator_2),
-            _ => (ob.step3_title, ob.step3_subtitle, ob.step_indicator_3),
+            0 => (
+                ob.step1_title,
+                ob.step1_subtitle,
+                if cfg!(feature = "plus") {
+                    "1 / 4"
+                } else {
+                    ob.step_indicator_1
+                },
+            ),
+            1 => (
+                ob.step2_title,
+                ob.step2_subtitle,
+                if cfg!(feature = "plus") {
+                    "2 / 4"
+                } else {
+                    ob.step_indicator_2
+                },
+            ),
+            #[cfg(feature = "plus")]
+            3 => (
+                if velt_core::i18n::is_en() {
+                    "Drivers & Privileged Service"
+                } else {
+                    "驱动与提权服务"
+                },
+                if velt_core::i18n::is_en() {
+                    "Optional PawnIO sensor driver and VeltService for UAC-free privileged actions."
+                } else {
+                    "可选安装 PawnIO 传感器驱动与 VeltService 后台提权服务，可随时跳过稍后在设置中安装。"
+                },
+                "4 / 4",
+            ),
+            _ => (
+                ob.step3_title,
+                ob.step3_subtitle,
+                if cfg!(feature = "plus") {
+                    "3 / 4"
+                } else {
+                    ob.step_indicator_3
+                },
+            ),
         };
 
         self.painter.draw_text(
@@ -177,6 +229,8 @@ impl VeltUi {
         match self.onboarding_step {
             0 => self.draw_onboarding_step_1(inner_x, content_top, inner_w),
             1 => self.draw_onboarding_step_2(inner_x, content_top, inner_w),
+            #[cfg(feature = "plus")]
+            3 => self.draw_onboarding_step_plus(inner_x, content_top, inner_w),
             _ => self.draw_onboarding_step_3(inner_x, content_top, inner_w),
         }
 
@@ -209,12 +263,14 @@ impl VeltUi {
             FontStyle::Small,
         );
 
-        // Center: 3-dot progress bar + step indicator
+        // Center: progress dots + step indicator (3 standard steps, 4 with Velt+).
         let dot_h = 6.0;
         let active_w = 20.0;
         let idle_w = 6.0;
         let dot_gap = 6.0;
-        let dots_total_w = active_w + idle_w * 2.0 + dot_gap * 2.0;
+        let dots_total_w = active_w
+            + idle_w * (ONBOARDING_STEP_COUNT as f32 - 1.0)
+            + dot_gap * (ONBOARDING_STEP_COUNT as f32 - 1.0);
         let text_w = 34.0;
         let group_w = dots_total_w + 10.0 + text_w;
         let mut dx = card.x + (card.w - group_w) * 0.5;
@@ -517,6 +573,143 @@ impl VeltUi {
         );
     }
 
+    #[cfg(feature = "plus")]
+    fn draw_onboarding_step_plus(&mut self, x: f32, y: f32, w: f32) {
+        let t = self.theme;
+        let en = velt_core::i18n::is_en();
+        let row_h = 76.0;
+        let shell = Rect::new(x, y, w, row_h * 3.0);
+        self.draw_onboarding_card_shell(shell);
+
+        let svc_ok = self.plus.service_status.privileged_pipe_ok
+            || self.plus.service_status.readonly_pipe_ok;
+        let svc_busy = self.plus.service_busy;
+        let svc_desc = if svc_ok {
+            if en {
+                "Connected: handles privileged launch, handle close, ETW and deep cleaning without UAC prompts."
+            } else {
+                "已连接：免 UAC 弹窗执行 SYSTEM 启动、句柄强关、ETW 诊断与深度清理。"
+            }
+        } else if en {
+            "Install the LocalSystem helper for UAC-free privileged actions."
+        } else {
+            "安装后台提权服务，免 UAC 弹窗执行句柄强关、ETW 诊断与深度清理。"
+        };
+        let c1 = self.draw_onboarding_row(
+            shell.x,
+            shell.y,
+            shell.w,
+            row_h,
+            false,
+            if en {
+                "VeltService"
+            } else {
+                "VeltService 后台提权服务"
+            },
+            svc_desc,
+            None,
+            (118.0, 30.0),
+        );
+        let svc_lbl = if svc_busy {
+            if en { "Working..." } else { "处理中…" }
+        } else if svc_ok {
+            if en { "Reinstall" } else { "重新安装" }
+        } else if en {
+            "Install"
+        } else {
+            "一键安装"
+        };
+        if svc_busy {
+            self.painter.fill_rounded_rect(c1, 7.0, &t.subtle);
+            self.painter
+                .draw_text(svc_lbl, c1, FontStyle::Small, TextAlign::Center, &t.text_3);
+        } else {
+            self.draw_primary_btn_inner(c1, svc_lbl, UiAction::PlusInstallService, true, 1.0);
+        }
+
+        let p_installed = self
+            .plus
+            .pawnio_status
+            .as_ref()
+            .is_some_and(|p| p.installed);
+        let p_busy = self.plus.pawnio_busy;
+        let p_desc = if p_installed {
+            if en {
+                "Installed & verified: PawnIO driver status detected. GPU sensors use NVML / ADL2 / IGCL; CPU/motherboard modules are not bundled."
+            } else {
+                "已安装并通过验证：已检测到 PawnIO 驱动状态。GPU 传感器由 NVML / ADL2 / IGCL 提供，当前未内置 CPU/主板传感器模块。"
+            }
+        } else if en {
+            "Optional official signed driver (SHA-256 verified) for low-level sensor driver status detection; CPU/motherboard modules are not bundled."
+        } else {
+            "可选官方签名驱动（自动 SHA-256 校验），用于底层传感器驱动状态检测；当前未内置 CPU/主板传感器模块。"
+        };
+        let c2 = self.draw_onboarding_row(
+            shell.x,
+            shell.y + row_h,
+            shell.w,
+            row_h,
+            true,
+            if en {
+                "PawnIO hardware driver"
+            } else {
+                "PawnIO 硬件传感器驱动"
+            },
+            p_desc,
+            None,
+            (118.0, 30.0),
+        );
+        let p_lbl = if p_busy {
+            if en { "Installing..." } else { "安装中…" }
+        } else if p_installed {
+            if en { "Reinstall" } else { "重新安装" }
+        } else if en {
+            "Install"
+        } else {
+            "一键安装"
+        };
+        if p_busy {
+            self.painter.fill_rounded_rect(c2, 7.0, &t.subtle);
+            self.painter
+                .draw_text(p_lbl, c2, FontStyle::Small, TextAlign::Center, &t.text_3);
+        } else {
+            self.draw_primary_btn_inner(c2, p_lbl, UiAction::PlusInstallPawnIo, true, 1.0);
+        }
+
+        let skip_r = self.draw_onboarding_row(
+            shell.x,
+            shell.y + row_h * 2.0,
+            shell.w,
+            row_h,
+            true,
+            if en {
+                "Not now"
+            } else {
+                "暂不安装"
+            },
+            if en {
+                "You can install or remove both components anytime in Settings → System."
+            } else {
+                "可随时在「设置 → 系统与权限」中安装或卸载，不会强制弹窗。"
+            },
+            Some(if en {
+                "Security: PawnIO setup is verified by SHA-256 before execution."
+            } else {
+                "安全说明：PawnIO 安装包在执行前会进行 SHA-256 校验；VeltService 仅通过本地命名管道通信。"
+            }),
+            (138.0, 30.0),
+        );
+        self.draw_outline_btn_inner(
+            skip_r,
+            if en { "Skip for now" } else { "稍后安装" },
+            false,
+            false,
+            UiAction::SkipOnboarding,
+            true,
+            1.0,
+            FontStyle::Small,
+        );
+    }
     fn draw_onboarding_card_shell(&self, rect: Rect) {
         let t = self.theme;
         let fill = if t.mode == ThemeMode::Dark {
@@ -683,6 +876,21 @@ mod tests {
         assert_eq!(ui.onboarding_step, 1);
         assert!(!ui.onboarding_next_step());
         assert_eq!(ui.onboarding_step, 2);
+
+        // Plus adds a fourth onboarding step for drivers & privileged service.
+        #[cfg(feature = "plus")]
+        if ONBOARDING_STEP_COUNT == 4 {
+            assert!(!ui.onboarding_next_step());
+            assert_eq!(ui.onboarding_step, 3);
+            assert_eq!(ui.onboarding_stop_count(), 5);
+            assert_eq!(ui.onboarding_stop_action(0), UiAction::PlusInstallService);
+            assert_eq!(ui.onboarding_stop_action(1), UiAction::PlusInstallPawnIo);
+            assert_eq!(ui.onboarding_stop_action(2), UiAction::SkipOnboarding);
+            ui.onboarding_prev_step();
+            assert_eq!(ui.onboarding_step, 2);
+            assert!(!ui.onboarding_next_step());
+            assert_eq!(ui.onboarding_step, 3);
+        }
 
         // Next on final step completes and closes onboarding.
         assert!(ui.onboarding_next_step());

@@ -1,3 +1,4 @@
+//! Regression tests for process collection, identity, and control helpers.
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::windows::process::CommandExt;
 use std::process::{Child, Command, Stdio};

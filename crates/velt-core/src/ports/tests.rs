@@ -1,3 +1,4 @@
+//! Regression tests for TCP/UDP port enumeration parsing and ownership lookup.
 use std::net::{TcpListener, UdpSocket};
 
 use crate::SystemCollector;

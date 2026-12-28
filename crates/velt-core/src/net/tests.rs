@@ -1,3 +1,4 @@
+//! Regression tests for network connection and adapter collection helpers.
 use windows::Win32::NetworkManagement::Ndis::{
     IfOperStatusDormant, IfOperStatusDown, IfOperStatusLowerLayerDown, IfOperStatusNotPresent,
     IfOperStatusTesting, IfOperStatusUnknown,

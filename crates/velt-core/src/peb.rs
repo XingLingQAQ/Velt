@@ -1,3 +1,4 @@
+//! Process environment block inspection helpers for command line and privilege probing.
 use std::ffi::c_void;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 

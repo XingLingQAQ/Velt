@@ -1,3 +1,4 @@
+//! Installer paths, product metadata, and command-line configuration types.
 use std::path::{Path, PathBuf};
 
 pub const APP_NAME: &str = "Velt";

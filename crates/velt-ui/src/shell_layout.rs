@@ -1,6 +1,6 @@
-//! Fixed 3-pane shell layout (sidebar + stacked header/body) matching Taffy's
-//! Flexbox solver and cumulative pixel rounding without pulling `taffy` into
-//! the runtime binary.
+//! Borderless topbar + full-width body shell layout matching Taffy's Flexbox
+//! solver and cumulative pixel rounding without pulling `taffy` into the
+//! runtime binary.
 
 use crate::painter::Rect;
 use crate::{HEADER_H, SIDEBAR_W};
@@ -32,7 +32,6 @@ impl ShellLayout {
 pub(crate) struct SidebarNav {
     pub(crate) headings: bool,
     pub(crate) divider: f32,
-    pub(crate) version_divider: f32,
     top: f32,
     step: f32,
 }
@@ -51,7 +50,6 @@ impl SidebarNav {
         Self {
             headings,
             divider,
-            version_divider: bottom - 30.5,
             top,
             step,
         }
@@ -73,19 +71,12 @@ impl SidebarNav {
         };
         Rect::new(10.0, y, SIDEBAR_W - 20.0, h)
     }
-
-    pub(crate) fn version(self) -> Rect {
-        Rect::new(18.0, self.version_divider + 4.5, SIDEBAR_W - 76.0, 22.0)
-    }
-
-    pub(crate) fn architecture(self) -> Rect {
-        Rect::new(SIDEBAR_W - 56.0, self.version().y, 38.0, self.version().h)
-    }
 }
 
 /// Reserve the complete action column first, including inter-button spacing.
 /// Apply the persisted widths as preferences, not hard minima. Restoring a
 /// wide window therefore restores a user's widths without clipped row hits.
+#[cfg(test)]
 pub(crate) fn table_columns<const N: usize>(
     available: f32,
     desired: [f32; N],

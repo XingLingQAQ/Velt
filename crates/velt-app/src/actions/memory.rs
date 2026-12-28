@@ -1,3 +1,4 @@
+//! Application action handlers for memory cleaning, history ranges, and watch entries.
 use velt_core::{
     MemoryCleanMode, MemoryCleanTargets, ONE_DAY_SECS, SEVEN_DAYS_SECS, now_unix_secs,
 };
@@ -76,6 +77,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         UiAction::CleanMemoryCustom => {
             if let Some(targets) = app.ui.as_ref().map(|u| u.mem_targets) {
                 app.run_memory_clean_targets(targets);
+                app.ensure_animating(hwnd);
             }
         }
         UiAction::SetMemoryCleanMode(deep) => {
@@ -92,6 +94,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 MemoryCleanMode::Gentle
             };
             app.run_memory_clean(mode);
+            app.ensure_animating(hwnd);
         }
         UiAction::SetAutoCleanThreshold(val) => {
             {

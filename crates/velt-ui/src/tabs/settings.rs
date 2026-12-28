@@ -7,9 +7,9 @@ use std::fmt::Write as _;
 
 use crate::painter::{FontStyle, Rect, TextAlign};
 use crate::pill::{
-    PillDisplayConfig, PillMetrics, PillStyle, draw_floating_pill_widget, pill_dimensions,
+    PillDisplayConfig, PillMetrics, PillStyle, draw_floating_pill_widget, pill_dimensions_for_theme,
 };
-use crate::theme::{AccentColor, Theme, ThemeMode};
+use crate::theme::{Theme, ThemeMode};
 use crate::*;
 use velt_core::{
     ByteUnit, CloseBehavior, FLOATING_SUPPORTED_METRICS, NetSpeedOrder, PillDoubleClickAction,
@@ -62,6 +62,23 @@ pub(crate) const fn net_speed_order_badge(order: NetSpeedOrder) -> &'static str 
 }
 
 pub(crate) const SETTINGS_CATEGORY_COUNT: usize = 6;
+/// Index of the Appearance settings category.
+#[cfg(feature = "theme-neutral")]
+pub(crate) const SETTINGS_CAT_APPEARANCE: usize = 0;
+/// Index of the Floating pill settings category.
+#[cfg(feature = "theme-neutral")]
+pub(crate) const SETTINGS_CAT_FLOATING_PILL: usize = 1;
+/// Index of the Taskbar & tray settings category.
+#[cfg(feature = "theme-neutral")]
+pub(crate) const SETTINGS_CAT_TASKBAR_TRAY: usize = 2;
+/// Index of the Monitoring settings category (contains process rules).
+pub(crate) const SETTINGS_CAT_MONITORING: usize = 3;
+/// Index of the Hotkeys settings category.
+#[cfg(feature = "theme-neutral")]
+pub(crate) const SETTINGS_CAT_HOTKEYS: usize = 4;
+/// Index of the System settings category.
+#[cfg(feature = "theme-neutral")]
+pub(crate) const SETTINGS_CAT_SYSTEM: usize = 5;
 
 pub(crate) fn settings_categories() -> [&'static str; SETTINGS_CATEGORY_COUNT] {
     let s = &velt_core::i18n::strings().ui_settings;
@@ -90,7 +107,6 @@ fn settings_category_subtitles() -> [&'static str; SETTINGS_CATEGORY_COUNT] {
 pub(crate) fn elevate_label() -> &'static str {
     velt_core::i18n::strings().ui_settings.elevate_label
 }
-const SIDEBAR_W: f32 = 196.0;
 const GROUP_GAP: f32 = 22.0;
 const CARD_RADIUS: f32 = 10.0;
 const ROW_PAD_X: f32 = 16.0;
@@ -115,22 +131,42 @@ const fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
 
 impl VeltUi {
     #[inline(never)]
+    /// Neutral theme host: draws one settings category's groups into `page`
+    /// (reusing the full paper Settings group implementation, restyled by the
+    /// neutral theme tokens).
+    #[cfg(feature = "theme-neutral")]
+    pub(crate) fn draw_neutral_settings_groups(
+        &mut self,
+        cat: usize,
+        page: &mut Rect,
+        state: &AppState,
+    ) {
+        match cat.min(SETTINGS_CATEGORY_COUNT - 1) {
+            SETTINGS_CAT_APPEARANCE => self.draw_appearance_page(page),
+            SETTINGS_CAT_FLOATING_PILL => self.draw_floating_pill_page(page, state),
+            SETTINGS_CAT_TASKBAR_TRAY => self.draw_taskbar_tray_page(page, state),
+            SETTINGS_CAT_MONITORING => self.draw_monitoring_page(page),
+            SETTINGS_CAT_HOTKEYS => self.draw_hotkeys_interaction_page(page),
+            SETTINGS_CAT_SYSTEM => self.draw_system_config_page(page, state),
+            _ => self.draw_system_config_page(page, state),
+        }
+    }
+
+    #[cfg(feature = "theme-neutral")]
+    pub(crate) fn draw_neutral_settings_search(&mut self, page: &mut Rect, state: &AppState) {
+        self.draw_settings_search_results(page, state);
+    }
+
     pub(crate) fn draw_settings_tab(&mut self, r: Rect, state: &AppState) {
         let t = self.theme;
         let ss = &velt_core::i18n::strings().ui_settings;
         let active = self.settings_category.min(SETTINGS_CATEGORY_COUNT - 1);
-        let wide = r.w >= 720.0;
 
-        let content_area = if wide {
-            let side = Rect::new(r.x, r.y, SIDEBAR_W, r.h);
-            self.draw_settings_sidebar(side, active);
-            Rect::new(r.x + SIDEBAR_W, r.y, (r.w - SIDEBAR_W).max(1.0), r.h)
-        } else {
-            let strip_h = 74.0;
-            let strip = Rect::new(r.x, r.y, r.w, strip_h);
-            self.draw_settings_compact_nav(strip, active);
-            Rect::new(r.x, r.y + strip_h, r.w, (r.h - strip_h).max(1.0))
-        };
+        // Zero old left sidebar: full-width Sky header + horizontal 6-category Glider strip + Horizon curve.
+        let hdr_h = if r.w >= 620.0 { 104.0 } else { 98.0 };
+        let hdr_r = Rect::new(r.x, r.y, r.w, hdr_h);
+        self.draw_settings_sky_header(hdr_r, active, state);
+        let content_area = Rect::new(r.x, r.y + hdr_h, r.w, (r.h - hdr_h).max(1.0));
 
         self.painter.fill_rect(content_area, &t.surface);
         // Keep recovery actions outside the scrolling viewport and its hit clipping.
@@ -200,7 +236,8 @@ impl VeltUi {
         let dbl_start = self.dbl_regions.len();
         let rclick_start = self.rclick_regions.len();
         let input_start = self.text_input_rects.len();
-        let reveal_rules = std::mem::take(&mut self.settings_reveal_rules) && active == 3;
+        let reveal_rules =
+            std::mem::take(&mut self.settings_reveal_rules) && active == SETTINGS_CAT_MONITORING;
         let clip = self.painter.push_clip(viewport);
 
         for pass in 0..2 {
@@ -305,35 +342,41 @@ impl VeltUi {
         }
     }
 
-    fn draw_settings_sidebar(&mut self, side: Rect, active: usize) {
+    fn draw_settings_sky_header(&mut self, hdr: Rect, active: usize, state: &AppState) {
         let t = self.theme;
-        let bg = if t.mode == ThemeMode::Dark {
-            t.sidebar
-        } else {
-            rgb(0xFA, 0xFB, 0xFC)
-        };
-        self.painter.fill_rect(side, &bg);
-        self.painter.draw_line(
-            side.x + side.w - 0.5,
-            side.y,
-            side.x + side.w - 0.5,
-            side.y + side.h,
-            1.0,
-            &t.border,
+        let ss = &velt_core::i18n::strings().ui_settings;
+        let nav = &velt_core::i18n::strings().ui_nav;
+        self.painter.fill_vertical_gradient(hdr, &t.sky_top, &t.sky);
+
+        let pad_x = if hdr.w >= 720.0 { 24.0 } else { 12.0 };
+        let search_w = (hdr.w * 0.36).clamp(150.0, 260.0);
+        let title_w = (hdr.w - pad_x * 2.0 - search_w - 14.0).max(60.0);
+
+        // Row 1: Editorial Headline + inline search input
+        self.painter.draw_text(
+            nav.tab_settings,
+            Rect::new(hdr.x + pad_x, hdr.y + 8.0, title_w, 30.0),
+            FontStyle::Headline,
+            TextAlign::Left,
+            &t.text_1,
         );
 
-        let ss = &velt_core::i18n::strings().ui_settings;
-        // Search box at top of left sidebar
-        let search_r = Rect::new(side.x + 12.0, side.y + 14.0, side.w - 24.0, 30.0);
+        let search_r = Rect::new(
+            hdr.x + hdr.w - pad_x - search_w,
+            hdr.y + 10.0,
+            search_w,
+            28.0,
+        );
         let search_focused = self.is_input_focused(FocusedInput::SettingsSearch);
         let query = std::mem::take(&mut self.settings_search);
         self.draw_text_input(TextInputSpec {
             rect: search_r,
+            input: InputSlot::SettingsSearch,
             text: &query,
             placeholder: ss.search_placeholder,
             font: FontStyle::Small,
             radius: 7.0,
-            bg: t.panel,
+            bg: t.raised,
             border: if search_focused { t.ink } else { t.border },
             pad_left: 26.0,
             pad_right: if query.is_empty() { 10.0 } else { 24.0 },
@@ -346,7 +389,6 @@ impl VeltUi {
                 true,
             )),
         });
-        // Draw small magnifying glass icon inside search box
         let cx = search_r.x + 12.5;
         let cy = search_r.y + search_r.h * 0.5 - 0.5;
         self.painter.stroke_circle(cx, cy, 4.0, 1.2, &t.text_3);
@@ -354,104 +396,15 @@ impl VeltUi {
             .draw_line(cx + 2.8, cy + 2.8, cx + 5.5, cy + 5.5, 1.2, &t.text_3);
         self.settings_search = query;
 
-        // 6 navigation items
-        let mut ny = search_r.y + search_r.h + 14.0;
+        // Row 2: Horizontal 6-category Glider strip
         let searching = !self.settings_search.trim().is_empty();
-        for (idx, label) in settings_categories().iter().enumerate() {
-            let item_r = Rect::new(side.x + 10.0, ny, side.w - 20.0, 34.0);
-            let is_active = !searching && idx == active;
-            let hovered =
-                !self.any_overlay_open() && item_r.contains(self.hover_pos.0, self.hover_pos.1);
-
-            if is_active {
-                let active_bg = if t.mode == ThemeMode::Dark {
-                    t.nav_active
-                } else {
-                    rgb(0xEF, 0xF1, 0xF4)
-                };
-                self.painter.fill_rounded_rect(item_r, 8.0, &active_bg);
-                self.painter
-                    .stroke_rounded_rect(item_r, 8.0, 1.0, &t.border);
-            } else if hovered {
-                self.painter.fill_rounded_rect(item_r, 8.0, &t.hover);
-            }
-
-            let icon_color = if is_active { t.text_1 } else { t.text_2 };
-            let icon_r = Rect::new(item_r.x + 10.0, item_r.y + 9.0, 16.0, 16.0);
-            self.draw_settings_nav_icon(idx, icon_r, &icon_color);
-
-            let badge_w = if idx == 1 && self.floating_pill_enabled {
-                34.0
-            } else {
-                0.0
-            };
-            self.painter.draw_text(
-                label,
-                Rect::new(
-                    item_r.x + 32.0,
-                    item_r.y,
-                    item_r.w - 38.0 - badge_w,
-                    item_r.h,
-                ),
-                if is_active {
-                    FontStyle::BodyMedium
-                } else {
-                    FontStyle::Body
-                },
-                TextAlign::Left,
-                if is_active { &t.text_1 } else { &t.text_2 },
-            );
-
-            if idx == 1 && self.floating_pill_enabled {
-                let badge = Rect::new(item_r.x + item_r.w - 36.0, item_r.y + 8.0, 28.0, 18.0);
-                self.painter.fill_rounded_rect(badge, 4.0, &t.panel);
-                self.painter.stroke_rounded_rect(badge, 4.0, 1.0, &t.border);
-                self.painter.draw_text(
-                    ss.badge_on,
-                    badge,
-                    FontStyle::Small,
-                    TextAlign::Center,
-                    &t.text_2,
-                );
-            }
-
-            self.push_hit(item_r, UiAction::JumpSettingsSection(idx));
-            ny += 38.0;
-        }
-    }
-
-    fn draw_settings_compact_nav(&mut self, strip: Rect, active: usize) {
-        let t = self.theme;
-        let ss = &velt_core::i18n::strings().ui_settings;
-        self.painter.fill_rect(strip, &t.surface);
-        let search_r = Rect::new(strip.x + 12.0, strip.y + 6.0, strip.w - 24.0, 26.0);
-        let search_focused = self.is_input_focused(FocusedInput::SettingsSearch);
-        let query = std::mem::take(&mut self.settings_search);
-        self.draw_text_input(TextInputSpec {
-            rect: search_r,
-            text: &query,
-            placeholder: ss.search_placeholder,
-            font: FontStyle::Small,
-            radius: 6.0,
-            bg: t.panel,
-            border: if search_focused { t.ink } else { t.border },
-            pad_left: 10.0,
-            pad_right: if query.is_empty() { 10.0 } else { 22.0 },
-            focused: search_focused,
-            alpha: 1.0,
-            focus_action: Some(UiAction::FocusSettingsSearch),
-            clear_action: (!query.is_empty()).then_some((
-                UiAction::ClearSettingsSearch,
-                widgets::CloseBtnStyle::Ghost,
-                true,
-            )),
-        });
-        self.settings_search = query;
-
-        let tab_y = strip.y + 38.0;
-        let gap = 4.0;
-        let avail_w = (strip.w - 24.0 - gap * 5.0).max(60.0);
+        let tab_y = hdr.y + 46.0;
+        let tab_h = 32.0;
+        let gap = if hdr.w >= 680.0 { 6.0 } else { 4.0 };
+        let avail_w = (hdr.w - pad_x * 2.0 - gap * 5.0).max(60.0);
         let tab_w = (avail_w / 6.0).floor();
+
+        let full_labels = settings_categories();
         let short_labels = [
             ss.cat_short_appearance,
             ss.cat_short_pill,
@@ -460,34 +413,128 @@ impl VeltUi {
             ss.cat_short_hotkeys,
             ss.cat_short_system,
         ];
-        for (idx, label) in short_labels.iter().enumerate() {
-            let tr = Rect::new(
-                strip.x + 12.0 + idx as f32 * (tab_w + gap),
+        let widest = |labels: &[&str]| {
+            labels
+                .iter()
+                .map(|s| self.painter.measure_text_width(s, FontStyle::BodyMedium))
+                .fold(0.0_f32, f32::max)
+        };
+        let full = widest(&full_labels);
+        let use_full = full + 38.0 <= tab_w;
+        let show_icon = use_full || widest(&short_labels) + 38.0 <= tab_w;
+
+        if !searching {
+            let active_x = hdr.x + pad_x + active as f32 * (tab_w + gap);
+            self.settings_glider_target = (active_x, tab_w);
+            if self.settings_glider_x.is_none() {
+                self.settings_glider_x = Some(active_x);
+                self.settings_glider_w = Some(tab_w);
+            }
+            let gx = self.settings_glider_x.unwrap_or(active_x);
+            let gw = self.settings_glider_w.unwrap_or(tab_w);
+            let glider_r = Rect::new(gx, tab_y, gw, tab_h);
+            self.painter.draw_shadow_rounded_rect(glider_r, 8.0, 0.22);
+            self.painter.fill_rounded_rect(glider_r, 8.0, &t.raised);
+            self.painter
+                .stroke_rounded_rect(glider_r, 8.0, 1.0, &t.border);
+        }
+
+        for idx in 0..SETTINGS_CATEGORY_COUNT {
+            let item_r = Rect::new(
+                hdr.x + pad_x + idx as f32 * (tab_w + gap),
                 tab_y,
                 tab_w,
-                28.0,
+                tab_h,
             );
-            let is_active = idx == active;
-            if is_active {
-                self.painter.fill_rounded_rect(tr, 6.0, &t.nav_active);
-                self.painter.stroke_rounded_rect(tr, 6.0, 1.0, &t.border);
+            let is_active = !searching && idx == active;
+            let hovered =
+                !self.any_overlay_open() && item_r.contains(self.hover_pos.0, self.hover_pos.1);
+
+            if !is_active && hovered {
+                self.painter
+                    .fill_rounded_rect(item_r, 8.0, &fade_color(t.raised, 0.62));
             }
-            self.painter.draw_text(
-                label,
-                tr,
-                FontStyle::Small,
-                TextAlign::Center,
-                if is_active { &t.text_1 } else { &t.text_2 },
-            );
-            self.push_hit(tr, UiAction::JumpSettingsSection(idx));
+
+            let label = if use_full {
+                full_labels[idx]
+            } else {
+                short_labels[idx]
+            };
+
+            if show_icon {
+                let icon_color = if is_active { t.text_1 } else { t.text_2 };
+                let icon_r = Rect::new(item_r.x + 10.0, item_r.y + 8.0, 16.0, 16.0);
+                self.draw_settings_nav_icon(idx, icon_r, &icon_color);
+                let show_badge = idx == 1
+                    && self.floating_pill_enabled
+                    && self
+                        .painter
+                        .measure_text_width(label, FontStyle::BodyMedium)
+                        + 70.0
+                        <= tab_w;
+                let badge_w = if show_badge { 32.0 } else { 0.0 };
+                self.painter.draw_text(
+                    label,
+                    Rect::new(
+                        item_r.x + 30.0,
+                        item_r.y,
+                        (item_r.w - 36.0 - badge_w).max(20.0),
+                        item_r.h,
+                    ),
+                    if is_active {
+                        FontStyle::BodyMedium
+                    } else {
+                        FontStyle::Body
+                    },
+                    TextAlign::Left,
+                    if is_active { &t.text_1 } else { &t.text_2 },
+                );
+                if show_badge {
+                    let badge = Rect::new(item_r.x + item_r.w - 34.0, item_r.y + 7.0, 26.0, 18.0);
+                    self.painter.fill_rounded_rect(badge, 4.0, &t.panel);
+                    self.painter.stroke_rounded_rect(badge, 4.0, 1.0, &t.border);
+                    self.painter.draw_text(
+                        ss.badge_on,
+                        badge,
+                        FontStyle::Small,
+                        TextAlign::Center,
+                        &t.text_2,
+                    );
+                }
+            } else {
+                self.painter.draw_text(
+                    label,
+                    Rect::new(
+                        item_r.x + 4.0,
+                        item_r.y,
+                        (item_r.w - 8.0).max(16.0),
+                        item_r.h,
+                    ),
+                    if is_active {
+                        FontStyle::BodyMedium
+                    } else {
+                        FontStyle::Small
+                    },
+                    TextAlign::Center,
+                    if is_active { &t.text_1 } else { &t.text_2 },
+                );
+            }
+
+            self.push_hit(item_r, UiAction::JumpSettingsSection(idx));
         }
-        self.painter.draw_line(
-            strip.x,
-            strip.y + strip.h - 0.5,
-            strip.x + strip.w,
-            strip.y + strip.h - 0.5,
+
+        // Seamless living Horizon Curve carving into the Settings Sheet below.
+        let horizon_h = 22.0;
+        let horizon_r = Rect::new(hdr.x, hdr.y + hdr.h - horizon_h, hdr.w, horizon_h);
+        self.painter.draw_horizon_curve(
+            60,
+            self.horizon_morph_rev ^ state.view_rev,
+            horizon_r,
+            &self.horizon_curr,
             1.0,
-            &t.border,
+            t.surface,
+            t.ink,
+            fade_color(t.ink, 0.14),
         );
     }
 
@@ -605,9 +652,10 @@ impl VeltUi {
     fn draw_grouped_card_shell(&self, x: f32, y: f32, w: f32, h: f32) -> Rect {
         let t = self.theme;
         let card = Rect::new(x, y, w, h);
-        self.painter.fill_rounded_rect(card, CARD_RADIUS, &t.panel);
+        let radius = if self.is_neutral() { 12.0 } else { CARD_RADIUS };
+        self.painter.fill_rounded_rect(card, radius, &t.panel);
         self.painter
-            .stroke_rounded_rect(card, CARD_RADIUS, 1.0, &t.border);
+            .stroke_rounded_rect(card, radius, 1.0, &t.border);
         #[cfg(test)]
         self.settings_row_bounds.borrow_mut().push(card);
         card
@@ -731,7 +779,7 @@ impl VeltUi {
         }
     }
 
-    fn draw_checkmark(&self, cx: f32, cy: f32, color: &D2D1_COLOR_F) {
+    pub(crate) fn draw_checkmark(&self, cx: f32, cy: f32, color: &D2D1_COLOR_F) {
         self.painter
             .draw_line(cx - 4.0, cy, cx - 1.0, cy + 3.0, 1.6, color);
         self.painter
@@ -773,12 +821,6 @@ impl VeltUi {
             .search_matches("主题 浅色 深色 暗色 跟随系统 陶瓷 深碳 外观 theme light dark system")
         {
             self.draw_appearance_theme_group(page);
-            any = true;
-        }
-        if self.search_matches(
-            "强调色 配色 主题色 纯黑白 多色 电光蓝 翡翠绿 博朗朱橙 极光紫 自定义 hex accent color",
-        ) {
-            self.draw_appearance_accent_group(page);
             any = true;
         }
         if self.search_matches(
@@ -824,14 +866,35 @@ impl VeltUi {
     }
 
     // =========================================================================
-    // Page 0: 外观与排版 (Screenshot 1 + Follow System)
+    // Appearance and typography
     // =========================================================================
 
     fn draw_appearance_page(&mut self, page: &mut Rect) {
+        #[cfg(feature = "theme-switcher")]
+        self.draw_appearance_style_group(page);
         self.draw_appearance_language_group(page);
         self.draw_appearance_theme_group(page);
-        self.draw_appearance_accent_group(page);
         self.draw_appearance_typography_group(page);
+    }
+
+    /// Velt+ only: interface style picker (prototype `StylePicker` inside the
+    /// "Interface style" group). Hidden in single-theme builds via `cfg`.
+    #[cfg(feature = "theme-switcher")]
+    fn draw_appearance_style_group(&mut self, page: &mut Rect) {
+        use crate::themes::style_picker as sp;
+        self.draw_group_header(page, sp::group_title(), Some(sp::group_hint()));
+        #[cfg(test)]
+        {
+            let cw = sp::picker_width(page.w);
+            self.settings_row_bounds.borrow_mut().push(Rect::new(
+                page.x,
+                page.y,
+                cw,
+                sp::picker_height(page.w),
+            ));
+        }
+        let h = sp::draw(self, page.x, page.y, page.w);
+        page.y += h + GROUP_GAP;
     }
 
     fn draw_appearance_language_group(&mut self, page: &mut Rect) {
@@ -976,186 +1039,65 @@ impl VeltUi {
     }
 
     fn draw_theme_mini_preview(&self, pre: Rect, kind: u8) {
-        let light_bg = rgb(0xF6, 0xF7, 0xF9);
-        let light_panel = rgb(0xFF, 0xFF, 0xFF);
-        let light_line = rgb(0xE2, 0xE5, 0xEB);
-        let light_bar = rgb(0xD0, 0xD5, 0xDD);
-        let dark_bg = rgb(0x14, 0x15, 0x19);
-        let dark_panel = rgb(0x1E, 0x20, 0x26);
-        let dark_line = rgb(0x2E, 0x31, 0x3A);
-        let dark_bar = rgb(0x3F, 0x44, 0x51);
+        // Miniature Sky-to-Sheet Horizon curve preview matching Settings.tsx ThemeTile
+        const MINI_WAVE: [f32; 16] = [
+            0.28, 0.30, 0.32, 0.36, 0.48, 0.68, 0.72, 0.54, 0.38, 0.36, 0.44, 0.50, 0.46, 0.38,
+            0.34, 0.36,
+        ];
+        let light_sky_top = rgb(0xDB, 0xE4, 0xEB);
+        let light_sky = rgb(0xE9, 0xEF, 0xF3);
+        let light_sheet = rgb(0xFD, 0xFD, 0xFE);
+        let light_ink = rgb(0x1A, 0x20, 0x26);
+        let light_line = rgb(0xDC, 0xE2, 0xE8);
+
+        let dark_sky_top = rgb(0x0D, 0x11, 0x15);
+        let dark_sky = rgb(0x14, 0x19, 0x1F);
+        let dark_sheet = rgb(0x1D, 0x22, 0x29);
+        let dark_ink = rgb(0xF0, 0xF3, 0xF6);
+        let dark_line = rgb(0x2A, 0x31, 0x3B);
         let accent = self.theme.accent;
+
+        let draw_mini_horizon = |slot: usize,
+                                 clip_r: Rect,
+                                 sky_top: D2D1_COLOR_F,
+                                 sky: D2D1_COLOR_F,
+                                 sheet: D2D1_COLOR_F,
+                                 ink: D2D1_COLOR_F| {
+            let _clip = self.painter.push_clip(clip_r);
+            self.painter.fill_vertical_gradient(pre, &sky_top, &sky);
+            let curve_r = Rect::new(pre.x, pre.y + 10.0, pre.w, pre.h - 10.0);
+            self.painter.draw_horizon_curve(
+                slot,
+                1,
+                curve_r,
+                &MINI_WAVE,
+                1.0,
+                sheet,
+                ink,
+                fade_color(ink, 0.14),
+            );
+            // Signature peak dot at ~40% across the ridge
+            let peak_x = pre.x + pre.w * 0.40;
+            let peak_y = pre.y + pre.h * 0.34;
+            self.painter.fill_circle(peak_x, peak_y, 5.0, &sheet);
+            self.painter.fill_circle(peak_x, peak_y, 3.2, &accent);
+        };
 
         match kind {
             0 => {
-                // Light wireframe
-                self.painter.fill_rounded_rect(pre, 6.0, &light_bg);
-                self.painter.stroke_rounded_rect(pre, 6.0, 1.0, &light_line);
-                self.painter.fill_rounded_rect(
-                    Rect::new(pre.x + 6.0, pre.y + 8.0, 22.0, pre.h - 16.0),
-                    3.0,
-                    &light_panel,
-                );
-                self.painter.fill_rounded_rect(
-                    Rect::new(pre.x + 34.0, pre.y + 8.0, pre.w - 42.0, 22.0),
-                    3.0,
-                    &light_panel,
-                );
-                self.painter.fill_rounded_rect(
-                    Rect::new(pre.x + 34.0, pre.y + 36.0, pre.w - 42.0, 28.0),
-                    3.0,
-                    &light_panel,
-                );
-                self.painter.fill_rounded_rect(
-                    Rect::new(
-                        pre.x + 40.0,
-                        pre.y + 15.0,
-                        (pre.w - 64.0).max(16.0) * 0.55,
-                        5.0,
-                    ),
-                    2.5,
-                    &accent,
-                );
-                self.painter.fill_rounded_rect(
-                    Rect::new(
-                        pre.x + 40.0,
-                        pre.y + 44.0,
-                        (pre.w - 64.0).max(16.0) * 0.75,
-                        4.0,
-                    ),
-                    2.0,
-                    &light_bar,
-                );
-                self.painter.fill_rounded_rect(
-                    Rect::new(
-                        pre.x + 40.0,
-                        pre.y + 52.0,
-                        (pre.w - 64.0).max(16.0) * 0.45,
-                        4.0,
-                    ),
-                    2.0,
-                    &light_bar,
-                );
+                draw_mini_horizon(55, pre, light_sky_top, light_sky, light_sheet, light_ink);
+                self.painter.stroke_rounded_rect(pre, 8.0, 1.0, &light_line);
             }
             1 => {
-                // Dark wireframe
-                self.painter.fill_rounded_rect(pre, 6.0, &dark_bg);
-                self.painter.stroke_rounded_rect(pre, 6.0, 1.0, &dark_line);
-                self.painter.fill_rounded_rect(
-                    Rect::new(pre.x + 6.0, pre.y + 8.0, 22.0, pre.h - 16.0),
-                    3.0,
-                    &dark_panel,
-                );
-                self.painter.fill_rounded_rect(
-                    Rect::new(pre.x + 34.0, pre.y + 8.0, pre.w - 42.0, 22.0),
-                    3.0,
-                    &dark_panel,
-                );
-                self.painter.fill_rounded_rect(
-                    Rect::new(pre.x + 34.0, pre.y + 36.0, pre.w - 42.0, 28.0),
-                    3.0,
-                    &dark_panel,
-                );
-                self.painter.fill_rounded_rect(
-                    Rect::new(
-                        pre.x + 40.0,
-                        pre.y + 15.0,
-                        (pre.w - 64.0).max(16.0) * 0.55,
-                        5.0,
-                    ),
-                    2.5,
-                    &accent,
-                );
-                self.painter.fill_rounded_rect(
-                    Rect::new(
-                        pre.x + 40.0,
-                        pre.y + 44.0,
-                        (pre.w - 64.0).max(16.0) * 0.75,
-                        4.0,
-                    ),
-                    2.0,
-                    &dark_bar,
-                );
-                self.painter.fill_rounded_rect(
-                    Rect::new(
-                        pre.x + 40.0,
-                        pre.y + 52.0,
-                        (pre.w - 64.0).max(16.0) * 0.45,
-                        4.0,
-                    ),
-                    2.0,
-                    &dark_bar,
-                );
+                draw_mini_horizon(56, pre, dark_sky_top, dark_sky, dark_sheet, dark_ink);
+                self.painter.stroke_rounded_rect(pre, 8.0, 1.0, &dark_line);
             }
             _ => {
-                // Split light + dark wireframe for Follow System
                 let half = (pre.w * 0.5).floor();
                 let left_r = Rect::new(pre.x, pre.y, half, pre.h);
                 let right_r = Rect::new(pre.x + half, pre.y, pre.w - half, pre.h);
-                self.painter.fill_rounded_rect(pre, 6.0, &light_bg);
-                self.painter.fill_rect(right_r, &dark_bg);
-                // Left mini blocks
-                self.painter.fill_rounded_rect(
-                    Rect::new(
-                        left_r.x + 8.0,
-                        left_r.y + 10.0,
-                        (half - 16.0).max(12.0),
-                        22.0,
-                    ),
-                    3.0,
-                    &light_panel,
-                );
-                self.painter.fill_rounded_rect(
-                    Rect::new(
-                        left_r.x + 8.0,
-                        left_r.y + 38.0,
-                        (half - 16.0).max(12.0),
-                        24.0,
-                    ),
-                    3.0,
-                    &light_panel,
-                );
-                self.painter.fill_rounded_rect(
-                    Rect::new(
-                        left_r.x + 14.0,
-                        left_r.y + 18.0,
-                        (half - 28.0).max(10.0) * 0.7,
-                        4.5,
-                    ),
-                    2.0,
-                    &accent,
-                );
-                // Right mini blocks
-                self.painter.fill_rounded_rect(
-                    Rect::new(
-                        right_r.x + 8.0,
-                        right_r.y + 10.0,
-                        (right_r.w - 16.0).max(12.0),
-                        22.0,
-                    ),
-                    3.0,
-                    &dark_panel,
-                );
-                self.painter.fill_rounded_rect(
-                    Rect::new(
-                        right_r.x + 8.0,
-                        right_r.y + 38.0,
-                        (right_r.w - 16.0).max(12.0),
-                        24.0,
-                    ),
-                    3.0,
-                    &dark_panel,
-                );
-                self.painter.fill_rounded_rect(
-                    Rect::new(
-                        right_r.x + 14.0,
-                        right_r.y + 18.0,
-                        (right_r.w - 28.0).max(10.0) * 0.7,
-                        4.5,
-                    ),
-                    2.0,
-                    &accent,
-                );
+                draw_mini_horizon(57, left_r, light_sky_top, light_sky, light_sheet, light_ink);
+                draw_mini_horizon(58, right_r, dark_sky_top, dark_sky, dark_sheet, dark_ink);
                 self.painter.draw_line(
                     pre.x + half,
                     pre.y + 1.0,
@@ -1165,252 +1107,9 @@ impl VeltUi {
                     &self.theme.border,
                 );
                 self.painter
-                    .stroke_rounded_rect(pre, 6.0, 1.0, &self.theme.border);
+                    .stroke_rounded_rect(pre, 8.0, 1.0, &self.theme.border);
             }
         }
-    }
-
-    fn draw_appearance_accent_group(&mut self, page: &mut Rect) {
-        let i18n = velt_core::i18n::strings();
-        let ss = &i18n.ui_settings;
-        let st = &i18n.ui_theme;
-        self.draw_group_header(page, ss.group_accent, Some(ss.group_accent_hint));
-        let t = self.theme;
-        let mut custom_buf = std::mem::take(&mut self.label_buf);
-        custom_buf.clear();
-        if let Some(hex) = self.custom_accent_hex {
-            let _ = write!(&mut custom_buf, "{}{hex:06X}", ss.accent_custom_prefix);
-        } else {
-            custom_buf.push_str(ss.accent_custom_default);
-        }
-
-        let pill_specs: [(&str, AccentColor, D2D1_COLOR_F, f32); 7] = [
-            (
-                st.accent_mono,
-                AccentColor::Mono,
-                t.ink,
-                (self
-                    .painter
-                    .measure_text_width(st.accent_mono, FontStyle::Small)
-                    .ceil()
-                    + 36.0)
-                    .max(74.0),
-            ),
-            (
-                ss.accent_multi_label,
-                AccentColor::Multi,
-                rgb(0x25, 0x63, 0xEB),
-                (self
-                    .painter
-                    .measure_text_width(ss.accent_multi_label, FontStyle::Small)
-                    .ceil()
-                    + 38.0)
-                    .max(96.0),
-            ),
-            (
-                st.accent_cobalt,
-                AccentColor::Cobalt,
-                rgb(0x25, 0x63, 0xEB),
-                (self
-                    .painter
-                    .measure_text_width(st.accent_cobalt, FontStyle::Small)
-                    .ceil()
-                    + 36.0)
-                    .max(78.0),
-            ),
-            (
-                st.accent_emerald,
-                AccentColor::Emerald,
-                rgb(0x05, 0x96, 0x69),
-                (self
-                    .painter
-                    .measure_text_width(st.accent_emerald, FontStyle::Small)
-                    .ceil()
-                    + 36.0)
-                    .max(82.0),
-            ),
-            (
-                st.accent_orange,
-                AccentColor::Orange,
-                rgb(0xEA, 0x58, 0x0C),
-                (self
-                    .painter
-                    .measure_text_width(st.accent_orange, FontStyle::Small)
-                    .ceil()
-                    + 36.0)
-                    .max(92.0),
-            ),
-            (
-                st.accent_violet,
-                AccentColor::Violet,
-                rgb(0x7C, 0x3A, 0xED),
-                (self
-                    .painter
-                    .measure_text_width(st.accent_violet, FontStyle::Small)
-                    .ceil()
-                    + 36.0)
-                    .max(78.0),
-            ),
-            (
-                custom_buf.as_str(),
-                AccentColor::Custom,
-                self.custom_accent_hex
-                    .map(|h| {
-                        rgb(
-                            ((h >> 16) & 0xFF) as u8,
-                            ((h >> 8) & 0xFF) as u8,
-                            (h & 0xFF) as u8,
-                        )
-                    })
-                    .unwrap_or_else(|| rgb(0x0F, 0x76, 0x6E)),
-                (self
-                    .painter
-                    .measure_text_width(custom_buf.as_str(), FontStyle::Small)
-                    .ceil()
-                    + 36.0)
-                    .max(122.0),
-            ),
-        ];
-
-        // Compute wrap rows for pills
-        let inner_w = (page.w - ROW_PAD_X * 2.0).max(120.0);
-        let gap_x = 8.0;
-        let gap_y = 8.0;
-        let pill_h = 30.0;
-        let mut rows = 1usize;
-        let mut cur_x = 0.0f32;
-        for (_, _, _, pw) in &pill_specs {
-            let w = (*pw).min(inner_w);
-            if cur_x > 0.0 && cur_x + w > inner_w {
-                rows += 1;
-                cur_x = w + gap_x;
-            } else {
-                cur_x += w + gap_x;
-            }
-        }
-        let custom_open = self.accent_color == AccentColor::Custom;
-        let card_h = 14.0
-            + rows as f32 * pill_h
-            + (rows.saturating_sub(1)) as f32 * gap_y
-            + 14.0
-            + if custom_open { 46.0 } else { 0.0 };
-        let card = self.draw_grouped_card_shell(page.x, page.y, page.w, card_h);
-
-        let mut x = card.x + ROW_PAD_X;
-        let mut y = card.y + 14.0;
-        for (label, accent, dot_color, pw) in pill_specs {
-            let w = pw.min(inner_w);
-            if x > card.x + ROW_PAD_X && x + w > card.x + card.w - ROW_PAD_X + 0.5 {
-                x = card.x + ROW_PAD_X;
-                y += pill_h + gap_y;
-            }
-            let pr = Rect::new(x, y, w, pill_h);
-            let selected = self.accent_color == accent;
-            let hovered =
-                !self.any_overlay_open() && pr.contains(self.hover_pos.0, self.hover_pos.1);
-            let bg = if selected {
-                if t.mode == ThemeMode::Dark {
-                    t.nav_active
-                } else {
-                    rgb(0xF3, 0xF4, 0xF6)
-                }
-            } else if hovered {
-                t.hover
-            } else {
-                t.panel
-            };
-            self.painter.fill_rounded_rect(pr, 15.0, &bg);
-            self.painter.stroke_rounded_rect(
-                pr,
-                15.0,
-                if selected { 1.5 } else { 1.0 },
-                if selected { &t.ink } else { &t.border },
-            );
-            if accent == AccentColor::Multi {
-                self.painter.fill_circle(
-                    pr.x + 12.0,
-                    pr.y + pr.h * 0.5,
-                    3.5,
-                    &rgb(0x25, 0x63, 0xEB),
-                );
-                self.painter.fill_circle(
-                    pr.x + 16.0,
-                    pr.y + pr.h * 0.5,
-                    3.5,
-                    &rgb(0x10, 0xB9, 0x81),
-                );
-                self.painter.draw_text(
-                    label,
-                    Rect::new(pr.x + 23.0, pr.y, pr.w - 28.0, pr.h),
-                    FontStyle::Small,
-                    TextAlign::Left,
-                    if selected { &t.text_1 } else { &t.text_2 },
-                );
-            } else {
-                self.painter
-                    .fill_circle(pr.x + 13.0, pr.y + pr.h * 0.5, 4.0, &dot_color);
-                self.painter.draw_text(
-                    label,
-                    Rect::new(pr.x + 22.0, pr.y, pr.w - 28.0, pr.h),
-                    FontStyle::Small,
-                    TextAlign::Left,
-                    if selected { &t.text_1 } else { &t.text_2 },
-                );
-            }
-            self.push_hit(pr, UiAction::SetAccentColor(accent as u8));
-            x += w + gap_x;
-        }
-        self.label_buf = custom_buf;
-
-        if custom_open {
-            let cy = y + pill_h + 12.0;
-            self.painter.draw_line(
-                card.x + ROW_PAD_X,
-                cy - 4.0,
-                card.x + card.w - ROW_PAD_X,
-                cy - 4.0,
-                1.0,
-                &t.border,
-            );
-            self.painter.draw_text(
-                ss.custom_hex_label,
-                Rect::new(card.x + ROW_PAD_X, cy + 4.0, 140.0, 28.0),
-                FontStyle::Small,
-                TextAlign::Left,
-                &t.text_2,
-            );
-            let inp_w = 112.0;
-            let btn_w = 56.0;
-            let btn_r = Rect::new(card.x + card.w - ROW_PAD_X - btn_w, cy + 4.0, btn_w, 28.0);
-            let inp_r = Rect::new(btn_r.x - 8.0 - inp_w, cy + 4.0, inp_w, 28.0);
-            let focused = self.is_input_focused(FocusedInput::CustomAccent);
-            let hex_txt = std::mem::take(&mut self.custom_accent_input);
-            self.draw_text_input(TextInputSpec {
-                rect: inp_r,
-                text: &hex_txt,
-                placeholder: "#0F766E",
-                font: FontStyle::SmallMono,
-                radius: 6.0,
-                bg: t.subtle,
-                border: if focused { t.ink } else { t.border },
-                pad_left: 8.0,
-                pad_right: 8.0,
-                focused,
-                alpha: 1.0,
-                focus_action: Some(UiAction::FocusCustomAccentInput),
-                clear_action: None,
-            });
-            self.custom_accent_input = hex_txt;
-            self.draw_outline_btn(
-                btn_r,
-                ss.btn_apply,
-                true,
-                false,
-                UiAction::ApplyCustomAccent,
-            );
-        }
-
-        page.y += card_h + GROUP_GAP;
     }
 
     fn draw_appearance_typography_group(&mut self, page: &mut Rect) {
@@ -1526,7 +1225,7 @@ impl VeltUi {
     }
 
     // =========================================================================
-    // Page 1: 桌面浮窗 (Screenshots 2, 3, 4, 5, 6)
+    // Floating pill
     // =========================================================================
 
     fn draw_floating_pill_page(&mut self, page: &mut Rect, state: &AppState) {
@@ -1676,18 +1375,28 @@ impl VeltUi {
             opacity_pct: self.floating_pill_opacity,
             show_labels: self.widget_show_labels,
         };
-        let (pw, ph) = pill_dimensions(&cfg, metrics.gpu_pct.is_some(), metrics.disk_pct.is_some());
+        let (pw, ph) = pill_dimensions_for_theme(
+            &self.theme,
+            &cfg,
+            metrics.gpu_pct.is_some(),
+            metrics.disk_pct.is_some(),
+        );
         let pill_rect = Rect::new(
             (stage.x + (stage.w - pw) * 0.5).floor(),
             (stage.y + (stage.h - ph) * 0.5).floor(),
             pw.min(stage.w - 16.0),
             ph.min(stage.h - 16.0),
         );
-        let mut preview_theme = if self.pill_preview_dark {
-            Theme::dark()
+        let preview_mode = if self.pill_preview_dark {
+            ThemeMode::Dark
         } else {
-            Theme::light()
+            ThemeMode::Light
         };
+        // Preserve the active skin (Paper / Fluent / Neutral) in the live
+        // preview; Paper-only Theme::light()/dark() made the new skins preview
+        // the wrong widget face in Settings.
+        let mut preview_theme =
+            Theme::for_theme(t.id, preview_mode, t.accent_color, t.custom_accent_hex);
         preview_theme.accent = t.accent;
         preview_theme.accent_soft = t.accent_soft;
 
@@ -1759,6 +1468,12 @@ impl VeltUi {
                 npu_pct: snap.summary.npus.first().map(|n| n.utilization_percent),
                 disk_pct: Some(snap.summary.disk_active_percent),
                 temp_celsius: snap.summary.gpus.first().and_then(|g| g.temp_celsius),
+                #[cfg(feature = "plus")]
+                power_watts: None,
+                #[cfg(feature = "plus")]
+                fan_rpm: None,
+                #[cfg(feature = "plus")]
+                fan_percent: None,
                 cpu_spark: spark,
             }
         } else {
@@ -1772,6 +1487,12 @@ impl VeltUi {
                 npu_pct: Some(4.0),
                 disk_pct: Some(9.0),
                 temp_celsius: Some(54),
+                #[cfg(feature = "plus")]
+                power_watts: Some(38.0),
+                #[cfg(feature = "plus")]
+                fan_rpm: Some(1250),
+                #[cfg(feature = "plus")]
+                fan_percent: None,
                 cpu_spark: [
                     18.0, 22.0, 19.0, 26.0, 31.0, 25.0, 28.0, 21.0, 24.0, 29.0, 33.0, 27.0, 24.0,
                     22.0, 25.0, 23.0,
@@ -1864,11 +1585,11 @@ impl VeltUi {
                 self.painter.fill_rounded_rect(r, 9.0, &t.panel);
                 self.painter
                     .stroke_rounded_rect(r, 9.0, 1.0, &t.border_strong);
-                self.painter.fill_circle(r.x + 9.0, cy, 2.5, &t.accent);
+                self.painter.fill_circle(r.x + 9.0, cy, 2.5, &t.ink);
                 self.painter.fill_rounded_rect(
                     Rect::new(r.x + 16.0, cy - 2.0, (w - 30.0) * 0.45, 4.0),
                     2.0,
-                    &t.accent,
+                    &t.ink,
                 );
                 self.painter.fill_rounded_rect(
                     Rect::new(
@@ -1889,32 +1610,14 @@ impl VeltUi {
                 self.painter.fill_rounded_rect(r, 6.0, &t.panel);
                 self.painter
                     .stroke_rounded_rect(r, 6.0, 1.0, &t.border_strong);
-                self.painter.draw_line(
-                    r.x + 8.0,
-                    r.y + 18.0,
-                    r.x + 18.0,
-                    r.y + 12.0,
-                    1.4,
-                    &t.accent,
-                );
-                self.painter.draw_line(
-                    r.x + 18.0,
-                    r.y + 12.0,
-                    r.x + 28.0,
-                    r.y + 16.0,
-                    1.4,
-                    &t.accent,
-                );
-                self.painter.draw_line(
-                    r.x + 28.0,
-                    r.y + 16.0,
-                    r.x + 38.0,
-                    r.y + 9.0,
-                    1.4,
-                    &t.accent,
-                );
                 self.painter
-                    .stroke_circle(r.x + w - 15.0, r.y + 14.0, 6.5, 1.8, &t.accent);
+                    .draw_line(r.x + 8.0, r.y + 18.0, r.x + 18.0, r.y + 12.0, 1.4, &t.ink);
+                self.painter
+                    .draw_line(r.x + 18.0, r.y + 12.0, r.x + 28.0, r.y + 16.0, 1.4, &t.ink);
+                self.painter
+                    .draw_line(r.x + 28.0, r.y + 16.0, r.x + 38.0, r.y + 9.0, 1.4, &t.ink);
+                self.painter
+                    .stroke_circle(r.x + w - 15.0, r.y + 14.0, 6.5, 1.8, &t.ink);
                 self.painter.draw_line(
                     r.x + 6.0,
                     r.y + h - 8.0,
@@ -1935,7 +1638,7 @@ impl VeltUi {
                 self.painter.fill_rounded_rect(
                     Rect::new(r.x + 4.0, r.y + h - 3.5, w * 0.55, 2.0),
                     1.0,
-                    &t.accent,
+                    &t.ink,
                 );
             }
             _ => {
@@ -2302,9 +2005,9 @@ impl VeltUi {
                 &shadow_col,
             );
             self.painter.fill_rounded_rect(ghost_r, 7.0, &t.panel);
-            self.painter.fill_rounded_rect(ghost_r, 7.0, &t.accent_soft);
             self.painter
-                .stroke_rounded_rect(ghost_r, 7.0, 1.5, &t.accent);
+                .fill_rounded_rect(ghost_r, 7.0, &fade_color(t.ink, 0.05));
+            self.painter.stroke_rounded_rect(ghost_r, 7.0, 1.5, &t.ink);
 
             let enabled = active_metrics.has(drag.metric.bit());
             let locked_last = enabled && enabled_count <= 1;
@@ -2327,19 +2030,15 @@ impl VeltUi {
                 preview_metrics,
             );
 
-            // Draw the 2px accent insertion indicator on top so the exact drop gap is always visible.
+            // Draw the 2px ink insertion indicator on top so the exact drop gap is always visible.
             let line_y = (card.y + drag.target_insert_idx as f32 * row_h)
                 .clamp(card.y + 1.0, card.y + card_h - 1.0);
             let bar_x = card.x + 12.0;
             let bar_w = (card.w - 24.0).max(20.0);
-            self.painter.fill_rounded_rect(
-                Rect::new(bar_x, line_y - 1.0, bar_w, 2.0),
-                1.0,
-                &t.accent,
-            );
-            self.painter.fill_circle(bar_x, line_y, 3.0, &t.accent);
             self.painter
-                .fill_circle(bar_x + bar_w, line_y, 3.0, &t.accent);
+                .fill_rounded_rect(Rect::new(bar_x, line_y - 1.0, bar_w, 2.0), 1.0, &t.ink);
+            self.painter.fill_circle(bar_x, line_y, 3.0, &t.ink);
+            self.painter.fill_circle(bar_x + bar_w, line_y, 3.0, &t.ink);
         }
 
         page.y += card_h + GROUP_GAP;
@@ -2386,7 +2085,7 @@ impl VeltUi {
 
         // 6-dot drag grip handle (leftmost)
         let grip_col = if is_ghost {
-            &t.accent
+            &t.ink
         } else if dimmed_source {
             &t.border_strong
         } else if row_hovered {
@@ -2437,6 +2136,27 @@ impl VeltUi {
             WidgetMetric::Disk => (ss.metric_row_disk, "DSK"),
             WidgetMetric::Npu => (ss.metric_row_npu, "NPU"),
             WidgetMetric::Temperature => (ss.metric_row_temp, "TEMP"),
+            #[cfg(feature = "plus")]
+            WidgetMetric::Power => (
+                if velt_core::i18n::is_en() {
+                    "Power"
+                } else {
+                    "功耗"
+                },
+                "PWR",
+            ),
+            #[cfg(feature = "plus")]
+            WidgetMetric::Fan => (
+                if velt_core::i18n::is_en() {
+                    "Fan speed"
+                } else {
+                    "风扇转速"
+                },
+                "FAN",
+            ),
+            #[cfg(not(feature = "plus"))]
+            #[allow(unreachable_patterns)]
+            _ => ("", ""),
         };
 
         let badge_w = if is_taskbar { 64.0 } else { 44.0 };
@@ -2626,7 +2346,7 @@ impl VeltUi {
     }
 
     // =========================================================================
-    // Page 2: 状态栏与托盘 (Screenshot 7)
+    // Taskbar display and tray
     // =========================================================================
 
     fn draw_taskbar_tray_page(&mut self, page: &mut Rect, state: &AppState) {
@@ -2637,10 +2357,21 @@ impl VeltUi {
         let h2 = Self::grouped_row_height(page.w, 240.0);
         let h2b = Self::grouped_row_height(page.w, 224.0);
         let h3 = Self::grouped_row_height(page.w, 174.0);
+        let show_monitor = self.taskbar_monitor_count > 1;
+        let h3m = if show_monitor {
+            Self::grouped_row_height(page.w, 288.0)
+        } else {
+            0.0
+        };
         let h4 = Self::grouped_row_height(page.w, 212.0);
         let h5 = Self::grouped_row_height(page.w, 34.0);
-        let card =
-            self.draw_grouped_card_shell(page.x, page.y, page.w, h1 + h2 + h2b + h3 + h4 + h5);
+        let h6 = Self::grouped_row_height(page.w, 34.0);
+        let card = self.draw_grouped_card_shell(
+            page.x,
+            page.y,
+            page.w,
+            h1 + h2 + h2b + h3 + h3m + h4 + h5 + h6,
+        );
 
         let mut ry = card.y;
         let c1 = self.draw_grouped_row(
@@ -2761,6 +2492,45 @@ impl VeltUi {
         );
         ry += h3;
 
+        if show_monitor {
+            let monitor_count = (self.taskbar_monitor_count as usize).clamp(1, 4);
+            let sel = (self.taskbar_display_monitor as usize).min(monitor_count - 1);
+            let c3m = self.draw_grouped_row(
+                card.x,
+                ry,
+                card.w,
+                h3m,
+                true,
+                ss.row_taskbar_monitor_title,
+                ss.row_taskbar_monitor_desc,
+                (288.0, 30.0),
+            );
+            let items = [
+                (
+                    ss.monitor_slot_1,
+                    sel == 0,
+                    UiAction::SetTaskbarDisplayMonitor(0),
+                ),
+                (
+                    ss.monitor_slot_2,
+                    sel == 1,
+                    UiAction::SetTaskbarDisplayMonitor(1),
+                ),
+                (
+                    ss.monitor_slot_3,
+                    sel == 2,
+                    UiAction::SetTaskbarDisplayMonitor(2),
+                ),
+                (
+                    ss.monitor_slot_4,
+                    sel == 3,
+                    UiAction::SetTaskbarDisplayMonitor(3),
+                ),
+            ];
+            self.draw_segmented_control(c3m, &items[..monitor_count]);
+            ry += h3m;
+        }
+
         // Row 4: Network Speed Order (synced across Floating Pill & Taskbar)
         let c4 = self.draw_grouped_row(
             card.x,
@@ -2804,7 +2574,23 @@ impl VeltUi {
             self.taskbar_show_tray_preview,
             UiAction::ToggleTaskbarShowTrayPreview,
         );
-        page.y += h1 + h2 + h2b + h3 + h4 + h5 + GROUP_GAP;
+        ry += h5;
+        let c6 = self.draw_grouped_row(
+            card.x,
+            ry,
+            card.w,
+            h6,
+            true,
+            ss.row_taskbar_auto_hide_title,
+            ss.row_taskbar_auto_hide_desc,
+            (32.0, 18.0),
+        );
+        self.draw_pill_switch(
+            c6,
+            self.taskbar_display_auto_hide_fullscreen,
+            UiAction::ToggleTaskbarDisplayAutoHide,
+        );
+        page.y += h1 + h2 + h2b + h3 + h3m + h4 + h5 + h6 + GROUP_GAP;
 
         self.draw_widget_metric_order_card(page, true, state);
 
@@ -2933,7 +2719,7 @@ impl VeltUi {
     }
 
     // =========================================================================
-    // Page 3: 监控与自动化 (Screenshots 8 & 9)
+    // Monitoring and automation
     // =========================================================================
 
     fn draw_monitoring_page(&mut self, page: &mut Rect) {
@@ -2943,6 +2729,11 @@ impl VeltUi {
         self.draw_watchdog_rules_card(page);
         if self.leak_detection_enabled && !self.leak_ignored_processes.is_empty() {
             self.draw_ignored_process_settings(page);
+        }
+        #[cfg(feature = "plus")]
+        if self.settings_search.trim().is_empty() {
+            let end = crate::plus::pages::draw_away_section(self, page.x, page.y, page.w);
+            page.y = end + GROUP_GAP;
         }
     }
 
@@ -3035,7 +2826,7 @@ impl VeltUi {
     fn draw_preset_icon(&self, x: f32, y: f32, preset_id: u8, color: &D2D1_COLOR_F) {
         match preset_id {
             0 => {
-                // Lightning bolt (平衡办公)
+                // Lightning bolt (balanced office preset)
                 self.painter
                     .draw_line(x + 8.0, y + 1.0, x + 3.0, y + 7.5, 1.35, color);
                 self.painter
@@ -3048,7 +2839,7 @@ impl VeltUi {
                     .draw_line(x + 11.0, y + 6.5, x + 6.8, y + 6.5, 1.35, color);
             }
             1 => {
-                // Terminal prompt >_ (开发者深度监控)
+                // Terminal prompt >_ (developer deep monitoring)
                 self.painter
                     .draw_line(x + 2.0, y + 3.5, x + 6.0, y + 7.0, 1.4, color);
                 self.painter
@@ -3057,7 +2848,7 @@ impl VeltUi {
                     .draw_line(x + 7.5, y + 11.0, x + 12.5, y + 11.0, 1.4, color);
             }
             _ => {
-                // Gamepad (游戏免打扰)
+                // Gamepad (game do-not-disturb)
                 self.painter.stroke_rounded_rect(
                     Rect::new(x + 1.0, y + 3.0, 12.0, 8.0),
                     3.0,
@@ -3321,6 +3112,7 @@ impl VeltUi {
         let rule_txt = std::mem::take(&mut self.rule_input);
         self.draw_text_input(TextInputSpec {
             rect: inp_r,
+            input: InputSlot::RuleInput,
             text: &rule_txt,
             placeholder: ss.rule_proc_placeholder,
             font: FontStyle::SmallMono,
@@ -3408,6 +3200,7 @@ impl VeltUi {
             let rule_mem_txt = std::mem::take(&mut self.rule_memory_input);
             self.draw_text_input(TextInputSpec {
                 rect: input,
+                input: InputSlot::RuleMemory,
                 text: &rule_mem_txt,
                 placeholder: ss.rule_mem_placeholder,
                 font: FontStyle::SmallMono,
@@ -3576,7 +3369,7 @@ impl VeltUi {
     }
 
     // =========================================================================
-    // Page 4: 快捷键与交互 (Screenshot 10)
+    // Hotkeys and interaction
     // =========================================================================
 
     fn draw_hotkeys_interaction_page(&mut self, page: &mut Rect) {
@@ -3643,22 +3436,20 @@ impl VeltUi {
             self.painter.fill_rounded_rect(
                 key_r,
                 7.0,
-                if recording { &t.accent_soft } else { &t.subtle },
+                if recording { &t.panel } else { &t.subtle },
             );
             self.painter.stroke_rounded_rect(
                 key_r,
                 7.0,
-                if recording { 1.4 } else { 1.0 },
-                if recording { &t.accent } else { &t.border },
+                if recording { 1.5 } else { 1.0 },
+                if recording { &t.ink } else { &t.border },
             );
             self.painter.draw_text(
                 &buf,
                 key_r,
                 FontStyle::SmallMono,
                 TextAlign::Center,
-                if recording {
-                    &t.accent
-                } else if hotkey.is_some() {
+                if recording || hotkey.is_some() {
                     &t.text_1
                 } else {
                     &t.text_3
@@ -3682,7 +3473,10 @@ impl VeltUi {
         let i2 = Self::grouped_row_height(page.w, 212.0);
         let i3 = Self::grouped_row_height(page.w, 34.0);
         let i4 = Self::grouped_row_height(page.w, 34.0);
-        let card2 = self.draw_grouped_card_shell(page.x, page.y, page.w, i1 + i2 + i3 + i4);
+        let i5 = Self::grouped_row_height(page.w, 34.0);
+        let i6 = Self::grouped_row_height(page.w, 34.0);
+        let card2 =
+            self.draw_grouped_card_shell(page.x, page.y, page.w, i1 + i2 + i3 + i4 + i5 + i6);
 
         let mut ry = card2.y;
         let c1 = self.draw_grouped_row(
@@ -3764,12 +3558,36 @@ impl VeltUi {
             (32.0, 18.0),
         );
         self.draw_pill_switch(c4, self.hover_pause_sort, UiAction::ToggleHoverPauseSort);
+        ry += i4;
+        let c5 = self.draw_grouped_row(
+            card2.x,
+            ry,
+            card2.w,
+            i5,
+            true,
+            ss.row_esc_close_title,
+            ss.row_esc_close_desc,
+            (32.0, 18.0),
+        );
+        self.draw_pill_switch(c5, self.esc_closes_window, UiAction::ToggleEscClosesWindow);
+        ry += i5;
+        let c6 = self.draw_grouped_row(
+            card2.x,
+            ry,
+            card2.w,
+            i6,
+            true,
+            ss.row_trim_on_hide_title,
+            ss.row_trim_on_hide_desc,
+            (32.0, 18.0),
+        );
+        self.draw_pill_switch(c6, self.trim_on_tray_hide, UiAction::ToggleTrimOnTrayHide);
 
-        page.y += i1 + i2 + i3 + i4 + GROUP_GAP;
+        page.y += i1 + i2 + i3 + i4 + i5 + i6 + GROUP_GAP;
     }
 
     // =========================================================================
-    // Page 5: 系统与配置 (Screenshot 11)
+    // System and configuration
     // =========================================================================
 
     fn permission_available(&self, action: &UiAction) -> bool {
@@ -4194,7 +4012,7 @@ impl VeltUi {
                 } else {
                     5u8
                 };
-                (t.accent, kind)
+                (t.text_1, kind)
             }
             UpdateStatus::Downloading { latest_tag } => {
                 label_buf.clear();
@@ -4203,7 +4021,7 @@ impl VeltUi {
                     "{}{latest_tag}…",
                     ss.update_downloading_prefix
                 );
-                (t.accent, 2u8)
+                (t.text_1, 2u8)
             }
             UpdateStatus::ReadyToRestart { latest_tag } => {
                 label_buf.clear();
@@ -4212,7 +4030,7 @@ impl VeltUi {
                     "{}{latest_tag}{}",
                     ss.update_ready_prefix, ss.update_ready_suffix
                 );
-                (t.accent, 3u8)
+                (t.text_1, 3u8)
             }
             UpdateStatus::Error(err) => {
                 label_buf.clear();
@@ -4252,13 +4070,14 @@ impl VeltUi {
                 );
             }
             3 => {
-                self.painter.fill_rounded_rect(btn_r, 7.0, &t.accent_soft);
+                self.painter
+                    .fill_rounded_rect(btn_r, 7.0, &fade_color(t.ink, 0.08));
                 self.painter.draw_text(
                     i18n.ui_nav.update_btn_manual_install,
                     btn_r,
                     FontStyle::Small,
                     TextAlign::Center,
-                    &t.accent,
+                    &t.text_1,
                 );
             }
             4 | 5 => {
@@ -4428,6 +4247,11 @@ impl VeltUi {
             ],
         );
         page.y += hero_h + detail_h + u1 + GROUP_GAP;
+        #[cfg(feature = "plus")]
+        if self.settings_search.trim().is_empty() {
+            let end = crate::plus::pages::draw_infrastructure_section(self, page.x, page.y, page.w);
+            page.y = end + GROUP_GAP;
+        }
     }
 
     fn draw_system_icon_btn(
@@ -4466,7 +4290,7 @@ impl VeltUi {
         let cy = r.y + r.h * 0.5;
         match icon_kind {
             0 => {
-                // Download arrow into tray (导出 JSON)
+                // Download arrow into tray (export JSON)
                 self.painter
                     .draw_line(ix + 5.0, cy - 4.5, ix + 5.0, cy + 2.0, 1.25, &fg);
                 self.painter
@@ -4477,7 +4301,7 @@ impl VeltUi {
                     .draw_line(ix + 1.5, cy + 4.2, ix + 8.5, cy + 4.2, 1.25, &fg);
             }
             1 => {
-                // Upload arrow from tray (导入配置)
+                // Upload arrow from tray (import config)
                 self.painter
                     .draw_line(ix + 5.0, cy + 2.2, ix + 5.0, cy - 4.2, 1.25, &fg);
                 self.painter
@@ -4488,7 +4312,7 @@ impl VeltUi {
                     .draw_line(ix + 1.5, cy + 4.2, ix + 8.5, cy + 4.2, 1.25, &fg);
             }
             2 => {
-                // Circular reset arrow (恢复默认)
+                // Circular reset arrow (restore defaults)
                 self.painter
                     .draw_arc_gauge(ix + 5.2, cy + 0.2, 4.3, 1.25, 100.0, fg, fg);
                 self.painter
@@ -4497,7 +4321,7 @@ impl VeltUi {
                     .draw_line(ix + 1.2, cy - 0.6, ix + 4.2, cy - 0.6, 1.25, &fg);
             }
             _ => {
-                // Sparkle / update star (检查更新)
+                // Sparkle / update star (check for updates)
                 self.painter
                     .draw_line(ix + 5.0, cy - 4.5, ix + 5.0, cy + 4.5, 1.2, &fg);
                 self.painter.draw_line(ix + 0.8, cy, ix + 9.2, cy, 1.2, &fg);
