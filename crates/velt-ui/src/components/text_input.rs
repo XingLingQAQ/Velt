@@ -22,6 +22,8 @@ pub enum FocusedInput {
     PlusWebhookUrl,
     #[cfg(feature = "plus")]
     PlusRuleTarget,
+    #[cfg(feature = "plus")]
+    PlusDriverSearch,
 }
 
 impl FocusedInput {
@@ -41,6 +43,8 @@ impl FocusedInput {
             Self::PlusWebhookUrl => Some(InputSlot::PlusWebhookUrl),
             #[cfg(feature = "plus")]
             Self::PlusRuleTarget => Some(InputSlot::PlusRuleTarget),
+            #[cfg(feature = "plus")]
+            Self::PlusDriverSearch => Some(InputSlot::PlusDriverSearch),
         }
     }
 }
@@ -59,11 +63,12 @@ pub enum InputSlot {
     RunInput,
     PlusWebhookUrl,
     PlusRuleTarget,
+    PlusDriverSearch,
     Palette,
 }
 
 impl InputSlot {
-    pub const COUNT: usize = 11;
+    pub const COUNT: usize = 12;
     pub const ALL: [Self; Self::COUNT] = [
         Self::Search,
         Self::RuleInput,
@@ -75,6 +80,7 @@ impl InputSlot {
         Self::RunInput,
         Self::PlusWebhookUrl,
         Self::PlusRuleTarget,
+        Self::PlusDriverSearch,
         Self::Palette,
     ];
 
@@ -90,7 +96,8 @@ impl InputSlot {
             Self::RunInput => 7,
             Self::PlusWebhookUrl => 8,
             Self::PlusRuleTarget => 9,
-            Self::Palette => 10,
+            Self::PlusDriverSearch => 10,
+            Self::Palette => 11,
         }
     }
 
@@ -108,8 +115,10 @@ impl InputSlot {
             Self::PlusWebhookUrl => Some(FocusedInput::PlusWebhookUrl),
             #[cfg(feature = "plus")]
             Self::PlusRuleTarget => Some(FocusedInput::PlusRuleTarget),
+            #[cfg(feature = "plus")]
+            Self::PlusDriverSearch => Some(FocusedInput::PlusDriverSearch),
             #[cfg(not(feature = "plus"))]
-            Self::PlusWebhookUrl | Self::PlusRuleTarget => None,
+            Self::PlusWebhookUrl | Self::PlusRuleTarget | Self::PlusDriverSearch => None,
             Self::Palette => None,
         }
     }

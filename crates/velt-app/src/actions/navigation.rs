@@ -522,6 +522,8 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 ActiveTab::Services => "velt-services.csv",
                 ActiveTab::Startup => "velt-startup.csv",
                 ActiveTab::Hunter => "velt-ports.csv",
+                #[cfg(feature = "plus")]
+                ActiveTab::Kernel => "velt-kernel.csv",
                 _ => "velt-export.csv",
             };
             if let Some(ui) = &mut app.ui {
@@ -588,6 +590,28 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                             .map(|u| u.hunter_filtered_ports(&app.state))
                             .unwrap_or_default();
                         velt_state::export_ports_csv(&ports)
+                    }
+                    #[cfg(feature = "plus")]
+                    ActiveTab::Kernel => {
+                        use std::fmt::Write as _;
+                        let mut out = String::from(
+                            "unix_secs,top_dpc_driver,top_dpc_us,top_isr_driver,top_isr_us,cswitch_k_per_sec\n",
+                        );
+                        if let Some(ui) = &app.ui {
+                            for s in &ui.plus.kernel_samples {
+                                let _ = writeln!(
+                                    out,
+                                    "{},{},{},{},{},{:.2}",
+                                    s.unix_secs,
+                                    s.top_dpc_driver,
+                                    s.top_dpc_us,
+                                    s.top_isr_driver,
+                                    s.top_isr_us,
+                                    s.cswitch_k_per_sec,
+                                );
+                            }
+                        }
+                        out
                     }
                     _ => String::new(),
                 };

@@ -146,7 +146,7 @@ fn badge(
     w
 }
 
-fn text_input(
+pub(super) fn text_input(
     ui: &mut VeltUi,
     r: Rect,
     input: InputSlot,
@@ -452,6 +452,11 @@ fn format_signed_bytes_into(buf: &mut String, delta: i64) {
 }
 
 pub(crate) fn draw_kernel(ui: &mut VeltUi, state: &AppState, area: Rect) {
+    super::kernel_page::draw_kernel(ui, state, area);
+}
+
+#[allow(dead_code)]
+fn draw_kernel_legacy(ui: &mut VeltUi, state: &AppState, area: Rect) {
     let t = ui.theme;
     let allow_hover = !ui.any_overlay_open() && !ui.col_menu_open;
     let style = t.style();

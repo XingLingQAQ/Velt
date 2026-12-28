@@ -10,7 +10,7 @@ use velt_core::plus::{
     DEFAULT_WATCHDOG_TIMEOUT_MS, EtwDiagSnapshot, GpuSensorSummary, HardwareSensorSnapshot,
     KernelDriverInfo, MemoryListCommand, PlusClient, PlusRequest, PlusResponse, PoolTagInfo,
     PostAlertAction, ProcessPrivilegeInfo, ProcessProtectionInfo, WebhookConfig,
-    WebhookDeliveryResult, WebhookPreset, close_remote_handle, compute_pool_tag_deltas,
+    WebhookDeliveryResult, WebhookPreset, close_remote_handle,
     enumerate_kernel_drivers, execute_memory_list_command, execute_post_alert_action,
     list_process_privileges_for_instance, query_big_pools, query_hardware_sensors,
     query_idle_duration_ms, query_pool_tags, query_process_protection_for_instance,
@@ -23,7 +23,8 @@ use velt_core::{
     now_unix_secs, query_disk_smart_health, query_memory_overview,
 };
 use velt_ui::{
-    ActiveTab, PlusAuditView, PlusRuleDraftKind, PlusSection, PlusServiceStatus, UiAction,
+    ActiveTab, PlusAuditView, PlusKernelTab, PlusRuleDraftKind, PlusSection, PlusServiceStatus,
+    UiAction,
 };
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, HWND};
 use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
@@ -1107,17 +1108,22 @@ pub(crate) fn on_enter_plus_tab(app: &mut VeltApp) {
     let Some(ui) = &app.ui else { return };
     let need_sensors = !ui.plus.sensors_loading
         && (ui.plus.hardware_sensors.is_none() || ui.plus.pawnio_status.is_none());
-    let need_audit = ui.plus.section == PlusSection::KernelAudit
-        && !ui.plus.audit_loading
-        && match ui.plus.audit_view {
-            PlusAuditView::Drivers => ui.plus.drivers.is_empty(),
-            PlusAuditView::PoolTags => ui.plus.pool_tags.is_empty(),
-            PlusAuditView::BigPools => ui.plus.big_pools.is_empty(),
+    // Pre-populate drivers list so the Kernel "驱动 (N)" tab shows the real count immediately.
+    let need_audit = !ui.plus.audit_loading
+        && match ui.plus.kernel_tab {
+            PlusKernelTab::Latency | PlusKernelTab::Drivers => ui.plus.drivers.is_empty(),
+            PlusKernelTab::Pools => ui.plus.pool_tags.is_empty(),
         };
     if need_sensors {
         trigger_sensors_refresh(app);
     }
     if need_audit {
+        if let Some(ui) = &mut app.ui {
+            ui.plus.audit_view = match ui.plus.kernel_tab {
+                PlusKernelTab::Pools => PlusAuditView::PoolTags,
+                PlusKernelTab::Latency | PlusKernelTab::Drivers => PlusAuditView::Drivers,
+            };
+        }
         trigger_audit_refresh(app);
     }
 }
@@ -1182,7 +1188,7 @@ pub(crate) fn poll_plus_workers(app: &mut VeltApp) -> bool {
                 if !snap.active {
                     app.plus_etw_backend = None;
                 }
-                ui.plus.etw_snapshot = Some(snap);
+                ui.plus.push_etw_snapshot(snap);
                 ui.plus.etw_error = None;
             }
             PlusEtwResult::Snapshot(Err(e)) => {
@@ -1201,16 +1207,27 @@ pub(crate) fn poll_plus_workers(app: &mut VeltApp) -> bool {
         ui.plus.audit_loading = false;
         match audit_res {
             PlusAuditResult::Drivers(Ok(list)) => {
+                if ui.plus.kernel_selected_driver.is_none() {
+                    let preferred = list
+                        .iter()
+                        .find(|d| {
+                            matches!(
+                                d.signature_status,
+                                Some(
+                                    velt_core::SignatureStatus::Unsigned
+                                        | velt_core::SignatureStatus::Invalid(_)
+                                )
+                            )
+                        })
+                        .or_else(|| list.first());
+                    ui.plus.kernel_selected_driver = preferred.map(|d| d.name.clone());
+                }
                 ui.plus.drivers = list;
                 ui.plus.audit_error = None;
             }
             PlusAuditResult::Drivers(Err(e)) => ui.plus.audit_error = Some(e),
-            PlusAuditResult::PoolTags(Ok(mut list)) => {
-                list.sort_unstable_by_key(|a| std::cmp::Reverse(a.total_used_bytes()));
-                if !ui.plus.pool_tags.is_empty() {
-                    ui.plus.pool_deltas = compute_pool_tag_deltas(&ui.plus.pool_tags, &list);
-                }
-                ui.plus.pool_tags = list;
+            PlusAuditResult::PoolTags(Ok(list)) => {
+                ui.plus.record_pool_tags(list);
                 ui.plus.audit_error = None;
             }
             PlusAuditResult::PoolTags(Err(e)) => ui.plus.audit_error = Some(e),
@@ -1390,7 +1407,7 @@ pub(crate) fn tick_plus(
         ui.plus.is_away = idle_secs >= ui.plus.away_threshold_secs;
         let poll_etw = window_visible
             && ui.active_tab == ActiveTab::Kernel
-            && ui.plus.section == PlusSection::EtwDiag
+            && ui.plus.kernel_tab == PlusKernelTab::Latency
             && ui.plus.etw_running
             && !ui.plus.etw_busy;
         (
@@ -1409,6 +1426,22 @@ pub(crate) fn tick_plus(
             ui.plus.etw_busy = true;
         }
         worker.request(PlusEtwCmd::Snapshot { backend });
+    }
+
+    // Periodically refresh kernel pool tags while viewing the Kernel Memory tab so
+    // per-minute deltas and sparklines update live.
+    if window_visible
+        && app.plus_start_instant.elapsed().as_secs().is_multiple_of(3)
+        && app.ui.as_ref().is_some_and(|u| {
+            u.active_tab == ActiveTab::Kernel
+                && u.plus.kernel_tab == PlusKernelTab::Pools
+                && !u.plus.audit_loading
+        })
+    {
+        if let Some(ui) = &mut app.ui {
+            ui.plus.audit_view = PlusAuditView::PoolTags;
+        }
+        trigger_audit_refresh(app);
     }
 
     let now_secs = app.plus_start_instant.elapsed().as_secs();
@@ -1654,6 +1687,121 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 }
                 _ => {}
             }
+            Some(DispatchFlow::Continue)
+        }
+        &UiAction::PlusSelectKernelTab(tab) => {
+            let need_refresh = if let Some(ui) = &mut app.ui {
+                ui.plus.kernel_tab = tab;
+                ui.reset_scroll();
+                match tab {
+                    PlusKernelTab::Latency => {
+                        ui.plus.section = PlusSection::EtwDiag;
+                        false
+                    }
+                    PlusKernelTab::Drivers => {
+                        ui.plus.section = PlusSection::KernelAudit;
+                        ui.plus.audit_view = PlusAuditView::Drivers;
+                        ui.plus.drivers.is_empty()
+                    }
+                    PlusKernelTab::Pools => {
+                        ui.plus.section = PlusSection::KernelAudit;
+                        ui.plus.audit_view = PlusAuditView::PoolTags;
+                        ui.plus.pool_tags.is_empty()
+                    }
+                }
+            } else {
+                false
+            };
+            if need_refresh {
+                trigger_audit_refresh(app);
+            }
+            Some(DispatchFlow::Continue)
+        }
+        UiAction::PlusResetKernelStats => {
+            let poll_now = if let Some(ui) = &mut app.ui {
+                ui.plus.reset_kernel_stats();
+                ui.plus.etw_running && !ui.plus.etw_busy
+            } else {
+                false
+            };
+            if poll_now
+                && let Some(backend) = app.plus_etw_backend
+                && let Some(worker) = &app.plus_etw_worker
+            {
+                if let Some(ui) = &mut app.ui {
+                    ui.plus.etw_busy = true;
+                }
+                worker.request(PlusEtwCmd::Snapshot { backend });
+            }
+            Some(DispatchFlow::Continue)
+        }
+        UiAction::PlusPinKernelSample(pin) => {
+            if let Some(ui) = &mut app.ui {
+                ui.plus.kernel_pin_sample = if ui.plus.kernel_pin_sample == *pin {
+                    None
+                } else {
+                    *pin
+                };
+            }
+            Some(DispatchFlow::Continue)
+        }
+        UiAction::PlusFocusKernelDriver(drv) => {
+            if let Some(ui) = &mut app.ui {
+                if ui.plus.kernel_tab != PlusKernelTab::Latency && drv.is_some() {
+                    ui.plus.kernel_tab = PlusKernelTab::Latency;
+                    ui.plus.section = PlusSection::EtwDiag;
+                    ui.plus.kernel_focus_driver = drv.clone();
+                    ui.reset_scroll();
+                } else if ui.plus.kernel_focus_driver.as_deref() == drv.as_deref() {
+                    ui.plus.kernel_focus_driver = None;
+                } else {
+                    ui.plus.kernel_focus_driver = drv.clone();
+                }
+            }
+            Some(DispatchFlow::Continue)
+        }
+        &UiAction::PlusSetKernelLatencyGroup(by_proc) => {
+            if let Some(ui) = &mut app.ui {
+                ui.plus.kernel_latency_by_process = by_proc;
+            }
+            Some(DispatchFlow::Continue)
+        }
+        UiAction::PlusSelectKernelDriver(name) => {
+            if let Some(ui) = &mut app.ui {
+                ui.plus.kernel_selected_driver = Some(name.clone());
+                if ui.plus.kernel_tab != PlusKernelTab::Drivers {
+                    ui.plus.kernel_tab = PlusKernelTab::Drivers;
+                    ui.plus.section = PlusSection::KernelAudit;
+                    ui.plus.audit_view = PlusAuditView::Drivers;
+                    ui.reset_scroll();
+                }
+            }
+            Some(DispatchFlow::Continue)
+        }
+        UiAction::PlusFocusDriverSearch => Some(DispatchFlow::Continue),
+        UiAction::PlusTogglePoolGrowingOnly => {
+            if let Some(ui) = &mut app.ui {
+                ui.plus.pool_growing_only = !ui.plus.pool_growing_only;
+            }
+            Some(DispatchFlow::Continue)
+        }
+        UiAction::PlusCopyKernelText(text) => {
+            let ok = !text.is_empty() && app.write_input_clipboard(hwnd, text);
+            if let Some(ui) = &mut app.ui {
+                ui.show_toast(if ok {
+                    plus_tr("Copied", "已复制").to_owned()
+                } else {
+                    plus_tr("Copy failed", "复制失败").to_owned()
+                });
+            }
+            Some(DispatchFlow::Continue)
+        }
+        &UiAction::PlusJumpToProcess(pid) => {
+            if let Some(ui) = &mut app.ui {
+                ui.active_tab = ActiveTab::Processes;
+                ui.reset_scroll();
+            }
+            app.state.select_process(pid);
             Some(DispatchFlow::Continue)
         }
         UiAction::PlusToggleEtw => {

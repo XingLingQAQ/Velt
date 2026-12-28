@@ -338,6 +338,16 @@ pub(crate) fn dispatch(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Disp
         | UiAction::PlusRefreshEtw
         | UiAction::PlusToggleEtwFlag(..)
         | UiAction::PlusSelectEtwView(..)
+        | UiAction::PlusSelectKernelTab(..)
+        | UiAction::PlusResetKernelStats
+        | UiAction::PlusPinKernelSample(..)
+        | UiAction::PlusFocusKernelDriver(..)
+        | UiAction::PlusSetKernelLatencyGroup(..)
+        | UiAction::PlusSelectKernelDriver(..)
+        | UiAction::PlusFocusDriverSearch
+        | UiAction::PlusTogglePoolGrowingOnly
+        | UiAction::PlusCopyKernelText(..)
+        | UiAction::PlusJumpToProcess(..)
         | UiAction::PlusSelectAuditView(..)
         | UiAction::PlusSelectDriverFilter(..)
         | UiAction::PlusRefreshAudit

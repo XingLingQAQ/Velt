@@ -56,8 +56,8 @@ pub use components::widgets::set_alert_thresholds;
 use painter::{FontStyle, Painter, Rect, RenderPreference, SidebarIcon, TextAlign};
 #[cfg(feature = "plus")]
 pub use plus::{
-    ForceClosePending, PlusAuditView, PlusDriverFilter, PlusEtwView, PlusRuleDraftKind,
-    PlusSection, PlusServiceStatus, PlusUiState,
+    ForceClosePending, PlusAuditView, PlusDriverFilter, PlusEtwView, PlusKernelTab,
+    PlusRuleDraftKind, PlusSection, PlusServiceStatus, PlusUiState,
 };
 use shell_layout::ShellLayout;
 use theme::{AccentColor, Theme, ThemeId, ThemeMode, ThemeStyle};

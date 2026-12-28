@@ -60,6 +60,16 @@ impl VeltUi {
                     0
                 }
             }
+            InputSlot::PlusDriverSearch => {
+                #[cfg(feature = "plus")]
+                {
+                    self.plus.driver_search.len()
+                }
+                #[cfg(not(feature = "plus"))]
+                {
+                    0
+                }
+            }
             InputSlot::Palette => self.palette_input.len(),
         }
     }
@@ -88,6 +98,16 @@ impl VeltUi {
                 #[cfg(feature = "plus")]
                 {
                     &self.plus.rule_draft_target
+                }
+                #[cfg(not(feature = "plus"))]
+                {
+                    ""
+                }
+            }
+            InputSlot::PlusDriverSearch => {
+                #[cfg(feature = "plus")]
+                {
+                    &self.plus.driver_search
                 }
                 #[cfg(not(feature = "plus"))]
                 {
@@ -137,6 +157,16 @@ impl VeltUi {
                 #[cfg(feature = "plus")]
                 {
                     edit(&mut field, &mut self.plus.rule_draft_target)
+                }
+                #[cfg(not(feature = "plus"))]
+                {
+                    false
+                }
+            }
+            InputSlot::PlusDriverSearch => {
+                #[cfg(feature = "plus")]
+                {
+                    edit(&mut field, &mut self.plus.driver_search)
                 }
                 #[cfg(not(feature = "plus"))]
                 {
@@ -310,6 +340,16 @@ impl VeltUi {
                 #[cfg(feature = "plus")]
                 {
                     field.move_caret(&self.plus.rule_draft_target, vk, ctrl, shift)
+                }
+                #[cfg(not(feature = "plus"))]
+                {
+                    false
+                }
+            }
+            InputSlot::PlusDriverSearch => {
+                #[cfg(feature = "plus")]
+                {
+                    field.move_caret(&self.plus.driver_search, vk, ctrl, shift)
                 }
                 #[cfg(not(feature = "plus"))]
                 {

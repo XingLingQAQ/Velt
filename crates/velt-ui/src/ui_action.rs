@@ -286,6 +286,26 @@ pub enum UiAction {
     #[cfg(feature = "plus")]
     PlusSelectSection(PlusSection),
     #[cfg(feature = "plus")]
+    PlusSelectKernelTab(PlusKernelTab),
+    #[cfg(feature = "plus")]
+    PlusResetKernelStats,
+    #[cfg(feature = "plus")]
+    PlusPinKernelSample(Option<u64>),
+    #[cfg(feature = "plus")]
+    PlusFocusKernelDriver(Option<String>),
+    #[cfg(feature = "plus")]
+    PlusSetKernelLatencyGroup(bool),
+    #[cfg(feature = "plus")]
+    PlusSelectKernelDriver(String),
+    #[cfg(feature = "plus")]
+    PlusFocusDriverSearch,
+    #[cfg(feature = "plus")]
+    PlusTogglePoolGrowingOnly,
+    #[cfg(feature = "plus")]
+    PlusCopyKernelText(String),
+    #[cfg(feature = "plus")]
+    PlusJumpToProcess(u32),
+    #[cfg(feature = "plus")]
     PlusToggleEtw,
     #[cfg(feature = "plus")]
     PlusRefreshEtw,

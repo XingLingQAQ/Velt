@@ -615,6 +615,8 @@ impl WindowHandler for VeltApp {
                 UiAction::PlusFocusWebhookUrl => FocusedInput::PlusWebhookUrl,
                 #[cfg(feature = "plus")]
                 UiAction::PlusFocusRuleTarget => FocusedInput::PlusRuleTarget,
+                #[cfg(feature = "plus")]
+                UiAction::PlusFocusDriverSearch => FocusedInput::PlusDriverSearch,
                 _ => FocusedInput::None,
             };
             #[cfg(feature = "plus")]
