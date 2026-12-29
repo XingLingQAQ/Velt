@@ -3,6 +3,8 @@
 use super::*;
 use crate::themes::{Theme, ThemeId, ThemeMode};
 use crate::{UiAction, UserFlatEntry};
+#[cfg(any(feature = "theme-fluent", feature = "theme-neutral"))]
+use std::time::{Duration, Instant};
 use velt_core::{
     ProcessCategory, ProcessGroup, ProcessSample, SemanticTag, SessionState, UserSession,
 };

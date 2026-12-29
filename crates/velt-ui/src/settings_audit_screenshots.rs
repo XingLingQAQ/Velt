@@ -434,6 +434,13 @@ mod audit_kernel;
 mod audit_new_ui;
 #[path = "settings_audit_screenshots/audit_settings.rs"]
 mod audit_settings;
+#[cfg(all(
+    feature = "theme-paper",
+    feature = "theme-fluent",
+    feature = "theme-neutral"
+))]
+#[path = "settings_audit_screenshots/audit_showcase.rs"]
+mod audit_showcase;
 #[path = "settings_audit_screenshots/audit_table_motion.rs"]
 mod audit_table_motion;
 #[path = "settings_audit_screenshots/audit_taskbar_and_runtime.rs"]

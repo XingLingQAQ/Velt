@@ -106,6 +106,37 @@ fn action_at(ui: &VeltUi, action: UiAction) -> Rect {
     hit.rect
 }
 
+/// Render a single localized Velt+ Kernel latency screenshot for README showcase use.
+pub(super) fn render_kernel_showcase(
+    wic: &IWICImagingFactory,
+    out: &Path,
+    id: ThemeId,
+    lang: ResolvedLang,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let state = build_realistic_state();
+    let mut ui = VeltUi::new(96)?;
+    ui.theme = Theme::for_theme(id, ThemeMode::Light, ui.accent_color, None);
+    let language = if lang == ResolvedLang::EnUs {
+        Language::EnUs
+    } else {
+        Language::ZhCn
+    };
+    ui.set_language(language, lang);
+    set_current_lang(lang);
+    ui.set_active_tab(ActiveTab::Kernel);
+    ui.set_motion_enabled(false);
+    ui.plus.etw_running = true;
+    let start = Instant::now();
+    for i in (0..38).filter(|i| !(16..=21).contains(i)) {
+        ui.plus.push_etw_snapshot_at(
+            snapshot(i),
+            start + Duration::from_millis(i * 1450),
+            1_781_413_978 + i,
+        );
+    }
+    render_frame_to_png_sized(wic, &mut ui, &state, 1440, 860, out)
+}
+
 #[test]
 #[ignore = "Manual Direct2D and WIC screenshots with deterministic Kernel interaction checks"]
 fn render_kernel_audit_screenshots() -> Result<(), Box<dyn std::error::Error>> {
@@ -123,6 +154,7 @@ fn render_kernel_audit_screenshots() -> Result<(), Box<dyn std::error::Error>> {
     // SAFETY: WIC objects and D2D render targets live on this COM thread.
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
     let _com = ComGuard(true);
+    // SAFETY: COM is initialized on this thread and the WIC factory is a valid out-param target.
     let wic: IWICImagingFactory =
         unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? };
     let state = build_realistic_state();

@@ -54,7 +54,7 @@ jobs:
       commit: ${{ needs.source.outputs.sha }}
 
   build:
-    name: Build (${{ matrix.arch }})
+    name: Build (${{ matrix.arch }} · ${{ matrix.edition }})
     needs: [source, ci]
     runs-on: windows-latest
     env:
@@ -65,8 +65,36 @@ jobs:
         include:
           - target: x86_64-pc-windows-msvc
             arch: x64
+            edition: paper
+            features: theme-paper
+          - target: x86_64-pc-windows-msvc
+            arch: x64
+            edition: fluent
+            features: theme-fluent
+          - target: x86_64-pc-windows-msvc
+            arch: x64
+            edition: neutral
+            features: theme-neutral
+          - target: x86_64-pc-windows-msvc
+            arch: x64
+            edition: plus
+            features: plus
           - target: aarch64-pc-windows-msvc
             arch: arm64
+            edition: paper
+            features: theme-paper
+          - target: aarch64-pc-windows-msvc
+            arch: arm64
+            edition: fluent
+            features: theme-fluent
+          - target: aarch64-pc-windows-msvc
+            arch: arm64
+            edition: neutral
+            features: theme-neutral
+          - target: aarch64-pc-windows-msvc
+            arch: arm64
+            edition: plus
+            features: plus
     steps:
       - uses: actions/checkout@v4
         with:
@@ -75,13 +103,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
           targets: ${{ matrix.target }}
-      - name: Build locked pair and inspect both PE resources and actual embedded data
+      - name: Build edition pair and inspect both PE resources and actual embedded data
         shell: pwsh
         run: |
           $target = "${{ matrix.target }}"
-          $dir = Join-Path $env:RUNNER_TEMP "velt-build-$target"
+          $edition = "${{ matrix.edition }}"
+          $features = "${{ matrix.features }}"
+          $dir = Join-Path $env:RUNNER_TEMP "velt-build-$target-$edition"
           $release = Join-Path $dir "$target/release"
-          cargo build --locked --release --target $target --target-dir $dir -p velt-app
+          cargo build --locked --release --target $target --target-dir $dir --no-default-features --features $features -p velt-app
           if ($LASTEXITCODE) {exit $LASTEXITCODE}
           $env:VELT_PAYLOAD_PATH = Join-Path $release "velt.exe"
           $before = (Get-FileHash -LiteralPath $env:VELT_PAYLOAD_PATH).Hash
@@ -92,12 +122,12 @@ jobs:
           if ((Get-FileHash -LiteralPath $env:VELT_PAYLOAD_PATH).Hash -ne $before) {throw 'portable changed'}
           $out = Join-Path $env:RUNNER_TEMP 'velt-verified'
           New-Item -ItemType Directory -Path $out -ErrorAction Stop
-          $stem = "velt-$env:RELEASE_TAG-${{ matrix.arch }}"
+          $stem = "velt-$env:RELEASE_TAG-${{ matrix.arch }}-$edition"
           Copy-Item -LiteralPath $env:VELT_PAYLOAD_PATH -Destination (Join-Path $out "$stem.exe")
           Copy-Item -LiteralPath (Join-Path $release 'velt-setup.exe') -Destination (Join-Path $out "$stem-setup.exe")
       - uses: actions/upload-artifact@v4
         with:
-          name: velt-${{ matrix.arch }}
+          name: velt-${{ matrix.arch }}-${{ matrix.edition }}
           path: ${{ runner.temp }}/velt-verified/*.exe
           if-no-files-found: error
 
@@ -132,10 +162,12 @@ jobs:
         run: |
           set -euo pipefail
           for arch in x64 arm64; do
-            test -s "velt-$RELEASE_TAG-$arch.exe"
-            test -s "velt-$RELEASE_TAG-$arch-setup.exe"
+            for edition in paper fluent neutral plus; do
+              test -s "velt-$RELEASE_TAG-$arch-$edition.exe"
+              test -s "velt-$RELEASE_TAG-$arch-$edition-setup.exe"
+            done
           done
-          test "$(find . -type f | wc -l)" = "4"
+          test "$(find . -type f | wc -l)" = "16"
           sha256sum *.exe > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
           cat SHA256SUMS.txt
@@ -209,12 +241,27 @@ jobs:
               lines.append("")
 
           assets_dir = Path("release-assets")
-          expected_files = [
-              (f"velt-{tag}-x64.exe", "Windows x64 便携版（单文件直接运行）"),
-              (f"velt-{tag}-x64-setup.exe", "Windows x64 安装包（含卸载程序与任务管理器替换向导）"),
-              (f"velt-{tag}-arm64.exe", "Windows ARM64 便携版（单文件直接运行）"),
-              (f"velt-{tag}-arm64-setup.exe", "Windows ARM64 安装包（含卸载程序与任务管理器替换向导）"),
+          editions = [
+              ("paper", "Velt Paper 单主题版（极简纯白 / 深色 + Cobalt Blue）"),
+              ("fluent", "Velt Fluent 单主题版（WinUI 3 / Fluent 2）"),
+              ("neutral", "Velt Neutral 单主题版（极简灰）"),
+              ("plus", "Velt+ 完整版（三主题实时切换 + 内核页 + 全部 Plus 能力）"),
           ]
+          expected_files = []
+          for arch_key, arch_label in [("x64", "Windows x64"), ("arm64", "Windows ARM64")]:
+              for edition_key, edition_label in editions:
+                  expected_files.append(
+                      (
+                          f"velt-{tag}-{arch_key}-{edition_key}.exe",
+                          f"{arch_label} · {edition_label} · 单文件便携版",
+                      )
+                  )
+                  expected_files.append(
+                      (
+                          f"velt-{tag}-{arch_key}-{edition_key}-setup.exe",
+                          f"{arch_label} · {edition_label} · 安装包（含卸载程序与任务管理器替换向导）",
+                      )
+                  )
 
           def fmt_size(num_bytes: int) -> str:
               if num_bytes >= 1024 * 1024:

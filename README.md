@@ -20,7 +20,7 @@
 </div>
 
 <p align="center">
-  <img src="docs/showcase/en/01-processes-light.png" alt="Velt Processes View (v0.3.2)" width="100%">
+  <img src="docs/showcase/en/01-processes-light.png" alt="Velt Processes View (v0.4.0)" width="100%">
 </p>
 
 ## Overview
@@ -70,48 +70,69 @@ Velt+ is a flagship edition, not a single extra tab. Enabling `plus` unlocks:
 
 ## Screenshots
 
+### Three Themes
+
+One shared core ships with three independently compilable themes; **Velt+** can switch between them live in Settings. From left to right: **Velt Paper**, **WinUI 3 / Fluent**, and **Neutral**:
+
+| Velt Paper | WinUI 3 / Fluent | Neutral |
+| :---: | :---: | :---: |
+| ![Velt Paper Processes View (v0.4.0)](docs/showcase/en/themes/paper-processes-light.png) | ![WinUI 3 / Fluent Processes View (v0.4.0)](docs/showcase/en/themes/fluent-processes-light.png) | ![Neutral Processes View (v0.4.0)](docs/showcase/en/themes/neutral-processes-light.png) |
+
 ### Performance & Multi-GPU
+
 Real-time CPU utilization with kernel-time overlay, per-logical-processor toggle, and dedicated + integrated GPU monitoring.
 
 <p align="center">
-  <img src="docs/showcase/en/02-performance-light.png" alt="Velt Performance View (v0.3.2)" width="100%">
+  <img src="docs/showcase/en/02-performance-light.png" alt="Velt Performance View (v0.4.0)" width="100%">
 </p>
 
 ### Memory Cleaner
+
 Live physical/committed memory breakdown, kernel pools, Safe/Deep cleanup presets, and automatic threshold or periodic cleanup.
 
 <p align="center">
-  <img src="docs/showcase/en/03-memory-cleaner-light.png" alt="Velt Memory Cleaner (v0.3.2)" width="100%">
+  <img src="docs/showcase/en/03-memory-cleaner-light.png" alt="Velt Memory Cleaner (v0.4.0)" width="100%">
 </p>
 
 ### File Locks & Listening Ports
+
 Filter listening TCP/UDP endpoints by port, protocol, or state, inspect owning processes, or switch to File Locks to unlock busy files.
 
 <p align="center">
-  <img src="docs/showcase/en/04-hunter-ports-light.png" alt="Velt Locks and Ports (v0.3.2)" width="100%">
+  <img src="docs/showcase/en/04-hunter-ports-light.png" alt="Velt Locks and Ports (v0.4.0)" width="100%">
 </p>
 
 ### Widget Customization & Drag-to-Reorder Metric Editor
+
 Configure surface material, density, opacity, synced Upload/Download network speed order, and drag-to-reorder metrics for both the Floating Overlay and Taskbar Widget.
 
 <p align="center">
-  <img src="docs/showcase/en/05-settings-widgets-light.png" alt="Velt Floating Overlay and Drag-to-Reorder Metric Editor (v0.3.2)" width="100%">
+  <img src="docs/showcase/en/05-settings-widgets-light.png" alt="Velt Floating Overlay and Drag-to-Reorder Metric Editor (v0.4.0)" width="100%">
 </p>
 
-### Dark Mode, IFEO & Verified Update Center
-System privileges, zero-UAC Task Scheduler autostart, IFEO default Task Manager toggle, JSON settings backup, and SHA-256 verified in-app updates.
+### Dark Mode & System Settings
+
+Default run privileges, zero-UAC elevated autostart, IFEO Task Manager replacement, settings backup, and Velt+ driver / embedded VeltService management.
 
 <p align="center">
-  <img src="docs/showcase/en/06-settings-system-dark.png" alt="Velt Dark Mode System Settings and Update Center (v0.3.2)" width="100%">
+  <img src="docs/showcase/en/06-settings-system-dark.png" alt="Velt Dark Mode System Settings (v0.4.0)" width="100%">
 </p>
 
-### Floating Pill (Light & Dark)
-Crisp high-DPI desktop capsules with live CPU, memory, dual-line network speed, GPU load, and one-click memory cleanup.
+### Velt+ Kernel Tab
+
+Velt+ exclusive kernel diagnostics page: one-line verdict with Recollect / Export / Start or Pause tracing, a 60-second DPC latency timeline with a 500 μs threshold line, driver / process peak rankings, live ETW events, driver audit, and kernel memory analysis.
 
 <p align="center">
-  <img src="docs/showcase/en/07-floating-pill.png" alt="Velt Floating Pill Light and Dark Capsules (v0.3.2)" width="460">
+  <img src="docs/showcase/en/08-kernel-plus-light.png" alt="Velt+ Kernel Tab (v0.4.0)" width="100%">
 </p>
 
+### Floating Overlay (Light & Dark)
+
+Four high-DPI floating styles (Compact, Card, Micro, Ring) with live CPU, memory, network, and GPU telemetry.
+
+<p align="center">
+  <img src="docs/showcase/en/07-floating-pill.png" alt="Velt Floating Overlay Styles in Light and Dark (v0.4.0)" width="520">
+</p>
 ## Benchmarks
 
 Measured on Windows Server 2025 (Intel Xeon Gold 6148 16C / 15.62 GB RAM) with the lightweight single-theme build. Full methodology and raw logs are available in [docs/showcase/BENCHMARK.md](docs/showcase/BENCHMARK.md).
@@ -126,20 +147,33 @@ Measured on Windows Server 2025 (Intel Xeon Gold 6148 16C / 15.62 GB RAM) with t
 
 ## Download & Install
 
-Grab the latest **`v0.4.0`** release from [GitHub Releases](https://github.com/XingLingQAQ/Velt/releases/latest):
+Grab the latest **`v0.4.0`** release from [GitHub Releases](https://github.com/XingLingQAQ/Velt/releases/latest). Every edition is available for **Windows x64 / ARM64** as an **installer (with uninstaller and Task Manager replacement wizard)** and as a **single-file portable executable**.
 
-| Package | Architecture | Description |
-| :--- | :---: | :--- |
-| `velt-v0.4.0-x64-setup.exe` | Windows x64 | Native installer with Start Menu shortcut, optional IFEO & autostart |
-| `velt-v0.4.0-arm64-setup.exe` | Windows ARM64 | Native installer for ARM64 Windows devices |
-| `velt-v0.4.0-x64.exe` | Windows x64 | Single-file portable executable |
-| `velt-v0.4.0-arm64.exe` | Windows ARM64 | Single-file portable executable for ARM64 |
-| `SHA256SUMS.txt` | All | SHA-256 checksums for release verification |
+### Which edition should I pick?
+
+| Need | Edition | Filename suffix |
+| :--- | :--- | :--- |
+| Live theme switching, Kernel tab, and every Velt+ capability | **Velt+** | `-plus` |
+| Minimal white/dark + Cobalt Blue theme in the smallest binary | **Velt Paper** | `-paper` |
+| WinUI 3 / Fluent 2 interface only | **Velt Fluent** | `-fluent` |
+| Neutral greyscale interface only | **Velt Neutral** | `-neutral` |
+
+Filename format: `velt-v0.4.0-{x64|arm64}-{paper|fluent|neutral|plus}.exe` (portable) or `velt-v0.4.0-{x64|arm64}-{paper|fluent|neutral|plus}-setup.exe` (installer).
+
+### v0.4.0 Release Assets
+
+| Edition | x64 Installer | x64 Portable | ARM64 Installer | ARM64 Portable |
+| :--- | :--- | :--- | :--- | :--- |
+| **Velt Paper** | `velt-v0.4.0-x64-paper-setup.exe` | `velt-v0.4.0-x64-paper.exe` | `velt-v0.4.0-arm64-paper-setup.exe` | `velt-v0.4.0-arm64-paper.exe` |
+| **Velt Fluent** | `velt-v0.4.0-x64-fluent-setup.exe` | `velt-v0.4.0-x64-fluent.exe` | `velt-v0.4.0-arm64-fluent-setup.exe` | `velt-v0.4.0-arm64-fluent.exe` |
+| **Velt Neutral** | `velt-v0.4.0-x64-neutral-setup.exe` | `velt-v0.4.0-x64-neutral.exe` | `velt-v0.4.0-arm64-neutral-setup.exe` | `velt-v0.4.0-arm64-neutral.exe` |
+| **Velt+** | `velt-v0.4.0-x64-plus-setup.exe` | `velt-v0.4.0-x64-plus.exe` | `velt-v0.4.0-arm64-plus-setup.exe` | `velt-v0.4.0-arm64-plus.exe` |
+
+- `SHA256SUMS.txt` — SHA-256 checksums for all 16 release executables above.
 
 > **System Requirements**: Windows 10 (1809+) or Windows 11, x64 or ARM64. No WebView2, .NET, or external runtime required.
 
-Velt+ editions are built from source with `--features plus` or `scripts/build-themes.ps1`; the flagship executable is fully self-contained including the embedded VeltService.
-
+Velt+ can be downloaded directly as the `-plus` assets above; it can also be built from source with `--features plus` or `scripts/build-themes.ps1 -All`. The flagship executable is fully self-contained including the embedded VeltService.
 ### Command-Line Options
 
 | Flag | Behavior |

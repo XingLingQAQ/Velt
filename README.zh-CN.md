@@ -20,7 +20,7 @@
 </div>
 
 <p align="center">
-  <img src="docs/showcase/zh-CN/01-processes-light.png" alt="Velt 进程视图 (v0.3.2)" width="100%">
+  <img src="docs/showcase/zh-CN/01-processes-light.png" alt="Velt 进程视图 (v0.4.0)" width="100%">
 </p>
 
 ## 简介
@@ -70,48 +70,69 @@ Velt+ 是带完整主题系统与底层能力的旗舰版，而非简单增加�
 
 ## 界面预览
 
+### 三套主题
+
+同一套核心代码提供三套可独立编译的界面主题；Velt+ 可在设置中实时切换。下图从左到右依次为 **Velt Paper**、**WinUI 3 / Fluent** 与 **Neutral（极简灰）**：
+
+| Velt Paper | WinUI 3 / Fluent | Neutral（极简灰） |
+| :---: | :---: | :---: |
+| ![Velt Paper 进程页 (v0.4.0)](docs/showcase/zh-CN/themes/paper-processes-light.png) | ![WinUI 3 / Fluent 进程页 (v0.4.0)](docs/showcase/zh-CN/themes/fluent-processes-light.png) | ![Neutral 极简灰进程页 (v0.4.0)](docs/showcase/zh-CN/themes/neutral-processes-light.png) |
+
 ### 性能与多 GPU 监控
+
 实时 CPU 利用率与内核态曲线、逻辑处理器矩阵切换，以及独立显卡与核显多引擎监控。
 
 <p align="center">
-  <img src="docs/showcase/zh-CN/02-performance-light.png" alt="Velt 性能视图 (v0.3.2)" width="100%">
+  <img src="docs/showcase/zh-CN/02-performance-light.png" alt="Velt 性能视图 (v0.4.0)" width="100%">
 </p>
 
 ### 内存清理
+
 实时物理/提交内存分布、系统缓存与内核池状态、安全/强力预设以及阈值与定时自动清理。
 
 <p align="center">
-  <img src="docs/showcase/zh-CN/03-memory-cleaner-light.png" alt="Velt 内存清理 (v0.3.2)" width="100%">
+  <img src="docs/showcase/zh-CN/03-memory-cleaner-light.png" alt="Velt 内存清理 (v0.4.0)" width="100%">
 </p>
 
 ### 文件占用与端口排查
+
 按端口、协议或状态实时筛选 TCP / UDP 监听端点，直接查看详情或结束占用进程，并可切换至文件锁定排查。
 
 <p align="center">
-  <img src="docs/showcase/zh-CN/04-hunter-ports-light.png" alt="Velt 占用与端口视图 (v0.3.2)" width="100%">
+  <img src="docs/showcase/zh-CN/04-hunter-ports-light.png" alt="Velt 占用与端口视图 (v0.4.0)" width="100%">
 </p>
 
 ### 桌面浮窗与拖拽指标排序
+
 自定义表面材质、尺寸密度、背景不透明度、同步的网速上下行排布，并通过拖拽手柄自由调整指标顺序与显隐。
 
 <p align="center">
-  <img src="docs/showcase/zh-CN/05-settings-widgets-light.png" alt="Velt 浮窗设置与拖拽指标编辑器 (v0.3.2)" width="100%">
+  <img src="docs/showcase/zh-CN/05-settings-widgets-light.png" alt="Velt 浮窗设置与拖拽指标编辑器 (v0.4.0)" width="100%">
 </p>
 
-### 深色模式、IFEO 与更新中心
-默认运行权限、管理员免 UAC 自启、IFEO 默认任务管理器接管、JSON 配置导入导出与 SHA-256 校验更新中心。
+### 深色模式与系统设置
+
+默认运行权限、管理员免 UAC 自启、IFEO 默认任务管理器接管、配置备份，以及 Velt+ 的驱动与内嵌 VeltService 管理。
 
 <p align="center">
-  <img src="docs/showcase/zh-CN/06-settings-system-dark.png" alt="Velt 深色模式系统设置与更新中心 (v0.3.2)" width="100%">
+  <img src="docs/showcase/zh-CN/06-settings-system-dark.png" alt="Velt 深色模式系统设置 (v0.4.0)" width="100%">
+</p>
+
+### Velt+ 内核页
+
+Velt+ 独有的内核诊断页：顶部一句话结论与“重新统计 / 导出 / 开始或暂停追踪”操作，延迟页展示近 60 秒 DPC 延迟时间轴、500 μs 警戒线、驱动 / 进程峰值排行与实时 ETW 事件流，并支持驱动审计与内核内存分析。
+
+<p align="center">
+  <img src="docs/showcase/zh-CN/08-kernel-plus-light.png" alt="Velt+ 内核页 (v0.4.0)" width="100%">
 </p>
 
 ### 桌面浮窗胶囊（浅色 & 深色）
-高 DPI 锐利渲染的紧凑悬浮胶囊，实时展示 CPU、内存、双行网速、GPU 负载与一键内存清理入口。
+
+高 DPI 锐利渲染的四种悬浮形态（紧凑胶囊 / 扩展卡片 / 微缩条 / 环形仪），实时展示 CPU、内存、网速与 GPU 负载等信息。
 
 <p align="center">
-  <img src="docs/showcase/zh-CN/07-floating-pill.png" alt="Velt 浅色与深色悬浮胶囊 (v0.3.2)" width="460">
+  <img src="docs/showcase/zh-CN/07-floating-pill.png" alt="Velt 四种浮窗形态（浅色与深色）(v0.4.0)" width="520">
 </p>
-
 ## 性能基准
 
 测试环境：Windows Server 2025（Intel Xeon Gold 6148 16C / 15.62 GB RAM），基于轻量单主题版本测得。完整测试方法与原始数据见 [docs/showcase/BENCHMARK.md](docs/showcase/BENCHMARK.md)。
@@ -126,20 +147,33 @@ Velt+ 是带完整主题系统与底层能力的旗舰版，而非简单增加�
 
 ## 下载与安装
 
-前往 [GitHub Releases](https://github.com/XingLingQAQ/Velt/releases/latest) 获取最新 **`v0.4.0`** 版本：
+前往 [GitHub Releases](https://github.com/XingLingQAQ/Velt/releases/latest) 获取最新 **`v0.4.0`** 版本。每个版本均提供 **Windows x64 / ARM64** 的 **安装包（含卸载程序与任务管理器替换向导）** 和 **单文件便携版**。
 
-| 安装包 / 便携版 | 架构 | 说明 |
-| :--- | :---: | :--- |
-| `velt-v0.4.0-x64-setup.exe` | Windows x64 | 原生安装程序，支持开始菜单快捷方式、可选 IFEO 与自启配置 |
-| `velt-v0.4.0-arm64-setup.exe` | Windows ARM64 | 适用于 ARM64 Windows 设备的原生安装程序 |
-| `velt-v0.4.0-x64.exe` | Windows x64 | 单文件便携版，无需安装 |
-| `velt-v0.4.0-arm64.exe` | Windows ARM64 | 单文件 ARM64 便携版 |
-| `SHA256SUMS.txt` | 全部 | 官方发布文件 SHA-256 校验清单 |
+### 选哪个版本？
+
+| 需求 | 推荐版本 | 文件名标识 |
+| :--- | :--- | :--- |
+| 三套主题实时切换、内核页与全部 Velt+ 能力 | **Velt+** | `-plus` |
+| 只要极简纯白 / 深色 + Cobalt Blue 主题，追求最小体积 | **Velt Paper** | `-paper` |
+| 只要 WinUI 3 / Fluent 2 界面 | **Velt Fluent** | `-fluent` |
+| 只要极简灰 Neutral 界面 | **Velt Neutral** | `-neutral` |
+
+文件名格式：`velt-v0.4.0-{x64|arm64}-{paper|fluent|neutral|plus}.exe`（便携版）或 `velt-v0.4.0-{x64|arm64}-{paper|fluent|neutral|plus}-setup.exe`（安装版）。
+
+### v0.4.0 下载文件一览
+
+| 版本 | x64 安装版 | x64 便携版 | ARM64 安装版 | ARM64 便携版 |
+| :--- | :--- | :--- | :--- | :--- |
+| **Velt Paper** | `velt-v0.4.0-x64-paper-setup.exe` | `velt-v0.4.0-x64-paper.exe` | `velt-v0.4.0-arm64-paper-setup.exe` | `velt-v0.4.0-arm64-paper.exe` |
+| **Velt Fluent** | `velt-v0.4.0-x64-fluent-setup.exe` | `velt-v0.4.0-x64-fluent.exe` | `velt-v0.4.0-arm64-fluent-setup.exe` | `velt-v0.4.0-arm64-fluent.exe` |
+| **Velt Neutral** | `velt-v0.4.0-x64-neutral-setup.exe` | `velt-v0.4.0-x64-neutral.exe` | `velt-v0.4.0-arm64-neutral-setup.exe` | `velt-v0.4.0-arm64-neutral.exe` |
+| **Velt+** | `velt-v0.4.0-x64-plus-setup.exe` | `velt-v0.4.0-x64-plus.exe` | `velt-v0.4.0-arm64-plus-setup.exe` | `velt-v0.4.0-arm64-plus.exe` |
+
+- `SHA256SUMS.txt`：以上全部 16 个 exe 的 SHA-256 校验清单。
 
 > **系统要求**：Windows 10 (1809+) 或 Windows 11，支持 x64 与 ARM64，无需 WebView2、.NET 或其他运行库。
 
-Velt+ 版本通过源码以 `--features plus` 或 `scripts/build-themes.ps1` 构建；旗舰版可执行文件内置 VeltService，单文件即可使用全部能力。
-
+Velt+ 版本可直接下载上面的 `-plus` 文件；也可从源码以 `--features plus` 或 `scripts/build-themes.ps1 -All` 构建；旗舰版可执行文件内置 VeltService，单文件即可使用全部能力。
 ### 命令行参数
 
 | 参数 | 行为 |

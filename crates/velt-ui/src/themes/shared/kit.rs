@@ -85,6 +85,7 @@ impl<const N: usize> StackFmt<N> {
         std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
     }
 
+    #[cfg_attr(not(feature = "theme-neutral"), allow(dead_code))]
     pub fn clear(&mut self) {
         self.len = 0;
     }

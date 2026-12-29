@@ -2,22 +2,7 @@
 
 use super::*;
 
-#[test]
-#[ignore = "Manual offscreen Direct2D+WIC full new-ui verification screenshots"]
-fn render_new_ui_audit_screenshots() -> Result<(), Box<dyn std::error::Error>> {
-    let out_dir = PathBuf::from(
-        std::env::var_os("VELT_AUDIT_OUT_DIR")
-            .unwrap_or_else(|| std::ffi::OsString::from("target/new_ui_audit")),
-    );
-    std::fs::create_dir_all(&out_dir)?;
-
-    // SAFETY: Each COM initialization is paired with one drop on this test thread.
-    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
-    let _com = ComGuard(true);
-    // SAFETY: The test thread has an initialized COM apartment.
-    let wic: IWICImagingFactory =
-        unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? };
-
+pub(super) fn showcase_state() -> AppState {
     let mut state = build_realistic_state();
     // Seed realistic processes & listening ports so tables & Inspector drawer are visually audited with real rows
     let mb = 1024 * 1024u64;
@@ -220,6 +205,26 @@ fn render_new_ui_audit_screenshots() -> Result<(), Box<dyn std::error::Error>> {
         state.mem_history.push(56.0 + (t * 0.3).sin() * 6.0);
         state.disk_history.push(8.0 + (t * 0.9).sin().abs() * 18.0);
     }
+    state
+}
+
+#[test]
+#[ignore = "Manual offscreen Direct2D+WIC full new-ui verification screenshots"]
+fn render_new_ui_audit_screenshots() -> Result<(), Box<dyn std::error::Error>> {
+    let out_dir = PathBuf::from(
+        std::env::var_os("VELT_AUDIT_OUT_DIR")
+            .unwrap_or_else(|| std::ffi::OsString::from("target/new_ui_audit")),
+    );
+    std::fs::create_dir_all(&out_dir)?;
+
+    // SAFETY: Each COM initialization is paired with one drop on this test thread.
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
+    let _com = ComGuard(true);
+    // SAFETY: The test thread has an initialized COM apartment.
+    let wic: IWICImagingFactory =
+        unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? };
+
+    let state = showcase_state();
 
     type AuditPage = (
         &'static str,
