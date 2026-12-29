@@ -28,6 +28,7 @@ struct Node {
     value: Option<String>,
     selected: Option<bool>,
     checked: Option<bool>,
+    mixed: bool,
     expanded: Option<bool>,
     enabled: bool,
     focused: bool,
@@ -48,6 +49,7 @@ impl Node {
             value: None,
             selected: None,
             checked: None,
+            mixed: false,
             expanded: None,
             enabled: true,
             focused: false,
@@ -73,6 +75,7 @@ impl Node {
             UIA_SelectionItemIsSelectedPropertyId => {
                 self.selected.map(Into::into).unwrap_or_default()
             }
+            UIA_ToggleToggleStatePropertyId if self.mixed => ToggleState_Indeterminate.0.into(),
             UIA_ToggleToggleStatePropertyId => self
                 .checked
                 .map(|v| VARIANT::from(i32::from(v)))
@@ -82,6 +85,12 @@ impl Node {
                 .map(|v| VARIANT::from(i32::from(v)))
                 .unwrap_or_default(),
             UIA_ValueValuePropertyId => self.value.as_deref().map(Into::into).unwrap_or_default(),
+            UIA_ItemStatusPropertyId if self.mixed => if velt_core::i18n::is_en() {
+                "Partially selected"
+            } else {
+                "部分选中"
+            }
+            .into(),
             UIA_ItemStatusPropertyId if self.checked.is_some() => if self.checked == Some(true) {
                 velt_core::i18n::strings().ui_accessibility.state_checked
             } else {
@@ -386,6 +395,36 @@ impl VeltUi {
                 n.expanded = Some(!state.collapsed_categories[c.index()]);
                 n
             }
+            #[cfg(feature = "theme-neutral")]
+            A::NeutralSetAllChecked(_) => {
+                let count = self.neutral.checked.len();
+                let all = count == self.neutral.batch_candidates.len();
+                let mut n = toggle(
+                    "process.check_all",
+                    crate::themes::shared::kit::tr(
+                        "选择全部可操作进程",
+                        "Select all eligible processes",
+                    ),
+                    all,
+                );
+                n.mixed = count > 0 && !all;
+                n
+            }
+            #[cfg(feature = "theme-neutral")]
+            A::NeutralClearChecked => button(
+                "process.batch.clear",
+                crate::themes::shared::kit::tr("清除选择", "Clear selection"),
+            ),
+            #[cfg(feature = "theme-neutral")]
+            A::NeutralBatchEfficiency => button(
+                "process.batch.efficiency",
+                crate::themes::shared::kit::tr("效率模式", "Efficiency mode"),
+            ),
+            #[cfg(feature = "theme-neutral")]
+            A::NeutralBatchEnd => button(
+                "process.batch.end",
+                crate::themes::shared::kit::tr("结束任务", "End tasks"),
+            ),
             A::EndSelected => {
                 let mut n = button(
                     "process.end",
@@ -545,6 +584,19 @@ impl VeltUi {
             }
         } else if let Some(c) = &self.delete_confirm {
             match c {
+                #[cfg(feature = "theme-neutral")]
+                DeleteConfirmTarget::BatchProcess(targets) => {
+                    let names = targets
+                        .iter()
+                        .map(|t| t.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    if velt_core::i18n::is_en() {
+                        format!("End {} processes: {names}", targets.len())
+                    } else {
+                        format!("结束 {} 个进程：{names}", targets.len())
+                    }
+                }
                 DeleteConfirmTarget::Process(p) => format!(
                     "{}{} {}，PID {}{}{}",
                     a11y.confirm_end_prefix,
@@ -914,6 +966,8 @@ impl VeltUi {
             {
                 let label = match a {
                     A::ConfirmEndProcess(_) => ms.end_proc_confirm,
+                    #[cfg(feature = "theme-neutral")]
+                    A::ConfirmNeutralBatchEnd(_) => ms.end_proc_confirm,
                     A::ConfirmLogoffSession(_) => ms.logoff_confirm,
                     _ => ms.delete_confirm,
                 };
@@ -951,6 +1005,12 @@ impl VeltUi {
                 (A::WinClose, "close", ms.btn_close),
                 (A::ToggleAlwaysOnTop, "pin", a11y.win_pin),
                 (A::OpenPalette, "palette", a11y.palette_name),
+                (
+                    A::ToggleMessageDetails,
+                    "notice.details",
+                    i18n.ui_nav.details_f8,
+                ),
+                (A::DismissErrorToast, "notice.close", ms.btn_close),
                 (A::ToggleColMenu, "columns", a11y.col_options),
             ] {
                 if let Some(r) = hit(&a) {
@@ -1084,6 +1144,8 @@ impl VeltUi {
                 }
             }
             let mut visible = self.cached_proc_items.iter();
+            #[cfg(feature = "theme-neutral")]
+            let mut checks = self.cached_proc_items.iter();
             for h in &self.hit_regions {
                 match h.action {
                     A::SelectTab(tab) => {
@@ -1094,6 +1156,32 @@ impl VeltUi {
                             layout.rect(h.rect),
                         );
                         n.selected = Some(tab == self.active_tab);
+                        nodes.push(n);
+                    }
+                    #[cfg(feature = "theme-neutral")]
+                    A::NeutralToggleChecked(pid, created)
+                        if self.active_tab == ActiveTab::Processes =>
+                    {
+                        let Some(item) =
+                            checks.find(|it| it.focus_key(state.mode) == Some((pid, created)))
+                        else {
+                            continue;
+                        };
+                        let name = if velt_core::i18n::is_en() {
+                            format!("Select {}, PID {pid}", item.row.name)
+                        } else {
+                            format!("选择 {}，PID {pid}", item.row.name)
+                        };
+                        let mut n = Node::new(
+                            format!("process.check.{pid}.{created}"),
+                            name,
+                            UIA_CheckBoxControlTypeId,
+                            layout.rect(h.rect),
+                        );
+                        n.checked =
+                            Some(self.neutral.checked.binary_search(&(pid, created)).is_ok());
+                        n.enabled = !self.process_motion.is_reordering();
+                        n.keyboard_stop = false;
                         nodes.push(n);
                     }
                     A::SelectProcess(pid, created) if self.active_tab == ActiveTab::Processes => {
@@ -1319,459 +1407,5 @@ impl VeltUi {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
-    use windows_core::{BSTR, Interface};
-
-    struct TestWindow(HWND);
-    impl Drop for TestWindow {
-        fn drop(&mut self) {
-            // SAFETY: hidden, test-owned HWND created on this same thread.
-            unsafe {
-                let _ = DestroyWindow(self.0);
-            }
-        }
-    }
-    fn layout() -> Layout {
-        Layout {
-            origin: POINT { x: 8, y: 12 },
-            w: 1280.,
-            h: 800.,
-            sx: 1.5,
-            sy: 1.5,
-        }
-    }
-    fn head(feed: &Arc<Feed>) -> IRawElementProviderFragmentRoot {
-        Root(Link {
-            feed: Arc::downgrade(feed),
-            id: "window".into(),
-        })
-        .into()
-    }
-    fn read_string(p: &IRawElementProviderSimple, id: UIA_PROPERTY_ID) -> Result<String> {
-        // SAFETY: p is a live in-process COM provider created by this test.
-        let s = unsafe { p.GetPropertyValue(id)? };
-        Ok(BSTR::try_from(&s)?.to_string())
-    }
-
-    #[test]
-    fn isolated_accessibility_tabs_announce_changes_not_frame_refreshes() -> Result<()> {
-        let mut state = AppState::new();
-        let mut ui = VeltUi::new(96)?;
-        ui.resize(1280, 800, 96);
-        ui.set_active_tab(ActiveTab::Processes);
-        let r = |i: usize| Rect::new(96., 80. + i as f32 * 32., 200., 28.);
-        for (i, a) in [
-            A::SetFilter(super::super::ProcessFilter::All),
-            A::SetFilter(super::super::ProcessFilter::Background),
-            A::ToggleCategory(velt_core::ProcessCategory::Background),
-            A::TogglePause,
-            A::EndSelected,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            ui.push_hit(r(i), a);
-        }
-        let first = ui.accessible_tree(&state, layout(), true);
-        assert!(!first.node("process.end").unwrap().enabled);
-        assert_eq!(first.node("sampling.pause").unwrap().checked, Some(false));
-        assert!(first.new_selection(&first).is_none());
-        state.filter = super::super::ProcessFilter::Background;
-        state.paused = true;
-        state.collapsed_categories[1] = true;
-        let next = ui.accessible_tree(&state, layout(), true);
-        assert_eq!(next.new_selection(&first).unwrap().id, "filter.Background");
-        assert!(
-            ui.accessible_tree(&state, layout(), true)
-                .new_selection(&next)
-                .is_none()
-        );
-        assert_eq!(next.node("sampling.pause").unwrap().checked, Some(true));
-        assert_eq!(next.node("category.1").unwrap().expanded, Some(false));
-        let feed = Arc::new(Feed {
-            hwnd: 0,
-            data: RwLock::new(Arc::new(next)),
-        });
-        let root = head(&feed);
-        let pos = layout().rect(r(1));
-        // SAFETY: root is a live in-process COM provider backed by feed.
-        let item: IRawElementProviderSimple =
-            unsafe { root.ElementProviderFromPoint(pos.left + 1., pos.top + 1.)? }.cast()?;
-        assert_eq!(read_string(&item, UIA_NamePropertyId)?, "后台");
-        // SAFETY: item is a live in-process COM provider queried from root.
-        let is_selected = unsafe { item.GetPropertyValue(UIA_SelectionItemIsSelectedPropertyId)? };
-        assert!(bool::try_from(&is_selected)?);
-        // SAFETY: item is a live in-process COM provider queried from root.
-        let is_focusable = unsafe { item.GetPropertyValue(UIA_IsKeyboardFocusablePropertyId)? };
-        assert!(!bool::try_from(&is_focusable)?);
-        Ok(())
-    }
-
-    #[test]
-    fn isolated_accessibility_painted_settings_and_hunter_are_modal_scoped() -> Result<()> {
-        // SAFETY: Creates a hidden popup STATIC window owned by TestWindow on this thread.
-        let win = TestWindow(unsafe {
-            CreateWindowExW(
-                Default::default(),
-                windows::core::w!("STATIC"),
-                windows::core::w!("Velt isolated panels"),
-                WS_POPUP,
-                0,
-                0,
-                1280,
-                800,
-                None,
-                None,
-                None,
-                None,
-            )?
-        });
-        let mut ui = VeltUi::new(96)?;
-        ui.set_render_preference(super::super::RenderPreference::Software);
-        ui.resize(1280, 800, 96);
-        let state = AppState::new();
-        ui.set_active_tab(ActiveTab::Settings);
-        ui.paint(win.0, &state);
-        let settings = ui.accessible_tree(&state, layout(), true);
-        assert_eq!(
-            settings.node("settings.section.0").unwrap().selected,
-            Some(true)
-        );
-        assert_eq!(
-            settings.node("settings.section.5").unwrap().name,
-            "系统与配置"
-        );
-        assert!(settings.node("settings.permission.status").is_none());
-        ui.set_settings_category(5);
-        ui.paint(win.0, &state);
-        assert_eq!(ui.permission_key(13), None);
-        assert_eq!(ui.permission_key(9), Some(A::None));
-        let normal = ui.accessible_tree(&state, layout(), true);
-        let status = normal.node("settings.permission.status").unwrap();
-        assert_eq!(status.name, "运行权限：普通用户");
-        assert!(!status.focusable());
-        let restart = normal.node("settings.permission.restart").unwrap();
-        assert_eq!(restart.name, "以管理员身份重启 Velt");
-        assert_eq!(restart.kind, UIA_ButtonControlTypeId);
-        assert!(restart.focusable());
-        assert_eq!(normal.focus().unwrap().id, restart.id);
-
-        ui.palette_open = true;
-        ui.palette_input = "elevate".into();
-        ui.paint(win.0, &state);
-        let modal = ui.accessible_tree(&state, layout(), true);
-        assert!(modal.node("settings.permission.status").is_none());
-        assert!(modal.node("settings.permission.restart").is_none());
-        assert!(modal.node("settings.permission.default.admin").is_none());
-        assert_eq!(ui.permission_key(13), None);
-        let has_elevate = |ui: &VeltUi| {
-            ui.palette_suggestions(&state)
-                .iter()
-                .any(|row| row.2 == "elevate")
-        };
-        assert!(has_elevate(&ui));
-        ui.is_elevated = true;
-        assert!(!has_elevate(&ui));
-        ui.palette_open = false;
-        ui.palette_input.clear();
-        ui.paint(win.0, &state);
-        let admin = ui.accessible_tree(&state, layout(), true);
-        assert_eq!(
-            admin.node("settings.permission.status").unwrap().name,
-            "运行权限：管理员"
-        );
-        assert!(admin.node("settings.permission.restart").is_none());
-        assert_eq!(
-            admin
-                .node("settings.permission.default.user")
-                .unwrap()
-                .selected,
-            Some(true)
-        );
-        assert_eq!(ui.permission_key(9), Some(A::None));
-        assert_eq!(ui.permission_key(39), Some(A::None));
-        let focused = ui.accessible_tree(&state, layout(), true);
-        assert_eq!(
-            focused.focus().unwrap().id,
-            "settings.permission.default.admin"
-        );
-        assert!(!ui.default_run_as_admin);
-        assert_eq!(ui.permission_key(13), Some(A::SetDefaultRunAsAdmin(true)));
-        ui.default_run_as_admin = true;
-        ui.default_permission_pending = true;
-        ui.paint(win.0, &state);
-        let changed = ui.accessible_tree(&state, layout(), true);
-        let selected = changed.node("settings.permission.default.admin").unwrap();
-        assert_eq!(selected.selected, Some(true));
-        assert!(selected.name.contains("未保存"));
-        ui.is_elevated = false;
-        ui.set_active_tab(ActiveTab::Hunter);
-        ui.hunter_mode = super::super::HunterMode::Port;
-        ui.hunter_port_input = "3210".into();
-        ui.set_focused_input(FocusedInput::HunterPort);
-        ui.paint(win.0, &state);
-        let ports = ui.accessible_tree(&state, layout(), true);
-        assert_eq!(ports.focus().unwrap().id, "hunter.port");
-        assert_eq!(
-            ports.node("hunter.port").unwrap().value.as_deref(),
-            Some("3210")
-        );
-        assert!(ports.node("settings.section.0").is_none());
-        ui.open_restart_explorer_confirm();
-        ui.paint(win.0, &state);
-        let modal = ui.accessible_tree(&state, layout(), true);
-        assert!(modal.dialog);
-        assert!(modal.node("hunter.port").is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn isolated_accessibility_hidden_window_routes_and_modal_focus() -> Result<()> {
-        // SAFETY: no visible window, focus switch, desktop discovery or system action.
-        let win = TestWindow(unsafe {
-            CreateWindowExW(
-                Default::default(),
-                windows::core::w!("STATIC"),
-                windows::core::w!("Velt isolated accessibility"),
-                WS_POPUP,
-                0,
-                0,
-                1280,
-                800,
-                None,
-                None,
-                None,
-                None,
-            )?
-        });
-        let mut ui = VeltUi::new(96)?;
-        ui.set_render_preference(super::super::RenderPreference::Software);
-        ui.resize(1280, 800, 96);
-        let mut state = AppState::new();
-        state.search_query = "演示搜索".into();
-        ui.set_focused_input(FocusedInput::Search);
-        ui.paint(win.0, &state);
-        assert!(ui.ax_feed.is_none());
-        assert!(
-            ui.uia_object(win.0, WPARAM(0), LPARAM(-4), &state)
-                .is_none()
-        );
-        assert!(
-            ui.uia_object(win.0, WPARAM(0), LPARAM(UiaRootObjectId as isize), &state)
-                .is_some()
-        );
-        let feed = ui.ax_feed.clone().unwrap();
-        let root = head(&feed);
-        // Hidden windows have no physical keyboard focus. Exercise the equivalent
-        // foreground snapshot without moving keyboard focus on the user's PC.
-        *feed.data.write().unwrap() = Arc::new(ui.accessible_tree(&state, layout(), true));
-        // SAFETY: root is a live in-process COM provider backed by feed.
-        let focus = unsafe { root.GetFocus()? };
-        let search: IRawElementProviderSimple = focus.cast()?;
-        assert_eq!(read_string(&search, UIA_NamePropertyId)?, "搜索进程");
-        assert_eq!(read_string(&search, UIA_ValueValuePropertyId)?, "演示搜索");
-        // SAFETY: search is a live in-process COM provider cast from focus.
-        let has_focus = unsafe { search.GetPropertyValue(UIA_HasKeyboardFocusPropertyId)? };
-        assert!(bool::try_from(&has_focus)?);
-        // SAFETY: focus is a live in-process COM provider.
-        let r = unsafe { focus.BoundingRectangle()? };
-        assert!(r.width > 0. && r.height > 0.);
-        // SAFETY: root is a live in-process COM provider backed by feed.
-        let under: IRawElementProviderSimple =
-            unsafe { root.ElementProviderFromPoint(r.left + 1., r.top + 1.)? }.cast()?;
-        assert_eq!(read_string(&under, UIA_AutomationIdPropertyId)?, "search");
-        // SAFETY: focus is a live in-process COM provider returning a newly allocated SAFEARRAY.
-        let id = unsafe { focus.GetRuntimeId()? };
-        assert!(!id.is_null());
-        // SAFETY: id is a non-null SAFEARRAY allocated by GetRuntimeId above.
-        unsafe { SafeArrayDestroy(id)? };
-        ui.open_delete_service_confirm("仅测试".into());
-        ui.paint(win.0, &state);
-        *feed.data.write().unwrap() = Arc::new(ui.accessible_tree(&state, layout(), true));
-        // SAFETY: search is a valid COM pointer whose backing node was removed from the tree.
-        let stale_name = unsafe { search.GetPropertyValue(UIA_NamePropertyId) };
-        assert_eq!(
-            stale_name.err().unwrap().code().0 as u32,
-            UIA_E_ELEMENTNOTAVAILABLE
-        );
-        // SAFETY: root is a live in-process COM provider backed by feed.
-        let cancel = unsafe { root.GetFocus()? };
-        assert_eq!(read_string(&cancel.cast()?, UIA_NamePropertyId)?, "取消");
-        // SAFETY: cancel is a live in-process COM provider in the current dialog tree.
-        let sibling = unsafe { cancel.Navigate(NavigateDirection_NextSibling)? };
-        assert_eq!(
-            read_string(&sibling.cast()?, UIA_NamePropertyId)?,
-            "确认删除"
-        );
-        assert_eq!(feed.data.read().unwrap().nodes.len(), 2);
-        // SAFETY: cancel is a live in-process COM provider; read-only SetFocus returns an error.
-        let set_focus = unsafe { cancel.SetFocus() };
-        assert!(set_focus.is_err());
-        ui.overlay_key(9, false);
-        *feed.data.write().unwrap() = Arc::new(ui.accessible_tree(&state, layout(), true));
-        // SAFETY: root is a live in-process COM provider backed by feed.
-        let selected = unsafe { root.GetFocus()? };
-        assert_eq!(
-            read_string(&selected.cast()?, UIA_NamePropertyId)?,
-            "确认删除"
-        );
-        ui.cancel_delete_confirm();
-        assert_eq!(ui.focused_input, FocusedInput::Search);
-        ui.open_restart_explorer_confirm();
-        ui.paint(win.0, &state);
-        for _ in 0..2 {
-            let tree = ui.accessible_tree(&state, layout(), true);
-            assert_eq!(tree.nodes.len(), 2);
-            assert_eq!(tree.nodes.iter().filter(|n| n.focused).count(), 1);
-            ui.overlay_key(9, false);
-        }
-        ui.restart_explorer_modal_open = false;
-        ui.col_picker_open = true;
-        ui.paint(win.0, &state);
-        for i in 0..ui.stop_count(Layer::Picker) {
-            assert_eq!(ui.focused_stop(Layer::Picker), i);
-            assert!(ui.focused_hit(Layer::Picker).is_some());
-            let tree = ui.accessible_tree(&state, layout(), true);
-            assert_eq!(tree.nodes.len(), ui.stop_count(Layer::Picker));
-            assert_eq!(tree.nodes.iter().filter(|n| n.focused).count(), 1);
-            ui.overlay_key(9, false);
-        }
-        ui.col_picker_open = false;
-        ui.context_menu.open = true;
-        ui.menu_progress = 1.;
-        ui.context_menu.items = vec![
-            super::super::ContextMenuItem::action("不可用", "", false, false, false, A::None),
-            super::super::ContextMenuItem::submenu(
-                "选项",
-                true,
-                false,
-                vec![super::super::ContextMenuItem::action(
-                    "子项",
-                    "",
-                    true,
-                    false,
-                    false,
-                    A::OpenPalette,
-                )],
-            ),
-        ];
-        ui.overlay_key(0x28, false);
-        ui.overlay_key(0x27, false);
-        ui.paint(win.0, &state);
-        let tree = ui.accessible_tree(&state, layout(), true);
-        assert_eq!(tree.focus().unwrap().name, "子项");
-        assert_eq!(tree.nodes[1].expanded, Some(true));
-        assert!(!tree.nodes[0].enabled);
-        assert!(tree.nodes.iter().all(|n| n.id.starts_with("menu.")));
-        drop(feed);
-        drop(ui);
-        // SAFETY: root is a valid COM pointer whose weak feed has expired and returns an error.
-        let expired = unsafe { root.GetFocus() };
-        assert!(expired.is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn isolated_accessibility_virtual_rows_follow_pid_and_creation_time() -> Result<()> {
-        let make_proc = |pid: u32, cpu: f32| velt_core::ProcessSample {
-            pid,
-            ppid: 4,
-            name: format!("proc-{pid}.exe"),
-            group: velt_core::ProcessGroup::Background,
-            cpu_percent: cpu,
-            private_working_set: 1024,
-            working_set_size: 0,
-            disk_bytes_per_sec: 0,
-            net_bps: 0,
-            threads: 2,
-            handles: 10,
-            priority_base: 8,
-            is_suspended: false,
-            session_id: 1,
-            commit_bytes: 1024,
-            kernel_percent: 0.0,
-            user_percent: cpu,
-            read_total_bytes: 0,
-            write_total_bytes: 0,
-            create_time: pid as i64 * 10,
-            exe_path: Arc::from(""),
-            file_description: Arc::from(""),
-            window_title: String::new(),
-            subprocess_role: None,
-            semantic_tag: velt_core::SemanticTag::None,
-            user: Arc::from("User"),
-            arch: "x64".to_owned(),
-            integrity: "中".to_owned(),
-            is_efficiency_mode: false,
-            is_hung: false,
-            has_visible_window: false,
-            category: velt_core::ProcessCategory::Background,
-            gpu_percent: 0.0,
-            context_switches: 0,
-            hard_faults: 0,
-            paged_pool_bytes: 0,
-            non_paged_pool_bytes: 0,
-            gpu_dedicated_bytes: 0,
-            gpu_shared_bytes: 0,
-            command_line: Arc::from(""),
-            file_version: Arc::from(""),
-            webview_host_name: Arc::from(""),
-            webview_host_exe_path: Arc::from(""),
-        };
-
-        let mut state = AppState::new();
-        let mut ui = VeltUi::new(96)?;
-        ui.set_active_tab(ActiveTab::Processes);
-        state.apply_snapshot(Arc::new(velt_core::SystemSnapshot {
-            timestamp_ms: 1_000,
-            summary: Default::default(),
-            processes: vec![make_proc(1011, 20.), make_proc(1012, 10.)],
-            ports: vec![],
-        }));
-        state.select_process(1011);
-        ui.prepare_process_items(&state);
-        ui.push_hit(
-            Rect::new(90., 100., 650., 34.),
-            A::SelectProcess(1011, 10110),
-        );
-        let tree = ui.accessible_tree(&state, layout(), true);
-        let selected = tree.focus().unwrap();
-        assert_eq!(selected.id, "process.1011.10110");
-        assert_eq!(selected.selected, Some(true));
-        assert!(selected.name.contains("proc-1011.exe"));
-        let feed = Arc::new(Feed {
-            hwnd: 0,
-            data: RwLock::new(Arc::new(tree)),
-        });
-        // SAFETY: head(&feed) is a live in-process COM provider backed by feed.
-        let p = unsafe { head(&feed).GetFocus()? };
-        ui.hit_regions.clear();
-        let mut replacement = make_proc(1011, 17.);
-        replacement.create_time = 10119;
-        state.apply_snapshot(Arc::new(velt_core::SystemSnapshot {
-            timestamp_ms: 2_000,
-            summary: Default::default(),
-            processes: vec![replacement],
-            ports: vec![],
-        }));
-        ui.prepare_process_items(&state);
-        ui.push_hit(
-            Rect::new(90., 128., 650., 34.),
-            A::SelectProcess(1011, 10119),
-        );
-        *feed.data.write().unwrap() = Arc::new(ui.accessible_tree(&state, layout(), true));
-        // SAFETY: p is a valid COM pointer whose old process creation_time is no longer present.
-        let stale_rect = unsafe { p.BoundingRectangle() };
-        assert!(stale_rect.is_err());
-        assert!(
-            feed.data
-                .read()
-                .unwrap()
-                .node("process.1011.10119")
-                .is_some()
-        );
-        Ok(())
-    }
-}
+#[path = "accessibility_tests.rs"]
+mod tests;

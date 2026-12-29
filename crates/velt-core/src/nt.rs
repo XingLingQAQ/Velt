@@ -13,7 +13,9 @@ use windows::Win32::Foundation::{
 use windows::Win32::Storage::FileSystem::{
     FILE_NAME_NORMALIZED, FILE_TYPE_DISK, GetFileType, GetFinalPathNameByHandleW,
 };
-use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcess, PROCESS_DUP_HANDLE};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, OpenProcess, PROCESS_DUP_HANDLE, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 
 use crate::{
     CoreError, ProcessCategory, ProcessCounters, ProcessGroup, ProcessHandleItem, ProcessSample,
@@ -158,12 +160,12 @@ pub(super) fn process_status(status: i32) -> Result<(), CoreError> {
     }
 }
 
-pub(super) fn suspend(handle: HANDLE) -> Result<(), CoreError> {
+pub(crate) fn suspend(handle: HANDLE) -> Result<(), CoreError> {
     // SAFETY: caller holds a live process handle with PROCESS_SUSPEND_RESUME rights.
     process_status(unsafe { NtSuspendProcess(handle) })
 }
 
-pub(super) fn resume(handle: HANDLE) -> Result<(), CoreError> {
+pub(crate) fn resume(handle: HANDLE) -> Result<(), CoreError> {
     // SAFETY: caller holds a live process handle with PROCESS_SUSPEND_RESUME rights.
     process_status(unsafe { NtResumeProcess(handle) })
 }
@@ -635,7 +637,13 @@ struct SystemHandleTableEntryInfoEx {
     reserved: u32,
 }
 
-pub(super) fn query_process_handles(target_pid: u32) -> Result<Vec<ProcessHandleItem>, CoreError> {
+pub(super) fn query_process_handles(
+    target_pid: u32,
+    expected_create_time: Option<i64>,
+) -> Result<Vec<ProcessHandleItem>, CoreError> {
+    if let Some(expected) = expected_create_time {
+        crate::process::verify_process_instance(target_pid, expected)?;
+    }
     let mut buffer = vec![0u8; 512 * 1024];
     loop {
         let length =
@@ -671,11 +679,25 @@ pub(super) fn query_process_handles(target_pid: u32) -> Result<Vec<ProcessHandle
             .get(size_of::<SystemHandleInformationExHeader>()..)
             .ok_or_else(invalid_data)?;
         let source_proc = if target_pid > 4 {
-            // SAFETY: PROCESS_DUP_HANDLE is requested only to duplicate handles for file-path inspection.
-            unsafe { OpenProcess(PROCESS_DUP_HANDLE, false, target_pid) }
-                .ok()
-                // SAFETY: OpenProcess returned a newly owned process handle.
-                .map(|h| unsafe { OwnedHandle::from_raw_handle(h.0) })
+            // SAFETY: Requesting DUP_HANDLE + QUERY_LIMITED_INFORMATION so creation time
+            // is verified on the exact same handle used to duplicate file handles for probing.
+            let opened = unsafe {
+                OpenProcess(
+                    PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION,
+                    false,
+                    target_pid,
+                )
+            }
+            .ok()
+            // SAFETY: OpenProcess returned a newly owned process handle.
+            .map(|h| unsafe { OwnedHandle::from_raw_handle(h.0) });
+            if let (Some(guard), Some(expected)) = (&opened, expected_create_time) {
+                crate::process::verify_process_create_time(
+                    HANDLE(guard.as_raw_handle()),
+                    Some(expected),
+                )?;
+            }
+            opened
         } else {
             None
         };
@@ -718,11 +740,16 @@ pub(super) fn query_process_handles(target_pid: u32) -> Result<Vec<ProcessHandle
                     kind,
                     target,
                     handle_value: entry.handle_value,
+                    object_address: entry.object as u64,
+                    object_type_index: entry.object_type_index,
                 });
                 if items.len() >= 128 {
                     break;
                 }
             }
+        }
+        if let Some(expected) = expected_create_time {
+            crate::process::verify_process_instance(target_pid, expected)?;
         }
         items.sort_unstable_by(|a, b| {
             let a_is_file = a.kind == "File";

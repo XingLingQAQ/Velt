@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateRoundRectRgn, DeleteObject, EndPaint, GetMonitorInfoW, HRGN,
+    BeginPaint, CreateRoundRectRgn, DeleteObject, EndPaint, GetMonitorInfoW,
     MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromRect, MonitorFromWindow,
     PAINTSTRUCT, SetWindowRgn,
 };
@@ -36,17 +36,18 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, FindWindowExW, FindWindowW, GWL_EXSTYLE, GWLP_USERDATA, GetClientRect,
-    GetCursorPos, GetForegroundWindow, GetShellWindow, GetWindowLongPtrW, GetWindowRect,
-    HWND_TOPMOST, IDC_ARROW, IsIconic, IsWindowVisible, LWA_ALPHA, LoadCursorW, SIZE_MINIMIZED,
-    SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    WM_CANCELMODE, WM_CAPTURECHANGED, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
-    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    DestroyWindow, EnumWindows, FindWindowExW, FindWindowW, GWL_EXSTYLE, GWLP_USERDATA,
+    GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow, GetShellWindow,
+    GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, IDC_ARROW, IsIconic, IsWindowVisible,
+    LWA_ALPHA, LoadCursorW, SIZE_MINIMIZED, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetLayeredWindowAttributes,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CREATE,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE, WNDCLASSEXW,
+    WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
-use windows_core::{PCWSTR, w};
+use windows_core::{BOOL, PCWSTR, w};
 
 use crate::{restore_from_tray, to_wide};
 
@@ -67,6 +68,9 @@ pub trait PillHandler: 'static {
         false
     }
     fn is_pill_locked(&self) -> bool;
+    fn pill_input_blocked(&self) -> bool {
+        false
+    }
     fn pill_snap_edge(&self) -> bool {
         true
     }
@@ -96,6 +100,23 @@ impl PillState {
             return None;
         };
         Some(f(handler.as_mut()))
+    }
+
+    fn input_blocked(&self) -> bool {
+        self.handler
+            .try_borrow()
+            .map_or(true, |h| h.pill_input_blocked())
+    }
+
+    fn cancel_drag(&self) -> bool {
+        if !self.dragging.replace(false) {
+            return false;
+        }
+        // SAFETY: The Win32 widget acquired capture when this drag began.
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        true
     }
 
     fn flush_updates(&self, hwnd: HWND) {
@@ -246,38 +267,49 @@ pub fn create_pill_window<P: PillHandler>(
 }
 
 thread_local! {
-    static PILL_REGION_CACHE: RefCell<Vec<(isize, i32, i32, i32)>> = const { RefCell::new(Vec::new()) };
+    static PILL_REGION_CACHE: RefCell<Vec<(isize, [i32; 6])>> = const { RefCell::new(Vec::new()) };
 }
 
 pub fn apply_pill_region(hwnd: HWND, width: i32, height: i32, radius_px: i32) {
-    // SAFETY: Queries actual window rect via GetWindowRect and transfers HRGN ownership to SetWindowRgn.
-    unsafe {
-        let mut rc = RECT::default();
-        let (w, h) = if GetWindowRect(hwnd, &mut rc).is_ok()
-            && (rc.right - rc.left) > 0
-            && (rc.bottom - rc.top) > 0
-        {
-            (rc.right - rc.left, rc.bottom - rc.top)
-        } else {
-            (width, height)
-        };
-        if w <= 0 || h <= 0 {
-            return;
-        }
-        let d = if radius_px <= 0 {
-            0
-        } else {
-            (radius_px * 2).min(h.max(2))
-        };
-        let key = (hwnd.0 as isize, w, h, d);
-        let unchanged = PILL_REGION_CACHE.with(|cache| cache.borrow().contains(&key));
-        if unchanged {
-            return;
-        }
-        let applied = if d == 0 {
+    // Use the actual HWND dimensions: DPI changes can adjust the requested size.
+    let mut rect = RECT::default();
+    // SAFETY: hwnd is a live pill window and rect is writable on this thread.
+    let actual = unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok();
+    let w = rect.right - rect.left;
+    let h = rect.bottom - rect.top;
+    let (w, h) = if actual && w > 0 && h > 0 {
+        (w, h)
+    } else {
+        (width, height)
+    };
+    apply_pill_region_inner(hwnd, 0, 0, w, h, radius_px, false);
+}
+
+/// Clip the enlarged floating HWND to the animated shell, including hit testing.
+/// Only its region changes during the morph; its window rectangle stays fixed.
+pub fn apply_animated_pill_region(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, radius_px: i32) {
+    apply_pill_region_inner(hwnd, x, y, w, h, radius_px, true);
+}
+
+fn apply_pill_region_inner(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, radius_px: i32, clip: bool) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let diameter = (radius_px * 2).clamp(0, w.min(h));
+    let region = [x, y, w, h, diameter, i32::from(clip && diameter == 0)];
+    let key = (hwnd.0 as isize, region);
+    if PILL_REGION_CACHE.with(|cache| cache.borrow().contains(&key)) {
+        return;
+    }
+    // SAFETY: SetWindowRgn takes ownership only on success. The bounds are in window pixels.
+    let applied = unsafe {
+        if diameter == 0 && !clip {
             SetWindowRgn(hwnd, None, true) != 0
         } else {
-            let rgn: HRGN = CreateRoundRectRgn(0, 0, w + 1, h + 1, d, d);
+            // GDI omits the terminal pixel of a rounded rectangle. Keep the
+            // region bounds aligned to the Direct2D shell on the right/bottom.
+            let rgn =
+                CreateRoundRectRgn(x, y, x + w + 1, y + h + 1, diameter.max(1), diameter.max(1));
             if rgn.is_invalid() {
                 false
             } else if SetWindowRgn(hwnd, Some(rgn), true) == 0 {
@@ -286,20 +318,32 @@ pub fn apply_pill_region(hwnd: HWND, width: i32, height: i32, radius_px: i32) {
             } else {
                 true
             }
-        };
-        if applied {
-            PILL_REGION_CACHE.with(|cache| {
-                let mut cache = cache.borrow_mut();
-                if let Some(slot) = cache.iter_mut().find(|entry| entry.0 == key.0) {
-                    *slot = key;
-                } else {
-                    cache.push(key);
-                }
-            });
         }
+    };
+    if applied {
+        PILL_REGION_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if let Some(slot) = cache.iter_mut().find(|entry| entry.0 == key.0) {
+                *slot = key;
+            } else {
+                cache.push(key);
+            }
+        });
     }
 }
 
+/// Current monitor's work area used by floating-widget anchoring.
+pub fn pill_work_area(hwnd: HWND) -> Option<RECT> {
+    // SAFETY: Reads only the monitor work area of the live HWND.
+    unsafe {
+        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        GetMonitorInfoW(mon, &mut mi).as_bool().then_some(mi.rcWork)
+    }
+}
 pub fn set_pill_opacity(hwnd: HWND, opacity_pct: u8) {
     let pct = opacity_pct.clamp(40, 100);
     let alpha = ((pct as u32 * 255) / 100) as u8;
@@ -408,6 +452,113 @@ impl TaskbarEdge {
     }
 }
 
+#[derive(Clone, Copy)]
+struct TaskbarWindowEntry {
+    hwnd: HWND,
+    primary: bool,
+    left: i32,
+    top: i32,
+}
+
+unsafe extern "system" fn enum_taskbar_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    // SAFETY: lparam is the caller-provided pointer to a live Vec for this enumeration.
+    let list = unsafe { &mut *(lparam.0 as *mut Vec<TaskbarWindowEntry>) };
+    // SAFETY: hwnd is provided by EnumWindows; visibility/class/rect queries are read-only.
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let class = taskbar_window_class(hwnd);
+        if class != "Shell_TrayWnd" && class != "Shell_SecondaryTrayWnd" {
+            return BOOL(1);
+        }
+        let mut rc = RECT::default();
+        if GetWindowRect(hwnd, &mut rc).is_err() || rc.right <= rc.left || rc.bottom <= rc.top {
+            return BOOL(1);
+        }
+        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(mon, &mut mi).as_bool() {
+            list.push(TaskbarWindowEntry {
+                hwnd,
+                primary: (mi.dwFlags & 1) != 0 || class == "Shell_TrayWnd",
+                left: mi.rcMonitor.left,
+                top: mi.rcMonitor.top,
+            });
+        }
+    }
+    BOOL(1)
+}
+
+fn sorted_taskbar_windows() -> Vec<HWND> {
+    let mut entries: Vec<TaskbarWindowEntry> = Vec::new();
+    // SAFETY: EnumWindows invokes the callback synchronously; entries remains alive for the call.
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_taskbar_window),
+            LPARAM((&mut entries as *mut Vec<TaskbarWindowEntry>) as isize),
+        );
+    }
+    entries.sort_by_key(|e| (!e.primary, e.left, e.top));
+    entries.into_iter().map(|e| e.hwnd).collect()
+}
+
+fn taskbar_window_for_monitor(monitor: u8) -> Option<HWND> {
+    let windows = sorted_taskbar_windows();
+    windows
+        .get(monitor as usize)
+        .or_else(|| windows.first())
+        .copied()
+}
+
+/// Number of active monitor taskbars (primary + enabled secondary monitors).
+pub fn taskbar_monitor_count() -> u8 {
+    sorted_taskbar_windows().len().clamp(1, u8::MAX as usize) as u8
+}
+
+fn query_taskbar_edge_for(tray: HWND) -> TaskbarEdge {
+    let mut rc = RECT::default();
+    // SAFETY: tray is a live taskbar window; rc/mi are writable stack structs.
+    unsafe {
+        if GetWindowRect(tray, &mut rc).is_err() {
+            return TaskbarEdge::Bottom;
+        }
+        let mon = MonitorFromWindow(tray, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let mon_rect = if GetMonitorInfoW(mon, &mut mi).as_bool() {
+            mi.rcMonitor
+        } else {
+            return TaskbarEdge::Bottom;
+        };
+        let w = rc.right - rc.left;
+        let h = rc.bottom - rc.top;
+        if w >= h {
+            if rc.top <= mon_rect.top {
+                TaskbarEdge::Top
+            } else {
+                TaskbarEdge::Bottom
+            }
+        } else if rc.left <= mon_rect.left {
+            TaskbarEdge::Left
+        } else {
+            TaskbarEdge::Right
+        }
+    }
+}
+
+pub fn query_taskbar_edge_on(monitor: u8) -> TaskbarEdge {
+    if let Some(tray) = taskbar_window_for_monitor(monitor) {
+        return query_taskbar_edge_for(tray);
+    }
+    query_taskbar_edge()
+}
+
 pub fn query_taskbar_edge() -> TaskbarEdge {
     let mut abd = APPBARDATA {
         cbSize: size_of::<APPBARDATA>() as u32,
@@ -483,7 +634,16 @@ pub fn compute_taskbar_dock_layout(
     };
 
     // Choose the side before sizing; a wider gap must not pull the pill across task buttons.
-    let slot = select_taskbar_slot(slots.clone(), full_len.min(min_len), preferred_side)?;
+    // If a custom toolbar or crowded taskbar leaves no 48px slot, still surface
+    // the status bar in the widest available slot instead of hiding it entirely.
+    let slot = select_taskbar_slot(slots.clone(), full_len.min(min_len), preferred_side).or_else(
+        || {
+            slots
+                .clone()
+                .filter(|slot| slot.end - slot.start >= 24)
+                .max_by_key(|slot| slot.end - slot.start)
+        },
+    )?;
     if select_taskbar_slot(slots.clone(), full_len, preferred_side).is_some() {
         return Some(TaskbarDockLayout::Single {
             rect: place(slot, full_w, full_h, preferred_side),
@@ -1016,10 +1176,85 @@ fn cached_taskbar_uia_intervals(
     None
 }
 
+fn taskbar_window_class(hwnd: HWND) -> String {
+    let mut buf = [0u16; 96];
+    // SAFETY: hwnd is a live window handle and buf is writable with its full length.
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if len <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..len as usize])
+}
+
+fn collect_toolbar_rects(parent: HWND, tray_rect: RECT, depth: u8, out: &mut Vec<RECT>) {
+    let mut child = HWND::default();
+    loop {
+        // SAFETY: enumerating direct children of a live shell window with a null class filter.
+        let Ok(next) =
+            (unsafe { FindWindowExW(Some(parent), Some(child), PCWSTR::null(), PCWSTR::null()) })
+        else {
+            break;
+        };
+        if next.is_invalid() || next == child {
+            break;
+        }
+        child = next;
+        // SAFETY: next is a live window handle.
+        if !unsafe { IsWindowVisible(next).as_bool() } {
+            continue;
+        }
+        let class = taskbar_window_class(next);
+        if class.eq_ignore_ascii_case("ToolbarWindow32") {
+            let mut rc = RECT::default();
+            // SAFETY: rc is a writable RECT for a live window handle.
+            if unsafe { GetWindowRect(next, &mut rc) }.is_ok()
+                && intersect_rect(rc, tray_rect).is_some()
+            {
+                out.push(rc);
+            }
+        } else if depth < 2
+            && class != "TrayNotifyWnd"
+            && (class.eq_ignore_ascii_case("ReBarWindow32")
+                || class.eq_ignore_ascii_case("Shell_TrayWnd")
+                || class.eq_ignore_ascii_case("Shell_SecondaryTrayWnd")
+                || class.eq_ignore_ascii_case("Windows.UI.Composition.DesktopWindowContentBridge"))
+        {
+            collect_toolbar_rects(next, tray_rect, depth + 1, out);
+        }
+    }
+}
+
+/// Custom taskbar toolbars (e.g. Links/Desktop) live in their own `ToolbarWindow32`
+/// bands and are not always exposed through UIA. Their occupied spans must be
+/// reserved so the status bar docks beside them instead of vanishing.
+fn taskbar_toolbar_intervals(tray: HWND, tray_rect: RECT) -> Vec<Range<i32>> {
+    let vertical = tray_rect.bottom - tray_rect.top > tray_rect.right - tray_rect.left;
+    let mut rects = Vec::new();
+    collect_toolbar_rects(tray, tray_rect, 0, &mut rects);
+    let mut intervals: Vec<Range<i32>> = rects
+        .into_iter()
+        .filter_map(|rc| intersect_rect(rc, tray_rect))
+        .map(|rc| taskbar_axis(rc, vertical))
+        .filter(|range| range.start < range.end)
+        .collect();
+    merge_taskbar_intervals(&mut intervals);
+    intervals
+}
+
+pub fn query_taskbar_geometry_on(monitor: u8) -> Option<TaskbarGeometry> {
+    let tray = taskbar_window_for_monitor(monitor)?;
+    query_taskbar_geometry_for(tray)
+}
+
 pub fn query_taskbar_geometry() -> Option<TaskbarGeometry> {
+    // SAFETY: class name is static; FindWindowW returns the primary taskbar handle when present.
+    let tray = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }.ok()?;
+    query_taskbar_geometry_for(tray)
+}
+
+fn query_taskbar_geometry_for(tray: HWND) -> Option<TaskbarGeometry> {
     // SAFETY: class names are static; borrowed shell handles and writable RECT outputs are used only for queries.
     unsafe {
-        let tray = FindWindowW(w!("Shell_TrayWnd"), None).ok()?;
         let mut tray_rc = RECT::default();
         GetWindowRect(tray, &mut tray_rc).ok()?;
         let tray_w = tray_rc.right - tray_rc.left;
@@ -1069,8 +1304,14 @@ pub fn query_taskbar_geometry() -> Option<TaskbarGeometry> {
         let mut task_rect = RECT::default();
         let fallback =
             legacy.and_then(|task| GetWindowRect(task, &mut task_rect).ok().map(|_| task_rect));
-        let occupied_intervals =
-            cached_taskbar_uia_intervals(tray, tray_rc, &mut notify_rc, fallback)?;
+        let mut occupied_vec: Vec<Range<i32>> =
+            cached_taskbar_uia_intervals(tray, tray_rc, &mut notify_rc, fallback)
+                .map(|a| a.to_vec())
+                .unwrap_or_default();
+        let toolbar = taskbar_toolbar_intervals(tray, tray_rc);
+        occupied_vec.extend(toolbar);
+        merge_taskbar_intervals(&mut occupied_vec);
+        let occupied_intervals: Arc<[Range<i32>]> = occupied_vec.into();
         Some(TaskbarGeometry {
             tray_rect: tray_rc,
             notify_rect: notify_rc,
@@ -1108,9 +1349,24 @@ fn intersect_rect(a: RECT, b: RECT) -> Option<RECT> {
     (r.right > r.left && r.bottom > r.top).then_some(r)
 }
 
+/// DPI of the selected taskbar's monitor, independent of the pill's previous monitor.
+pub fn query_taskbar_dpi_on(monitor: u8) -> u32 {
+    let Some(tray) = taskbar_window_for_monitor(monitor) else {
+        return 96;
+    };
+    // SAFETY: tray is a live taskbar window handle; DPI queries only read system state.
+    unsafe {
+        let mon = MonitorFromWindow(tray, MONITOR_DEFAULTTONEAREST);
+        let mut dpi = GetDpiForWindow(tray).max(96);
+        let mut y = dpi;
+        let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dpi, &mut y);
+        dpi.max(96)
+    }
+}
+
 /// DPI of the primary taskbar's monitor, independent of the pill's previous monitor.
 pub fn query_taskbar_dpi() -> u32 {
-    // SAFETY: static class name and stack DPI outputs; shell and monitor handles are borrowed.
+    // SAFETY: class name is static and stack DPI outputs; shell and monitor handles are borrowed.
     unsafe {
         let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), None) else {
             return 96;
@@ -1121,6 +1377,17 @@ pub fn query_taskbar_dpi() -> u32 {
         let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dpi, &mut y);
         dpi.max(96)
     }
+}
+
+pub fn compute_taskbar_dock_plan_on(
+    monitor: u8,
+    full_w: i32,
+    full_h: i32,
+    split_sizes: Option<((i32, i32), (i32, i32))>,
+    preferred_side: TaskbarDockSide,
+) -> Option<TaskbarDockLayout> {
+    let geom = query_taskbar_geometry_on(monitor)?;
+    compute_taskbar_dock_layout(&geom, full_w, full_h, split_sizes, preferred_side)
 }
 
 pub fn compute_taskbar_dock_plan(
@@ -1183,7 +1450,19 @@ pub fn sync_floating_pill_position(
         Some((px, py)) => clamp_pos_to_nearest_monitor(px, py, pill_w, pill_h),
         None => default_pill_pos(pill_w, pill_h),
     };
-    sync_pill_exact_rect(hwnd, x, y, pill_w, pill_h, false);
+    if !pill_is_dragging(hwnd) {
+        sync_pill_exact_rect(hwnd, x, y, pill_w, pill_h, false);
+    }
+}
+
+/// True while this window owns an in-progress drag, before the new position was saved.
+pub fn pill_is_dragging(hwnd: HWND) -> bool {
+    // SAFETY: Only called for app-owned pill HWNDs on their UI thread. No messages
+    // are dispatched between reading the state pointer and reading this cell.
+    unsafe {
+        let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const PillState;
+        state.as_ref().is_some_and(|state| state.dragging.get())
+    }
 }
 
 pub fn toggle_main_window_visibility(hwnd: HWND) {
@@ -1374,6 +1653,9 @@ unsafe extern "system" fn pill_wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
+            if state.input_blocked() {
+                return LRESULT(0);
+            }
             let scale = state.dpi.get().max(96) as f32 / 96.0;
             let lx = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
             let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
@@ -1407,6 +1689,10 @@ unsafe extern "system" fn pill_wnd_proc(
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
+            if state.input_blocked() {
+                state.cancel_drag();
+                return LRESULT(0);
+            }
             if !state.tracking_leave.get() {
                 let mut tme = TRACKMOUSEEVENT {
                     cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -1459,59 +1745,55 @@ unsafe extern "system" fn pill_wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            if state.dragging.get() {
-                state.dragging.set(false);
-                // SAFETY: Releases mouse capture acquired in WM_LBUTTONDOWN.
-                unsafe {
-                    let _ = ReleaseCapture();
-                }
-                if state.moved_during_drag.get() {
-                    let mut rect = RECT::default();
-                    // SAFETY: hwnd is valid and rect is a stack-allocated RECT.
-                    if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok() {
-                        let w = rect.right - rect.left;
-                        let h = rect.bottom - rect.top;
-                        let snap_edge = state
-                            .handler
-                            .try_borrow()
-                            .map_or(true, |handler| handler.pill_snap_edge());
-                        let (sx, sy) =
-                            snap_to_monitor_edges(hwnd, rect.left, rect.top, w, h, snap_edge);
-                        // SAFETY: hwnd is a valid window handle on the UI thread.
-                        unsafe {
-                            let _ = SetWindowPos(
-                                hwnd,
-                                None,
-                                sx,
-                                sy,
-                                0,
-                                0,
-                                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                            );
-                        }
-                        state.with_handler(hwnd, |handler| handler.on_pill_moved(sx, sy));
+            let drag = state.cancel_drag();
+            if drag && !state.input_blocked() && state.moved_during_drag.get() {
+                let mut rect = RECT::default();
+                // SAFETY: hwnd is valid and rect is a stack-allocated RECT.
+                if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok() {
+                    let w = rect.right - rect.left;
+                    let h = rect.bottom - rect.top;
+                    let snap_edge = state
+                        .handler
+                        .try_borrow()
+                        .map_or(true, |handler| handler.pill_snap_edge());
+                    let (sx, sy) =
+                        snap_to_monitor_edges(hwnd, rect.left, rect.top, w, h, snap_edge);
+                    // SAFETY: hwnd is a valid window handle on the UI thread.
+                    unsafe {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            None,
+                            sx,
+                            sy,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
                     }
+                    state.with_handler(hwnd, |handler| handler.on_pill_moved(sx, sy));
                 }
             }
             LRESULT(0)
         }
         WM_LBUTTONDBLCLK => {
-            if state.dragging.get() {
-                state.dragging.set(false);
-                // SAFETY: Releases mouse capture if a drag was active before double-click.
-                unsafe {
-                    let _ = ReleaseCapture();
-                }
+            state.cancel_drag();
+            if !state.input_blocked() {
+                state.with_handler(hwnd, |handler| handler.on_pill_double_click());
             }
-            state.with_handler(hwnd, |handler| handler.on_pill_double_click());
             LRESULT(0)
         }
-        WM_CAPTURECHANGED | WM_CANCELMODE => {
+        WM_CANCELMODE => {
+            state.cancel_drag();
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
             state.dragging.set(false);
             LRESULT(0)
         }
         WM_RBUTTONUP => {
-            state.with_handler(hwnd, |handler| handler.on_pill_right_click(hwnd));
+            if !state.input_blocked() {
+                state.with_handler(hwnd, |handler| handler.on_pill_right_click(hwnd));
+            }
             LRESULT(0)
         }
         WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
@@ -1531,950 +1813,7 @@ unsafe extern "system" fn pill_wnd_proc(
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
+
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn isolated_window_uia_timeout_quarantines_old_workers_and_caps_retries() {
-        let mut q = UiaRequests::default();
-        let now = Instant::now();
-        let first = q.begin(now).unwrap();
-        assert!(q.begin(now).is_none());
-        q.invalidate(); // changed shell
-        let second = q.begin(now).unwrap();
-        let late = now + std::time::Duration::from_secs(5);
-        assert!(q.expire(late));
-        assert!(q.begin(late).is_none());
-        assert!(!q.finish(first, late));
-        let third = q.begin(late).unwrap();
-        assert!(!q.finish(second, late));
-        assert!(q.finish(third, late));
-        assert_eq!(q.running, 0);
-        assert!(q.begin(late).is_some());
-    }
-
-    #[test]
-    fn uia_worker_pool_reuses_persistent_worker_and_caps_replacement() {
-        let mut pool = UiaWorkerPool::default();
-        let mut spawn_count = 0usize;
-        let mut spawned_slots: Vec<Arc<UiaWorkerSlot>> = Vec::new();
-        let make_job = |id| UiaJob {
-            id,
-            tray_raw: 1,
-            tray_rect: RECT::default(),
-            notify_seed: RECT::default(),
-            legacy_task_list: None,
-        };
-
-        // First job spawns the primary persistent worker.
-        assert!(
-            pool.dispatch(make_job(1), |slot| {
-                spawn_count += 1;
-                spawned_slots.push(slot);
-                Ok(())
-            })
-            .is_ok()
-        );
-        assert_eq!(spawn_count, 1);
-        assert_eq!(pool.workers.len(), 1);
-
-        // Once idle, subsequent jobs reuse the existing worker with 0 new spawns.
-        {
-            let mut st = spawned_slots[0].state.lock().unwrap();
-            assert_eq!(st.pending.map(|j| j.id), Some(1));
-            st.pending = None;
-            st.busy = false;
-        }
-        assert!(
-            pool.dispatch(make_job(2), |slot| {
-                spawn_count += 1;
-                spawned_slots.push(slot);
-                Ok(())
-            })
-            .is_ok()
-        );
-        assert_eq!(spawn_count, 1);
-        assert_eq!(pool.workers.len(), 1);
-        assert_eq!(
-            spawned_slots[0].state.lock().unwrap().pending.map(|j| j.id),
-            Some(2)
-        );
-
-        // If primary worker is blocked (busy == true), at most 1 replacement is spawned.
-        {
-            let mut st = spawned_slots[0].state.lock().unwrap();
-            st.pending = None;
-            st.busy = true;
-        }
-        assert!(
-            pool.dispatch(make_job(3), |slot| {
-                spawn_count += 1;
-                spawned_slots.push(slot);
-                Ok(())
-            })
-            .is_ok()
-        );
-        assert_eq!(spawn_count, 2);
-        assert_eq!(pool.workers.len(), 2);
-
-        // If both workers are busy, no 3rd worker is ever spawned.
-        {
-            let mut st = spawned_slots[1].state.lock().unwrap();
-            st.pending = None;
-            st.busy = true;
-        }
-        assert!(
-            pool.dispatch(make_job(4), |slot| {
-                spawn_count += 1;
-                spawned_slots.push(slot);
-                Ok(())
-            })
-            .is_err()
-        );
-        assert_eq!(spawn_count, 2);
-
-        // When the stuck worker eventually finishes, excess worker retires cleanly back to 1.
-        {
-            let mut st = spawned_slots[0].state.lock().unwrap();
-            st.busy = false;
-            st.pending = None;
-        }
-        assert!(pool.retire_if_excess(&spawned_slots[0]));
-        assert_eq!(pool.workers.len(), 1);
-        assert!(!spawned_slots[0].state.lock().unwrap().alive);
-    }
-
-    fn horizontal_geometry(
-        width: i32,
-        notify_start: i32,
-        occupied: &[Range<i32>],
-    ) -> TaskbarGeometry {
-        let tray_rect = RECT {
-            left: 0,
-            top: 1032,
-            right: width,
-            bottom: 1080,
-        };
-        TaskbarGeometry {
-            tray_rect,
-            notify_rect: RECT {
-                left: notify_start,
-                ..tray_rect
-            },
-            occupied_intervals: occupied.into(),
-        }
-    }
-
-    fn assert_dock_clear(geom: &TaskbarGeometry, layout: TaskbarDockLayout) {
-        let vertical =
-            geom.tray_rect.bottom - geom.tray_rect.top > geom.tray_rect.right - geom.tray_rect.left;
-        let check = |rect: (i32, i32, i32, i32)| {
-            assert!(rect.2 > 0 && rect.3 > 0);
-            assert!(rect.0 >= geom.tray_rect.left && rect.0 + rect.2 <= geom.tray_rect.right);
-            assert!(rect.1 >= geom.tray_rect.top && rect.1 + rect.3 <= geom.tray_rect.bottom);
-            assert!(!rects_overlap_i32(rect, geom.notify_rect));
-            for interval in geom.occupied_intervals.iter() {
-                let occupied = if vertical {
-                    RECT {
-                        top: interval.start,
-                        bottom: interval.end,
-                        ..geom.tray_rect
-                    }
-                } else {
-                    RECT {
-                        left: interval.start,
-                        right: interval.end,
-                        ..geom.tray_rect
-                    }
-                };
-                assert!(!rects_overlap_i32(rect, occupied));
-            }
-        };
-        match layout {
-            TaskbarDockLayout::Single { rect } => check(rect),
-            TaskbarDockLayout::Split { left, right } => {
-                check(left);
-                check(right);
-                assert!(!rects_overlap_i32(
-                    left,
-                    RECT {
-                        left: right.0,
-                        top: right.1,
-                        right: right.0 + right.2,
-                        bottom: right.1 + right.3,
-                    }
-                ));
-            }
-        }
-    }
-
-    #[test]
-    fn win10_uia_success_and_failure_reserve_leading_controls_at_multiple_dpis() {
-        for dpi in [96, 120, 144, 192, 288] {
-            let scale = |v: i32| v * dpi / 96;
-            let tray = RECT {
-                left: scale(-1920),
-                top: scale(1040),
-                right: 0,
-                bottom: scale(1080),
-            };
-            let task_list = RECT {
-                left: scale(-1560),
-                right: scale(-250),
-                ..tray
-            };
-            let controls = [
-                (
-                    RECT {
-                        left: scale(-1150),
-                        right: scale(-840),
-                        ..tray
-                    },
-                    false,
-                ),
-                (
-                    RECT {
-                        left: scale(-1560),
-                        right: scale(-1300),
-                        ..tray
-                    },
-                    false,
-                ),
-            ];
-            let mut notify = RECT {
-                left: scale(-220),
-                ..tray
-            };
-            let detected = taskbar_control_intervals(tray, &mut notify, &controls);
-            assert_eq!(detected.as_ref().unwrap().len(), 2);
-            let occupied = occupied_taskbar_intervals(tray, detected, Some(task_list)).unwrap();
-            assert_eq!(
-                &*occupied,
-                std::slice::from_ref(&(scale(-1920)..scale(-840)))
-            );
-            let geom = TaskbarGeometry {
-                tray_rect: tray,
-                notify_rect: notify,
-                occupied_intervals: occupied,
-            };
-            for side in [TaskbarDockSide::Left, TaskbarDockSide::Right] {
-                let plan =
-                    compute_taskbar_dock_layout(&geom, scale(320), scale(38), None, side).unwrap();
-                assert_dock_clear(&geom, plan);
-                let TaskbarDockLayout::Single { rect } = plan else {
-                    panic!("expected single")
-                };
-                let expected_x = match side {
-                    TaskbarDockSide::Left => scale(-840) + TASKBAR_GAP,
-                    TaskbarDockSide::Right => notify.left - TASKBAR_GAP - scale(320),
-                    TaskbarDockSide::Center => unreachable!(),
-                };
-                assert_eq!(rect.0, expected_x);
-            }
-            for detected in [None, Some(Vec::new())] {
-                let fallback = occupied_taskbar_intervals(tray, detected, Some(task_list)).unwrap();
-                assert_eq!(
-                    &*fallback,
-                    std::slice::from_ref(&(tray.left..task_list.right))
-                );
-                let blocked = TaskbarGeometry {
-                    occupied_intervals: fallback,
-                    ..geom.clone()
-                };
-                let plan = compute_taskbar_dock_layout(
-                    &blocked,
-                    scale(320),
-                    scale(38),
-                    None,
-                    TaskbarDockSide::Left,
-                );
-                if scale(30) - 2 * TASKBAR_GAP < 48 {
-                    assert!(plan.is_none());
-                } else {
-                    let plan = plan.unwrap();
-                    assert_dock_clear(&blocked, plan);
-                    let TaskbarDockLayout::Single { rect } = plan else {
-                        panic!("expected single")
-                    };
-                    assert_eq!(rect.0, task_list.right + TASKBAR_GAP);
-                    assert_eq!(rect.2, scale(30) - 2 * TASKBAR_GAP);
-                }
-            }
-            assert!(occupied_taskbar_intervals(tray, None, None).is_none());
-        }
-    }
-
-    #[test]
-    fn uia_notification_boundary_is_order_independent_and_controls_are_clipped() {
-        let tray = RECT {
-            left: 0,
-            top: 1000,
-            right: 1920,
-            bottom: 1080,
-        };
-        let controls = [
-            (
-                RECT {
-                    left: 1700,
-                    right: 1750,
-                    ..tray
-                },
-                false,
-            ),
-            (
-                RECT {
-                    left: -20,
-                    right: 100,
-                    top: 990,
-                    bottom: 1100,
-                },
-                false,
-            ),
-            (
-                RECT {
-                    left: 750,
-                    right: 800,
-                    ..tray
-                },
-                false,
-            ),
-            (
-                RECT {
-                    left: 800,
-                    right: 850,
-                    ..tray
-                },
-                false,
-            ),
-            (
-                RECT {
-                    left: 1650,
-                    right: 1920,
-                    ..tray
-                },
-                true,
-            ),
-            (
-                RECT {
-                    top: 800,
-                    bottom: 900,
-                    ..tray
-                },
-                false,
-            ),
-            (
-                RECT {
-                    left: 2000,
-                    right: 2100,
-                    ..tray
-                },
-                false,
-            ),
-        ];
-        let mut notify = RECT { left: 1800, ..tray };
-        let intervals = taskbar_control_intervals(tray, &mut notify, &controls).unwrap();
-        assert_eq!(notify.left, 1650);
-        assert_eq!(intervals, vec![0..100, 750..850]);
-        let mut reversed = controls;
-        reversed.reverse();
-        let mut reversed_notify = RECT { left: 1800, ..tray };
-        assert_eq!(
-            taskbar_control_intervals(tray, &mut reversed_notify, &reversed).unwrap(),
-            intervals,
-        );
-        assert_eq!(reversed_notify, notify);
-    }
-
-    #[test]
-    fn occupied_intervals_merge_only_overlaps_and_gaps_smaller_than_safety_gap() {
-        let mut intervals = vec![500..550, 200..240, 10..50, 45..80, 247..300, 308..400];
-        merge_taskbar_intervals(&mut intervals);
-        assert_eq!(intervals, vec![10..80, 200..300, 308..400, 500..550]);
-    }
-
-    #[test]
-    fn small_taskbars_and_one_slot_never_produce_overlapping_split_pills() {
-        let mut geom = horizontal_geometry(400, 300, &[]);
-        geom.tray_rect.top = 1056;
-        geom.notify_rect.top = 1056;
-        for side in [TaskbarDockSide::Left, TaskbarDockSide::Right] {
-            let plan =
-                compute_taskbar_dock_layout(&geom, 500, 38, Some(((180, 38), (180, 38))), side)
-                    .unwrap();
-            let TaskbarDockLayout::Single { rect } = plan else {
-                panic!("one slot cannot become two overlapping pills");
-            };
-            assert_eq!(rect, (8, 1060, 284, 16));
-            assert_dock_clear(&geom, plan);
-        }
-    }
-
-    struct DpiHandler(Rc<RefCell<Vec<(u32, u32)>>>);
-    impl PillHandler for DpiHandler {
-        fn on_pill_paint(&mut self, _: HWND) {}
-        fn on_pill_dpi_changed(&mut self, _: HWND, dpi: u32) {
-            self.0.borrow_mut().push((dpi, 0));
-        }
-        fn on_pill_size(&mut self, _: HWND, w: u32, h: u32) {
-            self.0.borrow_mut().push((w, h));
-        }
-        fn on_pill_double_click(&mut self) {}
-        fn on_pill_moved(&mut self, _: i32, _: i32) {}
-        fn on_pill_right_click(&mut self, _: HWND) {}
-        fn is_pill_locked(&self) -> bool {
-            false
-        }
-    }
-
-    #[test]
-    fn nested_pill_dpi_and_size_updates_are_delivered_after_outer_borrow() {
-        let events = Rc::new(RefCell::new(Vec::new()));
-        let hwnd = create_pill_window(160, 40, None, 100, DpiHandler(events.clone())).unwrap();
-        // SAFETY: the test owns a live pill whose GWLP_USERDATA retains its PillState.
-        let state = unsafe { &*(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const PillState) };
-        events.borrow_mut().clear();
-        state.with_handler(hwnd, |_| {
-            for dpi in [144, 192] {
-                state.pending_dpi.set(Some(dpi));
-                state.pending_size.set(Some((dpi * 2, dpi / 2)));
-                state.flush_updates(hwnd);
-            }
-            assert!(events.borrow().is_empty());
-        });
-        assert_eq!(&*events.borrow(), &[(192, 0), (384, 96)]);
-        assert!(state.pending_dpi.get().is_none());
-        assert!(state.pending_size.get().is_none());
-        events.borrow_mut().clear();
-        let suggested = RECT {
-            left: 100,
-            top: 100,
-            right: 300,
-            bottom: 150,
-        };
-        state.with_handler(hwnd, |_| {
-            // SAFETY: the test owns hwnd; suggested remains live throughout synchronous nested dispatch.
-            unsafe {
-                windows::Win32::UI::WindowsAndMessaging::SendMessageW(
-                    hwnd,
-                    WM_DPICHANGED,
-                    Some(WPARAM(144 | (144 << 16))),
-                    Some(LPARAM(std::ptr::from_ref(&suggested) as isize)),
-                );
-            }
-            assert!(events.borrow().is_empty());
-        });
-        // SAFETY: hwnd remains live until the test explicitly destroys it below.
-        let dpi = unsafe { GetDpiForWindow(hwnd) };
-        assert_eq!(&*events.borrow(), &[(dpi, 0), (200, 50)]);
-        destroy_pill_window(hwnd);
-    }
-
-    struct DestroyingHandler {
-        dropped: Rc<Cell<bool>>,
-        destroy_during_creation: bool,
-    }
-
-    impl Drop for DestroyingHandler {
-        fn drop(&mut self) {
-            self.dropped.set(true);
-        }
-    }
-
-    impl PillHandler for DestroyingHandler {
-        fn on_pill_paint(&mut self, _: HWND) {}
-        fn on_pill_dpi_changed(&mut self, hwnd: HWND, _: u32) {
-            if self.destroy_during_creation {
-                destroy_pill_window(hwnd);
-                assert!(!self.dropped.get());
-            }
-        }
-        fn on_pill_double_click(&mut self) {}
-        fn on_pill_moved(&mut self, _: i32, _: i32) {}
-        fn on_pill_right_click(&mut self, hwnd: HWND) {
-            // SAFETY: hwnd is this test's live pill; nested paint must not reborrow the handler.
-            unsafe {
-                windows::Win32::UI::WindowsAndMessaging::SendMessageW(hwnd, WM_PAINT, None, None);
-            }
-            destroy_pill_window(hwnd);
-            assert!(!self.dropped.get());
-        }
-        fn is_pill_locked(&self) -> bool {
-            false
-        }
-    }
-
-    #[test]
-    fn destruction_waits_for_constructor_and_outer_callback() {
-        for during_creation in [true, false] {
-            let dropped = Rc::new(Cell::new(false));
-            let result = create_pill_window(
-                160,
-                40,
-                None,
-                100,
-                DestroyingHandler {
-                    dropped: dropped.clone(),
-                    destroy_during_creation: during_creation,
-                },
-            );
-            if during_creation {
-                assert!(result.is_err());
-            } else {
-                let hwnd = result.expect("create test pill");
-                assert!(!dropped.get());
-                // SAFETY: This test owns hwnd; the callback synchronously destroys it.
-                unsafe {
-                    windows::Win32::UI::WindowsAndMessaging::SendMessageW(
-                        hwnd,
-                        WM_RBUTTONUP,
-                        None,
-                        None,
-                    );
-                }
-            }
-            assert!(dropped.get());
-        }
-    }
-
-    fn rects_overlap_i32(a: (i32, i32, i32, i32), b: RECT) -> bool {
-        let (ax, ay, aw, ah) = a;
-        ax < b.right && ax + aw > b.left && ay < b.bottom && ay + ah > b.top
-    }
-
-    #[test]
-    fn win11_centered_icons_select_opposite_slots_at_multiple_dpis() {
-        for dpi in [96, 120, 144, 192, 288] {
-            for origin in [0, -2340] {
-                let scale = |v: i32| v * dpi / 96;
-                let x = |v: i32| scale(v + origin);
-                let tray = RECT {
-                    left: x(0),
-                    top: scale(1032),
-                    right: x(2340),
-                    bottom: scale(1080),
-                };
-                let mut notify = RECT {
-                    left: x(2062),
-                    ..tray
-                };
-                let controls = [
-                    (
-                        RECT {
-                            left: x(750),
-                            right: x(1591),
-                            ..tray
-                        },
-                        false,
-                    ),
-                    (
-                        RECT {
-                            right: x(160),
-                            ..tray
-                        },
-                        false,
-                    ),
-                ];
-                let detected = taskbar_control_intervals(tray, &mut notify, &controls);
-                let geom = TaskbarGeometry {
-                    tray_rect: tray,
-                    notify_rect: notify,
-                    occupied_intervals: occupied_taskbar_intervals(tray, detected, None).unwrap(),
-                };
-                assert_eq!(geom.occupied_intervals.len(), 2);
-                for side in [TaskbarDockSide::Left, TaskbarDockSide::Right] {
-                    let plan = compute_taskbar_dock_layout(
-                        &geom,
-                        scale(320),
-                        scale(38),
-                        Some(((scale(160), scale(38)), (scale(180), scale(38)))),
-                        side,
-                    )
-                    .unwrap();
-                    let TaskbarDockLayout::Single { rect } = plan else {
-                        panic!("expected single")
-                    };
-                    assert_eq!(
-                        rect.0,
-                        match side {
-                            TaskbarDockSide::Left => x(160) + TASKBAR_GAP,
-                            TaskbarDockSide::Right => x(2062) - TASKBAR_GAP - scale(320),
-                            TaskbarDockSide::Center => unreachable!(),
-                        }
-                    );
-                    assert_dock_clear(&geom, plan);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn centered_taskbar_keeps_the_selected_side_when_only_the_other_side_fits_full_width() {
-        for dpi in [96, 120, 144, 192, 288] {
-            let scale = |v: i32| v * dpi / 96;
-            for origin in [0, -1920] {
-                let x = |v| scale(v + origin);
-                for (icons_left, icons_right) in [(750, 1700), (300, 1200)] {
-                    let geom = TaskbarGeometry {
-                        tray_rect: RECT {
-                            left: x(0),
-                            right: x(1920),
-                            top: 0,
-                            bottom: scale(48),
-                        },
-                        notify_rect: RECT {
-                            left: x(1850),
-                            right: x(1920),
-                            top: 0,
-                            bottom: scale(48),
-                        },
-                        occupied_intervals: Arc::from([
-                            x(0)..x(160),
-                            x(icons_left)..x(icons_right),
-                        ]),
-                    };
-                    for split in [
-                        None,
-                        Some(((scale(160), scale(38)), (scale(180), scale(38)))),
-                    ] {
-                        for side in [TaskbarDockSide::Left, TaskbarDockSide::Right] {
-                            let plan = compute_taskbar_dock_layout(
-                                &geom,
-                                scale(320),
-                                scale(38),
-                                split,
-                                side,
-                            )
-                            .unwrap();
-                            let TaskbarDockLayout::Single {
-                                rect: (px, _, width, _),
-                            } = plan
-                            else {
-                                panic!(
-                                    "a usable preferred slot must not move across the task buttons"
-                                );
-                            };
-                            match side {
-                                TaskbarDockSide::Left => {
-                                    assert_eq!(px, x(160) + TASKBAR_GAP);
-                                    assert!(px + width <= x(icons_left) - TASKBAR_GAP);
-                                }
-                                TaskbarDockSide::Right => {
-                                    assert!(px >= x(icons_right) + TASKBAR_GAP);
-                                    assert_eq!(px + width, x(1850) - TASKBAR_GAP);
-                                }
-                                TaskbarDockSide::Center => unreachable!(),
-                            }
-                            assert_dock_clear(&geom, plan);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn win11_left_aligned_icons_respect_slot_alignment_for_both_preferences() {
-        let geom = horizontal_geometry(1920, 1680, std::slice::from_ref(&(8..920)));
-        for (side, expected_x) in [(TaskbarDockSide::Left, 928), (TaskbarDockSide::Right, 1352)] {
-            let plan =
-                compute_taskbar_dock_layout(&geom, 320, 38, Some(((160, 38), (180, 38))), side)
-                    .unwrap();
-            assert_eq!(
-                plan,
-                TaskbarDockLayout::Single {
-                    rect: (expected_x, 1037, 320, 38)
-                }
-            );
-            assert_dock_clear(&geom, plan);
-        }
-    }
-
-    #[test]
-    fn preferred_outer_slots_take_priority_over_a_wider_middle_slot() {
-        let geom = horizontal_geometry(2000, 1900, &[0..160, 250..500, 900..1700]);
-        for (side, expected_x, expected_w) in [
-            (TaskbarDockSide::Left, 168, 74),
-            (TaskbarDockSide::Right, 1708, 184),
-        ] {
-            let plan =
-                compute_taskbar_dock_layout(&geom, 320, 38, Some(((160, 38), (180, 38))), side)
-                    .unwrap();
-            assert_eq!(
-                plan,
-                TaskbarDockLayout::Single {
-                    rect: (expected_x, 1037, expected_w, 38)
-                }
-            );
-            assert_dock_clear(&geom, plan);
-        }
-        let exact = horizontal_geometry(1000, 900, std::slice::from_ref(&(0..564)));
-        let plan =
-            compute_taskbar_dock_layout(&exact, 320, 38, None, TaskbarDockSide::Left).unwrap();
-        assert_eq!(
-            plan,
-            TaskbarDockLayout::Single {
-                rect: (572, 1037, 320, 38)
-            }
-        );
-        assert_dock_clear(&exact, plan);
-    }
-
-    #[test]
-    fn taskbar_dock_splits_into_distinct_slots_before_narrowing() {
-        let geom = horizontal_geometry(1366, 1250, &[0..80, 260..700, 880..1000]);
-        for side in [TaskbarDockSide::Left, TaskbarDockSide::Right] {
-            let plan =
-                compute_taskbar_dock_layout(&geom, 360, 38, Some(((160, 38), (180, 38))), side)
-                    .unwrap();
-            assert_eq!(
-                plan,
-                TaskbarDockLayout::Split {
-                    left: (88, 1037, 160, 38),
-                    right: (1062, 1037, 180, 38),
-                }
-            );
-            assert_dock_clear(&geom, plan);
-
-            let single = compute_taskbar_dock_layout(&geom, 360, 38, None, side).unwrap();
-            assert_eq!(
-                single,
-                TaskbarDockLayout::Single {
-                    rect: match side {
-                        TaskbarDockSide::Left => (88, 1037, 164, 38),
-                        TaskbarDockSide::Right => (1008, 1037, 234, 38),
-                        TaskbarDockSide::Center => unreachable!(),
-                    }
-                }
-            );
-            assert_dock_clear(&geom, single);
-        }
-        let crushed = horizontal_geometry(1024, 880, &[0..30, 30..850]);
-        for side in [TaskbarDockSide::Left, TaskbarDockSide::Right] {
-            assert!(
-                compute_taskbar_dock_layout(&crushed, 360, 38, Some(((160, 38), (180, 38))), side,)
-                    .is_none()
-            );
-        }
-    }
-
-    #[test]
-    fn taskbar_edge_detects_vertical_vs_horizontal_orientation() {
-        assert!(TaskbarEdge::from_appbar_edge(ABE_LEFT).is_vertical());
-        assert!(TaskbarEdge::from_appbar_edge(ABE_RIGHT).is_vertical());
-        assert!(!TaskbarEdge::from_appbar_edge(ABE_TOP).is_vertical());
-        assert!(!TaskbarEdge::from_appbar_edge(ABE_BOTTOM).is_vertical());
-    }
-
-    #[test]
-    fn vertical_win10_docking_preserves_leading_controls_and_legacy_fallback() {
-        for dpi in [96, 120, 144, 192, 288] {
-            let scale = |v: i32| v * dpi / 96;
-            for x in [-68, 1852] {
-                let tray = RECT {
-                    left: scale(x),
-                    top: 0,
-                    right: scale(x + 68),
-                    bottom: scale(1080),
-                };
-                let task_list = RECT {
-                    top: scale(150),
-                    bottom: scale(890),
-                    ..tray
-                };
-                let mut notify = RECT {
-                    top: scale(900),
-                    ..tray
-                };
-                let controls = [
-                    (
-                        RECT {
-                            top: scale(200),
-                            bottom: scale(820),
-                            ..tray
-                        },
-                        false,
-                    ),
-                    (
-                        RECT {
-                            top: scale(150),
-                            bottom: scale(180),
-                            ..tray
-                        },
-                        false,
-                    ),
-                ];
-                let detected = taskbar_control_intervals(tray, &mut notify, &controls);
-                let occupied = occupied_taskbar_intervals(tray, detected, Some(task_list)).unwrap();
-                assert_eq!(&*occupied, std::slice::from_ref(&(0..scale(820))));
-                let geom = TaskbarGeometry {
-                    tray_rect: tray,
-                    notify_rect: notify,
-                    occupied_intervals: occupied,
-                };
-                for side in [TaskbarDockSide::Left, TaskbarDockSide::Right] {
-                    let plan =
-                        compute_taskbar_dock_layout(&geom, scale(54), scale(180), None, side)
-                            .unwrap();
-                    let TaskbarDockLayout::Single { rect } = plan else {
-                        panic!("expected single")
-                    };
-                    assert_eq!(rect.1, scale(820) + TASKBAR_GAP);
-                    assert_eq!(rect.3, scale(80) - 2 * TASKBAR_GAP);
-                    assert_dock_clear(&geom, plan);
-                }
-                let blocked = TaskbarGeometry {
-                    occupied_intervals: occupied_taskbar_intervals(tray, None, Some(task_list))
-                        .unwrap(),
-                    ..geom
-                };
-                assert!(
-                    compute_taskbar_dock_layout(
-                        &blocked,
-                        scale(54),
-                        scale(180),
-                        None,
-                        TaskbarDockSide::Right,
-                    )
-                    .is_none()
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn vertical_slots_use_the_y_axis_and_align_to_the_selected_end() {
-        let tray = RECT {
-            left: -68,
-            top: -1080,
-            right: 0,
-            bottom: 0,
-        };
-        let geom = TaskbarGeometry {
-            tray_rect: tray,
-            notify_rect: RECT { top: -180, ..tray },
-            occupied_intervals: Arc::from([-1080..-1000, -700..-400]),
-        };
-        for (side, expected_y) in [
-            (TaskbarDockSide::Left, -992),
-            (TaskbarDockSide::Right, -320),
-        ] {
-            let plan = compute_taskbar_dock_layout(&geom, 54, 132, None, side).unwrap();
-            assert_eq!(
-                plan,
-                TaskbarDockLayout::Single {
-                    rect: (-61, expected_y, 54, 132)
-                }
-            );
-            assert_dock_clear(&geom, plan);
-        }
-    }
-
-    #[test]
-    fn win11_centered_taskbar_left_and_right_ignore_wide_seed_and_host_containers() {
-        let tray = RECT {
-            left: 0,
-            top: 1032,
-            right: 1920,
-            bottom: 1080,
-        };
-        // Stale/over-wide Win32 TrayNotifyWnd seed that starts far to the left of the real tray icons.
-        let mut notify = RECT { left: 1250, ..tray };
-        let controls = [
-            // Wide XAML taskbar host wrapping Start + Search + App icons (must be excluded).
-            (
-                RECT {
-                    left: 0,
-                    right: 1200,
-                    ..tray
-                },
-                false,
-            ),
-            // Actual centered Start, Search, and App icons (600..1100).
-            (
-                RECT {
-                    left: 600,
-                    right: 648,
-                    ..tray
-                },
-                false,
-            ),
-            (
-                RECT {
-                    left: 652,
-                    right: 840,
-                    ..tray
-                },
-                false,
-            ),
-            (
-                RECT {
-                    left: 844,
-                    right: 1100,
-                    ..tray
-                },
-                false,
-            ),
-            // Wide XAML notification host container spanning empty space (must be excluded).
-            (
-                RECT {
-                    left: 1250,
-                    right: 1920,
-                    ..tray
-                },
-                true,
-            ),
-            // Actual visible notification controls: chevron `^`, IME, clock (1700..1920).
-            (
-                RECT {
-                    left: 1700,
-                    right: 1732,
-                    ..tray
-                },
-                true,
-            ),
-            (
-                RECT {
-                    left: 1736,
-                    right: 1920,
-                    ..tray
-                },
-                true,
-            ),
-        ];
-
-        let detected = taskbar_control_intervals(tray, &mut notify, &controls);
-        assert_eq!(notify.left, 1700);
-        // Win11 has no legacy Win10 task list (None), so the left free slot (0..600) is preserved.
-        let occupied = occupied_taskbar_intervals(tray, detected, None).unwrap();
-        assert_eq!(&*occupied, std::slice::from_ref(&(600..1100)));
-
-        let geom = TaskbarGeometry {
-            tray_rect: tray,
-            notify_rect: notify,
-            occupied_intervals: occupied,
-        };
-
-        // Left docks at the true left free slot (left of Start button).
-        let left_plan =
-            compute_taskbar_dock_layout(&geom, 320, 38, None, TaskbarDockSide::Left).unwrap();
-        assert_dock_clear(&geom, left_plan);
-        assert_eq!(
-            left_plan,
-            TaskbarDockLayout::Single {
-                rect: (TASKBAR_GAP, 1037, 320, 38)
-            }
-        );
-
-        // Right docks flush against the real system tray chevron (`1700 - 8 - 320 = 1372`).
-        let right_plan =
-            compute_taskbar_dock_layout(&geom, 320, 38, None, TaskbarDockSide::Right).unwrap();
-        assert_dock_clear(&geom, right_plan);
-        assert_eq!(
-            right_plan,
-            TaskbarDockLayout::Single {
-                rect: (1700 - TASKBAR_GAP - 320, 1037, 320, 38)
-            }
-        );
-    }
-}
+#[path = "pill_tests.rs"]
+mod tests;

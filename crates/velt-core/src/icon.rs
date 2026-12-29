@@ -1,3 +1,4 @@
+//! Icon extraction and RGBA pixel caching helpers shared by process and UI layers.
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::{Arc, OnceLock};

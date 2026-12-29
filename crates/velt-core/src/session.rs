@@ -3,9 +3,10 @@
 use std::ffi::c_void;
 
 use windows::Win32::System::RemoteDesktop::{
-    WTS_CONNECTSTATE_CLASS, WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW, WTSActive, WTSConnected,
-    WTSDisconnectSession, WTSDisconnected, WTSEnumerateSessionsW, WTSFreeMemory, WTSINFOW, WTSIdle,
-    WTSListen, WTSLogoffSession, WTSQuerySessionInformationW, WTSSessionInfo,
+    ProcessIdToSessionId, WTS_CONNECTSTATE_CLASS, WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW,
+    WTSActive, WTSConnected, WTSDisconnectSession, WTSDisconnected, WTSEnumerateSessionsW,
+    WTSFreeMemory, WTSINFOW, WTSIdle, WTSListen, WTSLogoffSession, WTSQuerySessionInformationW,
+    WTSSessionInfo,
 };
 use windows::core::PWSTR;
 
@@ -39,7 +40,7 @@ impl SessionState {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserSession {
     pub session_id: u32,
     pub username: String,
@@ -129,6 +130,23 @@ pub fn disconnect_session(session_id: u32) -> Result<(), CoreError> {
     // SAFETY: WTSDisconnectSession disconnects the specified local WTS session.
     unsafe { WTSDisconnectSession(Some(WTS_CURRENT_SERVER_HANDLE), session_id, false) }
         .map_err(win32_error)
+}
+
+/// The session hosting this Velt instance, including when it is running over RDP.
+pub fn current_session_id() -> Option<u32> {
+    let mut id = 0;
+    // SAFETY: id is writable and the PID identifies this process.
+    unsafe { ProcessIdToSessionId(std::process::id(), &mut id) }.ok()?;
+    Some(id)
+}
+
+/// Do not disconnect a different login if Windows has reused the session ID.
+pub fn disconnect_session_for_instance(expected: &UserSession) -> Result<(), CoreError> {
+    let current = query_login(expected.session_id)?;
+    if !expected.same_login(&current) || current.state == SessionState::Disconnected {
+        return Err(CoreError::NotFound);
+    }
+    disconnect_session(expected.session_id)
 }
 
 /// Rechecks the confirmed login immediately before requesting logoff.

@@ -1,3 +1,4 @@
+//! Core regression tests covering collectors, settings, and platform helpers.
 use std::io;
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};

@@ -1,3 +1,4 @@
+//! Regression tests for startup entry discovery and enable/disable helpers.
 use super::*;
 
 #[test]

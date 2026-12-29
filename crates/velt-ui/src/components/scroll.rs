@@ -71,6 +71,8 @@ impl HorizontalScroll {
 /// Alias emphasizing the unified scrollable viewport model.
 pub type ScrollView = ScrollState;
 
+pub(crate) const SCROLL_GUTTER: f32 = 12.0;
+
 /// Single source of truth for a scrollable region's offset, target, viewport, and scrollbar thumb.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ScrollState {
@@ -140,24 +142,6 @@ impl ScrollState {
         )
     }
 
-    /// Advances smooth scroll interpolation toward `target`; returns `true` while still animating.
-    #[inline]
-    pub fn step_animation(&mut self, scroll_decay: f32) -> bool {
-        const SNAP_EPS: f32 = 0.25;
-        if (self.offset - self.target).abs() > SNAP_EPS {
-            self.offset += (self.target - self.offset) * scroll_decay;
-            if (self.offset - self.target).abs() <= SNAP_EPS {
-                self.offset = self.target;
-                false
-            } else {
-                true
-            }
-        } else {
-            self.offset = self.target;
-            false
-        }
-    }
-
     #[inline]
     pub fn start_drag(&mut self, x: f32, y: f32) -> bool {
         if self.thumb.w > 0.0 && self.thumb.contains(x, y) {
@@ -185,6 +169,25 @@ impl ScrollState {
         self.dragging = false;
     }
 
+    /// Full-width hit target in the reserved gutter; the painted thumb may be narrower.
+    pub(crate) fn gutter_thumb(&self) -> Rect {
+        let max_scroll = self.max_scroll();
+        if max_scroll <= 1.0 || self.viewport.h <= 0.0 || self.viewport.w < SCROLL_GUTTER {
+            return Rect::default();
+        }
+        let h = (self.viewport.h * self.viewport.h / self.content_h)
+            .max(28.0)
+            .min(self.viewport.h);
+        let y = self.viewport.y
+            + self.offset.clamp(0.0, max_scroll) / max_scroll * (self.viewport.h - h);
+        Rect::new(
+            self.viewport.x + self.viewport.w - SCROLL_GUTTER,
+            y,
+            SCROLL_GUTTER,
+            h,
+        )
+    }
+
     /// Renders the main list scrollbar and updates `self.thumb` for hit-testing.
     pub fn draw_scrollbar(&mut self, painter: &Painter, theme: Theme, hover_pos: (f32, f32)) {
         if self.viewport.h <= 0.0 || self.content_h <= self.viewport.h + 1.0 {
@@ -199,16 +202,16 @@ impl ScrollState {
         let thumb_h = (self.viewport.h * ratio).max(28.0);
         let track_h = (self.viewport.h - thumb_h).max(1.0);
         let thumb_y = self.viewport.y + (self.offset / max_scroll) * track_h;
-        let thumb_x = self.viewport.x + self.viewport.w - 8.0;
-        let thumb = Rect::new(thumb_x, thumb_y, 4.5, thumb_h);
+        let thumb_x = self.viewport.x + self.viewport.w - 7.0;
+        let thumb = Rect::new(thumb_x, thumb_y, 4.0, thumb_h);
         let hovered = self.dragging || thumb.contains(hover_pos.0, hover_pos.1);
         let mut color = if hovered {
             theme.text_3
         } else {
             theme.border_strong
         };
-        color.a = if hovered { 0.75 } else { 0.55 };
-        painter.fill_rounded_rect(thumb, 2.5, &color);
+        color.a = if hovered { 0.65 } else { 0.34 };
+        painter.fill_rounded_rect(thumb, 2.0, &color);
         self.thumb = Rect::new(thumb.x - 4.0, thumb.y, 12.0, thumb.h);
     }
 

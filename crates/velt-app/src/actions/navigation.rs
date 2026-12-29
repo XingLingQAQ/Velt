@@ -1,17 +1,29 @@
-use velt_core::{explorer_pids, restart_explorer, run_new_task};
-use velt_state::{SortColumn, ViewMode};
-use velt_ui::{ActiveTab, FocusedInput, UiAction};
-use windows::Win32::Foundation::HWND;
-
+//! Application action handlers for tab/modal navigation, palette commands, and theme switching.
 use super::DispatchFlow;
 use crate::VeltApp;
+#[cfg(feature = "plus")]
+use velt_core::CoreError;
+#[cfg(feature = "plus")]
+use velt_core::plus::{
+    ElevatedIdentity, PlusClient, PlusRequest, PlusResponse, launch_as_identity,
+};
+use velt_core::{explorer_pids, restart_explorer, run_new_task};
+use velt_state::{SortColumn, ViewMode};
+#[cfg(feature = "plus")]
+use velt_ui::RunIdentityMode;
+use velt_ui::{ActiveTab, FocusedInput, UiAction};
+#[cfg(feature = "plus")]
+use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+use windows::Win32::Foundation::HWND;
 
 pub(crate) fn open_pro_inspector(app: &mut VeltApp, pid: u32) {
-    app.state.select_process(pid);
-    app.state.mode = ViewMode::Pro;
+    if !app.state.reveal_process(pid) {
+        app.state.select_process(pid);
+    }
     if let Some(ui) = &mut app.ui {
         ui.drawer_open = true;
         ui.set_active_tab(ActiveTab::Processes);
+        ui.scroll_to_pid(&app.state, pid);
         ui.reset_drawer_scroll();
     }
     app.refresh_selected_detail();
@@ -36,6 +48,24 @@ pub(crate) fn confirm_restart_explorer(app: &mut VeltApp) {
     });
 }
 
+#[cfg(feature = "plus")]
+fn split_command_exe_and_args(raw: &str) -> (String, String) {
+    let s = raw.trim();
+    if let Some(rest) = s.strip_prefix('"') {
+        if let Some(end) = rest.find('"') {
+            let exe = rest[..end].trim().to_owned();
+            let args = rest[end + 1..].trim().to_owned();
+            return (exe, args);
+        }
+        return (rest.trim().to_owned(), String::new());
+    }
+    match s.split_once(char::is_whitespace) {
+        Some((exe, args)) => (exe.to_owned(), args.trim().to_owned()),
+        None => (s.to_owned(), String::new()),
+    }
+}
+
+#[cfg(not(feature = "plus"))]
 pub(crate) fn submit_run_modal(app: &mut VeltApp) {
     let (cmd, admin) = app
         .ui
@@ -63,6 +93,87 @@ pub(crate) fn submit_run_modal(app: &mut VeltApp) {
     }
 }
 
+#[cfg(feature = "plus")]
+pub(crate) fn submit_run_modal(app: &mut VeltApp) {
+    let (cmd, admin, identity) = app
+        .ui
+        .as_ref()
+        .map(|u| (u.run_input.clone(), u.run_as_admin, u.run_identity))
+        .unwrap_or_default();
+    if let Some(ui) = &mut app.ui {
+        ui.run_modal_open = false;
+        ui.clear_text_focus();
+    }
+    if !cmd.trim().is_empty() {
+        let launched = app.launched_command.clone();
+        match identity {
+            RunIdentityMode::System | RunIdentityMode::TrustedInstaller => {
+                let target_id = if identity == RunIdentityMode::System {
+                    ElevatedIdentity::System
+                } else {
+                    ElevatedIdentity::TrustedInstaller
+                };
+                let id_label = if identity == RunIdentityMode::System {
+                    "SYSTEM"
+                } else {
+                    "TrustedInstaller"
+                };
+                let (exe_path, args) = split_command_exe_and_args(&cmd);
+                app.run_task(move || {
+                    let i18n = velt_core::i18n::strings();
+                    if exe_path.is_empty() {
+                        return i18n.errors.launch_failed.to_owned();
+                    }
+                    let client = PlusClient::new();
+                    let req = PlusRequest::LaunchElevated {
+                        identity: target_id,
+                        exe_path: exe_path.clone(),
+                        args: args.clone(),
+                    };
+                    let res = match client.request(&req) {
+                        Ok(PlusResponse::Launched { pid }) => Ok(pid),
+                        Ok(PlusResponse::Error { message, .. }) => Err(message),
+                        Ok(_) => Err("Unexpected response from VeltService".to_owned()),
+                        Err(CoreError::Win32(code)) if code == ERROR_FILE_NOT_FOUND.0 => {
+                            launch_as_identity(target_id, &exe_path, &args, None).map_err(|e| {
+                                format!("{e} (install/start VeltService for {id_label} launch)")
+                            })
+                        }
+                        Err(e) => Err(format!("VeltService launch error: {e}")),
+                    };
+                    match res {
+                        Ok(pid) => {
+                            if let Ok(mut slot) = launched.lock() {
+                                *slot = Some(cmd.clone());
+                            }
+                            format!(
+                                "{}{} ({id_label}, PID {pid})",
+                                i18n.app.task_launched_prefix,
+                                cmd.trim()
+                            )
+                        }
+                        Err(msg) => format!("{}: {msg}", i18n.errors.launch_failed),
+                    }
+                });
+            }
+            RunIdentityMode::Standard | RunIdentityMode::Admin => {
+                app.run_task(move || {
+                    let i18n = velt_core::i18n::strings();
+                    match run_new_task(&cmd, admin) {
+                        Ok(()) => {
+                            if let Ok(mut slot) = launched.lock() {
+                                *slot = Some(cmd.clone());
+                            }
+                            super::concat_str(i18n.app.task_launched_prefix, cmd.trim(), "")
+                        }
+                        Err(e) => super::fmt_err(i18n.errors.launch_failed, &e),
+                    }
+                });
+            }
+        }
+    }
+}
+
 pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option<DispatchFlow> {
     match action {
         UiAction::SelectTab(tab) => app.select_tab(*tab),
@@ -78,6 +189,23 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             }
             app.sync_history_subscription();
         }
+        UiAction::SelectHeroMetric(idx) => {
+            if let Some(ui) = &mut app.ui {
+                ui.select_hero_metric(*idx);
+            }
+            let target_col = match *idx {
+                0 => SortColumn::Cpu,
+                1 => SortColumn::Memory,
+                2 => SortColumn::Gpu,
+                3 => SortColumn::Disk,
+                _ => SortColumn::Net,
+            };
+            if app.state.sort != target_col || app.state.sort_asc {
+                app.state.sort = target_col;
+                app.state.sort_asc = false;
+                app.state.view_rev = app.state.view_rev.wrapping_add(1);
+            }
+        }
         UiAction::JumpPerfMetric(metric) => {
             app.select_tab(ActiveTab::Performance);
             if let Some(ui) = &mut app.ui {
@@ -90,7 +218,11 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         UiAction::SetMode(mode) => {
             app.state.mode = *mode;
             if let Some(ui) = &mut app.ui {
-                ui.drawer_open = *mode == ViewMode::Pro;
+                if ui.uses_left_nav() {
+                    ui.col_menu_open = false;
+                } else {
+                    ui.drawer_open = *mode == ViewMode::Pro;
+                }
             }
             app.clear_selection_if_hidden();
             app.refresh_selected_detail();
@@ -110,8 +242,12 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             }
         }
         UiAction::ToggleCategory(category) => {
+            if let Some(ui) = &mut app.ui {
+                ui.trigger_proc_cat_expand(*category as u8);
+            }
             app.state.toggle_category_collapsed(*category);
             app.clear_selection_if_hidden();
+            app.ensure_animating(hwnd);
         }
         UiAction::ToggleCpuGrid => {
             if let Some(ui) = &mut app.ui {
@@ -139,16 +275,21 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             }
         }
         UiAction::ToggleExpandSession(session_id) => {
-            if let Some(ui) = &mut app.ui {
-                if !ui.expanded_sessions.remove(session_id) {
-                    ui.expanded_sessions.insert(*session_id);
-                }
-                ui.users_expanded_rev = ui.users_expanded_rev.wrapping_add(1);
+            if app
+                .ui
+                .as_mut()
+                .is_some_and(|ui| ui.toggle_expand_user_session(*session_id))
+            {
+                app.ensure_animating(hwnd);
             }
         }
         UiAction::ToggleExpandUserGroup(session_id, group_key) => {
-            if let Some(ui) = &mut app.ui {
-                ui.toggle_expand_user_group(*session_id, std::sync::Arc::clone(group_key));
+            if app
+                .ui
+                .as_mut()
+                .is_some_and(|ui| ui.toggle_expand_user_group(*session_id, group_key.clone()))
+            {
+                app.ensure_animating(hwnd);
             }
         }
         UiAction::ZoomHistoryIn => {
@@ -175,6 +316,17 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         }
         UiAction::SortBy(col) => {
             app.state.toggle_sort(*col);
+            let hero_idx = match *col {
+                SortColumn::Cpu => Some(0),
+                SortColumn::Memory => Some(1),
+                SortColumn::Gpu => Some(2),
+                SortColumn::Disk => Some(3),
+                SortColumn::Net => Some(4),
+                _ => None,
+            };
+            if let (Some(idx), Some(ui)) = (hero_idx, &mut app.ui) {
+                ui.select_hero_metric(idx);
+            }
         }
         UiAction::TogglePause => {
             app.state.paused = !app.state.paused;
@@ -333,6 +485,14 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             if let Some(ui) = &mut app.ui {
                 ui.col_menu_open = false;
                 ui.run_modal_open = true;
+                #[cfg(feature = "plus")]
+                {
+                    ui.run_identity = if ui.run_as_admin {
+                        RunIdentityMode::Admin
+                    } else {
+                        RunIdentityMode::Standard
+                    };
+                }
                 ui.set_focused_input(FocusedInput::RunInput);
             }
         }
@@ -354,6 +514,8 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 ActiveTab::Services => "velt-services.csv",
                 ActiveTab::Startup => "velt-startup.csv",
                 ActiveTab::Hunter => "velt-ports.csv",
+                #[cfg(feature = "plus")]
+                ActiveTab::Kernel => "velt-kernel.csv",
                 _ => "velt-export.csv",
             };
             if let Some(ui) = &mut app.ui {
@@ -372,7 +534,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                     ActiveTab::Processes => {
                         let cols = app.ui.as_ref().map_or(
                             velt_state::ProcessCsvColumns {
-                                show_pid: app.state.mode == ViewMode::Pro,
+                                show_pid: true,
                                 show_status: true,
                                 show_gpu: false,
                                 show_disk: true,
@@ -380,7 +542,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                                 show_threads: false,
                             },
                             |u| velt_state::ProcessCsvColumns {
-                                show_pid: app.state.mode == ViewMode::Pro,
+                                show_pid: true,
                                 show_status: u.show_col_status,
                                 show_gpu: u.show_col_gpu,
                                 show_disk: u.show_col_disk,
@@ -421,6 +583,28 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                             .unwrap_or_default();
                         velt_state::export_ports_csv(&ports)
                     }
+                    #[cfg(feature = "plus")]
+                    ActiveTab::Kernel => {
+                        use std::fmt::Write as _;
+                        let mut out = String::from(
+                            "unix_secs,top_dpc_driver,top_dpc_us,top_isr_driver,top_isr_us,cswitch_k_per_sec\n",
+                        );
+                        if let Some(ui) = &app.ui {
+                            for s in &ui.plus.kernel_samples {
+                                let _ = writeln!(
+                                    out,
+                                    "{},{},{},{},{},{:.2}",
+                                    s.unix_secs,
+                                    s.top_dpc_driver,
+                                    s.top_dpc_us,
+                                    s.top_isr_driver,
+                                    s.top_isr_us,
+                                    s.cswitch_k_per_sec,
+                                );
+                            }
+                        }
+                        out
+                    }
                     _ => String::new(),
                 };
                 #[cfg(test)]
@@ -447,6 +631,21 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         UiAction::ToggleRunAsAdmin => {
             if let Some(ui) = &mut app.ui {
                 ui.run_as_admin = !ui.run_as_admin;
+                #[cfg(feature = "plus")]
+                {
+                    ui.run_identity = if ui.run_as_admin {
+                        RunIdentityMode::Admin
+                    } else {
+                        RunIdentityMode::Standard
+                    };
+                }
+            }
+        }
+        #[cfg(feature = "plus")]
+        UiAction::SetRunIdentity(mode) => {
+            if let Some(ui) = &mut app.ui {
+                ui.run_identity = *mode;
+                ui.run_as_admin = matches!(mode, RunIdentityMode::Admin);
             }
         }
         UiAction::SubmitRunModal => submit_run_modal(app),
@@ -467,25 +666,30 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 ui.toggle_message_details();
             }
         }
+        UiAction::DismissErrorToast => {
+            if let Some(ui) = &mut app.ui {
+                ui.dismiss_error_toast();
+            }
+        }
         UiAction::OpenPalette => {
             if let Some(ui) = &mut app.ui {
                 ui.palette_open = true;
                 ui.palette_input.clear();
                 ui.palette_selected = 0;
-                ui.text_selected_all = false;
+                ui.reset_palette_input_state();
             }
         }
         UiAction::ClosePalette => {
             if let Some(ui) = &mut app.ui {
                 ui.palette_open = false;
-                ui.text_selected_all = false;
+                ui.reset_palette_input_state();
             }
         }
         UiAction::ClearPaletteInput => {
             if let Some(ui) = &mut app.ui {
                 ui.palette_input.clear();
                 ui.palette_selected = 0;
-                ui.text_selected_all = false;
+                ui.reset_palette_input_state();
             }
         }
         UiAction::ExecutePaletteIdx(idx) => app.fill_palette_suggestion(*idx),

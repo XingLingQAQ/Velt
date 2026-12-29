@@ -353,6 +353,34 @@ pub fn start_service(name: &str) -> Result<(), CoreError> {
     unsafe { StartServiceW(svc.0, None) }.map_err(win32_error)
 }
 
+/// Observe an accepted start request on a background thread. A pending status on
+/// return means SCM has not reported the final state within the observation window.
+pub fn observe_service_start(name: &str, timeout: Duration) -> Result<ServiceStatus, CoreError> {
+    let wide = crate::to_wide_null(name);
+    // SAFETY: Opens the local SCM; the service name below is NUL-terminated.
+    let scm = ScHandle(
+        unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
+            .map_err(win32_error)?,
+    );
+    // SAFETY: scm is a valid SCM handle and wide is NUL-terminated.
+    let svc = ScHandle(
+        unsafe { OpenServiceW(scm.0, PCWSTR(wide.as_ptr()), SERVICE_QUERY_STATUS) }
+            .map_err(win32_error)?,
+    );
+    let deadline = Instant::now() + timeout;
+    loop {
+        let mut raw = SERVICE_STATUS::default();
+        // SAFETY: svc has query rights and raw is writable.
+        unsafe { QueryServiceStatus(svc.0, &mut raw) }.map_err(win32_error)?;
+        let status = ServiceStatus::from_raw(raw.dwCurrentState);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if status != ServiceStatus::StartPending || remaining.is_zero() {
+            return Ok(status);
+        }
+        thread::sleep(remaining.min(Duration::from_millis(125)));
+    }
+}
+
 pub fn stop_service(name: &str) -> Result<(), CoreError> {
     let wide = crate::to_wide_null(name);
     // SAFETY: OpenSCManagerW opens local SCM for connecting to services.

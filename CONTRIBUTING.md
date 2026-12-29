@@ -5,11 +5,12 @@
 Velt follows the Rust API Guidelines, the Rustonomicon `SAFETY` conventions, Clippy lints, and Effective Rust practices, tailored for lightweight Win32/Direct2D native development:
 
 - **Architecture Boundaries**:
-  - `velt-core`: Windows telemetry & process/service/network control (no UI or Win32 windowing).
-  - `velt-state`: Pure Rust snapshot store, ring buffers, aggregation, and tree building (no Win32 calls).
-  - `velt-win32`: Borderless Win32 window shell, Per-Monitor V2 DPI, IME, tray, and popup menus.
-  - `velt-ui`: `taffy` Flexbox layout and Direct2D/DirectWrite `Painter` (hardware-first with software fallback).
-  - `velt-app` / `velt-setup`: Desktop binary and standalone installer.
+  - `velt-core`: Windows telemetry & process/service/network control, settings/i18n, updater, and `plus/` backend modules (ETW, kernel audit, sensors, IPC, away alerts, memory lists, process power). Must not depend on UI or windowing.
+  - `velt-state`: Pure Rust snapshot store, ring buffers, aggregation, search/wildcards, and tree building. No Win32 calls.
+  - `velt-win32`: Borderless Win32 window shell, Per-Monitor V2 DPI, IME, tray, popup menus, taskbar docking/UIA, multi-monitor taskbar helpers, global hotkeys.
+  - `velt-ui`: Direct2D/DirectWrite renderer, `themes/{velt_paper,fluent,neutral}` static theme dispatch, layout, pages, floating pill & taskbar widgets. Hot frames must stay allocation-free; `src/plus/` must not depend on modules compiled only under a single theme feature.
+  - `velt-app` / `velt-setup`: Desktop binary (event loop, workers, CLI/onboarding, **embedded VeltService** in `src/service.rs`) and standalone installer. There is no separate `velt-service.exe` crate or binary; service CLI flags (`--service*`) are dispatched before GUI startup.
+- **Feature Matrix**: `theme-paper` (default), `theme-fluent`, `theme-neutral`, `theme-switcher`, `theme-all`, and `plus`. Every feature combination must compile with 0 errors and 0 warnings; single-theme builds must not leak another theme or Plus code.
 - **No Defensive Bloat**: Do not add speculative fallback layers, duplicate retry loops, or unused trait abstractions. Handle real Windows boundary conditions (`STATUS_INFO_LENGTH_MISMATCH`, `ERROR_ACCESS_DENIED`, exited PIDs, invalid UTF-16) directly and cleanly.
 - **Zero Panics on Runtime Data**: Never `.unwrap()` or `.expect()` on Win32/NTSTATUS returns, UTF-16 decoding, or external kernel buffers. Use checked bounds and explicit `Result` or clean defaults.
 - **Low Allocations**: Reuse scratch buffers across ticks and keep hot render paths free of per-frame heap allocations.
@@ -37,4 +38,15 @@ Run all checks locally before committing (and ensure zero warnings):
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -W clippy::undocumented_unsafe_blocks -D warnings
 cargo test --workspace
+
+# Feature-matrix checks (0 warnings each)
+cargo check --bin velt
+cargo check -p velt-app --bin velt --no-default-features --features theme-fluent
+cargo check -p velt-app --bin velt --features plus
 ```
+
+For documentation and architecture references, see:
+
+- `docs/architecture.md` — crate map, theme system, feature matrix, embedded VeltService
+- `docs/user-guide.md` — user-facing feature and settings guide
+- `docs/issue-audit.md` — latest GitHub issue verification and regression tests

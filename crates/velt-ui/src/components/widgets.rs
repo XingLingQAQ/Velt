@@ -12,10 +12,55 @@ use crate::painter::{FontStyle, Painter, Rect, TextAlign};
 use crate::theme::{Theme, ThemeMode};
 use crate::{HitRegion, UiAction, fade_color, lerp_color};
 
+pub(crate) fn draw_progress_ring(painter: &Painter, theme: Theme, x: f32, y: f32, phase: f32) {
+    let start = std::f32::consts::TAU * (phase - 0.25);
+    let at = |step| {
+        let angle = start + std::f32::consts::TAU * (step as f32 / 16.0);
+        let (s, c) = angle.sin_cos();
+        (x + c * 4.75, y + s * 4.75)
+    };
+    let ink = if theme.high_contrast {
+        theme.text_1
+    } else {
+        theme.accent
+    };
+    painter.stroke_circle(x, y, 4.75, 1.5, &theme.track);
+    let (mut px, mut py) = at(0);
+    for step in 1..=11 {
+        let (nx, ny) = at(step);
+        painter.draw_line(px, py, nx, ny, 1.7, &ink);
+        (px, py) = (nx, ny);
+    }
+}
+
 /// Draws an expand/collapse chevron vector icon via the painter.
 #[inline]
 pub fn draw_chevron(painter: &Painter, rect: Rect, expanded: bool, color: D2D1_COLOR_F) {
     painter.draw_chevron(rect, expanded, &color);
+}
+
+/// Draws an expand/collapse chevron smoothly rotated by `t` in `[0.0, 1.0]` (`0` = right, `1` = down).
+#[inline]
+pub fn draw_chevron_t(painter: &Painter, rect: Rect, t: f32, color: D2D1_COLOR_F) {
+    let t = t.clamp(0.0, 1.0);
+    if t <= 0.01 {
+        painter.draw_chevron(rect, false, &color);
+        return;
+    }
+    if t >= 0.99 {
+        painter.draw_chevron(rect, true, &color);
+        return;
+    }
+    let cx = rect.x + rect.w * 0.5;
+    let cy = rect.y + rect.h * 0.5;
+    let angle = t * std::f32::consts::FRAC_PI_2;
+    let (sin_a, cos_a) = angle.sin_cos();
+    let rot = |dx: f32, dy: f32| (cx + dx * cos_a - dy * sin_a, cy + dx * sin_a + dy * cos_a);
+    let (x0, y0) = rot(-1.8, -3.6);
+    let (x1, y1) = rot(2.0, 0.0);
+    let (x2, y2) = rot(-1.8, 3.6);
+    painter.draw_line(x0, y0, x1, y1, 1.45, &color);
+    painter.draw_line(x1, y1, x2, y2, 1.45, &color);
 }
 
 /// Draws a rounded card container and returns the inner `body` rectangle.
@@ -23,25 +68,6 @@ pub fn draw_chevron(painter: &Painter, rect: Rect, expanded: bool, color: D2D1_C
 #[inline(never)]
 pub(crate) fn push_hit(hit_regions: &mut Vec<HitRegion>, rect: Rect, action: UiAction) {
     hit_regions.push(HitRegion { rect, action });
-}
-
-#[inline(never)]
-pub fn draw_card(
-    painter: &Painter,
-    rect: Rect,
-    radius: f32,
-    bg: D2D1_COLOR_F,
-    border: D2D1_COLOR_F,
-    pad_x: f32,
-    pad_y: f32,
-) -> Rect {
-    draw_card_frame(painter, rect, radius, bg, border);
-    Rect::new(
-        rect.x + pad_x,
-        rect.y + pad_y,
-        (rect.w - pad_x * 2.0).max(0.0),
-        (rect.h - pad_y * 2.0).max(0.0),
-    )
 }
 
 /// Draws a rounded surface with a one-pixel border.
@@ -159,34 +185,12 @@ pub fn draw_mini_badge(painter: &Painter, theme: &Theme, rect: Rect, text: &str)
     );
 }
 
-/// Draws a filled pill/capsule badge with optional border.
-#[inline(never)]
-pub fn draw_pill_badge(
-    painter: &Painter,
-    rect: Rect,
-    text: &str,
-    bg: D2D1_COLOR_F,
-    fg: D2D1_COLOR_F,
-    border: Option<D2D1_COLOR_F>,
-    font: FontStyle,
-) {
-    let radius = (rect.h * 0.5).max(4.0);
-    painter.fill_rounded_rect(rect, radius, &bg);
-    if let Some(stroke) = border {
-        painter.stroke_rounded_rect(rect, radius, 1.0, &stroke);
-    }
-    painter.draw_text(text, rect, font, TextAlign::Center, &fg);
-}
-
 #[derive(Clone, Copy)]
 pub(crate) enum SegmentStyle {
     /// Track `theme.track` (r=7), active `theme.surface` (r=5), pad=2, gap=0.
     Compact,
     /// Track `theme.track` + border (r=7), active `theme.panel` + `border_strong` (r=5), hover, pad=3, gap=2.
     Bordered,
-    /// Track `theme.subtle` + border (r=8), active `theme.panel` + border (r=6), pad=2, gap=0.
-    #[allow(dead_code)]
-    Subtle,
 }
 
 #[derive(Clone, Copy)]
@@ -216,7 +220,6 @@ pub(crate) fn draw_segmented_control(
     let (pad, gap, track_r_rad, seg_rad, track_bg, track_border) = match style {
         SegmentStyle::Compact => (2.0, 0.0, 7.0, 5.0, theme.track, None),
         SegmentStyle::Bordered => (3.0, 2.0, 7.0, 5.0, theme.track, Some(theme.border)),
-        SegmentStyle::Subtle => (2.0, 0.0, 8.0, 6.0, theme.subtle, Some(theme.border)),
     };
     painter.fill_rounded_rect(track_r, track_r_rad, &track_bg);
     if let Some(b) = track_border {
@@ -269,11 +272,6 @@ pub(crate) fn draw_segmented_control(
                     painter.fill_rounded_rect(sr, seg_rad, &theme.hover);
                 }
             }
-            SegmentStyle::Subtle => {
-                if item.active {
-                    draw_card_frame(painter, sr, seg_rad, theme.panel, theme.border);
-                }
-            }
         }
         let fg = match style {
             SegmentStyle::Compact => {
@@ -283,7 +281,7 @@ pub(crate) fn draw_segmented_control(
                     theme.text_2
                 }
             }
-            SegmentStyle::Bordered | SegmentStyle::Subtle => {
+            SegmentStyle::Bordered => {
                 if item.active {
                     theme.text_1
                 } else {
@@ -298,6 +296,7 @@ pub(crate) fn draw_segmented_control(
 }
 
 #[derive(Clone, Copy)]
+#[allow(dead_code)]
 pub(crate) enum FilterPillStyle {
     InkCapsule,
     AccentCapsule,
@@ -639,29 +638,37 @@ pub(crate) fn draw_stat_tiles(
     x: f32,
     y: f32,
     total_w: f32,
-    tile_h: f32,
+    _tile_h: f32,
     items: &[(&str, &str)],
 ) {
     if items.is_empty() {
         return;
     }
     let count = items.len() as f32;
-    let sw = ((total_w - (count - 1.0) * 10.0) / count).max(40.0);
+    let gap = 24.0;
+    let sw = ((total_w - (count - 1.0) * gap) / count).max(40.0);
+    // Clean editorial hairline top rule instead of heavy bordered boxes around every stat.
+    painter.draw_line(
+        x,
+        y.round() + 0.5,
+        x + total_w,
+        y.round() + 0.5,
+        1.0,
+        &theme.border,
+    );
     for (i, (k, v)) in items.iter().enumerate() {
-        let sx = x + i as f32 * (sw + 10.0);
-        let tile = Rect::new(sx, y, sw, tile_h);
-        draw_card_frame(painter, tile, 9.0, theme.panel, theme.border);
+        let sx = x + i as f32 * (sw + gap);
         painter.draw_text(
             k,
-            Rect::new(sx + 12.0, y + 10.0, sw - 24.0, 14.0),
+            Rect::new(sx, y + 12.0, sw, 14.0),
             FontStyle::Small,
             TextAlign::Left,
             &theme.text_3,
         );
         painter.draw_text(
             v,
-            Rect::new(sx + 12.0, y + 28.0, sw - 24.0, 20.0),
-            FontStyle::Mono,
+            Rect::new(sx, y + 30.0, sw, 22.0),
+            FontStyle::BodyMedium,
             TextAlign::Left,
             &theme.text_1,
         );
@@ -943,45 +950,34 @@ pub(crate) fn draw_pill_switch(
     action: UiAction,
 ) {
     let pos = pos.clamp(0.0, 1.0);
-    let track_col = lerp_color(theme.border_strong, theme.accent, pos);
-    let knob_col = lerp_color(theme.ink_inv, theme.accent_inv, pos);
-    painter.fill_rounded_rect(sw_r, 9.0, &track_col);
-    painter.stroke_rounded_rect(sw_r, 9.0, 1.0, &theme.focus);
-    let knob_x = sw_r.x + 9.0 + 14.0 * pos;
-    painter.fill_circle(knob_x, sw_r.y + 9.0, 7.0, &knob_col);
+    let r = sw_r.h * 0.5;
+    // Matches React `ui.tsx` Switch: `on ? "bg-ink" : "bg-ink/20"`, no outer border stroke.
+    let track_off = D2D1_COLOR_F {
+        a: 0.20,
+        ..theme.ink
+    };
+    let track_col = lerp_color(track_off, theme.ink, pos);
+    // Thumb: `bg-(--on-ink)` in light mode; in dark mode `bg-ink` when off -> `bg-(--on-ink)` when on.
+    let is_dark = theme.ink.r > 0.5;
+    let knob_col = if is_dark {
+        lerp_color(theme.ink, theme.ink_inv, pos)
+    } else {
+        theme.ink_inv
+    };
+    painter.fill_rounded_rect(sw_r, r, &track_col);
+    let knob_r = (r - 2.5).max(5.0);
+    let knob_x = sw_r.x + r + (sw_r.w - sw_r.h).max(0.0) * pos;
+    painter.fill_circle(knob_x, sw_r.y + r, knob_r, &knob_col);
     push_hit(hit_regions, sw_r, action);
-}
-
-#[inline(never)]
-pub fn draw_kv(painter: &Painter, theme: &Theme, r: Rect, k: &str, v: &str, mono: bool) {
-    painter.draw_text(
-        k,
-        Rect::new(r.x, r.y, r.w, 14.0),
-        FontStyle::Small,
-        TextAlign::Left,
-        &theme.text_3,
-    );
-    painter.draw_text(
-        v,
-        Rect::new(r.x, r.y + 16.0, r.w - 4.0, 18.0),
-        if mono {
-            FontStyle::SmallMono
-        } else {
-            FontStyle::Small
-        },
-        TextAlign::Left,
-        &theme.text_1,
-    );
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn draw_text_with_caret_sel(
     painter: &Painter,
     theme: &Theme,
-    text_selected_all: bool,
     window_focused: bool,
     caret_visible: bool,
-    search_text_overflow: &Cell<f32>,
+    overflow_cell: &Cell<f32>,
     active_ime_pos: &Cell<Option<(f32, f32)>>,
     text: &str,
     placeholder: &str,
@@ -989,14 +985,13 @@ pub fn draw_text_with_caret_sel(
     style: FontStyle,
     focused: bool,
     alpha: f32,
-    search_state: Option<(usize, Option<(usize, usize)>)>,
+    caret: usize,
+    sel_range: Option<(usize, usize)>,
 ) {
     let _clip = painter.push_clip(rect);
     let mut overflow = 0.0_f32;
-    let caret_pos = search_state.map_or(text.len(), |(c, _)| c.min(text.len()));
-    let sel_range = search_state.map(|(_, s)| s).unwrap_or_else(|| {
-        (focused && text_selected_all && !text.is_empty()).then_some((0, text.len()))
-    });
+    let caret_pos = crate::components::text_input::clamp_char_boundary(text, caret);
+    let sel_range = if focused { sel_range } else { None };
 
     if text.is_empty() {
         if !focused {
@@ -1016,8 +1011,8 @@ pub fn draw_text_with_caret_sel(
             painter.measure_text_width(&text[..caret_pos], style)
         };
         let max_overflow = (text_w - (rect.w - 3.0)).max(0.0);
-        if search_state.is_some() {
-            let prev = search_text_overflow.get().clamp(0.0, max_overflow);
+        if focused {
+            let prev = overflow_cell.get().clamp(0.0, max_overflow);
             overflow = if caret_w - prev > (rect.w - 4.0).max(0.0) {
                 (caret_w - (rect.w - 4.0).max(0.0)).min(max_overflow)
             } else if caret_w < prev {
@@ -1067,9 +1062,7 @@ pub fn draw_text_with_caret_sel(
             &fade_color(theme.text_1, alpha),
         );
     }
-    if search_state.is_some() {
-        search_text_overflow.set(overflow);
-    }
+    overflow_cell.set(overflow);
     if focused {
         let caret_w = if text.is_empty() || caret_pos == 0 {
             0.0

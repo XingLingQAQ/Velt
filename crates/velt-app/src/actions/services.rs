@@ -1,9 +1,16 @@
-use velt_core::{
-    CoreError, StartupSource, add_startup_item, delete_service, disconnect_session,
-    is_protected_startup_item, logoff_session_for_instance, remove_startup_item, restart_service,
-    set_startup_enabled, start_service, stop_service,
+//! Application action handlers for services, startup entries, and user sessions.
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
 };
-use velt_ui::{UiAction, extract_exe_from_cmd};
+use std::time::Duration;
+use velt_core::{
+    CoreError, ServiceStatus, StartupSource, add_startup_item, delete_service,
+    disconnect_session_for_instance, is_protected_startup_item, logoff_session_for_instance,
+    observe_service_start, remove_startup_item, restart_service, set_startup_enabled,
+    start_service, stop_service,
+};
+use velt_ui::{ToastTone, UiAction, extract_exe_from_cmd};
 use windows::Win32::Foundation::HWND;
 
 use super::DispatchFlow;
@@ -310,16 +317,29 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         }
         UiAction::DisconnectSession(sid) => {
             let sid = *sid;
+            let Some(session) = app
+                .ui
+                .as_ref()
+                .and_then(|ui| ui.sessions.iter().find(|s| s.session_id == sid).cloned())
+            else {
+                return Some(DispatchFlow::Continue);
+            };
             let slot = app.pending_services.clone();
-            app.run_task(move || {
-                let result = disconnect_session(sid);
+            app.run_notice_task(move || {
+                let result = disconnect_session_for_instance(&session);
                 if let Ok(mut slot) = slot.lock() {
                     *slot = Some(());
                 }
                 let s = velt_core::i18n::strings();
                 match result {
-                    Ok(()) => super::fmt_u64(s.app.session_disconnected_prefix, sid as u64, ""),
-                    Err(e) => super::fmt_err(s.errors.disconnect_session_failed, &e),
+                    Ok(()) => (
+                        ToastTone::Success,
+                        super::fmt_u64(s.app.session_disconnected_prefix, sid as u64, ""),
+                    ),
+                    Err(e) => (
+                        ToastTone::Error,
+                        super::fmt_err(s.errors.disconnect_session_failed, &e),
+                    ),
                 }
             });
         }
@@ -340,27 +360,113 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             };
             let sid = *sid;
             let slot = app.pending_services.clone();
-            app.run_task(move || {
+            app.run_notice_task(move || {
                 let result = logoff_session_for_instance(&session);
                 if let Ok(mut slot) = slot.lock() {
                     *slot = Some(());
                 }
                 let s = velt_core::i18n::strings();
                 match result {
-                    Ok(()) => super::fmt_u64(s.app.session_logged_off_prefix, sid as u64, ""),
-                    Err(e) => super::fmt_err(s.errors.logoff_session_failed, &e),
+                    Ok(()) => (
+                        ToastTone::Success,
+                        super::fmt_u64(s.app.session_logged_off_prefix, sid as u64, ""),
+                    ),
+                    Err(e) => (
+                        ToastTone::Error,
+                        super::fmt_err(s.errors.logoff_session_failed, &e),
+                    ),
                 }
             });
         }
+        UiAction::SetServiceFilter(filter) => {
+            if let Some(ui) = &mut app.ui {
+                ui.service_filter = *filter;
+                ui.reset_scroll();
+            }
+        }
+        UiAction::StartService(name) => {
+            let Some(ui) = &app.ui else {
+                return Some(DispatchFlow::Continue);
+            };
+            if ui.service_start_pending(name)
+                || !ui
+                    .services
+                    .iter()
+                    .any(|s| s.name == name.as_ref() && s.status == ServiceStatus::Stopped)
+            {
+                return Some(DispatchFlow::Continue);
+            }
+            struct Working(Arc<AtomicBool>);
+            impl Drop for Working {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let flag = Arc::new(AtomicBool::new(true));
+            let working = Working(flag.clone());
+            let key = name.clone();
+            let refresh = app.pending_services.clone();
+            if app.run_notice_task(move || {
+                let _working = working;
+                let result = start_service(&key);
+                let observed = result
+                    .as_ref()
+                    .ok()
+                    .map(|_| observe_service_start(&key, Duration::from_secs(5)));
+                if let Ok(mut slot) = refresh.lock() {
+                    *slot = Some(());
+                }
+                let s = velt_core::i18n::strings();
+                let (tone, suffix) = match (result, observed) {
+                    (Err(e), _) => {
+                        return (
+                            ToastTone::Error,
+                            super::fmt_err(s.errors.service_action_failed, &e),
+                        );
+                    }
+                    (Ok(()), Some(Ok(ServiceStatus::Running))) => {
+                        (ToastTone::Success, s.app.service_started_suffix)
+                    }
+                    (Ok(()), Some(Ok(ServiceStatus::Stopped | ServiceStatus::StopPending))) => {
+                        (ToastTone::Error, s.app.service_start_not_running_suffix)
+                    }
+                    _ => (ToastTone::Info, s.app.service_start_requested_suffix),
+                };
+                (tone, super::concat_str(s.app.service_prefix, &key, suffix))
+            }) && let Some(ui) = &mut app.ui
+            {
+                ui.track_service_start(name.clone(), flag);
+            }
+        }
         UiAction::ToggleService(name) => {
+            if app
+                .ui
+                .as_ref()
+                .is_some_and(|ui| ui.service_start_pending(name))
+            {
+                return Some(DispatchFlow::Continue);
+            }
+            if app.ui.as_ref().is_some_and(|ui| {
+                ui.services
+                    .iter()
+                    .any(|s| s.name == name.as_ref() && s.status == ServiceStatus::Stopped)
+            }) {
+                return handle(app, hwnd, &UiAction::StartService(name.clone()));
+            }
             if let Some(svc) = app
                 .ui
                 .as_ref()
                 .and_then(|u| u.services.iter().find(|s| s.name.as_str() == name.as_ref()))
                 .cloned()
             {
+                if matches!(
+                    svc.status,
+                    ServiceStatus::StartPending | ServiceStatus::StopPending
+                ) {
+                    return Some(DispatchFlow::Continue);
+                }
                 let slot = app.pending_services.clone();
-                app.run_task(move || {
+                app.run_notice_task(move || {
                     let result = if svc.status == velt_core::ServiceStatus::Running {
                         stop_service(&svc.name)
                     } else {
@@ -371,16 +477,26 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                     }
                     let s = velt_core::i18n::strings();
                     match result {
-                        Ok(()) => super::concat_str(
-                            s.app.service_prefix,
-                            &svc.name,
+                        Ok(()) => (
                             if svc.status == velt_core::ServiceStatus::Running {
-                                s.app.service_stopped_suffix
+                                ToastTone::Success
                             } else {
-                                s.app.service_started_suffix
+                                ToastTone::Info
                             },
+                            super::concat_str(
+                                s.app.service_prefix,
+                                &svc.name,
+                                if svc.status == velt_core::ServiceStatus::Running {
+                                    s.app.service_stopped_suffix
+                                } else {
+                                    s.app.service_start_requested_suffix
+                                },
+                            ),
                         ),
-                        Err(e) => super::fmt_err(s.errors.service_action_failed, &e),
+                        Err(e) => (
+                            ToastTone::Error,
+                            super::fmt_err(s.errors.service_action_failed, &e),
+                        ),
                     }
                 });
             } else if let Some(ui) = &mut app.ui {
@@ -388,6 +504,13 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             }
         }
         UiAction::RestartService(name) => {
+            if app
+                .ui
+                .as_ref()
+                .is_some_and(|ui| ui.service_start_pending(name))
+            {
+                return Some(DispatchFlow::Continue);
+            }
             let svc = app
                 .ui
                 .as_ref()
@@ -403,19 +526,26 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                     ));
                 }
                 let svc_slot = app.pending_services.clone();
-                app.run_task(move || {
+                app.run_notice_task(move || {
                     let s = velt_core::i18n::strings();
                     match restart_service(&svc.name) {
                         Ok(()) => {
                             if let Ok(mut g) = svc_slot.lock() {
                                 *g = Some(());
                             }
-                            super::concat_str(s.app.service_restarted_prefix, &svc.name, "")
+                            (
+                                ToastTone::Info,
+                                super::concat_str(s.app.service_restarted_prefix, &svc.name, ""),
+                            )
                         }
-                        Err(CoreError::AccessDenied) => {
-                            s.app.admin_required_restart_service.to_owned()
-                        }
-                        Err(e) => super::fmt_err(s.errors.restart_service_failed, &e),
+                        Err(CoreError::AccessDenied) => (
+                            ToastTone::Error,
+                            s.app.admin_required_restart_service.to_owned(),
+                        ),
+                        Err(e) => (
+                            ToastTone::Error,
+                            super::fmt_err(s.errors.restart_service_failed, &e),
+                        ),
                     }
                 });
             } else if let Some(ui) = &mut app.ui {

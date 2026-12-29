@@ -1,3 +1,4 @@
+//! File-lock inspection helpers (Restart Manager and NT query) for the Hunter page.
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
