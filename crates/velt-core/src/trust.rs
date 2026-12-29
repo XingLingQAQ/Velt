@@ -1,23 +1,37 @@
 //! Authenticode signature and trust verification helpers for executable files.
 use std::ffi::c_void;
 use std::io::Read;
+#[cfg(feature = "plus")]
+use std::os::windows::io::AsRawHandle;
 
 use windows::Win32::Foundation::{HWND, INVALID_HANDLE_VALUE, TRUST_E_NOSIGNATURE};
+#[cfg(feature = "plus")]
+use windows::Win32::Security::Cryptography::Catalog::{
+    CATALOG_INFO, CryptCATAdminAcquireContext2, CryptCATAdminCalcHashFromFileHandle2,
+    CryptCATAdminEnumCatalogFromHash, CryptCATAdminReleaseCatalogContext,
+    CryptCATAdminReleaseContext, CryptCATCatalogInfoFromContext,
+};
 use windows::Win32::Security::Cryptography::{
     BCRYPT_ALG_HANDLE, BCRYPT_HASH_HANDLE, BCRYPT_SHA256_ALGORITHM, BCryptCloseAlgorithmProvider,
     BCryptCreateHash, BCryptDestroyHash, BCryptFinishHash, BCryptHashData,
     BCryptOpenAlgorithmProvider, CERT_FIND_SUBJECT_CERT, CERT_INFO, CERT_NAME_SIMPLE_DISPLAY_TYPE,
-    CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED, CERT_QUERY_FORMAT_FLAG_BINARY,
-    CERT_QUERY_OBJECT_FILE, CMSG_SIGNER_INFO, CMSG_SIGNER_INFO_PARAM, CertCloseStore,
-    CertFindCertificateInStore, CertFreeCertificateContext, CertGetNameStringW, CryptMsgClose,
-    CryptMsgGetParam, CryptQueryObject, HCERTSTORE, PKCS_7_ASN_ENCODING, X509_ASN_ENCODING,
+    CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED, CERT_QUERY_CONTENT_TYPE_FLAGS,
+    CERT_QUERY_FORMAT_FLAG_BINARY, CERT_QUERY_OBJECT_FILE, CMSG_SIGNER_INFO,
+    CMSG_SIGNER_INFO_PARAM, CertCloseStore, CertFindCertificateInStore, CertFreeCertificateContext,
+    CertGetNameStringW, CryptMsgClose, CryptMsgGetParam, CryptQueryObject, HCERTSTORE,
+    PKCS_7_ASN_ENCODING, X509_ASN_ENCODING,
 };
 use windows::Win32::Security::WinTrust::{
     WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO,
     WTD_CHOICE_FILE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
     WinVerifyTrust,
 };
-use windows::core::PCWSTR;
+#[cfg(feature = "plus")]
+use windows::Win32::Security::{
+    Cryptography::CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED,
+    WinTrust::{DRIVER_ACTION_VERIFY, WINTRUST_CATALOG_INFO, WTD_CHOICE_CATALOG},
+};
+use windows::core::{GUID, PCWSTR};
 
 use crate::CoreError;
 
@@ -80,9 +94,22 @@ pub fn verify_process_trust(exe_path: &str, process_name: &str) -> TrustReport {
     }
 
     let wide = crate::to_wide_null(exe_path);
+    let (status, signer) = verify_embedded_signature(&wide, Default::default());
+    TrustReport {
+        status,
+        signer,
+        path_anomaly,
+    }
+}
+
+fn verify_embedded_signature(
+    wide: &[u16],
+    handle: windows::Win32::Foundation::HANDLE,
+) -> (SignatureStatus, Option<String>) {
     let mut file_info = WINTRUST_FILE_INFO {
         cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
         pcwszFilePath: PCWSTR(wide.as_ptr()),
+        hFile: handle,
         ..Default::default()
     };
 
@@ -99,50 +126,175 @@ pub fn verify_process_trust(exe_path: &str, process_name: &str) -> TrustReport {
         ..Default::default()
     };
 
-    // SAFETY: WinVerifyTrust validates the file signature without UI; state is closed below.
-    let result = unsafe {
-        WinVerifyTrust(
-            HWND(INVALID_HANDLE_VALUE.0),
-            &mut action_guid,
-            (&mut data as *mut WINTRUST_DATA).cast::<c_void>(),
-        )
+    let status = trust_status(check_win_trust(&mut action_guid, &mut data));
+    let signer = if matches!(
+        status,
+        SignatureStatus::Verified | SignatureStatus::Invalid(_)
+    ) {
+        extract_signer(wide, CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED)
+    } else {
+        None
     };
+    (status, signer)
+}
 
-    data.dwStateAction = WTD_STATEACTION_CLOSE;
-    // SAFETY: closing the verification state opened above.
-    let _ = unsafe {
-        WinVerifyTrust(
-            HWND(INVALID_HANDLE_VALUE.0),
-            &mut action_guid,
-            (&mut data as *mut WINTRUST_DATA).cast::<c_void>(),
-        )
-    };
+fn check_win_trust(action: &mut GUID, data: &mut WINTRUST_DATA) -> i32 {
+    // SAFETY: Callers keep everything referenced by WINTRUST_DATA live for both calls.
+    unsafe {
+        let data_ptr = (data as *mut WINTRUST_DATA).cast::<c_void>();
+        let hwnd = HWND(INVALID_HANDLE_VALUE.0);
+        let result = WinVerifyTrust(hwnd, action, data_ptr);
+        data.dwStateAction = WTD_STATEACTION_CLOSE;
+        let _ = WinVerifyTrust(hwnd, action, data_ptr);
+        result
+    }
+}
 
-    let status = if result == 0 {
+fn trust_status(result: i32) -> SignatureStatus {
+    if result == 0 {
         SignatureStatus::Verified
     } else if result == TRUST_E_NOSIGNATURE.0 {
         SignatureStatus::Unsigned
     } else {
         SignatureStatus::Invalid(format!("0x{:08X}", result as u32))
-    };
-
-    let signer = if matches!(
-        status,
-        SignatureStatus::Verified | SignatureStatus::Invalid(_)
-    ) {
-        extract_embedded_signer(&wide)
-    } else {
-        None
-    };
-
-    TrustReport {
-        status,
-        signer,
-        path_anomaly,
     }
 }
 
-fn extract_embedded_signer(wide_path: &[u16]) -> Option<String> {
+/// Catalog membership is used only for displaying driver trust in the kernel
+/// audit. The embedded-only verification used to authorize PawnIO is unchanged.
+#[cfg(feature = "plus")]
+pub(crate) fn verify_kernel_driver_trust(path: &str) -> TrustReport {
+    let Ok(file) = std::fs::File::open(path) else {
+        return TrustReport {
+            status: SignatureStatus::Unknown,
+            signer: None,
+            path_anomaly: None,
+        };
+    };
+    let wide = crate::to_wide_null(path);
+    let handle = windows::Win32::Foundation::HANDLE(file.as_raw_handle());
+    let (mut status, mut signer) = verify_embedded_signature(&wide, handle);
+    if status == SignatureStatus::Unsigned {
+        (status, signer) =
+            verify_catalog_signature(handle, &wide).unwrap_or((SignatureStatus::Unknown, None));
+    }
+    TrustReport {
+        status,
+        signer,
+        path_anomaly: None,
+    }
+}
+
+#[cfg(feature = "plus")]
+fn verify_catalog_signature(
+    handle: windows::Win32::Foundation::HANDLE,
+    wide_path: &[u16],
+) -> Option<(SignatureStatus, Option<String>)> {
+    let mut admin = 0isize;
+    // SAFETY: admin points to writable storage; flags are reserved and must be zero.
+    unsafe {
+        CryptCATAdminAcquireContext2(
+            &mut admin,
+            Some(&DRIVER_ACTION_VERIFY),
+            windows::core::w!("SHA256"),
+            None,
+            Some(0),
+        )
+    }
+    .ok()?;
+    struct AdminGuard(isize);
+    impl Drop for AdminGuard {
+        fn drop(&mut self) {
+            // SAFETY: this guard owns the context acquired above.
+            let _ = unsafe { CryptCATAdminReleaseContext(self.0, 0) };
+        }
+    }
+    let _admin_guard = AdminGuard(admin);
+    let mut hash_len = 0u32;
+    // SAFETY: the file and catalog context remain live for both hash calls.
+    unsafe { CryptCATAdminCalcHashFromFileHandle2(admin, handle, &mut hash_len, None, Some(0)) }
+        .ok()?;
+    if hash_len == 0 || hash_len > 1024 {
+        return None;
+    }
+    let mut hash = vec![0u8; hash_len as usize];
+    // SAFETY: hash has the size returned by the preceding size query.
+    unsafe {
+        CryptCATAdminCalcHashFromFileHandle2(
+            admin,
+            handle,
+            &mut hash_len,
+            Some(hash.as_mut_ptr()),
+            Some(0),
+        )
+    }
+    .ok()?;
+    hash.truncate(hash_len as usize);
+    // SAFETY: hash is valid for this admin context.
+    let catalog = unsafe { CryptCATAdminEnumCatalogFromHash(admin, &hash, Some(0), None) };
+    if catalog == 0 {
+        return Some((SignatureStatus::Unsigned, None));
+    }
+    struct CatalogGuard {
+        admin: isize,
+        catalog: isize,
+    }
+    impl Drop for CatalogGuard {
+        fn drop(&mut self) {
+            // SAFETY: this guard owns the catalog context returned above.
+            let _ = unsafe { CryptCATAdminReleaseCatalogContext(self.admin, self.catalog, 0) };
+        }
+    }
+    let _catalog_guard = CatalogGuard { admin, catalog };
+    let mut info = CATALOG_INFO {
+        cbStruct: size_of::<CATALOG_INFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: info has the SDK-defined layout and catalog is live.
+    unsafe { CryptCATCatalogInfoFromContext(catalog, &mut info, 0) }.ok()?;
+    let member_tag: Vec<u16> = hash
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<String>()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut catalog_info = WINTRUST_CATALOG_INFO {
+        cbStruct: size_of::<WINTRUST_CATALOG_INFO>() as u32,
+        pcwszCatalogFilePath: windows::core::PCWSTR(info.wszCatalogFile.as_ptr()),
+        pcwszMemberTag: windows::core::PCWSTR(member_tag.as_ptr()),
+        pcwszMemberFilePath: windows::core::PCWSTR(wide_path.as_ptr()),
+        hMemberFile: handle,
+        pbCalculatedFileHash: hash.as_mut_ptr(),
+        cbCalculatedFileHash: hash_len,
+        hCatAdmin: admin,
+        ..Default::default()
+    };
+    let mut action_guid = DRIVER_ACTION_VERIFY;
+    let mut data = WINTRUST_DATA {
+        cbStruct: size_of::<WINTRUST_DATA>() as u32,
+        dwUIChoice: WTD_UI_NONE,
+        fdwRevocationChecks: WTD_REVOKE_NONE,
+        dwUnionChoice: WTD_CHOICE_CATALOG,
+        Anonymous: WINTRUST_DATA_0 {
+            pCatalog: &mut catalog_info,
+        },
+        dwStateAction: WTD_STATEACTION_VERIFY,
+        ..Default::default()
+    };
+    let status = trust_status(check_win_trust(&mut action_guid, &mut data));
+    let signer = if status == SignatureStatus::Verified {
+        extract_signer(&info.wszCatalogFile, CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED)
+    } else {
+        None
+    };
+    Some((status, signer))
+}
+
+fn extract_signer(
+    wide_path: &[u16],
+    content_flag: CERT_QUERY_CONTENT_TYPE_FLAGS,
+) -> Option<String> {
     struct QueryGuard {
         store: HCERTSTORE,
         msg: *mut c_void,
@@ -168,7 +320,7 @@ fn extract_embedded_signer(wide_path: &[u16]) -> Option<String> {
         CryptQueryObject(
             CERT_QUERY_OBJECT_FILE,
             wide_path.as_ptr().cast::<c_void>(),
-            CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+            content_flag,
             CERT_QUERY_FORMAT_FLAG_BINARY,
             0,
             None,
@@ -179,10 +331,10 @@ fn extract_embedded_signer(wide_path: &[u16]) -> Option<String> {
             None,
         )
     };
+    let _guard = QueryGuard { store, msg };
     if ok.is_err() || msg.is_null() || store.0.is_null() {
         return None;
     }
-    let _guard = QueryGuard { store, msg };
 
     let mut size = 0u32;
     // SAFETY: queries required byte size for CMSG_SIGNER_INFO_PARAM from valid msg handle.
@@ -207,7 +359,7 @@ fn extract_embedded_signer(wide_path: &[u16]) -> Option<String> {
     }
 
     // SAFETY: CryptMsgGetParam succeeded and wrote a CMSG_SIGNER_INFO struct at the start of buf.
-    let signer_info = unsafe { &*(buf.as_ptr().cast::<CMSG_SIGNER_INFO>()) };
+    let signer_info = unsafe { buf.as_ptr().cast::<CMSG_SIGNER_INFO>().read_unaligned() };
     let cert_info = CERT_INFO {
         Issuer: signer_info.Issuer,
         SerialNumber: signer_info.SerialNumber,
@@ -360,12 +512,42 @@ mod tests {
         let missing = verify_process_trust("", "test.exe");
         assert_eq!(missing.status, SignatureStatus::Unknown);
 
-        let sys_dll = "C:\\Windows\\System32\\kernel32.dll";
-        if std::path::Path::new(sys_dll).exists() {
-            let report = verify_process_trust(sys_dll, "kernel32.dll");
-            assert_eq!(report.status, SignatureStatus::Verified);
-            assert!(report.signer.is_some());
-        }
+        // Depending on Windows servicing, this DLL may be signed only in a catalog.
+        let sys_dll = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32/kernel32.dll");
+        let report = verify_process_trust(&sys_dll.to_string_lossy(), "kernel32.dll");
+        assert!(matches!(
+            report.status,
+            SignatureStatus::Verified | SignatureStatus::Unsigned
+        ));
+        assert_eq!(
+            report.signer.is_some(),
+            report.status == SignatureStatus::Verified
+        );
+    }
+
+    #[cfg(feature = "plus")]
+    #[test]
+    fn driver_audit_verifies_windows_catalog_membership() {
+        let system32 =
+            std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        let driver = system32.join("drivers/cdrom.sys");
+        let path = driver.to_string_lossy();
+        let file = std::fs::File::open(&driver).expect("Windows inbox driver");
+        let wide = crate::to_wide_null(&path);
+        let handle = windows::Win32::Foundation::HANDLE(file.as_raw_handle());
+        let catalog = verify_catalog_signature(handle, &wide);
+        assert!(
+            matches!(catalog, Some((SignatureStatus::Verified, Some(_)))),
+            "{catalog:?}"
+        );
+        let report = verify_kernel_driver_trust(&path);
+        assert_eq!(report.status, SignatureStatus::Verified);
+        assert!(report.signer.is_some());
+        assert_eq!(
+            verify_kernel_driver_trust("").status,
+            SignatureStatus::Unknown
+        );
     }
 
     #[test]

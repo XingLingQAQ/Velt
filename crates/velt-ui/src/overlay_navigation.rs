@@ -95,7 +95,31 @@ impl VeltUi {
             && !self.overlay.messages.is_empty()
             && !self.col_menu_open
         {
-            self.overlay.details = Some(0);
+            if let Some(msg) = self.status_toast.as_deref()
+                && self.toast_target.is_none()
+                && let Some(index) = self.overlay.messages.iter().position(|item| item == msg)
+            {
+                self.overlay.details = Some(index);
+                self.overlay.copy_status = None;
+                self.overlay.page = 0;
+                return;
+            }
+            let active = self
+                .status_toast
+                .as_deref()
+                .filter(|_| self.toast_target.is_none());
+            self.overlay.details = Some(match active {
+                Some(msg) => match self.overlay.messages.iter().position(|item| item == msg) {
+                    Some(index) => index,
+                    None => {
+                        // A persistent error can outlive its entry in the recent history.
+                        let msg = msg.to_owned();
+                        self.remember_message(&msg);
+                        0
+                    }
+                },
+                None => 0,
+            });
         }
         self.overlay.copy_status = None;
         self.overlay.page = 0;
@@ -305,12 +329,23 @@ impl VeltUi {
     }
 
     pub(super) fn focus_ring(&self, r: Rect) {
-        self.painter.stroke_rounded_rect(
-            Rect::new(r.x - 2., r.y - 2., r.w + 4., r.h + 4.),
-            7.,
-            1.5,
-            &self.theme.focus,
-        );
+        let outset = |n| Rect::new(r.x - n, r.y - n, r.w + n * 2.0, r.h + n * 2.0);
+        let focus = &self.theme.focus;
+        match self.theme.style() {
+            ThemeStyle::Fluent => {
+                // The contrasting inner keyline keeps the focus visible over a filled button.
+                self.painter
+                    .stroke_rounded_rect(outset(2.0), 6.0, 2.0, focus);
+                self.painter
+                    .stroke_rounded_rect(outset(0.5), 4.5, 1.0, &self.theme.raised);
+            }
+            ThemeStyle::Neutral => self
+                .painter
+                .stroke_rounded_rect(outset(3.0), 9.0, 2.0, focus),
+            ThemeStyle::Paper => self
+                .painter
+                .stroke_rounded_rect(outset(2.0), 7.0, 1.5, focus),
+        }
     }
 
     pub(super) fn draw_message_details(&mut self) {
@@ -485,12 +520,24 @@ fn for_each_wrapped_line(
                 }
                 end = prev;
             }
+            // Prefer a nearby word boundary over splitting an English word. Leave
+            // unbroken paths and CJK text free to wrap at the measured boundary.
+            if end < tail.len()
+                && !tail[end..].starts_with(char::is_whitespace)
+                && let Some((space, _)) = tail[..end]
+                    .char_indices()
+                    .rfind(|(_, ch)| ch.is_whitespace())
+                && space > 0
+                && end - space < 12
+            {
+                end = space;
+            }
             visit(line, &tail[..end]);
             line += 1;
             if end == tail.len() {
                 break;
             }
-            tail = &tail[end..];
+            tail = tail[end..].trim_start();
         }
     }
     line

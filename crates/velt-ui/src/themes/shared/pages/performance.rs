@@ -8,7 +8,11 @@ use crate::themes::shared::kit::{self, BASE, BASE_MED, SMALL, tr};
 use crate::themes::shared::kit::{BASE_SEMI, Icon, SECTION};
 #[cfg(feature = "theme-fluent")]
 use crate::themes::shared::tokens::RADIUS_XL;
-use crate::{PerfMetric, UiAction, VeltUi, format_mem_unit_into, format_rate_unit_into};
+use crate::{
+    PerfMetric, UiAction, VeltUi, format_link_speed_into, format_mem_unit_into,
+    format_rate_unit_into,
+};
+use velt_core::{NetworkAvailability, SystemSummary};
 use velt_state::AppState;
 
 #[cfg(feature = "theme-fluent")]
@@ -21,8 +25,8 @@ const BASE_METRICS: [PerfMetric; 5] = [
 ];
 
 #[cfg(feature = "theme-fluent")]
-fn metric_list(state: &AppState) -> ([PerfMetric; 7], usize) {
-    let mut list = [PerfMetric::Cpu; 7];
+fn metric_list(state: &AppState) -> ([PerfMetric; 6], usize) {
+    let mut list = [PerfMetric::Cpu; 6];
     let mut n = 0usize;
     for m in BASE_METRICS {
         list[n] = m;
@@ -36,8 +40,6 @@ fn metric_list(state: &AppState) -> ([PerfMetric; 7], usize) {
         list[n] = PerfMetric::Npu;
         n += 1;
     }
-    list[n] = PerfMetric::History;
-    n += 1;
     (list, n)
 }
 
@@ -78,23 +80,142 @@ fn metric_model(ui: &VeltUi, state: &AppState, m: PerfMetric) -> &'static str {
     }
 }
 
-#[cfg(feature = "theme-fluent")]
-struct Series {
+pub(crate) struct Series {
     buf: [f32; 60],
     len: usize,
-    max: f32,
+    pub(crate) max: f32,
     dashed: [f32; 60],
-    dashed_on: bool,
+    dashed_len: usize,
 }
 
-#[cfg(feature = "theme-fluent")]
-fn collect_series(state: &AppState, m: PerfMetric) -> Series {
+fn rate_ceiling(series: &Series) -> f32 {
+    let peak = series
+        .values()
+        .iter()
+        .chain(series.secondary().into_iter().flatten())
+        .copied()
+        .filter(|v| v.is_finite())
+        .fold(0.0_f32, f32::max);
+    (peak * 1.1).max(0.01)
+}
+
+pub(crate) fn disk_rate(state: &AppState, summary: &SystemSummary) -> Option<u64> {
+    if summary.telemetry_pending {
+        return None;
+    }
+    if state.selected_disk_instance.is_some() {
+        let d = state
+            .active_disk(summary)
+            .filter(|d| d.throughput_available)?;
+        Some(d.read_bytes_per_sec.saturating_add(d.write_bytes_per_sec))
+    } else {
+        summary
+            .disk_throughput_available
+            .then_some(summary.disk_total_bytes_per_sec)
+    }
+}
+
+pub(crate) fn network_rates(state: &AppState, summary: &SystemSummary) -> Option<(u64, u64, u64)> {
+    let selection = state.selected_net_adapter;
+    if summary.network_availability_for(selection) != NetworkAvailability::Ready {
+        return None;
+    }
+    if let Some(luid) = selection {
+        let adapter = summary.net_adapters.iter().find(|a| a.luid == luid)?;
+        return Some((
+            adapter.rx_bytes_per_sec,
+            adapter.tx_bytes_per_sec,
+            adapter.link_speed_bps,
+        ));
+    }
+    let has_hardware = summary.net_adapters.iter().any(|a| a.is_hardware);
+    Some(
+        summary
+            .net_adapters
+            .iter()
+            .filter(|a| a.is_hardware || !has_hardware)
+            .fold((0_u64, 0_u64, 0_u64), |(rx, tx, link), a| {
+                (
+                    rx.saturating_add(a.rx_bytes_per_sec),
+                    tx.saturating_add(a.tx_bytes_per_sec),
+                    link.saturating_add(a.link_speed_bps),
+                )
+            }),
+    )
+}
+
+pub(crate) fn device_name<'a>(
+    state: &AppState,
+    summary: &'a SystemSummary,
+    metric: PerfMetric,
+) -> Option<&'a str> {
+    match metric {
+        PerfMetric::Disk => Some(
+            state
+                .active_disk(summary)
+                .map_or(tr("所有磁盘", "All disks"), |d| d.instance.as_str()),
+        ),
+        PerfMetric::Network => Some(match state.selected_net_adapter {
+            Some(id) => summary
+                .net_adapters
+                .iter()
+                .find(|a| a.luid == id)
+                .map_or(tr("适配器已断开", "Adapter disconnected"), |a| {
+                    a.name.as_str()
+                }),
+            None => tr("所有活动适配器", "All active adapters"),
+        }),
+        PerfMetric::Gpu => state.active_gpu(summary).map(|g| g.name.as_str()),
+        PerfMetric::Npu => state.active_npu(summary).map(|n| n.name.as_str()),
+        _ => None,
+    }
+    .filter(|name| !name.is_empty())
+}
+
+pub(crate) fn is_rate_chart(metric: PerfMetric) -> bool {
+    matches!(metric, PerfMetric::Disk | PerfMetric::Network)
+}
+
+pub(crate) fn top_processes_title(metric: PerfMetric) -> &'static str {
+    if matches!(
+        metric,
+        PerfMetric::Disk | PerfMetric::Network | PerfMetric::Gpu
+    ) {
+        tr("全系统进程排行", "Top processes · system-wide")
+    } else {
+        tr("占用最高的进程", "Top processes")
+    }
+}
+
+pub(crate) fn format_chart_rate(
+    buf: &mut String,
+    mib_per_second: f32,
+    unit: velt_core::ByteUnit,
+) -> &str {
+    format_rate_unit_into(
+        buf,
+        (mib_per_second as f64 * 1_048_576.0).round() as u64,
+        unit,
+    )
+}
+
+impl Series {
+    pub(crate) fn values(&self) -> &[f32] {
+        &self.buf[..self.len]
+    }
+
+    pub(crate) fn secondary(&self) -> Option<&[f32]> {
+        (self.dashed_len != 0).then_some(&self.dashed[..self.dashed_len])
+    }
+}
+
+pub(crate) fn collect_series(state: &AppState, m: PerfMetric) -> Series {
     let mut out = Series {
         buf: [0.0; 60],
         len: 0,
         max: 100.0,
         dashed: [0.0; 60],
-        dashed_on: false,
+        dashed_len: 0,
     };
     match m {
         PerfMetric::Cpu => {
@@ -108,28 +229,22 @@ fn collect_series(state: &AppState, m: PerfMetric) -> Series {
             out.max = 100.0;
         }
         PerfMetric::Disk => {
-            let v = state.disk_active_history.copy_values(&mut out.buf);
-            out.len = v.len();
-            out.max = 100.0;
+            let history = match &state.selected_disk_instance {
+                Some(instance) => state.disk_histories.get(instance),
+                None => Some(&state.disk_history),
+            };
+            if let Some(history) = history {
+                out.len = history.copy_values(&mut out.buf).len();
+            }
+            out.max = rate_ceiling(&out);
         }
         PerfMetric::Network => {
             if let Some(h) = state.active_net_history() {
                 let v = h.rx.copy_values(&mut out.buf);
                 out.len = v.len();
-                let t = h.tx.copy_values(&mut out.dashed);
-                let _ = t;
-                out.dashed_on = true;
-                let mut peak = 4.0_f32;
-                for &x in out.buf[..out.len]
-                    .iter()
-                    .chain(out.dashed[..out.len].iter())
-                {
-                    if x.is_finite() && x > peak {
-                        peak = x;
-                    }
-                }
-                out.max = (peak * 1.1).ceil().max(4.0);
+                out.dashed_len = h.tx.copy_values(&mut out.dashed).len();
             }
+            out.max = rate_ceiling(&out);
         }
         PerfMetric::Gpu => {
             let v = state.active_gpu_history().copy_values(&mut out.buf);
@@ -144,6 +259,118 @@ fn collect_series(state: &AppState, m: PerfMetric) -> Series {
         _ => {}
     }
     out
+}
+
+pub(crate) fn series_revision(state: &AppState, metric: PerfMetric) -> u64 {
+    // Changing metrics does not change the snapshot revision. A chart slot is reused.
+    state.view_rev.wrapping_mul(8).wrapping_add(metric as u64)
+}
+
+pub(crate) fn chart_caption(metric: PerfMetric, has_secondary: bool) -> &'static str {
+    match metric {
+        PerfMetric::Network if has_secondary => {
+            tr("接收 / 发送（虚线）", "Receive / send (dashed)")
+        }
+        PerfMetric::Network => tr("网络速率", "Throughput"),
+        PerfMetric::Disk => tr("吞吐量", "Throughput"),
+        _ => tr("占用", "Usage"),
+    }
+}
+
+pub(crate) fn draw_chart_hover(
+    ui: &VeltUi,
+    viewport: Rect,
+    graph: Rect,
+    metric: PerfMetric,
+    series: &Series,
+    fmt_buf: &mut String,
+) {
+    use crate::themes::shared::graph::{draw_hover, sample_at};
+    let cursor = ui.hover_pos;
+    if !viewport.contains(cursor.0, cursor.1) || ui.any_overlay_open() {
+        return;
+    }
+    if let Some(sample) = sample_at(graph, cursor, series.values()) {
+        let mut label = kit::StackFmt::<40>::new();
+        let text = if is_rate_chart(metric) {
+            let value = format_chart_rate(fmt_buf, sample.1, ui.byte_unit);
+            let _ = write!(label, "{value}");
+            if let Some((_, tx)) = series
+                .secondary()
+                .and_then(|values| sample_at(graph, cursor, values))
+            {
+                let tx = format_chart_rate(fmt_buf, tx, ui.byte_unit);
+                let _ = write!(label, " / {tx}");
+            }
+            label.as_str()
+        } else {
+            let _ = write!(label, "{:.1}%", sample.1);
+            label.as_str()
+        };
+        draw_hover(ui, graph, sample, series.max, text);
+    }
+}
+
+pub(crate) fn draw_header(ui: &mut VeltUi, area: Rect, active: PerfMetric) -> f32 {
+    let title = tr("性能", "Performance");
+    let mut y = kit::page_header(ui, area, title, None, 32.0);
+    let history = active == PerfMetric::History;
+    let history_l = if history {
+        tr("返回实时", "Back to live")
+    } else {
+        tr("历史记录", "History")
+    };
+    let compact_l = if ui.perf_compact {
+        tr("标准视图", "Standard view")
+    } else {
+        tr("紧凑视图", "Compact view")
+    };
+    let dns_l = velt_core::i18n::strings().ui_hunter.btn_flush_dns;
+    let actions = [
+        Some((
+            history_l,
+            UiAction::SelectMetric(if history {
+                PerfMetric::Cpu
+            } else {
+                PerfMetric::History
+            }),
+        )),
+        (!history).then_some((compact_l, UiAction::TogglePerfCompact)),
+        (active == PerfMetric::Network).then_some((dns_l, UiAction::FlushDnsCache)),
+    ];
+    let buttons = actions.into_iter().flatten();
+    let width: f32 = buttons
+        .clone()
+        .map(|(label, _)| kit::button_width(ui, label, None, false) + 8.0)
+        .sum();
+    let title_style = if kit::is_neutral(ui) {
+        kit::NTITLE
+    } else {
+        kit::TITLE
+    };
+    let title_w = ui.painter.measure_text_width(title, title_style);
+    let mut by = area.y + 16.0;
+    if title_w + width + 60.0 > area.w {
+        by = y;
+        y += 42.0;
+    }
+    let mut right = area.x + area.w - 24.0;
+    for (label, action) in buttons {
+        let w = kit::button_width(ui, label, None, false);
+        right -= w;
+        kit::button(
+            ui,
+            Rect::new(right, by, w, 32.0),
+            label,
+            None,
+            kit::ButtonTone::Standard,
+            false,
+            true,
+            action,
+        );
+        right -= 8.0;
+    }
+    y
 }
 
 pub(crate) fn cycle_device_action(state: &AppState, m: PerfMetric) -> Option<UiAction> {
@@ -209,7 +436,6 @@ pub(crate) fn cycle_device_action(state: &AppState, m: PerfMetric) -> Option<UiA
 
 #[cfg(feature = "theme-fluent")]
 pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
-    let hit_start = ui.hit_regions.len();
     let dbl_start = ui.dbl_regions.len();
     let rclick_start = ui.rclick_regions.len();
     let t = ui.theme;
@@ -231,82 +457,36 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
     };
     let (metrics, metric_count) = metric_list(state);
 
-    // Header: title + History / Compact entries (no dead time-range stubs).
-    #[allow(unused_mut)]
-    let mut content_y = kit::page_header(ui, area, tr("性能", "Performance"), None, 32.0);
-    let hist_l = tr("历史记录", "History");
-    let comp_l = if ui.perf_compact {
-        tr("标准视图", "Standard view")
-    } else {
-        tr("紧凑视图", "Compact view")
-    };
-    let hist_w = kit::button_width(ui, hist_l, None, false);
-    let comp_w = kit::button_width(ui, comp_l, None, false);
-    let right_edge = area.x + area.w - 24.0;
-    let hist_r = Rect::new(right_edge - hist_w, area.y + 16.0, hist_w, 32.0);
-    let comp_r = Rect::new(hist_r.x - 8.0 - comp_w, area.y + 16.0, comp_w, 32.0);
-    kit::button(
-        ui,
-        hist_r,
-        hist_l,
-        None,
-        kit::ButtonTone::Standard,
-        false,
-        active != PerfMetric::History,
-        UiAction::SelectMetric(PerfMetric::History),
-    );
-    kit::button(
-        ui,
-        comp_r,
-        comp_l,
-        None,
-        kit::ButtonTone::Standard,
-        false,
-        true,
-        UiAction::TogglePerfCompact,
-    );
-    if active == PerfMetric::Network {
-        let dns_l = velt_core::i18n::strings().ui_hunter.btn_flush_dns;
-        let dns_w = kit::button_width(ui, dns_l, None, false);
-        kit::button(
-            ui,
-            Rect::new(comp_r.x - 8.0 - dns_w, area.y + 16.0, dns_w, 32.0),
-            dns_l,
-            None,
-            kit::ButtonTone::Standard,
-            false,
-            true,
-            UiAction::FlushDnsCache,
+    let content_y = draw_header(ui, area, active);
+    if active == PerfMetric::History {
+        let viewport = Rect::new(
+            area.x + 24.0,
+            content_y,
+            area.w - 48.0,
+            (area.y + area.h - content_y - 8.0).max(60.0),
         );
-    }
-    if active == PerfMetric::Gpu {
-        ui.painter.draw_text(
-            tr("显卡只保留最近 60 秒", "GPU keeps the last 60 seconds"),
-            Rect::new(
-                area.x + 24.0,
-                area.y + 16.0,
-                (comp_r.x - area.x - 36.0).max(40.0),
-                32.0,
-            ),
-            SMALL,
-            TextAlign::Right,
-            &t.text_2,
+        let hit_start = ui.hit_regions.len();
+        ui.draw_history_panel(
+            viewport,
+            viewport.x + 20.0,
+            (viewport.w - 40.0).max(80.0),
+            state,
         );
+        ui.clip_regions_since(hit_start, dbl_start, rclick_start, viewport);
+        return;
     }
 
     let wide = area.w >= 860.0 && !ui.perf_compact;
     let left_w = 256.0_f32;
     let fmt_buf = std::mem::take(&mut ui.fmt_buf);
     let mut fmt_buf = fmt_buf;
-    let fb = [0u8; 24];
-    let content_h = area.h;
 
     if wide {
         // ── Left resource list ─────────────────────────────────────────────
         let list_x = area.x + 24.0;
         let mut ly = content_y + 4.0;
         let item_w = left_w;
-        let item_h = if metric_count >= 7 { 58.0 } else { 68.0 };
+        let item_h = if metric_count >= 6 { 58.0 } else { 68.0 };
         for (idx, m) in metrics[..metric_count].iter().copied().enumerate() {
             let r = Rect::new(list_x, ly, item_w, item_h);
             let on = m == active;
@@ -330,13 +510,13 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
             );
             ui.painter.fill_rounded_rect(mini_r, 4.0, &t.card);
             ui.painter.stroke_rounded_rect(mini_r, 4.0, 1.0, &t.border);
-            if m != PerfMetric::History {
+            {
                 let s = collect_series(state, m);
                 let _clip = ui.painter.push_clip(mini_r);
                 crate::themes::shared::graph::draw_graph(
                     ui,
                     mini_r,
-                    &s.buf[..s.len],
+                    s.values(),
                     s.max,
                     true,
                     10 + idx * 2,
@@ -361,9 +541,13 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
                 TextAlign::Left,
                 &t.text_2,
             );
-            if m != PerfMetric::History {
-                draw_total(ui, state, m, Rect::new(tx, r.y + 38.0, tw, 16.0), 30.0);
-            }
+            draw_total(
+                ui,
+                state,
+                m,
+                Rect::new(tx, r.y + 38.0, tw, 16.0),
+                &mut fmt_buf,
+            );
             ui.push_hit(r, UiAction::SelectMetric(m));
             ly += item_h + 4.0;
         }
@@ -396,7 +580,6 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
             bx += bw + 4.0;
         }
     }
-    let _ = content_h;
 
     // ── Right content ──────────────────────────────────────────────────────
     let right_x = if wide {
@@ -420,14 +603,7 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
         right_w,
         (area.y + area.h - 8.0 - right_y).max(60.0),
     );
-    if active == PerfMetric::History {
-        ui.fmt_buf = fmt_buf;
-        let px = right_x + 20.0;
-        let pw = (right_w - 40.0).max(80.0);
-        ui.draw_history_panel(viewport, px, pw, state);
-        ui.clip_regions_since(hit_start, dbl_start, rclick_start, area);
-        return;
-    }
+    let content_hit_start = ui.hit_regions.len();
     let compact = ui.perf_compact;
     let graph_h = if compact { 150.0_f32 } else { 256.0_f32 };
     let main_card_h = 24.0 + 30.0 + 16.0 + 20.0 + graph_h + 18.0 + 24.0;
@@ -439,13 +615,14 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
     };
     let detail_h = if compact { 0.0_f32 } else { 260.0_f32 };
     let second_h = if grid_two { detail_h } else { 232.0_f32 };
-    let content_h = main_card_h
-        + if compact {
-            0.0
-        } else {
-            12.0 + detail_h.max(second_h)
-        }
-        + 16.0;
+    let lower_h = if compact {
+        0.0
+    } else if grid_two {
+        12.0 + detail_h
+    } else {
+        24.0 + detail_h + second_h
+    };
+    let content_h = main_card_h + lower_h + 16.0;
     let scroll = kit::begin_scroll(ui, viewport, content_h);
     let _clip = ui.painter.push_clip(viewport);
     let mut y = viewport.y - scroll;
@@ -474,7 +651,7 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
                 title_w - name_w - 8.0,
                 28.0,
             ),
-            20.0,
+            &mut fmt_buf,
         );
         let model_owned: &str = if active == PerfMetric::Cpu {
             state
@@ -482,27 +659,12 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
                 .as_ref()
                 .map(|s| s.summary.cpu_name.as_str())
                 .unwrap_or(tr("处理器", "Processor"))
-        } else if active == PerfMetric::Network {
-            state
-                .latest
-                .as_ref()
-                .map(|s| s.summary.net_adapter_name.as_str())
-                .unwrap_or(tr("网络适配器", "Network adapter"))
-        } else if active == PerfMetric::Gpu {
-            state
-                .latest
-                .as_ref()
-                .map(|s| s.summary.gpu_name.as_str())
-                .unwrap_or(tr("显卡", "Graphics card"))
-        } else if active == PerfMetric::Npu {
-            state
-                .latest
-                .as_ref()
-                .and_then(|s| state.active_npu(&s.summary))
-                .map(|n| n.name.as_str())
-                .unwrap_or(tr("神经网络加速器", "Neural processor"))
         } else {
-            metric_model(ui, state, active)
+            state
+                .latest
+                .as_ref()
+                .and_then(|s| device_name(state, &s.summary, active))
+                .unwrap_or_else(|| metric_model(ui, state, active))
         };
         let device_action = cycle_device_action(state, active);
         let switch_l = tr("切换设备", "Switch device");
@@ -539,20 +701,26 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
         let graph_r = Rect::new(px, main_r.y + 84.0, title_w, graph_h);
         // Chart caption row.
         ui.painter.draw_text(
-            tr("占用", "Usage"),
-            Rect::new(graph_r.x, graph_r.y - 20.0, 160.0, 16.0),
+            chart_caption(active, s.secondary().is_some()),
+            Rect::new(
+                graph_r.x,
+                graph_r.y - 20.0,
+                (graph_r.w - 104.0).max(0.0),
+                16.0,
+            ),
             SMALL,
             TextAlign::Left,
             &t.text_2,
         );
         let mut mx_f = kit::StackFmt::<24>::new();
-        if active == PerfMetric::Network {
-            let _ = write!(mx_f, "{:.1} MB/s", s.max);
+        let ceiling = if is_rate_chart(active) {
+            format_chart_rate(&mut fmt_buf, s.max, ui.byte_unit)
         } else {
             let _ = write!(mx_f, "{:.0}%", s.max);
-        }
+            mx_f.as_str()
+        };
         ui.painter.draw_text(
-            mx_f.as_str(),
+            ceiling,
             Rect::new(graph_r.x + graph_r.w - 100.0, graph_r.y - 20.0, 100.0, 16.0),
             SMALL,
             TextAlign::Right,
@@ -565,39 +733,15 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
             crate::themes::shared::graph::draw_graph(
                 ui,
                 graph_r,
-                &s.buf[..s.len],
+                s.values(),
                 s.max,
                 false,
-                20,
-                state.view_rev,
-                if s.dashed_on {
-                    Some(&s.dashed[..s.len])
-                } else {
-                    None
-                },
+                24,
+                series_revision(state, active),
+                s.secondary(),
             );
-            // Hover readout.
-            if graph_r.contains(ui.hover_pos.0, ui.hover_pos.1) && s.len >= 2 {
-                let u = ((ui.hover_pos.0 - graph_r.x) / graph_r.w).clamp(0.0, 1.0);
-                let idx_f = u * (s.len - 1) as f32;
-                let i0 = idx_f.floor() as usize;
-                let i1 = (i0 + 1).min(s.len - 1);
-                let v = s.buf[i0] + (s.buf[i1] - s.buf[i0]) * (idx_f - i0 as f32);
-                let mut chip = kit::StackFmt::<40>::new();
-                if active == PerfMetric::Network {
-                    let _ = write!(chip, "{v:.1} MB/s");
-                } else {
-                    let _ = write!(chip, "{v:.0}%");
-                }
-                crate::themes::shared::graph::draw_hover(
-                    ui,
-                    graph_r,
-                    &s.buf[..s.len],
-                    s.max,
-                    chip.as_str(),
-                );
-            }
         }
+        draw_chart_hover(ui, viewport, graph_r, active, &s, &mut fmt_buf);
         ui.painter.draw_text(
             tr("60 秒前", "60 s ago"),
             Rect::new(graph_r.x, graph_r.y + graph_r.h + 6.0, 100.0, 16.0),
@@ -617,12 +761,11 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
             TextAlign::Right,
             &t.text_2,
         );
-        let _ = fb;
     }
     y += main_card_h + 12.0;
 
     // Detail + top processes cards.
-    if !compact && y + second_h > viewport.y - 2.0 && y < viewport.y + viewport.h + 2.0 {
+    if !compact && y + detail_h > viewport.y - 2.0 && y < viewport.y + viewport.h + 2.0 {
         let d1 = Rect::new(right_x, y.round(), detail_two, detail_h);
         kit::card(ui, d1);
         ui.painter.draw_text(
@@ -644,7 +787,7 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
             let d2 = Rect::new(right_x + detail_two + 12.0, y.round(), detail_two, second_h);
             kit::card(ui, d2);
             ui.painter.draw_text(
-                tr("占用最高的进程", "Top processes"),
+                top_processes_title(active),
                 Rect::new(d2.x + 20.0, d2.y + 16.0, d2.w - 40.0, 24.0),
                 BASE_SEMI,
                 TextAlign::Left,
@@ -667,7 +810,7 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
         let d2 = Rect::new(right_x, (y + detail_h + 12.0).round(), detail_two, second_h);
         kit::card(ui, d2);
         ui.painter.draw_text(
-            tr("占用最高的进程", "Top processes"),
+            top_processes_title(active),
             Rect::new(d2.x + 20.0, d2.y + 16.0, d2.w - 40.0, 24.0),
             BASE_SEMI,
             TextAlign::Left,
@@ -681,120 +824,50 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
             &mut fmt_buf,
         );
     }
-    ui.clip_regions_since(hit_start, dbl_start, rclick_start, area);
+    ui.clip_regions_since(content_hit_start, dbl_start, rclick_start, viewport);
     ui.fmt_buf = fmt_buf;
     let _ = RADIUS_XL;
     let _ = Icon::Info;
 }
 
 #[cfg(feature = "theme-fluent")]
-fn draw_total(ui: &VeltUi, state: &AppState, m: PerfMetric, r: Rect, _size: f32) {
-    let t = ui.theme;
+fn draw_total(ui: &VeltUi, state: &AppState, m: PerfMetric, r: Rect, fmt_buf: &mut String) {
     let style = if r.h > 24.0 { SECTION } else { SMALL };
     let mut f = kit::StackFmt::<40>::new();
-    let _ = write!(f, "{}", 0);
-    let text: &str = match m {
-        PerfMetric::Cpu => {
-            f.clear();
-            if let Some(s) = &state.latest {
-                if let Some(c) = s.summary.cpu_rate() {
-                    let _ = write!(f, "{c:.1}%");
-                    f.as_str()
-                } else {
-                    "—"
+    let text = if let Some(s) = state.latest.as_ref().map(|s| &s.summary) {
+        if is_rate_chart(m) {
+            let rate = match m {
+                PerfMetric::Disk => disk_rate(state, s),
+                PerfMetric::Network => {
+                    network_rates(state, s).map(|(rx, tx, _)| rx.saturating_add(tx))
                 }
-            } else {
-                "—"
-            }
-        }
-        PerfMetric::Memory => {
-            let _ = write!(f, "{}", 0);
-            ""
-        }
-        PerfMetric::Disk => {
-            f.clear();
-            if let Some(s) = &state.latest {
-                if s.summary.disk_active_available {
-                    let _ = write!(f, "{:.1}%", s.summary.disk_active_percent);
-                    f.as_str()
-                } else {
-                    "—"
+                _ => None,
+            };
+            rate.map_or("—", |v| format_rate_unit_into(fmt_buf, v, ui.byte_unit))
+        } else {
+            if let Some(pct) = match m {
+                PerfMetric::Cpu => s.cpu_rate(),
+                PerfMetric::Memory => (s.memory_total_bytes > 0)
+                    .then(|| 100.0 * s.memory_used_bytes as f32 / s.memory_total_bytes as f32),
+                PerfMetric::Gpu if !s.gpu_pending => {
+                    state.active_gpu(s).map(|g| g.utilization_percent)
                 }
-            } else {
-                "—"
-            }
-        }
-        PerfMetric::Network => {
-            f.clear();
-            if let Some(s) = &state.latest {
-                if let Some((rx, tx)) = s.summary.network_rates() {
-                    let _ = write!(f, "{}", rx.saturating_add(tx) / 1024);
-                    f.as_str()
-                } else {
-                    "—"
+                PerfMetric::Npu if !s.gpu_pending => {
+                    state.active_npu(s).map(|n| n.utilization_percent)
                 }
-            } else {
-                "—"
-            }
-        }
-        PerfMetric::Gpu => {
-            f.clear();
-            if let Some(s) = &state.latest {
-                let _ = write!(f, "{:.1}%", s.summary.gpu_utilization_percent);
+                _ => None,
+            } {
+                let _ = write!(f, "{pct:.1}%");
                 f.as_str()
             } else {
                 "—"
             }
         }
-        PerfMetric::Npu => {
-            f.clear();
-            if let Some(s) = &state.latest {
-                if let Some(n) = state.active_npu(&s.summary) {
-                    let _ = write!(f, "{:.1}%", n.utilization_percent);
-                    f.as_str()
-                } else {
-                    "—"
-                }
-            } else {
-                "—"
-            }
-        }
-        _ => "—",
+    } else {
+        "—"
     };
-    if m == PerfMetric::Memory {
-        // Memory totals need unit-aware formatting; caller rect is wide enough for a short pair.
-        let mut b = kit::StackFmt::<24>::new();
-        if let Some(s) = &state.latest {
-            let used = s.summary.memory_used_bytes;
-            let total = s.summary.memory_total_bytes.max(1);
-            let pct = used as f32 / total as f32 * 100.0;
-            let _ = write!(b, "{pct:.0}%");
-        } else {
-            let _ = write!(b, "—");
-        }
-        ui.painter
-            .draw_text(b.as_str(), r, style, TextAlign::Left, &t.text_2);
-        return;
-    }
-    if m == PerfMetric::Network {
-        let mut b = kit::StackFmt::<24>::new();
-        if let Some(s) = &state.latest {
-            if let Some((rx, tx)) = s.summary.network_rates() {
-                let total_bps = rx.saturating_add(tx);
-                let mb = total_bps as f32 / (1024.0 * 1024.0);
-                let _ = write!(b, "{mb:.1} MB/s");
-            } else {
-                let _ = write!(b, "—");
-            }
-        } else {
-            let _ = write!(b, "—");
-        }
-        ui.painter
-            .draw_text(b.as_str(), r, style, TextAlign::Left, &t.text_2);
-        return;
-    }
     ui.painter
-        .draw_text(text, r, style, TextAlign::Left, &t.text_2);
+        .draw_text(text, r, style, TextAlign::Left, &ui.theme.text_2);
 }
 
 pub(crate) fn draw_details(
@@ -867,26 +940,12 @@ pub(crate) fn draw_details(
             let mut b = kit::StackFmt::<32>::new();
             let _ = write!(b, "{:.2} GHz", s.cpu_mhz as f32 / 1000.0);
             kv(ui, tr("速度", "Speed"), b.as_str(), fmt_buf);
-            // Per-core utilization strip.
-            if !s.per_core_cpu.is_empty() && y + 36.0 < r.y + r.h {
-                let cores = s.per_core_cpu.len().min(32);
-                let cw = ((r.w - (cores as f32 - 1.0) * 2.0) / cores as f32).max(4.0);
-                for (i, &v) in s.per_core_cpu.iter().take(cores).enumerate() {
-                    let bh = (r.h - (y - r.y) - 16.0).clamp(8.0, 36.0);
-                    let br = Rect::new(r.x + i as f32 * (cw + 2.0), y, cw, bh);
-                    ui.painter.fill_rounded_rect(br, 2.0, &t.track);
-                    let filled = bh * (v / 100.0).clamp(0.0, 1.0);
-                    if filled > 1.0 {
-                        ui.painter.fill_rounded_rect(
-                            Rect::new(br.x, br.y + bh - filled, cw, filled),
-                            2.0,
-                            &t.accent,
-                        );
-                    }
-                }
-            }
         }
         PerfMetric::Memory => {
+            if s.memory_total_bytes == 0 {
+                kv(ui, tr("使用中", "In use"), "—", fmt_buf);
+                return;
+            }
             let mut b = kit::StackFmt::<32>::new();
             {
                 let _ = write!(
@@ -896,7 +955,7 @@ pub(crate) fn draw_details(
                 );
             }
             kv(ui, tr("使用中", "In use"), b.as_str(), fmt_buf);
-            let total = s.memory_total_bytes.max(1);
+            let total = s.memory_total_bytes;
             let mut b = kit::StackFmt::<32>::new();
             {
                 let _ = write!(
@@ -928,7 +987,11 @@ pub(crate) fn draw_details(
                 let _ = write!(
                     lim,
                     "{}",
-                    format_mem_unit_into(fmt_buf, s.memory_commit_limit_bytes.max(1), ui.byte_unit)
+                    if s.memory_commit_limit_bytes > 0 {
+                        format_mem_unit_into(fmt_buf, s.memory_commit_limit_bytes, ui.byte_unit)
+                    } else {
+                        "—"
+                    }
                 );
             }
             let mut b = kit::StackFmt::<80>::new();
@@ -944,31 +1007,47 @@ pub(crate) fn draw_details(
         }
         PerfMetric::Disk => {
             let mut b = kit::StackFmt::<32>::new();
-            if s.disk_active_available {
-                let _ = write!(b, "{:.1}%", s.disk_active_percent);
+            let disk = state.active_disk(s);
+            let active = if s.telemetry_pending {
+                None
+            } else if state.selected_disk_instance.is_some() {
+                disk.filter(|d| d.active_available)
+                    .map(|d| d.active_percent)
+            } else {
+                s.disk_active_available.then_some(s.disk_active_percent)
+            };
+            if let Some(active) = active {
+                let _ = write!(b, "{active:.1}%");
             } else {
                 let _ = write!(b, "—");
             }
             kv(ui, tr("活动时间", "Active time"), b.as_str(), fmt_buf);
             let mut b = kit::StackFmt::<32>::new();
-            {
-                let _ = write!(
-                    b,
-                    "{}",
-                    format_rate_unit_into(fmt_buf, s.disk_total_bytes_per_sec, ui.byte_unit)
-                );
-            }
+            let _ = write!(
+                b,
+                "{}",
+                disk_rate(state, s).map_or("—", |v| format_rate_unit_into(
+                    fmt_buf,
+                    v,
+                    ui.byte_unit
+                ))
+            );
             kv(ui, tr("吞吐量", "Throughput"), b.as_str(), fmt_buf);
-            let mut b = kit::StackFmt::<32>::new();
-            let _ = write!(b, "{}", s.disks.len());
-            kv(ui, tr("物理磁盘", "Physical disks"), b.as_str(), fmt_buf);
-            let smart_line = ui.disk_smart_health.first().map(|h| {
-                (
-                    h.status.label(),
-                    h.remaining_life_percent,
-                    h.temperature_celsius,
-                )
-            });
+            if disk.is_none() {
+                let mut b = kit::StackFmt::<32>::new();
+                let _ = write!(b, "{}", s.disks.len());
+                kv(ui, tr("物理磁盘", "Physical disks"), b.as_str(), fmt_buf);
+            }
+            let smart_line = disk
+                .and_then(|d| d.device_number)
+                .and_then(|id| ui.disk_smart_health.iter().find(|h| h.drive_index == id))
+                .map(|h| {
+                    (
+                        h.status.label(),
+                        h.remaining_life_percent,
+                        h.temperature_celsius,
+                    )
+                });
             if let Some((status, life, temp)) = smart_line {
                 let mut sb = kit::StackFmt::<96>::new();
                 let _ = write!(sb, "{status}");
@@ -982,7 +1061,8 @@ pub(crate) fn draw_details(
             }
         }
         PerfMetric::Network => {
-            if let Some((rx, tx)) = s.network_rates() {
+            let rates = network_rates(state, s);
+            if let Some((rx, tx, _)) = rates {
                 let mut b = kit::StackFmt::<32>::new();
                 {
                     let _ = write!(b, "{}", format_rate_unit_into(fmt_buf, rx, ui.byte_unit));
@@ -993,13 +1073,16 @@ pub(crate) fn draw_details(
                     let _ = write!(b, "{}", format_rate_unit_into(fmt_buf, tx, ui.byte_unit));
                 }
                 kv(ui, tr("发送", "Send"), b.as_str(), fmt_buf);
+            } else {
+                kv(ui, tr("接收", "Receive"), "—", fmt_buf);
+                kv(ui, tr("发送", "Send"), "—", fmt_buf);
             }
             let mut b = kit::StackFmt::<32>::new();
             {
                 let _ = write!(
                     b,
                     "{}",
-                    format_rate_unit_into(fmt_buf, s.net_link_speed_bps, ui.byte_unit)
+                    format_link_speed_into(fmt_buf, rates.map_or(0, |(_, _, link)| link))
                 );
             }
             kv(ui, tr("链路速度", "Link speed"), b.as_str(), fmt_buf);
@@ -1008,15 +1091,19 @@ pub(crate) fn draw_details(
             kv(ui, tr("适配器", "Adapters"), b.as_str(), fmt_buf);
         }
         PerfMetric::Gpu => {
+            let Some(gpu) = state.active_gpu(s).filter(|_| !s.gpu_pending) else {
+                kv(ui, tr("利用率", "Utilization"), "—", fmt_buf);
+                return;
+            };
             let mut b = kit::StackFmt::<32>::new();
-            let _ = write!(b, "{:.1}%", s.gpu_utilization_percent);
+            let _ = write!(b, "{:.1}%", gpu.utilization_percent);
             kv(ui, tr("利用率", "Utilization"), b.as_str(), fmt_buf);
             let mut used = kit::StackFmt::<32>::new();
             {
                 let _ = write!(
                     used,
                     "{}",
-                    format_mem_unit_into(fmt_buf, s.gpu_vram_used_bytes, ui.byte_unit)
+                    format_mem_unit_into(fmt_buf, gpu.vram_used_bytes, ui.byte_unit)
                 );
             }
             let mut total = kit::StackFmt::<32>::new();
@@ -1024,7 +1111,7 @@ pub(crate) fn draw_details(
                 let _ = write!(
                     total,
                     "{}",
-                    format_mem_unit_into(fmt_buf, s.gpu_vram_total_bytes.max(1), ui.byte_unit)
+                    format_mem_unit_into(fmt_buf, gpu.vram_total_bytes, ui.byte_unit)
                 );
             }
             let mut b = kit::StackFmt::<80>::new();
@@ -1035,13 +1122,41 @@ pub(crate) fn draw_details(
                 let _ = write!(
                     b,
                     "{}",
-                    format_mem_unit_into(fmt_buf, s.gpu_shared_vram_used_bytes, ui.byte_unit)
+                    format_mem_unit_into(fmt_buf, gpu.shared_vram_used_bytes, ui.byte_unit)
                 );
             }
             kv(ui, tr("共享显存", "Shared VRAM"), b.as_str(), fmt_buf);
             #[cfg(feature = "plus")]
             {
-                let gs = ui.plus.gpu_sensor;
+                let vendor_gpus = ui
+                    .plus
+                    .hardware_sensors
+                    .as_ref()
+                    .map_or(&[][..], |hw| hw.vendor_gpus.as_slice());
+                let same_vendor_count = s
+                    .gpus
+                    .iter()
+                    .filter(|g| g.vendor_id == gpu.vendor_id)
+                    .count();
+                // The resolver can fall back to the first sensor of a vendor. Do
+                // that only if the selection and sensor are both unambiguous.
+                let matched = vendor_gpus.iter().find(|reading| {
+                    gpu.pci_bus
+                        .zip(gpu.pci_device)
+                        .zip(gpu.pci_function)
+                        .is_some()
+                        && reading.pci_bus == gpu.pci_bus
+                        && reading.pci_device == gpu.pci_device
+                        && reading.pci_function == gpu.pci_function
+                });
+                let readings = if let Some(reading) = matched {
+                    std::slice::from_ref(reading)
+                } else if same_vendor_count == 1 && vendor_gpus.len() == 1 {
+                    vendor_gpus
+                } else {
+                    &[]
+                };
+                let gs = velt_core::plus::GpuSensorSummary::resolve(Some(gpu), readings);
                 if let Some(temp) = gs.temperature_celsius {
                     let mut b = kit::StackFmt::<24>::new();
                     let _ = write!(b, "{temp} °C");
@@ -1091,6 +1206,97 @@ pub(crate) fn draw_details(
     let _ = BASE_MED;
 }
 
+fn process_usage(p: &velt_core::ProcessSample, metric: PerfMetric) -> f64 {
+    match metric {
+        PerfMetric::Cpu => f64::from(p.cpu_percent),
+        PerfMetric::Memory => p.private_working_set as f64,
+        PerfMetric::Disk => p.disk_bytes_per_sec as f64,
+        PerfMetric::Network => p.net_bps as f64,
+        PerfMetric::Gpu => f64::from(p.gpu_percent),
+        _ => 0.0,
+    }
+}
+
+fn top_processes(processes: &[velt_core::ProcessSample], metric: PerfMetric) -> [usize; 5] {
+    let mut top = [usize::MAX; 5];
+    let mut scores = [0.0; 5];
+    for (i, p) in processes.iter().enumerate() {
+        let v = process_usage(p, metric);
+        if p.pid == 0 || !v.is_finite() || v <= 0.0 {
+            continue;
+        }
+        if let Some(slot) = scores.iter().position(|&score| v > score) {
+            top.copy_within(slot..4, slot + 1);
+            scores.copy_within(slot..4, slot + 1);
+            top[slot] = i;
+            scores[slot] = v;
+        }
+    }
+    top
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn network_switch_uses_the_selected_adapter_before_the_next_snapshot() {
+        let mut state = AppState::default();
+        let adapter = |luid, rx, hardware| velt_core::NetworkAdapterSample {
+            luid,
+            name: format!("NIC {luid}"),
+            description: String::new(),
+            is_hardware: hardware,
+            is_default_egress: false,
+            rx_bytes_per_sec: rx,
+            tx_bytes_per_sec: 10,
+            link_speed_bps: 1_000_000_000,
+        };
+        let mut summary = SystemSummary {
+            telemetry_pending: false,
+            network_status: velt_core::SampleStatus::Ready,
+            net_adapters: vec![
+                adapter(1, 100, true),
+                adapter(2, 200, true),
+                adapter(3, 900, false),
+            ],
+            active_net_adapter_luid: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            network_rates(&state, &summary),
+            Some((300, 20, 2_000_000_000))
+        );
+        state.select_net_adapter(Some(3));
+        assert_eq!(
+            network_rates(&state, &summary),
+            Some((900, 10, 1_000_000_000))
+        );
+        assert_eq!(
+            device_name(&state, &summary, PerfMetric::Network),
+            Some("NIC 3")
+        );
+        summary.net_pending_luids.push(3);
+        assert_eq!(network_rates(&state, &summary), None);
+        state.select_net_adapter(Some(4));
+        assert_eq!(network_rates(&state, &summary), None);
+    }
+
+    #[test]
+    fn disk_selection_does_not_fall_back_to_the_aggregate_series() {
+        let mut state = AppState::default();
+        state.disk_history.push(40.0);
+        let mut disk = velt_state::RingBuffer::new();
+        disk.push(7.0);
+        state.disk_histories.insert("Disk 1".into(), disk);
+        assert_eq!(collect_series(&state, PerfMetric::Disk).values(), &[40.0]);
+        state.select_disk(Some("Disk 1".into()));
+        assert_eq!(collect_series(&state, PerfMetric::Disk).values(), &[7.0]);
+        state.select_disk(Some("Disk 2".into()));
+        assert!(collect_series(&state, PerfMetric::Disk).values().is_empty());
+    }
+}
+
 pub(crate) fn draw_top_processes(
     ui: &mut VeltUi,
     state: &AppState,
@@ -1099,34 +1305,31 @@ pub(crate) fn draw_top_processes(
     fmt_buf: &mut String,
 ) {
     let t = ui.theme;
-    let Some(snap) = &state.latest else {
+    let processes = state
+        .latest
+        .as_ref()
+        .map_or(&[][..], |s| s.processes.as_slice());
+    let top = top_processes(processes, m);
+    if top[0] == usize::MAX {
+        ui.painter.draw_text(
+            if m == PerfMetric::Npu {
+                tr(
+                    "暂无按进程统计的 NPU 数据",
+                    "NPU usage isn’t available by process",
+                )
+            } else if state.latest.is_none() {
+                tr("等待采样…", "Waiting for a sample…")
+            } else {
+                tr("当前没有明显占用", "No active usage to show")
+            },
+            Rect::new(r.x, r.y, r.w, 48.0),
+            BASE,
+            TextAlign::Left,
+            &t.text_2,
+        );
         return;
-    };
-    // Pick up to 5 highest processes by the active metric (stack indices, no alloc).
-    let mut top: [usize; 5] = [usize::MAX; 5];
-    let val = |p: &velt_core::ProcessSample| -> f32 {
-        match m {
-            PerfMetric::Cpu => p.cpu_percent,
-            PerfMetric::Memory => p.private_working_set as f32,
-            PerfMetric::Disk => p.disk_bytes_per_sec as f32,
-            PerfMetric::Network => p.net_bps as f32,
-            PerfMetric::Gpu => p.gpu_percent,
-            _ => 0.0,
-        }
-    };
-    for (i, p) in snap.processes.iter().enumerate() {
-        let v = val(p);
-        for slot in 0..5 {
-            if top[slot] == usize::MAX || v > val(&snap.processes[top[slot]]) {
-                for k in (slot + 1..5).rev() {
-                    top[k] = top[k - 1];
-                }
-                top[slot] = i;
-                break;
-            }
-        }
     }
-    let row_h = 36.0;
+    let row_h = (r.h / 5.0).floor().clamp(28.0, 36.0);
     for (slot, &idx) in top.iter().enumerate() {
         if idx == usize::MAX {
             break;
@@ -1135,24 +1338,22 @@ pub(crate) fn draw_top_processes(
         if y + row_h > r.y + r.h + 2.0 {
             break;
         }
-        let p = &snap.processes[idx];
-        ui.draw_process_icon(&p.exe_path, Rect::new(r.x, y + 9.0, 18.0, 18.0));
-        kit::draw_ellipsis(
-            ui,
-            &p.name,
-            Rect::new(r.x + 28.0, y, (r.w - 110.0).max(60.0), row_h),
-            BASE,
-            TextAlign::Left,
-            &t.text_1,
+        let p = &processes[idx];
+        let row = Rect::new(r.x, y, r.w, row_h);
+        if kit::hovered(ui, row) {
+            ui.painter.fill_rounded_rect(row, 5.0, &t.hover);
+        }
+        ui.draw_process_icon(
+            &p.exe_path,
+            Rect::new(r.x + 4.0, y + (row_h - 18.0) * 0.5, 18.0, 18.0),
         );
         let mut b = kit::StackFmt::<32>::new();
         let s: &str = match m {
             PerfMetric::Memory => {
                 format_mem_unit_into(fmt_buf, p.private_working_set, ui.byte_unit)
             }
-            PerfMetric::Disk | PerfMetric::Network => {
-                format_rate_unit_into(fmt_buf, p.disk_bytes_per_sec.max(p.net_bps), ui.byte_unit)
-            }
+            PerfMetric::Disk => format_rate_unit_into(fmt_buf, p.disk_bytes_per_sec, ui.byte_unit),
+            PerfMetric::Network => format_rate_unit_into(fmt_buf, p.net_bps, ui.byte_unit),
             PerfMetric::Gpu => {
                 let _ = write!(b, "{:.1}%", p.gpu_percent);
                 b.as_str()
@@ -1162,16 +1363,22 @@ pub(crate) fn draw_top_processes(
                 b.as_str()
             }
         };
+        let value_w = ui.painter.measure_text_width(s, BASE).ceil() + 3.0;
+        kit::draw_ellipsis(
+            ui,
+            &p.name,
+            Rect::new(r.x + 30.0, y, (r.w - value_w - 44.0).max(0.0), row_h),
+            BASE,
+            TextAlign::Left,
+            &t.text_1,
+        );
         ui.painter.draw_text(
             s,
-            Rect::new(r.x + r.w - 96.0, y, 96.0, row_h),
+            Rect::new(r.x + r.w - value_w - 4.0, y, value_w, row_h),
             BASE,
             TextAlign::Right,
             &t.text_1,
         );
-        ui.push_hit(
-            Rect::new(r.x, y, r.w, row_h),
-            UiAction::OpenProInspectorPid(p.pid),
-        );
+        ui.push_hit(row, UiAction::OpenProInspectorPid(p.pid));
     }
 }

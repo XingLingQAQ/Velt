@@ -3,15 +3,17 @@
 //!
 //! Styled in crisp shadcn/ui monochrome geometry: pure light/dark cards, 1px
 //! hairline dividers, subtle dark-mode inner top highlight, accurate per-metric
-//! micro-visuals (CPU sparkline + live peak dot, non-CPU 5-bar micro-equalizers
-//! and monochrome rings), and restrained semantic load accents (emerald / amber / danger).
+//! micro-visuals (desktop sparkline, segmented bars and monochrome rings),
+//! with restrained semantic load accents (amber / danger).
 //! Zero allocation: draws with `&Painter` primitives and stack buffers only.
 
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 
 use crate::format_rate_unit_into;
 use crate::painter::{Painter, Rect, TextAlign};
-use crate::pill::{PillDisplayConfig, PillMetrics, PillStyle, TaskbarDisplayConfig};
+use crate::pill::{
+    PillDisplayConfig, PillMetrics, PillStyle, TaskbarDisplayConfig, TaskbarReadoutMotion,
+};
 use crate::themes::shared::kit::{NSM_MED, NTITLE, SMALL, alpha};
 use crate::themes::shared::widgets::{
     Key, Reading, draw_down_arrow, draw_up_arrow, metric_label, net_pair, reading, shown,
@@ -20,7 +22,10 @@ use crate::themes::shared::widgets::{
 use crate::themes::{Theme, ThemeMode, rgb};
 use velt_core::{NetSpeedOrder, PillSurface, TaskbarLayoutMode};
 
-fn surface_theme(base: &Theme, surface: PillSurface) -> (Theme, D2D1_COLOR_F, f32) {
+pub(crate) fn surface_theme(base: &Theme, surface: PillSurface) -> (Theme, D2D1_COLOR_F, f32) {
+    if base.high_contrast {
+        return (*base, base.panel, 1.0);
+    }
     match surface {
         PillSurface::FollowTheme => {
             let bg = match base.mode {
@@ -55,12 +60,6 @@ fn neutral_pill_radius(style: PillStyle) -> f32 {
         PillStyle::Micro => 10.0,
         PillStyle::Ring => 14.0,
     }
-}
-
-/// Opaque backdrop color used to clear the floating pill window before painting.
-pub(crate) fn pill_surface_color(base: &Theme, surface: PillSurface) -> D2D1_COLOR_F {
-    let (_, bg, _) = surface_theme(base, surface);
-    bg
 }
 
 /// Monochrome-first semantic color: neutral ink normally, amber on elevated load, danger on hot.
@@ -254,14 +253,14 @@ fn draw_spark(
     }
 }
 
-/// 5-bar monochrome micro-equalizer representing a metric's live load ratio.
+/// Ten monochrome segments; each full segment represents ten percent load.
 fn draw_micro_equalizer(p: &Painter, t: &Theme, r: Rect, rd: &Reading) {
     if r.w < 10.0 || r.h < 6.0 {
         return;
     }
-    const BARS: usize = 5;
-    let gap = 2.0_f32;
-    let bw = ((r.w - gap * (BARS as f32 - 1.0)) / BARS as f32).clamp(2.0, 4.5);
+    const BARS: usize = 10;
+    let gap = (r.w / 36.0).clamp(0.45, 1.4);
+    let bw = ((r.w - gap * (BARS as f32 - 1.0)) / BARS as f32).min(4.5);
     let total_w = bw * BARS as f32 + gap * (BARS as f32 - 1.0);
     let x0 = r.x + (r.w - total_w) * 0.5;
     let active_col = neutral_load_color(t, rd, 0.78);
@@ -273,13 +272,16 @@ fn draw_micro_equalizer(p: &Painter, t: &Theme, r: Rect, rd: &Reading) {
             0.10
         },
     );
-    let heights = [0.36_f32, 0.52, 0.68, 0.84, 1.0];
-    let lit = (rd.ratio * BARS as f32).ceil() as usize;
-    for (i, &hf) in heights.iter().enumerate() {
-        let bh = (r.h * hf).max(3.0);
+    let bh = (r.h * 0.52).max(3.0);
+    let by = r.y + (r.h - bh) * 0.5;
+    let lit = rd.ratio.clamp(0.0, 1.0) * BARS as f32;
+    for i in 0..BARS {
         let bx = x0 + i as f32 * (bw + gap);
-        let by = r.y + r.h - bh;
-        let col = if i < lit { active_col } else { inactive_col };
+        let col = crate::themes::shared::kit::mix(
+            inactive_col,
+            active_col,
+            (lit - i as f32).clamp(0.0, 1.0),
+        );
         p.fill_rounded_rect(Rect::new(bx, by, bw, bh), bw * 0.5, &col);
     }
 }
@@ -347,7 +349,32 @@ fn draw_taskbar_hover_plate(p: &Painter, t: &Theme, rect: Rect) {
         (rect.h - 4.0).max(4.0),
     );
     p.fill_rounded_rect(plate, 6.0, &alpha(t.ink, 0.07));
-    p.stroke_rounded_rect(plate, 6.0, 1.0, &alpha(t.ink, 0.10));
+}
+
+fn draw_taskbar_ticks(p: &Painter, t: &Theme, r: Rect, rd: &Reading) {
+    const COUNT: usize = 5;
+    let gap = 1.0;
+    let width = (r.w - gap * (COUNT - 1) as f32) / COUNT as f32;
+    if width < 1.0 {
+        return;
+    }
+    let active = (rd.ratio.clamp(0.0, 1.0) * COUNT as f32).ceil() as usize;
+    let track = alpha(
+        t.ink,
+        if t.mode == ThemeMode::Dark {
+            0.21
+        } else {
+            0.14
+        },
+    );
+    let fill = neutral_load_color(t, rd, 0.83);
+    for i in 0..COUNT {
+        p.fill_rounded_rect(
+            Rect::new(r.x + i as f32 * (width + gap), r.y, width, r.h),
+            r.h * 0.5,
+            if i < active { &fill } else { &track },
+        );
+    }
 }
 
 fn pill_em(cfg: &PillDisplayConfig) -> f32 {
@@ -471,7 +498,7 @@ pub(crate) fn taskbar_dimensions(
                 if i > 0 {
                     w += 14.0 * fs;
                 }
-                w += if k == Key::Net { 94.0 * fs } else { 76.0 * fs };
+                w += if k == Key::Net { 94.0 * fs } else { 59.0 * fs };
             }
             (w.max(96.0), band_h)
         }
@@ -481,7 +508,7 @@ pub(crate) fn taskbar_dimensions(
             let pairs = non_net.div_ceil(2);
             let mut w = 4.0 * fs;
             if pairs > 0 {
-                w += pairs as f32 * 104.0 * fs;
+                w += pairs as f32 * 114.0 * fs;
             }
             if net {
                 w += 108.0 * fs;
@@ -505,12 +532,15 @@ pub(crate) fn draw_floating_pill(
     text_buf: &mut String,
     hover: Option<(f32, f32)>,
     mut clean_btn_out: Option<&mut Option<Rect>>,
+    draw_shell: bool,
 ) {
     let (t, bg, surface_mul) = surface_theme(base_theme, cfg.surface);
     let alpha_f = (cfg.opacity_pct.clamp(20, 100) as f32 / 100.0) * surface_mul;
     let radius = neutral_pill_radius(cfg.style);
 
-    draw_neutral_surface(painter, &t, rect, radius, bg, alpha_f);
+    if draw_shell {
+        draw_neutral_surface(painter, &t, rect, radius, bg, alpha_f);
+    }
 
     let em = pill_em(cfg);
     let (keys, n) = shown(cfg.metrics, cfg.metric_order);
@@ -599,18 +629,7 @@ pub(crate) fn draw_floating_pill(
                     if viz_w >= 12.0 {
                         let viz_r =
                             Rect::new(inner.x + val_w + 0.45 * em, cy - 0.75 * em, viz_w, 1.5 * em);
-                        if k == Key::Cpu {
-                            draw_spark(
-                                painter,
-                                &t,
-                                viz_r,
-                                &metrics,
-                                neutral_load_color(&t, &rd, 0.72),
-                                false,
-                            );
-                        } else {
-                            draw_micro_equalizer(painter, &t, viz_r, &rd);
-                        }
+                        draw_micro_equalizer(painter, &t, viz_r, &rd);
                     }
                 }
                 cx += cell_w;
@@ -678,7 +697,7 @@ pub(crate) fn draw_floating_pill(
                 clean_btn_out,
             );
 
-            let mut rest = [Key::Cpu; 7];
+            let mut rest = [Key::Cpu; velt_core::WIDGET_METRIC_COUNT];
             let mut rn = 0usize;
             for &k in &keys[..n] {
                 if k == Key::Cpu {
@@ -1010,6 +1029,7 @@ fn draw_taskbar_vertical(
     text_buf: &mut String,
     keys: &[Key],
     hovered: bool,
+    motion: Option<TaskbarReadoutMotion>,
 ) {
     if hovered {
         draw_taskbar_hover_plate(p, t, rect);
@@ -1019,6 +1039,7 @@ fn draw_taskbar_vertical(
     let mut y = rect.y + (rect.h - row_h * n as f32).max(0.0) * 0.5;
     for (i, &k) in keys.iter().enumerate() {
         if i > 0 {
+            let _chrome = motion.and_then(|m| m.chrome(p, rect));
             p.draw_line(
                 rect.x + 8.0,
                 y.round() + 0.5,
@@ -1029,6 +1050,7 @@ fn draw_taskbar_vertical(
             );
         }
         let row = Rect::new(rect.x, y, rect.w, row_h);
+        let _metric = motion.map(|m| m.draw(p, i, row));
         if k == Key::Net {
             draw_net_column(
                 p,
@@ -1103,6 +1125,7 @@ pub(crate) fn draw_taskbar_widget(
     disp_mem: f32,
     text_buf: &mut String,
     hovered: bool,
+    motion: Option<TaskbarReadoutMotion>,
 ) {
     let t = if cfg.dark_taskbar {
         Theme::for_theme(
@@ -1134,6 +1157,7 @@ pub(crate) fn draw_taskbar_widget(
             text_buf,
             &keys[..n],
             hovered,
+            motion,
         );
         return;
     }
@@ -1149,6 +1173,7 @@ pub(crate) fn draw_taskbar_widget(
                     break;
                 }
                 if idx > 0 {
+                    let _chrome = motion.and_then(|m| m.chrome(painter, rect));
                     let sep_x = cx.round() + 0.5;
                     painter.draw_line(
                         sep_x,
@@ -1163,13 +1188,14 @@ pub(crate) fn draw_taskbar_widget(
                     cx += 2.0 * scale;
                 }
                 if k == Key::Net {
-                    // Stacked two-row (upload/download) net readout inline on the same taskbar row.
                     let w = (92.0 * scale).min(rect.x + rect.w - cx - 2.0);
                     if w > 24.0 {
+                        let slot = Rect::new(cx, rect.y + 2.0, w, (rect.h - 4.0).max(20.0));
+                        let _metric = motion.map(|m| m.draw(painter, idx, slot));
                         draw_net_column(
                             painter,
                             &t,
-                            Rect::new(cx, rect.y + 2.0, w, (rect.h - 4.0).max(20.0)),
+                            slot,
                             cfg.net_speed_order,
                             &metrics,
                             cfg.byte_unit,
@@ -1180,53 +1206,66 @@ pub(crate) fn draw_taskbar_widget(
                     continue;
                 }
                 let rd = reading(k, &metrics, disp_cpu, disp_mem);
-                // Crisp micro status dot
-                let dot_c = neutral_load_color(&t, &rd, 0.35);
-                painter.fill_circle(cx + 2.5, cy, 2.5, &dot_c);
-                cx += 8.5 * scale;
+                let lbl = metric_label(k);
+                let lw = if cfg.show_labels {
+                    painter.measure_text_width(lbl, SMALL)
+                } else {
+                    0.0
+                };
+                let value_x = cx
+                    + if cfg.show_labels {
+                        lw + 5.0 * scale
+                    } else {
+                        0.0
+                    };
+                write_value(k, &metrics, disp_cpu, disp_mem, text_buf);
+                let vw = painter
+                    .measure_text_width(text_buf.as_str(), NSM_MED)
+                    .max(24.0);
+                let end = value_x + vw + 2.0;
+                if end > rect.x + rect.w {
+                    break;
+                }
+                let slot = Rect::new(cx, rect.y, end - cx, rect.h);
+                let _metric = motion.map(|m| m.draw(painter, idx, slot));
                 if cfg.show_labels {
-                    let lw = painter.measure_text_width(metric_label(k), SMALL);
                     painter.draw_text(
-                        metric_label(k),
+                        lbl,
                         Rect::new(cx, rect.y, lw + 2.0, rect.h),
                         SMALL,
                         TextAlign::Left,
                         &t.text_2,
                     );
-                    cx += lw + 5.0 * scale;
                 }
-                write_value(k, &metrics, disp_cpu, disp_mem, text_buf);
-                let vw = painter
-                    .measure_text_width(text_buf.as_str(), NSM_MED)
-                    .max(24.0);
-                if cx + vw > rect.x + rect.w - 2.0 {
-                    break;
-                }
-                let col = neutral_value_color(&t, &rd);
                 painter.draw_text(
                     text_buf.as_str(),
-                    Rect::new(cx, rect.y, vw + 2.0, rect.h),
+                    Rect::new(value_x, rect.y, vw + 2.0, rect.h),
                     NSM_MED,
                     TextAlign::Left,
-                    &col,
+                    &neutral_value_color(&t, &rd),
                 );
-                cx += vw + 4.0 * scale;
+                cx = value_x + vw + 4.0 * scale;
             }
         }
         TaskbarLayoutMode::DualRow => {
             if hovered {
                 draw_taskbar_hover_plate(painter, &t, rect);
             }
-            // CPU shows a crisp framed mini sparkline; non-CPU metrics show a clean
-            // monochrome radial gauge reflecting their actual load ratio.
             let mut cx = rect.x + 6.0 * scale;
-            let viz_d = 22.0 * scale;
-            let col_w = 46.0 * scale;
+            let col_w = 59.0 * scale;
             let gap = 14.0 * scale;
-            for &k in &keys[..n] {
-                if cx + viz_d + 6.0 * scale + col_w > rect.x + rect.w + 0.5 {
+            for (idx, &k) in keys[..n].iter().enumerate() {
+                let width = if k == Key::Net { 94.0 * scale } else { col_w };
+                if cx + width > rect.x + rect.w + 0.5 {
                     break;
                 }
+                if idx > 0 {
+                    let _chrome = motion.and_then(|m| m.chrome(painter, rect));
+                    let x = (cx - gap * 0.5).round() + 0.5;
+                    painter.draw_line(x, rect.y + 6.0, x, rect.y + rect.h - 6.0, 1.0, &t.border);
+                }
+                let _metric =
+                    motion.map(|m| m.draw(painter, idx, Rect::new(cx, rect.y, width, rect.h)));
                 if k == Key::Net {
                     let w = (92.0 * scale).min(rect.x + rect.w - cx - 2.0);
                     if w > 24.0 {
@@ -1240,71 +1279,38 @@ pub(crate) fn draw_taskbar_widget(
                             text_buf,
                         );
                     }
-                    cx += w + gap;
+                    cx += width + gap;
                     continue;
                 }
                 let rd = reading(k, &metrics, disp_cpu, disp_mem);
-                let viz_r = Rect::new(cx, cy - viz_d * 0.5, viz_d, viz_d);
-                if k == Key::Cpu {
-                    painter.fill_rounded_rect(viz_r, 4.0, &alpha(t.ink, 0.05));
-                    draw_spark(
-                        painter,
-                        &t,
-                        Rect::new(viz_r.x + 2.0, viz_r.y + 3.0, viz_r.w - 4.0, viz_r.h - 6.0),
-                        &metrics,
-                        neutral_load_color(&t, &rd, 0.85),
-                        false,
-                    );
-                } else {
-                    let ring_r = (viz_d * 0.38).max(5.5);
-                    let stroke = (2.4 * scale).clamp(2.0, 3.4);
-                    let track_a = if t.mode == ThemeMode::Dark {
-                        0.15
-                    } else {
-                        0.11
-                    };
-                    painter.draw_ring_progress(
-                        viz_r.x + viz_r.w * 0.5,
-                        viz_r.y + viz_r.h * 0.5,
-                        ring_r,
-                        stroke,
-                        rd.ratio * 100.0,
-                        alpha(t.ink, track_a),
-                        neutral_load_color(&t, &rd, 0.85),
-                    );
-                }
-                cx += viz_d + 6.0 * scale;
                 write_value(k, &metrics, disp_cpu, disp_mem, text_buf);
                 let col = neutral_value_color(&t, &rd);
-                let stack_h = (rect.h - 4.0).max(20.0);
-                let stack_top = rect.y + (rect.h - stack_h) * 0.5;
-                painter.draw_text(
-                    text_buf.as_str(),
-                    Rect::new(cx, stack_top, col_w, stack_h * 0.54),
-                    NSM_MED,
-                    TextAlign::Left,
-                    &col,
-                );
-                painter.draw_text(
-                    metric_label(k),
-                    Rect::new(cx, stack_top + stack_h * 0.48, col_w, stack_h * 0.50),
-                    SMALL,
-                    TextAlign::Left,
-                    &t.text_2,
-                );
+                let row_h = (rect.h - 4.0) * 0.5;
+                let value = if cfg.show_labels {
+                    painter.draw_text(
+                        metric_label(k),
+                        Rect::new(cx, cy - row_h, col_w, row_h),
+                        SMALL,
+                        TextAlign::Center,
+                        &t.text_2,
+                    );
+                    Rect::new(cx, cy, col_w, row_h)
+                } else {
+                    Rect::new(cx, rect.y, col_w, rect.h)
+                };
+                painter.draw_text(text_buf.as_str(), value, NSM_MED, TextAlign::Center, &col);
                 cx += col_w + gap;
             }
         }
         _ => {
-            // SplitDual -> shadcn grouped card: crisp rounded-lg pill card with hairline dividers
-            // and subtle per-metric status dots.
+            // Paired rows separated by hairlines, with no solid plate on the taskbar.
             let card_h = (34.0 * scale).min(rect.h - 2.0).max(rect.h.min(26.0));
             let card = Rect::new(rect.x, rect.y + (rect.h - card_h) * 0.5, rect.w, card_h);
-            let card_bg = if hovered { t.hover } else { t.card };
-            painter.fill_rounded_rect(card, 8.0, &card_bg);
-            painter.stroke_rounded_rect(card, 8.0, 1.0, &t.border);
+            if hovered {
+                draw_taskbar_hover_plate(painter, &t, rect);
+            }
 
-            let mut rest = [Key::Cpu; 7];
+            let mut rest = [Key::Cpu; velt_core::WIDGET_METRIC_COUNT];
             let mut rn = 0usize;
             let has_net = keys[..n].contains(&Key::Net);
             for &k in &keys[..n] {
@@ -1323,6 +1329,7 @@ pub(crate) fn draw_taskbar_widget(
                     break;
                 }
                 if p > 0 {
+                    let _chrome = motion.and_then(|m| m.chrome(painter, rect));
                     let sx = cx.round() + 0.5;
                     painter.draw_line(sx, card.y + 5.0, sx, card.y + card.h - 5.0, 1.0, &t.border);
                 }
@@ -1337,29 +1344,41 @@ pub(crate) fn draw_taskbar_widget(
                     let k = rest[idx];
                     let rd = reading(k, &metrics, disp_cpu, disp_mem);
                     let row = Rect::new(inner_x, card.y + 1.0 + r as f32 * row_h, inner_w, row_h);
-                    // Subtle micro-dot indicator
-                    let dot_c = neutral_load_color(&t, &rd, 0.35);
-                    painter.fill_circle(row.x + 2.0, row.y + row.h * 0.5, 2.0, &dot_c);
-                    let lx = row.x + 7.5;
-                    let lw = painter.measure_text_width(metric_label(k), SMALL);
-                    painter.draw_text(
-                        metric_label(k),
-                        Rect::new(lx, row.y, lw + 2.0, row.h),
-                        SMALL,
-                        TextAlign::Left,
-                        &t.text_2,
-                    );
+                    let _metric = motion.map(|m| m.draw(painter, idx, row));
                     write_value(k, &metrics, disp_cpu, disp_mem, text_buf);
+                    let vw = (painter
+                        .measure_text_width(text_buf.as_str(), NSM_MED)
+                        .ceil()
+                        + 2.0)
+                        .min(row.w);
+                    let value_x = row.x + row.w - vw;
+                    let tick_x = if cfg.show_labels {
+                        let label = metric_label(k);
+                        let width = (painter.measure_text_width(label, SMALL).ceil() + 2.0)
+                            .min((row.w - vw - 4.0).max(0.0));
+                        painter.draw_text(
+                            label,
+                            Rect::new(row.x, row.y, width, row.h),
+                            SMALL,
+                            TextAlign::Left,
+                            &t.text_2,
+                        );
+                        row.x + width + 4.0
+                    } else {
+                        row.x
+                    };
+                    let tick_w = (value_x - tick_x - 5.0).min(27.0 * scale);
+                    draw_taskbar_ticks(
+                        painter,
+                        &t,
+                        Rect::new(tick_x, row.y + row.h * 0.5 - 1.5, tick_w, 3.0),
+                        &rd,
+                    );
                     let col = neutral_value_color(&t, &rd);
                     painter.draw_text(
                         text_buf.as_str(),
-                        Rect::new(
-                            lx + lw + 4.0 * scale,
-                            row.y,
-                            (row.x + row.w - (lx + lw + 4.0 * scale)).max(20.0),
-                            row.h,
-                        ),
-                        SMALL,
+                        Rect::new(value_x, row.y, vw, row.h),
+                        NSM_MED,
                         TextAlign::Right,
                         &col,
                     );
@@ -1368,9 +1387,17 @@ pub(crate) fn draw_taskbar_widget(
             }
             if has_net {
                 if cx > card.x {
+                    let _chrome = motion.and_then(|m| m.chrome(painter, rect));
                     let sx = cx.round() + 0.5;
                     painter.draw_line(sx, card.y + 5.0, sx, card.y + card.h - 5.0, 1.0, &t.border);
                 }
+                let _metric = motion.map(|m| {
+                    m.draw(
+                        painter,
+                        rn,
+                        Rect::new(cx, card.y, (card.x + card.w - cx).max(0.0), card.h),
+                    )
+                });
                 draw_net_column(
                     painter,
                     &t,

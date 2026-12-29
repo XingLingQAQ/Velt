@@ -95,14 +95,17 @@ impl VeltUi {
 
         self.draw_fluent_titlebar(state, nav_w, wide);
 
-        // Active page inside the layer with the Fluent fade + 28px rise.
+        // Fade the composed page against its own surface, without a render target per frame.
         {
             let _clip = self.painter.push_clip(main_r);
-            let p = self.fluent.page_anim.clamp(0.0, 1.0);
-            let ease = decel(p);
-            let dy = ((1.0 - ease) * 28.0).round();
+            let p = self.page_entrance();
+            let dy = ((1.0 - p) * 20.0).round();
             let page_r = Rect::new(main_r.x, main_r.y + dy, main_r.w, main_r.h);
             pages::draw(self, state, page_r, &proc_items);
+            if p < 1.0 {
+                self.painter
+                    .fill_rect(main_r, &kit::alpha_mul(t.layer, 1.0 - p));
+            }
         }
         let list_sb_covered = self.drawer_panel_rect.w > 0.0
             && self.list_scroll.viewport.w > 0.0
@@ -138,7 +141,7 @@ impl VeltUi {
             && self.col_menu_open
             && self.col_menu_anchor.w > 0.0
         {
-            self.draw_col_menu(state.tree_view);
+            self.draw_col_menu(state);
         }
         if self.modal_progress > 0.01 {
             self.draw_run_modal();
@@ -161,7 +164,7 @@ impl VeltUi {
         if self.menu_progress > 0.01 && self.context_menu.open {
             self.draw_context_menu();
         }
-        crate::themes::shared::toast::draw_toast(self);
+        crate::toast::draw(self);
         if self.overlay.details.is_some() {
             self.draw_message_details();
         }
@@ -341,17 +344,16 @@ impl VeltUi {
         let right_end = tools_left - 8.0;
         let avail = (right_end - left_end).max(0.0);
         let sw = avail.min(360.0);
-        if sw >= 120.0 {
+        let placeholder = match self.active_tab {
+            ActiveTab::Processes => Some(kit::tr("搜索名称或 PID", "Filter name or PID")),
+            ActiveTab::Services => Some(kit::tr("搜索服务", "Filter services")),
+            ActiveTab::Users => Some(i18n::strings().ui_nav.search_users_placeholder),
+            _ => None,
+        };
+        if let Some(placeholder) = placeholder.filter(|_| sw >= 120.0) {
             let sx = (left_end + (avail - sw) * 0.5).round();
             let sr = Rect::new(sx, 8.0, sw, 32.0);
             self.search_rect = sr;
-            let snav = &i18n::strings().ui_nav;
-            let placeholder = match self.active_tab {
-                ActiveTab::Processes => snav.search_processes_placeholder,
-                ActiveTab::Hunter => snav.search_hunter_placeholder,
-                ActiveTab::Services => snav.search_services_placeholder,
-                _ => snav.search_default_placeholder,
-            };
             kit::text_box(
                 self,
                 sr,
@@ -361,6 +363,24 @@ impl VeltUi {
                 UiAction::FocusSearch,
                 Some(UiAction::ClearSearch),
             );
+        } else if placeholder.is_none()
+            && !matches!(self.active_tab, ActiveTab::Hunter | ActiveTab::Settings)
+        {
+            let label = kit::tr("命令 · Ctrl+K", "Commands · Ctrl+K");
+            let bw = kit::button_width(self, label, Some(Icon::Search), false);
+            if bw <= avail {
+                let x = (left_end + (avail - bw) * 0.5).round();
+                kit::button(
+                    self,
+                    Rect::new(x, 8.0, bw, 32.0),
+                    label,
+                    Some(Icon::Search),
+                    kit::ButtonTone::Subtle,
+                    false,
+                    true,
+                    UiAction::OpenPalette,
+                );
+            }
         }
     }
 
@@ -509,6 +529,9 @@ impl VeltUi {
         }
         if let Some(ty) = active_y {
             self.fluent.nav_ind_target = ty;
+            if !self.motion_enabled {
+                self.fluent.nav_ind_y = Some(ty);
+            }
             let ay = *self.fluent.nav_ind_y.get_or_insert(ty);
             kit::nav_indicator(self, item_x, ay.round());
         }

@@ -15,6 +15,8 @@ use crate::{
 };
 use velt_state::{AppState, ProcessFilter, ProcessListItem, ProcessRow, SortColumn};
 
+const CHECK_COL: f32 = 32.0;
+
 const COLS: [SortColumn; 5] = [
     SortColumn::Cpu,
     SortColumn::Memory,
@@ -182,13 +184,11 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
     let h = ui.height;
     let active = metric_col(state);
     ui.neutral.cols_sort = active;
-    let inspect = ui.drawer_open;
-    let selected = state.selected_process;
-    let show_drawer = inspect && selected.is_some();
+    let can_inspect = state.selected_process.is_some();
+    let show_drawer = ui.drawer_open && can_inspect;
 
     // ── Page header: title + process command buttons ────────────────────
     let content_y = kit::page_header(ui, area, tr("进程", "Processes"), None, 34.0);
-    let pro = state.mode == velt_state::ViewMode::Pro;
     let selected = state.selected_process.and_then(|key| {
         items
             .iter()
@@ -212,40 +212,37 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
     let eco_r = Rect::new(det_r.x - 6.0 - eco_w, area.y + 15.0, eco_w, 34.0);
     let end_r = Rect::new(eco_r.x - 4.0 - end_w, area.y + 15.0, end_w, 34.0);
     {
-        // Details button: toggles the shared Pro ("one by one") view mode.
-        let hov = kit::hovered(ui, det_r);
+        let hov = can_inspect && kit::hovered(ui, det_r);
         let radius = crate::themes::neutral::tokens::RADIUS_CONTROL;
-        let bg = if pro {
+        let bg = if show_drawer {
             t.track
         } else if hov {
             t.control_hover
         } else {
             t.control
         };
-        ui.painter.draw_shadow_rounded_rect(det_r, radius, 0.16);
+        if can_inspect && !t.high_contrast {
+            ui.painter.draw_shadow_rounded_rect(det_r, radius, 0.16);
+        }
         ui.painter.fill_rounded_rect(det_r, radius, &bg);
         ui.painter
             .stroke_rounded_rect(det_r, radius, 1.0, &t.control_line);
+        let fg = if can_inspect { t.text_1 } else { t.text_3 };
         draw_panel_right(
             ui,
             Rect::new(det_r.x + 12.0, det_r.y + 9.0, 16.0, 16.0),
-            &t.text_1,
+            &fg,
         );
         ui.painter.draw_text(
             det_label,
             Rect::new(det_r.x + 36.0, det_r.y, det_tw + 4.0, det_r.h),
             NSM_MED,
             TextAlign::Left,
-            &t.text_1,
+            &fg,
         );
-        ui.push_hit(
-            det_r,
-            if pro {
-                UiAction::SetMode(velt_state::ViewMode::Normal)
-            } else {
-                UiAction::SetMode(velt_state::ViewMode::Pro)
-            },
-        );
+        if can_inspect {
+            ui.push_hit(det_r, UiAction::ToggleDrawer);
+        }
     }
     // Pause / resume live list updates.
     {
@@ -321,10 +318,14 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
     let inner_w = (area.w - 48.0).max(80.0);
     let inner_y = content_y;
     let inner_bottom = area.y + area.h - 16.0;
-    let side = inner_w >= 1120.0;
+    let side = inner_w >= 840.0;
     // Only reserve the side inspector column while the details inspector is
     // actually open and the content area is wide enough for a clean split.
-    let aside_w = if side && show_drawer { 376.0 } else { 0.0 };
+    let aside_w = if side && show_drawer {
+        (inner_w * 0.42).clamp(320.0, 376.0)
+    } else {
+        0.0
+    };
     let aside_gap = if side && show_drawer { 12.0 } else { 0.0 };
     let main_w = (inner_w - aside_w - aside_gap).max(240.0);
     let tight = main_w < 820.0;
@@ -340,7 +341,7 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
             .map(|a| (a.key, a.kind))
         {
             let sp = &velt_core::i18n::strings().ui_processes;
-            let br = Rect::new(inner_x, y, main_w, 32.0);
+            let br = Rect::new(inner_x, y, inner_w, 32.0);
             ui.painter
                 .fill_rounded_rect(br, 6.0, &alpha(t.text_1, 0.05));
             ui.painter
@@ -404,12 +405,17 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
         }
     }
 
+    let kind_col = !tight;
+    let kind_w = if kind_col { 84.0 } else { 0.0 };
+    let col_w = 96.0_f32;
     let cols_visible = {
         let mut arr = [SortColumn::Cpu; 5];
         let mut n = 0usize;
         for &m in &COLS {
             let off = (ui.neutral.cols_off & (1u8 << col_bit(m))) != 0;
-            let rule = if main_w < 540.0 {
+            let rule = if side && show_drawer {
+                true
+            } else if main_w < 540.0 {
                 false
             } else if main_w < 780.0 || tight {
                 m == SortColumn::Cpu || m == SortColumn::Memory
@@ -421,21 +427,24 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
                 n += 1;
             }
         }
+        if side && show_drawer {
+            let fixed = 2.0 + CHECK_COL + 12.0 + 44.0 + kind_w + 80.0;
+            kit::fit_inspector_columns(&mut arr, &mut n, active, main_w - fixed, col_w);
+        }
         (arr, n)
     };
     let (cols, n_cols) = cols_visible;
-    let kind_col = main_w >= 720.0 && !tight;
 
     let mut fmt_buf = std::mem::take(&mut ui.fmt_buf);
     let mut sfmt = kit::StackFmt::<160>::new();
 
     // ── Metric cards ────────────────────────────────────────────────────
-    let show_cards = h >= 620.0;
+    let show_cards = h >= 620.0 && (inner_w >= 680.0 || h >= 706.0);
     if show_cards {
-        let four = main_w >= 680.0;
+        let four = inner_w >= 680.0;
         let grid_cols = if four { 4 } else { 2 };
         let gap = 12.0_f32;
-        let card_w = ((main_w - gap * (grid_cols - 1) as f32) / grid_cols as f32).max(80.0);
+        let card_w = ((inner_w - gap * (grid_cols - 1) as f32) / grid_cols as f32).max(80.0);
         let card_h = 92.0_f32;
         let rows = if four { 1 } else { 2 };
         let snap = state.latest.as_ref().map(|s| &s.summary);
@@ -601,42 +610,14 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
     }
 
     // ── Filter row ──────────────────────────────────────────────────────
-    let count_kind = |f: ProcessFilter| -> u32 {
-        let snap = state.latest.as_ref();
-        snap.map(|s| {
-            s.processes
-                .iter()
-                .filter(|p| match f {
-                    ProcessFilter::All => true,
-                    ProcessFilter::App => p.group == velt_core::ProcessGroup::App,
-                    ProcessFilter::Background => p.group == velt_core::ProcessGroup::Background,
-                    ProcessFilter::System => {
-                        p.category == velt_core::ProcessCategory::Windows
-                            || p.group == velt_core::ProcessGroup::System
-                    }
-                    ProcessFilter::HighUsage => {
-                        p.cpu_percent >= 3.0 || p.private_working_set >= 512 * 1024 * 1024
-                    }
-                })
-                .count() as u32
-        })
-        .unwrap_or(0)
-    };
-    let tabs: [(&str, Option<u32>); 5] = [
-        (tr("全部", "All"), Some(count_kind(ProcessFilter::All))),
-        (tr("应用", "Apps"), Some(count_kind(ProcessFilter::App))),
-        (
-            tr("后台", "Background"),
-            Some(count_kind(ProcessFilter::Background)),
-        ),
-        (
-            tr("系统", "System"),
-            Some(count_kind(ProcessFilter::System)),
-        ),
-        (
-            tr("高占用", "High usage"),
-            Some(count_kind(ProcessFilter::HighUsage)),
-        ),
+    let (ready, counts) = ui.process_filter_counts(state);
+    let [all, apps, background, system, high] = counts.map(|n| ready.then_some(n as u32));
+    let tabs = [
+        (tr("全部", "All"), all),
+        (tr("应用", "Apps"), apps),
+        (tr("后台", "Background"), background),
+        (tr("系统", "System"), system),
+        (tr("高占用", "High usage"), high),
     ];
     let sel_filter = match state.filter {
         ProcessFilter::All => 0,
@@ -652,18 +633,30 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
         ProcessFilter::System,
         ProcessFilter::HighUsage,
     ];
-    let row_y = y;
     let row_h = 34.0_f32;
-    kit::selector_tabs(ui, inner_x, row_y, &tabs, sel_filter, |i| {
+    let filter_bar = kit::selector_tabs(ui, inner_x, y, &tabs, sel_filter, |i| {
         UiAction::SetFilter(filters[i])
     });
 
     // Right-aligned cluster: [Back to live] [Search 224] [Columns].
-    let mut rx = inner_x + main_w;
-    let col_btn_w = if main_w >= 620.0 {
-        let l = tr("列", "Columns");
-        let tw = ui.painter.measure_text_width(l, NSM_MED);
-        let bw = (tw + 16.0 + 8.0 + 24.0).ceil();
+    let columns_label = tr("视图", "View");
+    let columns_tw = ui.painter.measure_text_width(columns_label, NSM_MED);
+    let columns_w = (columns_tw + 48.0).ceil();
+    let live_label = tr("回到实时", "Back to live");
+    let live_w = if state.ctrl_frozen {
+        kit::button_width(ui, live_label, None, false) + 8.0
+    } else {
+        0.0
+    };
+    let mut rx = inner_x + inner_w;
+    let available = rx - filter_bar.x - filter_bar.w - 12.0 - columns_w - 8.0 - live_w;
+    let (row_y, search_w) = if available >= 160.0 {
+        (y, available.min(224.0))
+    } else {
+        (y + row_h + 8.0, 224.0)
+    };
+    {
+        let bw = columns_w;
         let br = Rect::new(rx - bw, row_y, bw, row_h);
         let hov = kit::hovered(ui, br);
         let radius = crate::themes::neutral::tokens::RADIUS_CONTROL;
@@ -680,8 +673,8 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
             &t.text_1,
         );
         ui.painter.draw_text(
-            l,
-            Rect::new(br.x + 36.0, br.y, tw + 4.0, br.h),
+            columns_label,
+            Rect::new(br.x + 36.0, br.y, columns_tw + 4.0, br.h),
             NSM_MED,
             TextAlign::Left,
             &t.text_1,
@@ -689,12 +682,7 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
         ui.neutral.cols_anchor = br;
         ui.push_hit(br, UiAction::NeutralOpenColumnsMenu);
         rx -= bw + 8.0;
-        bw
-    } else {
-        0.0
-    };
-    let _ = col_btn_w;
-    let search_w = 224.0_f32.min((main_w * 0.45).max(140.0));
+    }
     let search_r = Rect::new(rx - search_w, row_y, search_w, row_h);
     kit::text_box(
         ui,
@@ -707,14 +695,12 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
     );
     rx -= search_w + 8.0;
     if state.ctrl_frozen {
-        let l = tr("回到实时", "Back to live");
-        let tw = ui.painter.measure_text_width(l, NSM_MED);
-        let bw = (tw + 24.0).ceil();
+        let bw = live_w - 8.0;
         let br = Rect::new(rx - bw, row_y, bw, row_h);
         kit::button(
             ui,
             br,
-            l,
+            live_label,
             None,
             kit::ButtonTone::Standard,
             false,
@@ -738,11 +724,9 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
         (table_r.h - 2.0).max(1.0),
     );
     let grid_w = table_inner.w;
-    let col_w = 96.0_f32;
-    let kind_w = if kind_col { 84.0 } else { 0.0 };
-    let fixed_w = 12.0 + 44.0 + kind_w + n_cols as f32 * col_w;
+    let fixed_w = CHECK_COL + 12.0 + 44.0 + kind_w + n_cols as f32 * col_w;
     let name_w = (grid_w - fixed_w).max(60.0);
-    let name_x = table_inner.x + 12.0;
+    let name_x = table_inner.x + CHECK_COL + 12.0;
     let kind_x = name_x + name_w;
     let metrics_x = kind_x + kind_w;
     let tail_x = metrics_x + n_cols as f32 * col_w;
@@ -765,13 +749,19 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
             total_h += rh;
         }
     }
+    let has_batch = !ui.neutral.checked.is_empty();
+    let batch_h = if has_batch { 48.0 } else { 0.0 };
     let viewport = Rect::new(
         table_inner.x,
         table_inner.y + head_h,
         table_inner.w,
-        (table_inner.h - head_h).max(1.0),
+        (table_inner.h - head_h - batch_h).max(1.0),
     );
-    let scroll = kit::begin_scroll(ui, viewport, total_h);
+    let branch = ui.process_disclosure_layout(items, rh, state);
+    let disclosure = branch.and(ui.proc_expand_anim.take());
+    let extent = disclosure.as_ref().map_or(0.0, |d| d.layout_extent(branch));
+    let scroll = kit::begin_scroll(ui, viewport, total_h + extent);
+    ui.start_process_table_frame(viewport, scroll, branch.is_some());
 
     // Sticky header.
     {
@@ -792,6 +782,19 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
         ui.painter
             .fill_rect(Rect::new(hr.x, hr.y + hr.h - 12.0, hr.w, 12.0), &t.card);
 
+        let total = ui.neutral.batch_candidates.len();
+        if total > 0 {
+            let checked = ui.neutral.checked.len();
+            let all = checked == total;
+            let box_rect = Rect::new(hr.x + 5.0, hr.y, CHECK_COL, hr.h);
+            draw_batch_checkbox(
+                ui,
+                box_rect,
+                all,
+                checked > 0 && !all,
+                UiAction::NeutralSetAllChecked(!all),
+            );
+        }
         ui.painter.draw_text(
             tr("名称", "Name"),
             Rect::new(name_x + 4.0, hr.y, name_w - 8.0, hr.h),
@@ -854,27 +857,41 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
     let rclick_start = ui.rclick_regions.len();
     let _clip = ui.painter.push_clip(viewport);
     let mut row_y = viewport.y - scroll;
-    for it in items {
-        if let Some(header) = it.category_header {
-            if row_y + gh < viewport.y - 1.0 {
-                row_y += gh;
+    let mut branch_frame = crate::table_disclosure::BranchFrame::new(branch, viewport);
+    let row_iter = crate::table_disclosure::process_paint_rows(items, disclosure.as_ref(), branch);
+    for (index, it) in row_iter.enumerate() {
+        let h = if it.category_header.is_some() { gh } else { rh };
+        let frame = branch_frame.row(index, row_y, h);
+        row_y += h;
+        let ry = ui.process_motion.row(it, frame.y, h).round();
+        if ry + h < viewport.y - 1.0 {
+            continue;
+        }
+        if frame.y > viewport.y + viewport.h + 1.0 {
+            if frame.suppress_hits {
                 continue;
             }
-            if row_y > viewport.y + viewport.h + 1.0 {
-                break;
-            }
-            let hr = Rect::new(table_inner.x, row_y.round(), table_inner.w, gh);
+            break;
+        }
+        if frame.opacity <= 0.0 || frame.crop.is_some_and(|r| r.h <= 0.0) {
+            continue;
+        }
+        let _row_clip = frame.crop.map(|r| ui.painter.push_clip(r));
+        let _opacity = frame.opacity_layer(&ui.painter);
+        let checkpoint = frame.checkpoint(ui);
+        if (ry - frame.y.round()).abs() >= 1.0 {
+            ui.painter
+                .fill_rect(Rect::new(table_inner.x, ry, table_inner.w, h), &t.card);
+        }
+        if let Some(header) = it.category_header {
+            let hr = Rect::new(table_inner.x, ry, table_inner.w, gh);
             if kit::hovered(ui, hr) {
                 ui.painter.fill_rect(hr, &t.subtle);
             }
-            kit::draw_icon(
-                ui,
-                if header.collapsed {
-                    Icon::ChevronRight
-                } else {
-                    Icon::ChevronDown
-                },
+            crate::components::widgets::draw_chevron_t(
+                &ui.painter,
                 Rect::new(hr.x + 12.0, hr.y + (gh - 12.0) * 0.5, 12.0, 12.0),
+                frame.chevron.unwrap_or(f32::from(!header.collapsed)),
                 t.text_2,
             );
             sfmt.clear();
@@ -887,18 +904,9 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
                 &t.text_2,
             );
             ui.push_hit(hr, UiAction::ToggleCategory(header.category));
-            row_y += gh;
             continue;
-        }
-        if row_y + rh < viewport.y - 1.0 {
-            row_y += rh;
-            continue;
-        }
-        if row_y > viewport.y + viewport.h + 1.0 {
-            break;
         }
         let row = &it.row;
-        let ry = row_y.round();
         let rr = Rect::new(table_inner.x, ry, table_inner.w, rh);
         let identity = it.focus_key(state.mode);
         let is_selected = identity.is_some() && selected_key == identity;
@@ -987,6 +995,18 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
             ui.push_hit(rr, UiAction::SelectProcess(row.pid, row.create_time));
         }
 
+        if let Some(key) = batch_identity(it, state.mode, std::process::id()) {
+            let checked = ui.neutral.checked.binary_search(&key).is_ok();
+            let box_rect = Rect::new(rr.x + 5.0, rr.y, CHECK_COL, rr.h);
+            draw_batch_checkbox(
+                ui,
+                box_rect,
+                checked,
+                false,
+                UiAction::NeutralToggleChecked(key.0, key.1),
+            );
+        }
+
         // Name cell.
         let mut nx = name_x + if it.is_group_child { 32.0 } else { 4.0 };
         // Show each process's own icon, including expanded child processes.
@@ -1042,7 +1062,9 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
         } else {
             name_avail
         };
-        let display_name = if it.is_group_child {
+        let display_name = if row.child_count > 1 && !it.is_group_child {
+            row.group_display_name()
+        } else if it.is_group_child {
             row.subprocess_role.map_or(row.name.as_str(), |r| r.label())
         } else {
             row.name.as_str()
@@ -1093,14 +1115,10 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
                 TextAlign::Left,
                 &t.text_3,
             );
-            kit::draw_icon(
-                ui,
-                if it.is_expanded {
-                    Icon::ChevronDown
-                } else {
-                    Icon::ChevronRight
-                },
+            crate::components::widgets::draw_chevron_t(
+                &ui.painter,
                 Rect::new(pr.x + pr.w - 15.0, pr.y + 4.5, 11.0, 11.0),
+                frame.chevron.unwrap_or(f32::from(it.is_expanded)),
                 if it.is_expanded { t.text_1 } else { t.text_3 },
             );
             ui.push_hit(pr, UiAction::ToggleExpandPid(row.pid));
@@ -1147,6 +1165,11 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
             let cr = Rect::new(metrics_x + c as f32 * col_w, rr.y, col_w, rh);
             let txt = format_cell(ui, row, m, &mut fmt_buf);
             let l = row_load(m, row).clamp(0.0, 1.0);
+            let l = if let Some(metric) = crate::process_motion::metric_index(m) {
+                ui.process_motion.heat(it, metric, l)
+            } else {
+                l
+            };
             let tw = ui.painter.measure_text_width(txt, NSM);
             let cell_w = (tw + 14.0).max(68.0).min(cr.w - 10.0);
             let cell = Rect::new(
@@ -1193,9 +1216,13 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
             );
         }
 
-        row_y += rh;
+        if let Some(checkpoint) = checkpoint {
+            ui.discard_table_hits(checkpoint);
+        }
     }
 
+    ui.proc_expand_anim = disclosure;
+    ui.process_motion.end();
     // Empty state.
     if items.is_empty() {
         ui.painter.draw_text(
@@ -1226,17 +1253,22 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
     }
     drop(_clip);
     ui.clip_regions_since(hit_start, dbl_start, rclick_start, viewport);
+    if has_batch {
+        draw_batch_toolbar(
+            ui,
+            Rect::new(
+                table_inner.x,
+                viewport.y + viewport.h,
+                table_inner.w,
+                batch_h,
+            ),
+        );
+    }
 
     // ── Inspector: side card or right overlay drawer ────────────────────
-    let show_drawer = inspect && selected.is_some();
     if show_drawer {
         if side {
-            let card_r = Rect::new(
-                inner_x + main_w + aside_gap,
-                inner_y,
-                aside_w,
-                (inner_bottom - inner_y).max(80.0),
-            );
+            let card_r = Rect::new(inner_x + main_w + aside_gap, table_r.y, aside_w, table_r.h);
             ui.painter.fill_rounded_rect(card_r, RADIUS_CARD, &t.card);
             ui.painter
                 .stroke_rounded_rect(card_r, RADIUS_CARD, 1.0, &t.card_line);
@@ -1288,29 +1320,193 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
     ui.fmt_buf = fmt_buf;
 }
 
-/// Open the neutral column-visibility menu anchored under the "Columns" button.
+/// In grouped mode a summary represents a group, not the representative's
+/// process instance. Expand the group to check its concrete children.
+fn batch_identity(
+    it: &ProcessListItem,
+    mode: velt_state::ViewMode,
+    own_pid: u32,
+) -> Option<(u32, i64)> {
+    if mode == velt_state::ViewMode::Normal && it.has_children {
+        return None;
+    }
+    it.focus_key(mode)
+        .filter(|&(pid, ct)| pid > 4 && pid != own_pid && ct > 0)
+}
+
+impl super::state::NeutralState {
+    pub(crate) fn update_batch_candidates(
+        &mut self,
+        mode: velt_state::ViewMode,
+        items: &[ProcessListItem],
+    ) {
+        let own_pid = std::process::id();
+        self.batch_candidates.clear();
+        self.batch_candidates.extend(
+            items
+                .iter()
+                .filter_map(|item| batch_identity(item, mode, own_pid)),
+        );
+        self.batch_candidates.sort_unstable();
+        self.batch_candidates.dedup();
+        self.checked
+            .retain(|key| self.batch_candidates.binary_search(key).is_ok());
+    }
+}
+
+fn draw_batch_checkbox(ui: &mut VeltUi, hit: Rect, on: bool, mixed: bool, action: UiAction) {
+    let t = ui.theme;
+    let r = Rect::new(
+        (hit.x + (hit.w - 15.0) * 0.5).round(),
+        (hit.y + (hit.h - 15.0) * 0.5).round(),
+        15.0,
+        15.0,
+    );
+    let hovered = kit::hovered(ui, hit);
+    let fill = if on || mixed {
+        t.accent
+    } else if hovered {
+        t.control_hover
+    } else {
+        t.control
+    };
+    ui.painter.fill_rounded_rect(r, 4.0, &fill);
+    if !on && !mixed || t.high_contrast {
+        ui.painter.stroke_rounded_rect(r, 4.0, 1.0, &t.text_3);
+    }
+    if on {
+        kit::draw_icon(
+            ui,
+            Icon::Check,
+            Rect::new(r.x + 2.0, r.y + 2.0, 11.0, 11.0),
+            t.accent_inv,
+        );
+    } else if mixed {
+        ui.painter.draw_line(
+            r.x + 4.0,
+            r.y + 7.5,
+            r.x + 11.0,
+            r.y + 7.5,
+            1.5,
+            &t.accent_inv,
+        );
+    }
+    ui.push_hit(hit, action);
+}
+
+fn draw_batch_toolbar(ui: &mut VeltUi, area: Rect) {
+    let t = ui.theme;
+    let p = if ui.motion_enabled {
+        ui.neutral.batch_anim.max(0.18)
+    } else {
+        1.0
+    };
+    let count = ui.neutral.checked.len();
+    let mut label = kit::StackFmt::<48>::new();
+    let _ = if kit::is_en() {
+        write!(label, "{count} selected")
+    } else {
+        write!(label, "已选 {count} 项")
+    };
+    let clear = tr("清除选择", "Clear selection");
+    let eco = tr("效率模式", "Efficiency mode");
+    let end = tr("结束任务", "End tasks");
+    let clear_w = kit::button_width(ui, clear, None, true);
+    let eco_w = kit::button_width(ui, eco, None, true);
+    let end_w = kit::button_width(ui, end, None, true);
+    let count_w = ui.painter.measure_text_width(label.as_str(), SMALL_MED) + 2.0;
+    let compact = count_w + clear_w + eco_w + end_w + 48.0 > area.w;
+    let clear_w = if compact { 30.0 } else { clear_w };
+    let eco_w = if compact { 32.0 } else { eco_w };
+    let w = (count_w + clear_w + eco_w + end_w + 38.0).min(area.w - 8.0);
+    let y = area.y + 6.0 + (1.0 - p) * 5.0;
+    let bar = Rect::new(area.x + (area.w - w) * 0.5, y, w, 36.0);
+    ui.painter.draw_line(
+        area.x,
+        area.y + 0.5,
+        area.x + area.w,
+        area.y + 0.5,
+        1.0,
+        &t.border,
+    );
+    ui.painter.fill_rounded_rect(bar, 9.0, &t.raised);
+    ui.painter.stroke_rounded_rect(bar, 9.0, 1.0, &t.card_line);
+    let end_r = Rect::new(bar.x + bar.w - 5.0 - end_w, y + 4.0, end_w, 28.0);
+    let eco_r = Rect::new(end_r.x - 5.0 - eco_w, end_r.y, eco_w, end_r.h);
+    let clear_r = Rect::new(eco_r.x - 5.0 - clear_w, end_r.y, clear_w, end_r.h);
+    kit::draw_ellipsis(
+        ui,
+        label.as_str(),
+        Rect::new(bar.x + 11.0, y, (clear_r.x - bar.x - 14.0).max(1.0), bar.h),
+        SMALL_MED,
+        TextAlign::Left,
+        &t.text_1,
+    );
+    kit::button(
+        ui,
+        clear_r,
+        if compact { "" } else { clear },
+        compact.then_some(Icon::Close),
+        kit::ButtonTone::Subtle,
+        true,
+        true,
+        UiAction::NeutralClearChecked,
+    );
+    kit::button(
+        ui,
+        eco_r,
+        if compact { "" } else { eco },
+        compact.then_some(Icon::Glyph(UiGlyph::Leaf)),
+        kit::ButtonTone::Standard,
+        true,
+        true,
+        UiAction::NeutralBatchEfficiency,
+    );
+    kit::button(
+        ui,
+        end_r,
+        end,
+        None,
+        kit::ButtonTone::Danger,
+        true,
+        true,
+        UiAction::NeutralBatchEnd,
+    );
+}
+
 impl VeltUi {
-    pub fn neutral_toggle_checked(&mut self, pid: u32, created: i64) {
-        let list = &mut self.neutral.checked;
-        if let Some(pos) = list.iter().position(|&(p, c)| p == pid && c == created) {
-            list.remove(pos);
-        } else {
-            list.push((pid, created));
+    fn on_neutral_processes(&self) -> bool {
+        self.is_neutral() && self.active_tab == crate::ActiveTab::Processes
+    }
+
+    pub fn neutral_toggle_checked(&mut self, state: &AppState, key: (u32, i64)) {
+        if !self.on_neutral_processes() {
+            return;
+        }
+        if self.neutral.batch_candidates.binary_search(&key).is_ok() {
+            match self.neutral.checked.binary_search(&key) {
+                Ok(pos) => {
+                    self.neutral.checked.remove(pos);
+                }
+                Err(pos) if state.is_process_live(key) => self.neutral.checked.insert(pos, key),
+                Err(_) => {}
+            }
         }
     }
 
-    pub fn neutral_select_all(&mut self, all: bool, samples: &[velt_core::ProcessSample]) {
+    pub fn neutral_select_all(&mut self, state: &AppState, all: bool) {
+        if !self.on_neutral_processes() {
+            return;
+        }
         self.neutral.checked.clear();
         if all {
-            let list = &mut self.neutral.checked;
-            for p in samples {
-                if !list
+            self.neutral.checked.extend(
+                self.neutral
+                    .batch_candidates
                     .iter()
-                    .any(|&(pid, ct)| pid == p.pid && ct == p.create_time)
-                {
-                    list.push((p.pid, p.create_time));
-                }
-            }
+                    .copied()
+                    .filter(|&key| state.is_process_live(key)),
+            );
         }
     }
 
@@ -1318,17 +1514,26 @@ impl VeltUi {
         self.neutral.checked.clear();
     }
 
-    pub fn neutral_take_checked(&mut self) -> Vec<(u32, i64)> {
-        std::mem::take(&mut self.neutral.checked)
+    pub fn refresh_neutral_batch_scope(&mut self, state: &AppState) {
+        if self.on_neutral_processes() {
+            self.prepare_process_items(state);
+        }
     }
 
+    pub fn neutral_checked(&self) -> &[(u32, i64)] {
+        if self.on_neutral_processes() {
+            &self.neutral.checked
+        } else {
+            &[]
+        }
+    }
     pub fn neutral_toggle_column(&mut self, bit: u8) {
         if bit < 8 {
             self.neutral.cols_off ^= 1u8 << bit;
         }
     }
 
-    pub fn open_neutral_columns_menu(&mut self) {
+    pub fn open_neutral_columns_menu(&mut self, mode: velt_state::ViewMode) {
         let anchor = self.neutral.cols_anchor;
         if anchor.w <= 0.0 {
             return;
@@ -1336,7 +1541,24 @@ impl VeltUi {
         let active = self.neutral.cols_sort;
         let off = self.neutral.cols_off;
         let en = kit::is_en();
-        let mut items = Vec::with_capacity(10);
+        let mut items = Vec::with_capacity(11);
+        let grouped = mode == velt_state::ViewMode::Normal;
+        items.push(ContextMenuItem::action(
+            if grouped {
+                tr("显示单个进程", "Show each process")
+            } else {
+                tr("按应用分组", "Group by app")
+            },
+            "",
+            true,
+            false,
+            false,
+            UiAction::SetMode(if grouped {
+                velt_state::ViewMode::Pro
+            } else {
+                velt_state::ViewMode::Normal
+            }),
+        ));
         for (idx, &m) in COLS.iter().enumerate() {
             let checked = (off & (1u8 << idx)) == 0;
             let label: &'static str = match (idx, checked, en) {
@@ -1410,8 +1632,9 @@ impl VeltUi {
             open: true,
             x: anchor.x + anchor.w,
             y: anchor.y + anchor.h + 6.0,
-            title: tr("显示列", "Columns").to_owned(),
+            title: tr("进程视图", "Process view").to_owned(),
             anchor: None,
+            preferred_width: None,
             items,
             active_submenu: None,
             submenu_rect: None,
@@ -1419,6 +1642,6 @@ impl VeltUi {
             submenu_anchor: None,
         };
         self.context_menu_scroll = 0.0;
-        self.menu_progress = 0.05;
+        self.menu_progress = if self.motion_enabled { 0.05 } else { 1.0 };
     }
 }

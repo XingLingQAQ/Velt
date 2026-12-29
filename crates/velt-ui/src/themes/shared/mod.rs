@@ -7,6 +7,5 @@
 pub(crate) mod graph;
 pub(crate) mod kit;
 pub(crate) mod pages;
-pub(crate) mod toast;
 pub(crate) mod tokens;
 pub(crate) mod widgets;

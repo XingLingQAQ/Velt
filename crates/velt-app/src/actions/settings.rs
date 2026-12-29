@@ -18,9 +18,9 @@ use crate::{
     IFEO_HELPER_EXIT_ACCESS_DENIED, IFEO_HELPER_EXIT_FOREIGN, IFEO_HELPER_EXIT_OK,
     IFEO_HELPER_EXIT_VERIFY_FAILED, Maintenance, VeltApp, close_window, force_close_window,
     hide_to_tray, invalidate, pick_open_json_dialog, pick_save_json_dialog,
-    run_elevated_helper_and_wait, set_pill_opacity, set_window_topmost, sync_floating_pill_layout,
-    sync_taskbar_display_layout, to_win32_tray_style, toggle_maximize_window,
-    update_tray_icon_metrics,
+    run_elevated_helper_and_wait, set_floating_style, set_pill_opacity, set_window_topmost,
+    sync_floating_pill_layout, sync_taskbar_display_layout, to_win32_tray_style,
+    toggle_maximize_window, update_tray_icon_metrics,
 };
 
 fn complete_onboarding(app: &mut VeltApp) {
@@ -789,7 +789,11 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         UiAction::CycleDefaultTab => {
             let next = {
                 let mut st = app.pill_shared.borrow_mut();
-                st.settings.default_tab = (st.settings.default_tab + 1) % 8;
+                st.settings.default_tab = if st.settings.default_tab < velt_core::DEFAULT_TAB_MAX {
+                    st.settings.default_tab + 1
+                } else {
+                    0
+                };
                 st.save_settings();
                 st.settings.default_tab
             };
@@ -838,15 +842,10 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             sync_floating_pill_layout(&app.pill_shared);
         }
         UiAction::SetFloatingPillStyle(style) => {
-            {
-                let mut st = app.pill_shared.borrow_mut();
-                st.settings.floating_pill_style = style.min(3);
-                st.save_settings();
-            }
+            set_floating_style(&app.pill_shared, style);
             if let Some(ui) = &mut app.ui {
                 ui.floating_pill_style = style.min(3);
             }
-            sync_floating_pill_layout(&app.pill_shared);
         }
         UiAction::SetFloatingPillSurface(surface) => {
             {
@@ -1699,7 +1698,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             }
             #[cfg(feature = "theme-switcher")]
             if let Some(ui) = &mut app.ui
-                && ui.theme_id() != id
+                && (ui.theme_id() != id || ui.theme_switch_active())
             {
                 ui.begin_theme_switch(id);
             }

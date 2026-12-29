@@ -2730,102 +2730,141 @@ pub(crate) fn draw_protection_badge(
     ui.fmt_buf = buf;
 }
 
-fn memory_list_items() -> [(&'static str, u8); 4] {
+const ADVANCED_HEADER_H: f32 = 44.0;
+const ADVANCED_ROW_H: f32 = 56.0;
+
+fn memory_list_items() -> [(&'static str, &'static str, u8); 4] {
     [
-        (tr_en_zh("Standby", "待机列表"), 4u8),
-        (tr_en_zh("Low-priority standby", "低优先级待机"), 5u8),
-        (tr_en_zh("Modified", "已修改页"), 3u8),
-        (tr_en_zh("Combine", "合并页面"), 130u8),
+        (
+            tr_en_zh("Clear standby list", "清空待机列表"),
+            tr_en_zh(
+                "Releases cached pages Windows keeps for reuse.",
+                "释放 Windows 留待复用的缓存页。",
+            ),
+            4,
+        ),
+        (
+            tr_en_zh("Clear low-priority standby", "清空低优先级待机"),
+            tr_en_zh(
+                "Releases only the lowest-priority cached pages.",
+                "只释放最低优先级的缓存页。",
+            ),
+            5,
+        ),
+        (
+            tr_en_zh("Flush modified pages", "刷新已修改页"),
+            tr_en_zh(
+                "Writes modified pages back to storage.",
+                "将已修改的页面写回存储。",
+            ),
+            3,
+        ),
+        (
+            tr_en_zh("Combine identical pages", "合并相同页面"),
+            tr_en_zh(
+                "Lets Windows share identical memory pages.",
+                "让 Windows 共享内容相同的内存页。",
+            ),
+            130,
+        ),
     ]
 }
 
-fn memory_list_layout(ui: &VeltUi, w: f32) -> (f32, bool, usize) {
-    let items = memory_list_items();
-    let mut widths = [0.0_f32; 4];
-    let mut total = 0.0_f32;
-    for (i, (label, _)) in items.iter().enumerate() {
-        widths[i] = (ui.painter.measure_text_width(label, FontStyle::Small) + 26.0).max(64.0);
-        total += widths[i];
-        if i > 0 {
-            total += 6.0;
+pub(crate) fn memory_list_strip_height(ui: &VeltUi) -> f32 {
+    ADVANCED_HEADER_H
+        + if ui.plus.memory_advanced_open {
+            4.0 * ADVANCED_ROW_H
+        } else {
+            0.0
         }
-    }
-    let single_left = 150.0;
-    if single_left + total <= w - 10.0 {
-        return (46.0, false, 1);
-    }
-    let usable = (w - 28.0).max(64.0);
-    let mut rows = 1usize;
-    let mut px = 0.0_f32;
-    for width in widths {
-        if px > 0.0 && px + width > usable {
-            rows += 1;
-            px = 0.0;
-        }
-        px += width + 6.0;
-    }
-    (40.0 + rows as f32 * 28.0, true, rows)
 }
 
-pub(crate) fn memory_list_strip_height(ui: &VeltUi, w: f32) -> f32 {
-    memory_list_layout(ui, w).0
-}
-
-/// Velt+ deep memory-list one-shot action strip shown on Memory Cleaner pages.
-pub(crate) fn draw_memory_list_strip(ui: &mut VeltUi, x: f32, y: f32, w: f32) -> f32 {
+/// One-shot Velt+ memory-list actions. Opening the section never runs a command.
+pub(crate) fn draw_memory_list_strip(ui: &mut VeltUi, x: f32, y: f32, w: f32, viewport: Rect) {
+    let title_font = FontStyle::BodyMedium;
+    let small = FontStyle::Small;
+    let open = ui.plus.memory_advanced_open;
+    let r = Rect::new(x, y, w, memory_list_strip_height(ui));
+    if r.y + r.h <= viewport.y || r.y >= viewport.y + viewport.h {
+        return;
+    }
     let t = ui.theme;
-    let (h, stacked, _) = memory_list_layout(ui, w);
-    let r = Rect::new(x, y, w, h);
     card(ui, r);
+    let head = Rect::new(x, y, w, ADVANCED_HEADER_H);
+    let title = tr_en_zh("Advanced", "高级");
+    let title_w = ui.painter.measure_text_width(title, title_font).ceil() + 8.0;
     ui.painter.draw_text(
-        tr_en_zh("Deep memory lists", "深度内存清单"),
-        Rect::new(
-            r.x + 14.0,
-            r.y + if stacked { 10.0 } else { 12.0 },
-            136.0,
-            20.0,
-        ),
-        FontStyle::Small,
+        title,
+        Rect::new(x + 16.0, y, title_w, head.h),
+        title_font,
+        TextAlign::Left,
+        &t.text_1,
+    );
+    ui.painter.draw_text(
+        tr_en_zh("Memory lists", "内存列表"),
+        Rect::new(x + 20.0 + title_w, y, (w - title_w - 66.0).max(0.0), head.h),
+        small,
         TextAlign::Left,
         &t.text_2,
     );
-    let items = memory_list_items();
-    let mut cx = if stacked { r.x + 14.0 } else { r.x + 150.0 };
-    let mut cy = if stacked { r.y + 32.0 } else { r.y + 10.0 };
-    for (i, (label, code)) in items.into_iter().enumerate() {
-        let bw = (ui.painter.measure_text_width(label, FontStyle::Small) + 26.0).max(64.0);
-        if cx + bw > r.x + r.w - 10.0 && cx > r.x + 15.0 {
-            cx = r.x + 14.0;
-            cy += 28.0;
-        }
-        let br = Rect::new(cx, cy, bw, 26.0);
-        let running = ui.plus.memory_running[i];
-        let hov = hovered(ui, br);
-        let bg = if running {
-            t.accent_soft
-        } else if hov {
-            t.hover
+    crate::components::widgets::draw_chevron_t(
+        &ui.painter,
+        Rect::new(x + w - 37.0, y, 22.0, head.h),
+        f32::from(open),
+        if hovered(ui, head) {
+            t.text_1
         } else {
-            t.subtle
-        };
-        ui.painter.fill_rounded_rect(br, control_radius(ui), &bg);
-        ui.painter.stroke_rounded_rect(
-            br,
-            control_radius(ui),
-            1.0,
-            if running { &t.accent } else { &t.border },
-        );
+            t.text_2
+        },
+    );
+    ui.push_hit(head, UiAction::TogglePlusMemoryAdvanced);
+    if !open {
+        return;
+    }
+
+    let run = tr_en_zh("Run", "执行");
+    let running = tr_en_zh("Running…", "执行中…");
+    let button_w = ui
+        .painter
+        .measure_text_width(running, small)
+        .max(ui.painter.measure_text_width(run, small))
+        .ceil()
+        + 24.0;
+    for (i, (label, desc, code)) in memory_list_items().into_iter().enumerate() {
+        let ry = y + ADVANCED_HEADER_H + i as f32 * ADVANCED_ROW_H;
+        if ry + ADVANCED_ROW_H <= viewport.y || ry >= viewport.y + viewport.h {
+            continue;
+        }
+        ui.painter
+            .draw_line(x + 12.0, ry + 0.5, x + w - 12.0, ry + 0.5, 1.0, &t.border);
+        let tw = (w - button_w - 46.0).max(0.0);
         ui.painter.draw_text(
             label,
-            br,
-            FontStyle::Small,
-            TextAlign::Center,
-            if running { &t.accent } else { &t.text_2 },
+            Rect::new(x + 16.0, ry + 7.0, tw, 22.0),
+            FontStyle::Body,
+            TextAlign::Left,
+            &t.text_1,
         );
-        if !running {
-            ui.push_hit(br, UiAction::PlusMemoryListCommand(code));
+        ui.painter.draw_text(
+            desc,
+            Rect::new(x + 16.0, ry + 29.0, tw, 19.0),
+            small,
+            TextAlign::Left,
+            &t.text_2,
+        );
+        let pending = ui.plus.memory_running[i];
+        let button = Rect::new(x + w - button_w - 16.0, ry + 14.0, button_w, 28.0);
+        if pending {
+            ui.painter
+                .draw_text(running, button, small, TextAlign::Center, &t.text_3);
+        } else {
+            ui.draw_outline_btn(
+                button,
+                run,
+                false,
+                false,
+                UiAction::PlusMemoryListCommand(code),
+            );
         }
-        cx += bw + 6.0;
     }
-    y + h + 10.0
 }

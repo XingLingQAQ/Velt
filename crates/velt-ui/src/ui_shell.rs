@@ -8,11 +8,26 @@ impl VeltUi {
         let width = (phys_w as f32 / scale).max(1.0);
         if self.width.round() != width.round() {
             self.reset_strip_geometry();
+            // An automatic breakpoint is a resize, not a user-initiated fold.
+            // Switch the rail width and its label visibility in the same frame.
+            #[cfg(feature = "theme-fluent")]
+            if self.fluent.nav_target_w(self.width) != self.fluent.nav_target_w(width) {
+                self.fluent.nav_init = false;
+                self.fluent.nav_ind_y = None;
+            }
+            #[cfg(feature = "theme-neutral")]
+            if self.neutral.nav_target_w(self.width) != self.neutral.nav_target_w(width) {
+                self.neutral.nav_init = false;
+            }
         }
         self.width = width;
         let height = (phys_h as f32 / scale).max(1.0);
         if self.height.round() != height.round() {
             self.nav_indicator_y = None;
+            #[cfg(feature = "theme-fluent")]
+            if self.active_tab == ActiveTab::Settings {
+                self.fluent.nav_ind_y = None;
+            }
         }
         self.height = height;
         self.painter.resize(phys_w, phys_h);
@@ -21,6 +36,7 @@ impl VeltUi {
     pub fn release_gpu_resources(&mut self) {
         self.painter.release_gpu_resources();
         self.proc_cache_key = None;
+        self.process_motion = Default::default();
         self.perf_text_key = None;
         self.history_cache_key = None;
         self.history_point_key = None;
@@ -51,6 +67,7 @@ impl VeltUi {
         self.cached_proc_items.clear();
         self.cached_proc_items.shrink_to_fit();
         self.proc_cache_key = None;
+        self.process_motion = Default::default();
         self.perf_text_key = None;
     }
 
@@ -68,6 +85,7 @@ impl VeltUi {
         self.cached_proc_items.clear();
         self.cached_proc_items.shrink_to_fit();
         self.proc_cache_key = None;
+        self.process_motion = Default::default();
     }
 
     pub fn set_render_preference(&mut self, pref: RenderPreference) {
@@ -171,10 +189,20 @@ impl VeltUi {
 
     pub(crate) fn reset_theme_layout(&mut self) {
         self.reset_strip_geometry();
+        self.process_motion.clear();
+        self.proc_expand_anim = None;
+        if self.port_expand_anim.take().is_some() {
+            self.port_display_cache_key = None;
+        }
         self.list_scroll.reset();
+        self.memory_scroll_width = None;
         self.drawer_scroll.reset();
         self.perf_nav_scroll.reset();
         self.tab_fade = 1.0;
+        #[cfg(any(feature = "theme-fluent", feature = "theme-neutral"))]
+        {
+            self.page_motion = None;
+        }
         self.layout_cache_key = None;
         self.perf_compact = false;
         self.col_menu_open = false;
@@ -184,8 +212,9 @@ impl VeltUi {
             self.fluent.on_theme_changed();
         }
         #[cfg(feature = "theme-neutral")]
-        if self.is_neutral() {
+        {
             self.neutral.on_theme_changed();
+            self.proc_cache_key = None;
         }
     }
 

@@ -107,16 +107,17 @@ pub use semantic::{
     classify_semantic_tag, extract_semantic_tag,
 };
 pub use service::{
-    ServiceInfo, ServiceStartType, ServiceStatus, delete_service, list_services, restart_service,
-    start_service, stop_service,
+    ServiceInfo, ServiceStartType, ServiceStatus, delete_service, list_services,
+    observe_service_start, restart_service, start_service, stop_service,
 };
 pub use session::{
-    SessionState, UserSession, disconnect_session, list_user_sessions, logoff_session,
+    SessionState, UserSession, current_session_id, disconnect_session,
+    disconnect_session_for_instance, list_user_sessions, logoff_session,
     logoff_session_for_instance,
 };
 pub use settings::{
-    ByteUnit, CloseBehavior, EXTRA_COL_ALL_MASK, EXTRA_COL_ARCH, EXTRA_COL_COMMAND_LINE,
-    EXTRA_COL_CONTEXT_SWITCHES, EXTRA_COL_ELEVATED, EXTRA_COL_FILE_VERSION,
+    ByteUnit, CloseBehavior, DEFAULT_TAB_MAX, EXTRA_COL_ALL_MASK, EXTRA_COL_ARCH,
+    EXTRA_COL_COMMAND_LINE, EXTRA_COL_CONTEXT_SWITCHES, EXTRA_COL_ELEVATED, EXTRA_COL_FILE_VERSION,
     EXTRA_COL_GPU_DEDICATED, EXTRA_COL_GPU_SHARED, EXTRA_COL_HARD_FAULTS,
     EXTRA_COL_KERNEL_USER_CPU, EXTRA_COL_NON_PAGED_POOL, EXTRA_COL_PAGED_POOL,
     EXTRA_COL_POWER_USAGE, EXTRA_COL_RUNTIME, FLOATING_SUPPORTED_METRICS, METRIC_ALL_MASK,

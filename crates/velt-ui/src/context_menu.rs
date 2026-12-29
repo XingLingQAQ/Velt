@@ -3,8 +3,15 @@
 use super::*;
 
 impl VeltUi {
+    pub(crate) fn user_session_can_manage(&self, id: u32) -> bool {
+        self.sessions
+            .iter()
+            .any(|s| s.session_id == id && s.logon_time > 0)
+    }
+
     pub fn open_context_menu_at(&mut self, x: f32, y: f32) -> bool {
-        if self.run_modal_open
+        if self.process_motion_blocks_at(x, y)
+            || self.run_modal_open
             || self.overlay.details.is_some()
             || self.delete_confirm.is_some()
             || self.col_picker_open
@@ -575,24 +582,30 @@ impl VeltUi {
                 }
                 items
             }
-            ContextTarget::UserSession { session_id } => vec![
-                ContextMenuItem::action(
-                    sp.ctx_disconnect_session,
-                    "",
-                    true,
-                    false,
-                    false,
-                    UiAction::DisconnectSession(session_id),
-                ),
-                ContextMenuItem::action(
-                    sp.ctx_logoff_session,
-                    "",
-                    true,
-                    true,
-                    false,
-                    UiAction::RequestLogoffSession(session_id),
-                ),
-            ],
+            ContextTarget::UserSession { session_id } => {
+                let session = self.sessions.iter().find(|s| s.session_id == session_id);
+                let identified = self.user_session_can_manage(session_id);
+                let connected =
+                    session.is_some_and(|s| s.state != velt_core::SessionState::Disconnected);
+                vec![
+                    ContextMenuItem::action(
+                        sp.ctx_disconnect_session,
+                        "",
+                        identified && connected,
+                        false,
+                        false,
+                        UiAction::DisconnectSession(session_id),
+                    ),
+                    ContextMenuItem::action(
+                        sp.ctx_logoff_session,
+                        "",
+                        identified,
+                        true,
+                        false,
+                        UiAction::RequestLogoffSession(session_id),
+                    ),
+                ]
+            }
             ContextTarget::HunterPort {
                 key,
                 create_time,
@@ -671,12 +684,21 @@ impl VeltUi {
 
         self.overlay.menu = None;
         self.overlay.submenu = None;
+        let preferred_width = matches!(anchor, ContextAnchor::UserSession(_)).then(|| {
+            (self
+                .painter
+                .measure_text_width(&title, FontStyle::SmallMono)
+                + 32.0)
+                .ceil()
+                .clamp(MENU_W, 360.0)
+        });
         self.context_menu = ContextMenuState {
             open: true,
             x,
             y,
             title,
             anchor: Some(anchor),
+            preferred_width,
             items,
             active_submenu: None,
             submenu_rect: None,
@@ -684,7 +706,7 @@ impl VeltUi {
             submenu_anchor: None,
         };
         self.context_menu_scroll = 0.0;
-        self.menu_progress = 0.05;
+        self.menu_progress = if self.motion_enabled { 0.05 } else { 1.0 };
         true
     }
 }

@@ -72,6 +72,10 @@ impl VeltApp {
             #[cfg(feature = "plus")]
             plus_audit_worker: None,
             #[cfg(feature = "plus")]
+            plus_driver_digest_worker: None,
+            #[cfg(feature = "plus")]
+            plus_driver_digest_pending: None,
+            #[cfg(feature = "plus")]
             plus_sensor_worker: None,
             #[cfg(feature = "plus")]
             plus_service_update_worker: None,
@@ -102,6 +106,8 @@ impl VeltApp {
             #[cfg(feature = "plus")]
             plus_last_sensor_refresh: None,
             #[cfg(feature = "plus")]
+            plus_last_pool_refresh: None,
+            #[cfg(feature = "plus")]
             protection_worker: None,
             #[cfg(feature = "plus")]
             plus_last_protection_scan: None,
@@ -113,6 +119,7 @@ impl VeltApp {
             clean_in_flight: clean_in_flight.clone(),
             launched_command: Arc::new(Mutex::new(None)),
             pending_services: Arc::new(Mutex::new(None)),
+            tab_poll_due: None,
             locker_worker: None,
             icon_tx: None,
             icon_ready: Arc::new(Mutex::new(Vec::new())),
@@ -135,7 +142,12 @@ impl VeltApp {
                     settings_revision: 0,
                     settings,
                     theme: Theme::light(),
-                    theme_transition: None,
+                    pill_transition: None,
+                    taskbar_transition: None,
+                    taskbar_frame: None,
+                    pill_placement: None,
+                    pill_frame_at: None,
+                    widget_motion_enabled: true,
                     cpu_pct: None,
                     mem_pct: 0.0,
                     mem_used_bytes: 0,

@@ -10,12 +10,11 @@ use velt_core::plus::{
     DEFAULT_WATCHDOG_TIMEOUT_MS, EtwDiagSnapshot, GpuSensorSummary, HardwareSensorSnapshot,
     KernelDriverInfo, MemoryListCommand, PlusClient, PlusRequest, PlusResponse, PoolTagInfo,
     PostAlertAction, ProcessPrivilegeInfo, ProcessProtectionInfo, WebhookConfig,
-    WebhookDeliveryResult, WebhookPreset, close_remote_handle,
-    enumerate_kernel_drivers, execute_memory_list_command, execute_post_alert_action,
-    list_process_privileges_for_instance, query_big_pools, query_hardware_sensors,
-    query_idle_duration_ms, query_pool_tags, query_process_protection_for_instance,
-    send_webhook_notification, set_process_privilege_for_instance, snapshot_etw_diag,
-    start_etw_diag, stop_etw_diag,
+    WebhookDeliveryResult, WebhookPreset, close_remote_handle, enumerate_kernel_drivers,
+    execute_memory_list_command, execute_post_alert_action, list_process_privileges_for_instance,
+    query_big_pools, query_hardware_sensors, query_idle_duration_ms, query_pool_tags,
+    query_process_protection_for_instance, send_webhook_notification,
+    set_process_privilege_for_instance, snapshot_etw_diag, start_etw_diag, stop_etw_diag,
 };
 use velt_core::{
     CoreError, DiskSmartHealth, MemoryCleanMode, MemoryCleanReport, MemoryCleanTargets,
@@ -59,6 +58,58 @@ pub(crate) enum PlusAuditResult {
     Drivers(Result<Vec<KernelDriverInfo>, String>),
     PoolTags(Result<Vec<PoolTagInfo>, String>),
     BigPools(Result<Vec<BigPoolEntry>, String>),
+}
+
+pub(crate) type DriverDigestResult = (String, Result<String, String>);
+
+pub(crate) fn read_driver_file_digest(path: String) -> DriverDigestResult {
+    // The fingerprint describes the local file on disk, not the loaded image.
+    // Raw NT device names and network paths are not driver files we can inspect here.
+    use std::path::{Component, Path, Prefix};
+    let local_file = matches!(Path::new(&path).components().next(),
+        Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+        && Path::new(&path).is_absolute();
+    let digest = if local_file {
+        velt_core::compute_file_sha256(&path).map_err(|err| match err {
+            CoreError::NotFound => plus_tr("File not found", "文件不存在").to_owned(),
+            CoreError::AccessDenied => plus_tr("Access denied", "访问被拒绝").to_owned(),
+            err => super::fmt_err(plus_tr("Could not read file", "无法读取文件"), &err),
+        })
+    } else {
+        Err(plus_tr("Local file unavailable", "无法访问本地文件").to_owned())
+    };
+    (path, digest)
+}
+
+pub(crate) fn request_visible_driver_digest(app: &mut VeltApp) {
+    let Some(ui) = app
+        .ui
+        .as_mut()
+        .filter(|ui| ui.active_tab == ActiveTab::Kernel)
+    else {
+        return;
+    };
+    let Some(path) = ui.plus.visible_driver_file() else {
+        return;
+    };
+    if app.plus_driver_digest_pending.as_deref() == Some(path)
+        || ui.plus.driver_file_digests.contains_key(path)
+    {
+        return;
+    }
+    let path = path.to_owned();
+    if let Some(worker) = &app.plus_driver_digest_worker {
+        worker.request(path.clone());
+        app.plus_driver_digest_pending = Some(path);
+    } else {
+        ui.plus.driver_file_digests.insert(
+            path,
+            Err(plus_tr("File check unavailable", "无法检查文件").to_owned()),
+        );
+        if let Some(hwnd) = app.hwnd {
+            velt_win32::invalidate(hwnd);
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -982,6 +1033,9 @@ pub(crate) fn trigger_audit_refresh(app: &mut VeltApp) {
     ui.plus.audit_loading = true;
     ui.plus.audit_error = None;
     let view = ui.plus.audit_view;
+    if view == PlusAuditView::PoolTags {
+        app.plus_last_pool_refresh = Some(std::time::Instant::now());
+    }
     worker.request(view);
 }
 
@@ -1168,6 +1222,7 @@ pub(crate) fn poll_plus_workers(app: &mut VeltApp) -> bool {
         match etw_res {
             PlusEtwResult::Started(Ok(backend)) => {
                 app.plus_etw_backend = Some(backend);
+                ui.plus.reset_kernel_stats();
                 ui.plus.etw_running = true;
                 ui.plus.etw_error = None;
             }
@@ -1223,6 +1278,11 @@ pub(crate) fn poll_plus_workers(app: &mut VeltApp) -> bool {
                     ui.plus.kernel_selected_driver = preferred.map(|d| d.name.clone());
                 }
                 ui.plus.drivers = list;
+                ui.plus.driver_file_digests.clear();
+                app.plus_driver_digest_pending = None;
+                if let Some(worker) = &app.plus_driver_digest_worker {
+                    worker.cancel();
+                }
                 ui.plus.audit_error = None;
             }
             PlusAuditResult::Drivers(Err(e)) => ui.plus.audit_error = Some(e),
@@ -1237,6 +1297,18 @@ pub(crate) fn poll_plus_workers(app: &mut VeltApp) -> bool {
                 ui.plus.audit_error = None;
             }
             PlusAuditResult::BigPools(Err(e)) => ui.plus.audit_error = Some(e),
+        }
+    }
+
+    if let Some((path, digest)) = app
+        .plus_driver_digest_worker
+        .as_ref()
+        .and_then(crate::worker::QueryWorker::take)
+    {
+        app.plus_driver_digest_pending = None;
+        if let Some(ui) = &mut app.ui {
+            ui.plus.driver_file_digests.insert(path, digest);
+            dirty = true;
         }
     }
 
@@ -1407,7 +1479,6 @@ pub(crate) fn tick_plus(
         ui.plus.is_away = idle_secs >= ui.plus.away_threshold_secs;
         let poll_etw = window_visible
             && ui.active_tab == ActiveTab::Kernel
-            && ui.plus.kernel_tab == PlusKernelTab::Latency
             && ui.plus.etw_running
             && !ui.plus.etw_busy;
         (
@@ -1428,10 +1499,13 @@ pub(crate) fn tick_plus(
         worker.request(PlusEtwCmd::Snapshot { backend });
     }
 
-    // Periodically refresh kernel pool tags while viewing the Kernel Memory tab so
-    // per-minute deltas and sparklines update live.
+    let now_instant = std::time::Instant::now();
+    // Keep each automatic sample at least three seconds after the previous request.
+    let pool_refresh_due = app.plus_last_pool_refresh.is_none_or(|last| {
+        now_instant.saturating_duration_since(last) >= std::time::Duration::from_secs(3)
+    });
     if window_visible
-        && app.plus_start_instant.elapsed().as_secs().is_multiple_of(3)
+        && pool_refresh_due
         && app.ui.as_ref().is_some_and(|u| {
             u.active_tab == ActiveTab::Kernel
                 && u.plus.kernel_tab == PlusKernelTab::Pools
@@ -1445,7 +1519,6 @@ pub(crate) fn tick_plus(
     }
 
     let now_secs = app.plus_start_instant.elapsed().as_secs();
-    let now_instant = std::time::Instant::now();
     let sensor_refresh_due = app.plus_last_sensor_refresh.is_none_or(|last| {
         now_instant.saturating_duration_since(last) >= std::time::Duration::from_secs(3)
     });
@@ -1692,6 +1765,9 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         &UiAction::PlusSelectKernelTab(tab) => {
             let need_refresh = if let Some(ui) = &mut app.ui {
                 ui.plus.kernel_tab = tab;
+                ui.plus.clear_kernel_event_hover();
+                ui.plus.kernel_driver_detail_open = false;
+                ui.plus.reset_kernel_driver_detail_scroll();
                 ui.reset_scroll();
                 match tab {
                     PlusKernelTab::Latency => {
@@ -1737,11 +1813,13 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         }
         UiAction::PlusPinKernelSample(pin) => {
             if let Some(ui) = &mut app.ui {
-                ui.plus.kernel_pin_sample = if ui.plus.kernel_pin_sample == *pin {
-                    None
-                } else {
-                    *pin
-                };
+                ui.plus.pin_kernel_sample(*pin);
+            }
+            Some(DispatchFlow::Continue)
+        }
+        UiAction::PlusToggleKernelEvents => {
+            if let Some(ui) = &mut app.ui {
+                ui.plus.kernel_events_expanded = !ui.plus.kernel_events_expanded;
             }
             Some(DispatchFlow::Continue)
         }
@@ -1769,12 +1847,39 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         UiAction::PlusSelectKernelDriver(name) => {
             if let Some(ui) = &mut app.ui {
                 ui.plus.kernel_selected_driver = Some(name.clone());
+                if !ui.plus.kernel_driver_detail_open {
+                    ui.plus.kernel_driver_list_offset = ui.kernel_body_scroll_offset();
+                }
+                ui.plus.kernel_driver_detail_open = true;
+                ui.plus.reset_kernel_driver_detail_scroll();
                 if ui.plus.kernel_tab != PlusKernelTab::Drivers {
                     ui.plus.kernel_tab = PlusKernelTab::Drivers;
                     ui.plus.section = PlusSection::KernelAudit;
                     ui.plus.audit_view = PlusAuditView::Drivers;
+                    ui.plus.kernel_driver_reveal_selection = true;
                     ui.reset_scroll();
                 }
+            }
+            Some(DispatchFlow::Continue)
+        }
+        UiAction::PlusCloseKernelDriver => {
+            if let Some(ui) = &mut app.ui {
+                ui.close_kernel_driver_detail();
+            }
+            Some(DispatchFlow::Continue)
+        }
+        UiAction::PlusSortKernelDrivers => {
+            if let Some(ui) = &mut app.ui {
+                ui.plus.toggle_kernel_driver_sort();
+            }
+            Some(DispatchFlow::Continue)
+        }
+        UiAction::PlusClearDriverSearch => {
+            if let Some(ui) = &mut app.ui {
+                ui.plus.driver_search.clear();
+                ui.reset_input_state(velt_ui::FocusedInput::PlusDriverSearch);
+                ui.plus.kernel_driver_reveal_selection = true;
+                ui.reset_scroll();
             }
             Some(DispatchFlow::Continue)
         }
@@ -1782,6 +1887,16 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         UiAction::PlusTogglePoolGrowingOnly => {
             if let Some(ui) = &mut app.ui {
                 ui.plus.pool_growing_only = !ui.plus.pool_growing_only;
+            }
+            Some(DispatchFlow::Continue)
+        }
+        UiAction::PlusTogglePoolTag(tag) => {
+            if let Some(ui) = &mut app.ui {
+                ui.plus.kernel_open_pool = if ui.plus.kernel_open_pool.as_ref() == Some(tag) {
+                    None
+                } else {
+                    Some(tag.clone())
+                };
             }
             Some(DispatchFlow::Continue)
         }
@@ -1889,6 +2004,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         &UiAction::PlusSelectDriverFilter(flt) => {
             if let Some(ui) = &mut app.ui {
                 ui.plus.driver_filter = flt;
+                ui.plus.kernel_driver_reveal_selection = true;
                 ui.reset_scroll();
             }
             Some(DispatchFlow::Continue)
@@ -2815,6 +2931,12 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 if let Some(name) = name {
                     ui.plus.rule_draft_target = name;
                 }
+            }
+            Some(DispatchFlow::Continue)
+        }
+        UiAction::TogglePlusMemoryAdvanced => {
+            if let Some(ui) = &mut app.ui {
+                ui.plus.memory_advanced_open = !ui.plus.memory_advanced_open;
             }
             Some(DispatchFlow::Continue)
         }

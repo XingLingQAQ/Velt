@@ -30,10 +30,17 @@ fn history_hover_and_toast_hold_only_repaint_changed_pixels() -> windows_core::R
     assert!(ui.update_hover(100.0, 111.0));
     assert!(!ui.update_hover(101.0, 111.0));
     ui.nav_indicator_y = Some(ui.target_nav_indicator_y());
+    ui.set_motion_enabled(true);
     ui.show_toast("保持显示");
-    assert_eq!(ui.tick_animations(&state), (true, false));
-    ui.toast_hold_ticks = 0;
-    assert_eq!(ui.tick_animations(&state), (true, true));
+    let deadline = ui.toast_clock.deadline.unwrap();
+    assert_eq!(
+        ui.tick_animations_at(&state, deadline - std::time::Duration::from_secs(1)),
+        (true, false)
+    );
+    assert_eq!(
+        ui.tick_animations_at(&state, deadline + motion::TOAST_FADE / 2),
+        (true, true)
+    );
     Ok(())
 }
 
@@ -124,9 +131,8 @@ fn ordinary_toasts_do_not_discard_the_first_queued_alert() -> windows_core::Resu
     ui.show_toast("Refreshed");
     ui.queue_alert("Third".into());
     for expected in ["First", "Second", "Third"] {
-        ui.toast_hold_ticks = 0;
-        ui.toast_alpha = 0.0;
-        ui.tick_animations(&state);
+        let end = ui.toast_clock.deadline.unwrap() + motion::TOAST_FADE;
+        ui.tick_animations_at(&state, end);
         assert_eq!(ui.status_toast.as_deref(), Some(expected));
     }
     assert!(ui.pending_alerts.is_empty());
@@ -177,6 +183,57 @@ fn logoff_confirmation_expires_when_the_login_changes() -> windows_core::Result<
 }
 
 #[test]
+fn user_session_reads_distinguish_failure_and_do_not_rebuild_an_unchanged_list()
+-> windows_core::Result<()> {
+    let mut ui = VeltUi::new(96)?;
+    ui.set_active_tab(ActiveTab::Users);
+    assert!(ui.session_read_state == SessionReadState::Loading);
+    assert!(ui.set_sessions(Vec::new()));
+    assert!(ui.session_read_state == SessionReadState::Ready);
+    assert!(!ui.set_sessions(Vec::new()));
+
+    let session = UserSession {
+        session_id: 7,
+        username: "Alex".into(),
+        domain: "HOST".into(),
+        session_name: "Console".into(),
+        state: SessionState::Active,
+        logon_time: 100,
+    };
+    assert!(ui.set_sessions(vec![session.clone()]));
+    ui.expanded_sessions.insert(7);
+    ui.expanded_user_groups.insert((7, Arc::from("Example")));
+    ui.open_logoff_confirm(session.clone());
+    assert!(!ui.set_sessions(vec![session.clone()]));
+    let disconnected = UserSession {
+        state: SessionState::Disconnected,
+        ..session.clone()
+    };
+    assert!(ui.set_sessions(vec![disconnected]));
+    assert!(ui.expanded_sessions.contains(&7));
+    assert!(ui.delete_confirm.is_some());
+
+    let replacement = UserSession {
+        logon_time: 200,
+        ..session
+    };
+    assert!(ui.set_sessions(vec![replacement.clone()]));
+    assert!(ui.expanded_sessions.is_empty() && ui.expanded_user_groups.is_empty());
+    assert!(ui.delete_confirm.is_none());
+
+    ui.open_logoff_confirm(replacement.clone());
+    assert!(ui.set_session_read_failed());
+    assert!(ui.session_read_state == SessionReadState::Failed);
+    assert!(ui.sessions.is_empty() && ui.delete_confirm.is_none());
+    assert!(!ui.set_session_read_failed());
+    assert!(ui.set_sessions(vec![replacement]));
+    assert!(ui.session_read_state == SessionReadState::Ready);
+    ui.set_active_tab(ActiveTab::Processes);
+    assert!(ui.session_read_state == SessionReadState::Loading);
+    Ok(())
+}
+
+#[test]
 fn simultaneous_rule_alerts_are_displayed_in_order() -> windows_core::Result<()> {
     let mut ui = VeltUi::new(96)?;
     let state = AppState::new();
@@ -185,9 +242,8 @@ fn simultaneous_rule_alerts_are_displayed_in_order() -> windows_core::Result<()>
     ui.queue_alert("Third".into());
     assert_eq!(ui.status_toast.as_deref(), Some("First"));
     for expected in ["Second", "Third"] {
-        ui.toast_hold_ticks = 0;
-        ui.toast_alpha = 0.0;
-        ui.tick_animations(&state);
+        let end = ui.toast_clock.deadline.unwrap() + motion::TOAST_FADE;
+        ui.tick_animations_at(&state, end);
         assert_eq!(ui.status_toast.as_deref(), Some(expected));
     }
     assert!(ui.pending_alerts.is_empty());

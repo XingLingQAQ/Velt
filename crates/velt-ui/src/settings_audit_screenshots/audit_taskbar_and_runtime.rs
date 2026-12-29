@@ -150,7 +150,7 @@ fn render_taskbar_and_sidebar_audit_screenshots() -> Result<(), Box<dyn std::err
                 .CreateWicBitmapRenderTarget(&wic_bmp, &props)?;
             (wic_bmp, rt)
         };
-        ui.paint_offscreen(rt, px_w / 2, px_h / 2, &state)?;
+        ui.paint_offscreen_at_dpi(rt, px_w, px_h, dpi, &state)?;
         save_wic_bitmap_png(
             &wic,
             &wic_bmp,
@@ -164,6 +164,412 @@ fn render_taskbar_and_sidebar_audit_screenshots() -> Result<(), Box<dyn std::err
         "Rendered 4 taskbar & sidebar audit screenshots to {}",
         out_dir.display()
     );
+    Ok(())
+}
+
+#[cfg(any(feature = "theme-fluent", feature = "theme-neutral"))]
+#[test]
+#[ignore = "Manual native floating widget and taskbar previews in both color modes"]
+fn render_styled_widgets_audit() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::painter::{Painter, Rect};
+    use crate::pill::{
+        PillDisplayConfig, PillMetrics, TaskbarDisplayConfig, draw_floating_pill_widget,
+        pill_dimensions_for_theme,
+    };
+    use crate::themes::{Theme, ThemeId, ThemeMode};
+    use velt_core::i18n::{ResolvedLang, current_lang, set_current_lang};
+    use velt_core::{METRIC_ALL_MASK, MonitorMetrics, TaskbarLayoutMode};
+
+    // SAFETY: COM initialization is balanced by ComGuard on this thread.
+    let _com = ComGuard(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok());
+    // SAFETY: Standard WIC factory on the COM-initialized thread.
+    let wic: IWICImagingFactory =
+        unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? };
+    let out_dir = output_dir().with_file_name("audit_widgets");
+    std::fs::create_dir_all(&out_dir)?;
+    struct RestoreLanguage(ResolvedLang);
+    impl Drop for RestoreLanguage {
+        fn drop(&mut self) {
+            set_current_lang(self.0);
+        }
+    }
+    let _restore = RestoreLanguage(current_lang());
+    set_current_lang(ResolvedLang::EnUs);
+    let mut painter = Painter::new(144, 100)?;
+    painter.set_language(velt_core::i18n::ResolvedLang::EnUs);
+    let metrics = PillMetrics {
+        cpu_pct: Some(23.0),
+        mem_pct: 61.0,
+        mem_used_bytes: 19_500_000_000,
+        rx_bps: Some(1_278_274_300),
+        tx_bps: Some(241_664),
+        gpu_pct: Some(94.0),
+        npu_pct: Some(0.0),
+        disk_pct: Some(5.0),
+        temp_celsius: Some(82),
+        #[cfg(feature = "plus")]
+        power_watts: Some(128.0),
+        #[cfg(feature = "plus")]
+        fan_rpm: Some(3200),
+        #[cfg(feature = "plus")]
+        fan_percent: Some(82),
+        cpu_spark: [
+            9.0, 13.0, 22.0, 18.0, 29.0, 30.0, 16.0, 20.0, 25.0, 37.0, 27.0, 23.0, 11.0, 9.0, 12.0,
+            23.0,
+        ],
+    };
+    let accent =
+        crate::theme::AccentColor::from_u8(velt_core::VeltSettings::default().accent_color);
+    for (name, id) in [
+        #[cfg(feature = "theme-fluent")]
+        ("fluent", ThemeId::Fluent),
+        #[cfg(feature = "theme-neutral")]
+        ("neutral", ThemeId::Neutral),
+    ] {
+        for (suffix, mode) in [("light", ThemeMode::Light), ("dark", ThemeMode::Dark)] {
+            let theme = Theme::for_theme(id, mode, accent, None);
+            let cfgs = [
+                PillStyle::Compact,
+                PillStyle::Card,
+                PillStyle::Micro,
+                PillStyle::Ring,
+            ]
+            .map(|style| PillDisplayConfig {
+                style,
+                ..Default::default()
+            });
+            let sizes = cfgs.map(|c| pill_dimensions_for_theme(&theme, &c, true, true));
+            let max_w = sizes.iter().fold(0.0_f32, |w, s| w.max(s.0));
+            let h = sizes.iter().map(|s| s.1 + 18.0).sum::<f32>();
+            let px_w = ((max_w + 48.0) * 1.5).ceil() as u32;
+            let px_h = ((h + 30.0) * 1.5).ceil() as u32;
+            let props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 144.0,
+                dpiY: 144.0,
+                ..Default::default()
+            };
+            // SAFETY: WIC and Direct2D resources belong to this thread and remain alive during rendering.
+            let (bmp, rt) = unsafe {
+                let bmp = wic.CreateBitmap(
+                    px_w,
+                    px_h,
+                    &GUID_WICPixelFormat32bppPBGRA,
+                    WICBitmapCacheOnLoad,
+                )?;
+                let rt = painter
+                    .d2d_factory()
+                    .CreateWicBitmapRenderTarget(&bmp, &props)?;
+                (bmp, rt)
+            };
+            let desktop = crate::themes::rgb(if mode == ThemeMode::Dark {
+                0x242a31
+            } else {
+                0xeaf0f6
+            });
+            painter.begin_offscreen(rt, px_w, px_h, desktop)?;
+            let mut buf = String::with_capacity(96);
+            let mut y = 24.0;
+            for (cfg, (w, h)) in cfgs.iter().zip(sizes) {
+                let rect = Rect::new(24.0, y, w, h);
+                let mut clean = None;
+                draw_floating_pill_widget(
+                    &painter,
+                    &theme,
+                    rect,
+                    cfg,
+                    metrics,
+                    23.0,
+                    61.0,
+                    &mut buf,
+                    None,
+                    Some(&mut clean),
+                );
+                if let Some(clean) = clean {
+                    assert!(rect.contains(clean.x, clean.y));
+                    assert!(rect.contains(clean.x + clean.w - 0.5, clean.y + clean.h - 0.5));
+                }
+                y += h + 18.0;
+            }
+            painter.end_offscreen()?;
+            save_wic_bitmap_png(
+                &wic,
+                &bmp,
+                px_w,
+                px_h,
+                &out_dir.join(format!("{name}-floating-{suffix}.png")),
+            )?;
+
+            let taskbar = TaskbarDisplayConfig {
+                metrics: MonitorMetrics::from_bits(METRIC_ALL_MASK),
+                dark_taskbar: mode == ThemeMode::Dark,
+                font_scale_pct: 110,
+                ..Default::default()
+            };
+            render_taskbar_sheet_png(
+                &wic,
+                taskbar.dark_taskbar,
+                theme,
+                &[
+                    taskbar,
+                    TaskbarDisplayConfig {
+                        layout_mode: TaskbarLayoutMode::DualRow,
+                        ..taskbar
+                    },
+                    TaskbarDisplayConfig {
+                        layout_mode: TaskbarLayoutMode::SplitDual,
+                        ..taskbar
+                    },
+                    TaskbarDisplayConfig {
+                        vertical: true,
+                        metrics: MonitorMetrics::DEFAULT_TASKBAR,
+                        ..taskbar
+                    },
+                ],
+                metrics,
+                &out_dir.join(format!("{name}-taskbar-{suffix}.png")),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(all(
+    feature = "theme-paper",
+    feature = "theme-neutral",
+    feature = "theme-fluent"
+))]
+#[ignore = "Manual Direct2D widget timeline sheets at 150% DPI"]
+fn render_native_widget_motion_audit() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::painter::{FontStyle, Painter, Rect, TextAlign};
+    use crate::pill::{
+        PillDisplayConfig, PillFace, PillMetrics, PillTransition, TaskbarDisplayConfig,
+        TaskbarFace, TaskbarTransition, audit_floating_frame, audit_taskbar_frame,
+        taskbar_dimensions_for_theme,
+    };
+    use crate::themes::{Theme, ThemeId, ThemeMode};
+    use std::time::{Duration, Instant};
+    use velt_core::{METRIC_CPU, METRIC_DISK, METRIC_GPU, METRIC_MEM, METRIC_NET, MonitorMetrics};
+
+    // SAFETY: WIC and Direct2D targets are created and released on this COM-initialized thread.
+    let _com = ComGuard(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok());
+    let wic: IWICImagingFactory =
+        unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? };
+    let out = output_dir().with_file_name("widget_motion_audit");
+    std::fs::create_dir_all(&out)?;
+    let mut p = Painter::new(144, 110)?;
+    p.set_language(velt_core::i18n::ResolvedLang::EnUs);
+    let metrics = PillMetrics {
+        cpu_pct: Some(23.0),
+        mem_pct: 61.0,
+        mem_used_bytes: 19_500_000_000,
+        rx_bps: Some(18_400_300),
+        tx_bps: Some(241_664),
+        gpu_pct: Some(94.0),
+        npu_pct: None,
+        disk_pct: Some(5.0),
+        temp_celsius: None,
+        #[cfg(feature = "plus")]
+        power_watts: None,
+        #[cfg(feature = "plus")]
+        fan_rpm: None,
+        #[cfg(feature = "plus")]
+        fan_percent: None,
+        cpu_spark: [
+            9.0, 13.0, 22.0, 18.0, 29.0, 30.0, 16.0, 20.0, 25.0, 37.0, 27.0, 23.0, 11.0, 9.0, 12.0,
+            23.0,
+        ],
+    };
+    let cfg = TaskbarDisplayConfig {
+        metrics: MonitorMetrics::from_bits(
+            METRIC_CPU | METRIC_MEM | METRIC_NET | METRIC_GPU | METRIC_DISK,
+        ),
+        layout_mode: velt_core::TaskbarLayoutMode::DualRow,
+        font_scale_pct: 110,
+        ..Default::default()
+    };
+    let now = Instant::now();
+    let theme = |id, mode| Theme::for_theme(id, mode, Theme::light().accent_color, None);
+    let mut buf = String::with_capacity(96);
+    for (name, from, to, style_a, style_b, times) in [
+        (
+            "paper-to-winui",
+            theme(ThemeId::VeltPaper, ThemeMode::Light),
+            theme(ThemeId::Fluent, ThemeMode::Light),
+            PillStyle::Card,
+            PillStyle::Card,
+            [0, 140, 276, 548, 850, 910],
+        ),
+        (
+            "winui-to-neutral",
+            theme(ThemeId::Fluent, ThemeMode::Dark),
+            theme(ThemeId::Neutral, ThemeMode::Dark),
+            PillStyle::Card,
+            PillStyle::Card,
+            [0, 85, 260, 470, 645, 810],
+        ),
+        (
+            "neutral-to-paper",
+            theme(ThemeId::Neutral, ThemeMode::Light),
+            theme(ThemeId::VeltPaper, ThemeMode::Light),
+            PillStyle::Card,
+            PillStyle::Card,
+            [0, 140, 276, 548, 850, 910],
+        ),
+        (
+            "paper-micro-to-ring",
+            theme(ThemeId::VeltPaper, ThemeMode::Light),
+            theme(ThemeId::VeltPaper, ThemeMode::Light),
+            PillStyle::Micro,
+            PillStyle::Ring,
+            [0, 90, 250, 430, 535, 620],
+        ),
+        (
+            "paper-light-to-dark",
+            theme(ThemeId::VeltPaper, ThemeMode::Light),
+            theme(ThemeId::VeltPaper, ThemeMode::Dark),
+            PillStyle::Compact,
+            PillStyle::Compact,
+            [0, 30, 60, 90, 120, 160],
+        ),
+    ] {
+        let a = PillFace::new(
+            from,
+            PillDisplayConfig {
+                style: style_a,
+                ..Default::default()
+            },
+            true,
+            true,
+        );
+        let b = PillFace::new(
+            to,
+            PillDisplayConfig {
+                style: style_b,
+                ..Default::default()
+            },
+            true,
+            true,
+        );
+        let pill = PillTransition::new(a, b, None, now, Duration::ZERO);
+        let initial_task = TaskbarFace {
+            theme: from,
+            dark: from.mode == ThemeMode::Dark,
+        };
+        let final_task = TaskbarFace {
+            theme: to,
+            dark: to.mode == ThemeMode::Dark,
+        };
+        let task = (from.id != to.id
+            || initial_task.dark != final_task.dark
+            || from.accent_color != to.accent_color
+            || from.custom_accent_hex != to.custom_accent_hex)
+            .then(|| {
+                TaskbarTransition::new(
+                    initial_task,
+                    final_task,
+                    None,
+                    now + if from.id == to.id {
+                        Duration::ZERO
+                    } else {
+                        Duration::from_millis(60)
+                    },
+                )
+            });
+        let (w, h) = pill.canvas_size();
+        let task_w = [from, to]
+            .into_iter()
+            .map(|t| taskbar_dimensions_for_theme(&t, &cfg, true, true).0)
+            .fold(0.0_f32, f32::max)
+            .ceil();
+        let cell_w = w.max(task_w) + 126.0;
+        let cell_h = h.max(146.0) + 138.0;
+        let (px_w, px_h) = (
+            (cell_w * 3.0 * 1.5).ceil() as u32,
+            (cell_h * 2.0 * 1.5).ceil() as u32,
+        );
+        let props = D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 144.0,
+            dpiY: 144.0,
+            ..Default::default()
+        };
+        // SAFETY: bitmap and its render target stay on this COM thread through EndDraw.
+        let (bmp, rt) = unsafe {
+            let bmp = wic.CreateBitmap(
+                px_w,
+                px_h,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapCacheOnLoad,
+            )?;
+            let rt = p.d2d_factory().CreateWicBitmapRenderTarget(&bmp, &props)?;
+            (bmp, rt)
+        };
+        let dark = from.mode == ThemeMode::Dark;
+        let desktop = crate::themes::rgb(if dark { 0x252e38 } else { 0xe0ebf4 });
+        let ink = crate::themes::rgb(if dark { 0xf1f5f9 } else { 0x283c50 });
+        p.begin_offscreen(rt, px_w, px_h, desktop)?;
+        for (i, ms) in times.into_iter().enumerate() {
+            let x = i.rem_euclid(3) as f32 * cell_w + 14.0;
+            let y = (i / 3) as f32 * cell_h + 14.0;
+            let at = now + Duration::from_millis(ms);
+            p.draw_text(
+                &format!("{ms} ms"),
+                Rect::new(x + 1.0, y, 85.0, 22.0),
+                FontStyle::Small,
+                TextAlign::Left,
+                &ink,
+            );
+            let body = Rect::new(x + w.max(390.0) - w, y + h.max(146.0) - h + 26.0, w, h);
+            audit_floating_frame(&p, pill, at, body, metrics, &mut buf);
+            let top = y + h.max(146.0) + 36.0;
+            audit_taskbar_frame(
+                &p,
+                final_task,
+                task,
+                at,
+                Rect::new(x, top, task_w, 40.0),
+                &cfg,
+                metrics,
+                &mut buf,
+            );
+            audit_taskbar_frame(
+                &p,
+                final_task,
+                task,
+                at,
+                Rect::new(x, top + 49.0, 154.0, 28.0),
+                &cfg,
+                metrics,
+                &mut buf,
+            );
+            let vertical = TaskbarDisplayConfig {
+                vertical: true,
+                ..cfg
+            };
+            audit_taskbar_frame(
+                &p,
+                final_task,
+                task,
+                at,
+                Rect::new(x + cell_w - 101.0, y + 28.0, 70.0, 188.0),
+                &vertical,
+                metrics,
+                &mut buf,
+            );
+        }
+        p.end_offscreen()?;
+        save_wic_bitmap_png(&wic, &bmp, px_w, px_h, &out.join(format!("{name}.png")))?;
+    }
     Ok(())
 }
 

@@ -239,7 +239,9 @@ impl ProcessRow {
     }
 
     pub fn display_name(&self) -> (&str, Option<&str>) {
-        let primary = if !self.window_title.is_empty() {
+        let primary = if self.child_count > 1 {
+            self.group_display_name()
+        } else if !self.window_title.is_empty() {
             self.window_title.as_str()
         } else if let Some(role) = self.subprocess_role {
             role.label()
@@ -250,6 +252,17 @@ impl ProcessRow {
         };
         let secondary = (!primary.eq_ignore_ascii_case(&self.name)).then_some(self.name.as_str());
         (primary, secondary)
+    }
+
+    /// Group summaries describe the executable, not the representative child's role.
+    pub fn group_display_name(&self) -> &str {
+        if !self.webview_host_name.is_empty() {
+            &self.webview_host_name
+        } else if !self.desc.is_empty() {
+            &self.desc
+        } else {
+            &self.name
+        }
     }
 
     pub fn is_webview_attributed(&self, is_group_child: bool) -> bool {
@@ -318,7 +331,12 @@ pub struct UserSessionRow {
     pub state: SessionState,
     pub cpu_percent: f32,
     pub memory_bytes: u64,
+    pub disk_bytes_per_sec: u64,
+    pub net_bytes_per_sec: u64,
+    pub gpu_percent: f32,
     pub process_count: u32,
+    /// No process in this nonempty session has a comparable rate sample yet.
+    pub all_rates_pending: bool,
 }
 
 impl From<&ProcessSample> for ProcessRow {
@@ -1936,37 +1954,67 @@ impl AppState {
 
     pub fn aggregate_user_sessions(&self, sessions: &[UserSession]) -> Vec<UserSessionRow> {
         let query = velt_core::to_lowercase_unicode(self.search_query.trim());
-        let mut per_session: HashMap<u32, (f32, u64, u32)> = HashMap::new();
+        let session_id_query = query.strip_prefix('#').map(str::parse::<u32>);
+        #[derive(Default)]
+        struct SessionTotals {
+            cpu: f32,
+            mem: u64,
+            disk: u64,
+            net: u64,
+            gpu: f32,
+            count: u32,
+            sampled_count: u32,
+        }
+        let mut per_session: HashMap<u32, SessionTotals> = HashMap::new();
         if let Some(snapshot) = &self.latest {
+            let pending: HashSet<_> = snapshot.summary.pid_rates_pending.iter().copied().collect();
             for p in &snapshot.processes {
-                let entry = per_session.entry(p.session_id).or_insert((0.0, 0, 0));
-                entry.0 += p.cpu_percent;
-                entry.1 = entry.1.saturating_add(p.private_working_set);
-                entry.2 = entry.2.saturating_add(1);
+                let totals = per_session.entry(p.session_id).or_default();
+                totals.cpu += p.cpu_percent;
+                totals.mem = totals.mem.saturating_add(p.private_working_set);
+                totals.disk = totals.disk.saturating_add(p.disk_bytes_per_sec);
+                totals.net = totals.net.saturating_add(p.net_bps);
+                totals.gpu += p.gpu_percent;
+                totals.count = totals.count.saturating_add(1);
+                if !pending.contains(&velt_core::ProcessKey::from(p)) {
+                    totals.sampled_count += 1;
+                }
             }
         }
         sessions
             .iter()
             .filter(|s| {
+                if let Some(id) = &session_id_query {
+                    return id.as_ref().ok() == Some(&s.session_id);
+                }
                 query.is_empty()
                     || velt_core::to_lowercase_unicode(&s.username).contains(&query)
+                    || velt_core::to_lowercase_unicode(&s.domain).contains(&query)
+                    || (!s.domain.is_empty()
+                        && query.contains('\\')
+                        && velt_core::to_lowercase_unicode(&format!(
+                            "{}\\{}",
+                            s.domain, s.username
+                        ))
+                        .contains(&query))
                     || velt_core::to_lowercase_unicode(&s.session_name).contains(&query)
                     || s.session_id.to_string().contains(&query)
             })
             .map(|s| {
-                let (cpu_percent, memory_bytes, process_count) = per_session
-                    .get(&s.session_id)
-                    .copied()
-                    .unwrap_or((0.0, 0, 0));
+                let totals = per_session.get(&s.session_id);
                 UserSessionRow {
                     session_id: s.session_id,
                     username: s.username.clone(),
                     domain: s.domain.clone(),
                     session_name: s.session_name.clone(),
                     state: s.state,
-                    cpu_percent,
-                    memory_bytes,
-                    process_count,
+                    cpu_percent: totals.map_or(0.0, |s| s.cpu),
+                    memory_bytes: totals.map_or(0, |s| s.mem),
+                    disk_bytes_per_sec: totals.map_or(0, |s| s.disk),
+                    net_bytes_per_sec: totals.map_or(0, |s| s.net),
+                    gpu_percent: totals.map_or(0.0, |s| s.gpu),
+                    process_count: totals.map_or(0, |s| s.count),
+                    all_rates_pending: totals.is_some_and(|s| s.sampled_count == 0),
                 }
             })
             .collect()
@@ -2386,50 +2434,99 @@ pub enum PortDisplayItem {
     Port(usize),
 }
 
-/// Shared by the port list, count, and CSV export.
+/// Whether the binding covers all local interfaces of its address family.
+/// This does not indicate whether a firewall permits remote access.
+pub fn is_wildcard_port_address(addr: &str) -> bool {
+    matches!(addr, "0.0.0.0" | "::" | "*")
+}
+
+/// Shared by the port list, count, and CSV export. Paper retains separate
+/// filters for IPv4 and IPv6.
 pub fn filter_port_indices(
     ports: &[ListeningPort],
     query: &str,
     proto_filter: PortProtoFilter,
     state_filter: PortStateFilter,
 ) -> Vec<usize> {
-    let raw = velt_core::to_lowercase_unicode(query.trim());
-    let mut matched_indices = Vec::new();
-    for (idx, p) in ports.iter().enumerate() {
-        if !proto_filter.matches(p) || !state_filter.matches(p) {
-            continue;
-        }
-        let matches_query = if raw.is_empty() {
-            true
-        } else if let Some(rest) = raw.strip_prefix(':') {
-            rest.is_empty()
-                || match rest.parse::<u16>() {
-                    Ok(port) => p.local_port == port,
-                    Err(_) => p.local_port.to_string().starts_with(rest),
-                }
+    let mut matched = Vec::new();
+    filter_port_indices_into(
+        ports,
+        query,
+        state_filter,
+        |p| proto_filter.matches(p),
+        &mut matched,
+    );
+    matched
+}
+
+/// Reuses the caller's buffer. The predicate adds the view's binding and
+/// protocol filters without changing what a text query means.
+pub fn filter_port_indices_into(
+    ports: &[ListeningPort],
+    query: &str,
+    state_filter: PortStateFilter,
+    include: impl Fn(&ListeningPort) -> bool,
+    matched: &mut Vec<usize>,
+) {
+    fn contains_folded(haystack: &str, folded: &str) -> bool {
+        if haystack.is_ascii() && folded.is_ascii() {
+            haystack
+                .as_bytes()
+                .windows(folded.len())
+                .any(|part| part.eq_ignore_ascii_case(folded.as_bytes()))
         } else {
-            let is_v6 = p.local_addr.contains(':');
-            let proto = match (p.protocol, is_v6) {
+            velt_core::to_lowercase_unicode(haystack).contains(folded)
+        }
+    }
+
+    fn decimal(mut value: u32, buf: &mut [u8; 10]) -> &str {
+        let mut start = buf.len();
+        loop {
+            start -= 1;
+            buf[start] = b'0' + (value % 10) as u8;
+            value /= 10;
+            if value == 0 {
+                break;
+            }
+        }
+        std::str::from_utf8(&buf[start..]).expect("decimal digits are UTF-8")
+    }
+
+    let query = query.trim();
+    let folded = (!query.is_ascii()).then(|| velt_core::to_lowercase_unicode(query));
+    let query = folded.as_deref().unwrap_or(query);
+    let port_query = query.strip_prefix(':');
+    let exact_port = port_query.and_then(|part| part.parse::<u16>().ok());
+    let mut port_buf = [0; 10];
+    let mut pid_buf = [0; 10];
+    matched.clear();
+    matched.extend(ports.iter().enumerate().filter_map(|(idx, p)| {
+        if !state_filter.matches(p) || !include(p) {
+            return None;
+        }
+        let matches_query = if query.is_empty() {
+            true
+        } else if let Some(port) = exact_port {
+            p.local_port == port
+        } else if let Some(prefix) = port_query {
+            decimal(p.local_port.into(), &mut port_buf).starts_with(prefix)
+        } else {
+            let proto = match (p.protocol, p.local_addr.contains(':')) {
                 (PortProtocol::Tcp, false) => "tcp",
                 (PortProtocol::Tcp, true) => "tcpv6",
                 (PortProtocol::Udp, false) => "udp",
                 (PortProtocol::Udp, true) => "udpv6",
             };
-            p.local_port.to_string().contains(&raw)
-                || proto.contains(&raw)
-                || velt_core::to_lowercase_unicode(&p.process_name).contains(&raw)
-                || velt_core::to_lowercase_unicode(&p.local_addr).contains(&raw)
-                || p.pid.to_string().contains(&raw)
-                || velt_core::to_lowercase_unicode(p.state).contains(&raw)
+            decimal(p.local_port.into(), &mut port_buf).contains(query)
+                || contains_folded(proto, query)
+                || contains_folded(&p.process_name, query)
+                || contains_folded(&p.local_addr, query)
+                || decimal(p.pid, &mut pid_buf).contains(query)
+                || contains_folded(p.state, query)
         };
-        if matches_query {
-            matched_indices.push(idx);
-        }
-    }
-
-    matched_indices
+        matches_query.then_some(idx)
+    }));
 }
-
 /// Filters `ports` by query, protocol, and state, optionally grouping by application name.
 /// When `query` is non-empty in grouped mode, matching groups are automatically expanded.
 pub fn build_port_display_items(

@@ -2,6 +2,35 @@
 //! painting callbacks), extracted from `main.rs`.
 
 use super::*;
+
+const USER_SESSION_REFRESH: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn session_action_id(action: &UiAction) -> Option<u32> {
+    match *action {
+        UiAction::DisconnectSession(id) | UiAction::ConfirmLogoffSession(id) => Some(id),
+        _ => None,
+    }
+}
+
+impl PressedAction {
+    fn still_targets(&self, ui: &VeltUi, process: Option<(u32, i64)>, x: f32, y: f32) -> bool {
+        self.page == ui.page_generation
+            && self.process == process
+            && ui.hit_test(x, y) == self.action
+            && self.matches_session(&ui.sessions)
+    }
+
+    fn matches_session(&self, sessions: &[velt_core::UserSession]) -> bool {
+        session_action_id(&self.action).is_none_or(|id| {
+            self.session.as_ref().is_some_and(|pressed| {
+                sessions
+                    .iter()
+                    .any(|current| current.session_id == id && pressed.same_login(current))
+            })
+        })
+    }
+}
+
 impl WindowHandler for VeltApp {
     fn on_create(&mut self, hwnd: HWND, dpi: u32) {
         self.hwnd = Some(hwnd);
@@ -261,6 +290,8 @@ impl WindowHandler for VeltApp {
         } else {
             (Vec::new(), false)
         };
+        #[cfg(feature = "plus")]
+        actions::plus::request_visible_driver_digest(self);
         if needs_anim {
             self.ensure_animating(hwnd);
         }
@@ -355,6 +386,9 @@ impl WindowHandler for VeltApp {
         }
         let dirty = self.ui.as_mut().is_some_and(|ui| ui.update_hover(x, y));
         if dirty {
+            if self.ui.as_ref().is_some_and(VeltUi::title_tooltip_pending) {
+                self.ensure_animating(hwnd);
+            }
             invalidate(hwnd);
         }
     }
@@ -391,21 +425,27 @@ impl WindowHandler for VeltApp {
             invalidate(hwnd);
             return;
         }
-        if let Some((action, selection)) = pressed
-            && selection == self.state.selected_process
+        if let Some(pressed) = pressed
             && self
                 .ui
                 .as_ref()
-                .is_some_and(|ui| ui.hit_test(x, y) == action)
+                .is_some_and(|ui| pressed.still_targets(ui, self.state.selected_process, x, y))
         {
             if let Some(ui) = &mut self.ui {
                 ui.close_context_menu();
             }
-            actions::dispatch(self, hwnd, &action);
+            actions::dispatch(self, hwnd, &pressed.action);
             self.sync_caret_timer(hwnd, false);
             self.ensure_animating(hwnd);
         }
         invalidate(hwnd);
+    }
+
+    fn on_mouse_leave(&mut self, hwnd: HWND) {
+        if let Some(ui) = &mut self.ui {
+            ui.pointer_left();
+            invalidate(hwnd);
+        }
     }
 
     fn on_capture_lost(&mut self, hwnd: HWND) {
@@ -441,16 +481,6 @@ impl WindowHandler for VeltApp {
     }
 
     fn on_system_theme_changed(&mut self, hwnd: HWND) {
-        if let Some(dark) = query_system_taskbar_dark_mode() {
-            let th = {
-                let mut st = self.pill_shared.borrow_mut();
-                st.taskbar_dark = dark;
-                st.taskbar_hwnd
-            };
-            if let Some(t) = th {
-                invalidate(t);
-            }
-        }
         Theme::refresh_system_colors();
         self.sync_theme(hwnd);
     }
@@ -518,33 +548,50 @@ impl WindowHandler for VeltApp {
 
         // A press is not consent. Re-hit-test on release against the original
         // target, and drop the pending action on focus or capture loss.
-        if matches!(
-            action,
-            UiAction::EndSelected
-                | UiAction::EndTreeSelected
-                | UiAction::EndProcessPid(..)
-                | UiAction::KillProcessTreePid(..)
-                | UiAction::KillPortPid(..)
-                | UiAction::ConfirmEndProcess(_)
-                | UiAction::ConfirmDeleteService(_)
-                | UiAction::ConfirmDeleteStartup(_)
-                | UiAction::ConfirmLogoffSession(_)
-                | UiAction::ConfirmRestartExplorer
-                | UiAction::CloseModalExit
-                | UiAction::DisconnectSession(_)
-                | UiAction::ToggleSuspendPid(..)
-                | UiAction::ToggleSuspendSelected
-                | UiAction::SuspendThread(_)
-                | UiAction::ResumeThread(_)
-                | UiAction::DeleteRule(_)
-                | UiAction::RemoveWatchProgram(_)
-                | UiAction::RestartService(_)
-                | UiAction::ToggleStartup(_)
-                | UiAction::SubmitRunModal
-                | UiAction::RequestElevation
-                | UiAction::SetDefaultRunAsAdmin(_)
-        ) {
-            self.pressed_action = Some((action, self.state.selected_process));
+        #[cfg(feature = "theme-neutral")]
+        let batch_confirm = matches!(action, UiAction::ConfirmNeutralBatchEnd(_));
+        #[cfg(not(feature = "theme-neutral"))]
+        let batch_confirm = false;
+        if batch_confirm
+            || matches!(
+                action,
+                UiAction::EndSelected
+                    | UiAction::EndTreeSelected
+                    | UiAction::NeutralBatchEnd
+                    | UiAction::EndProcessPid(..)
+                    | UiAction::KillProcessTreePid(..)
+                    | UiAction::KillPortPid(..)
+                    | UiAction::ConfirmEndProcess(_)
+                    | UiAction::ConfirmDeleteService(_)
+                    | UiAction::ConfirmDeleteStartup(_)
+                    | UiAction::ConfirmLogoffSession(_)
+                    | UiAction::ConfirmRestartExplorer
+                    | UiAction::CloseModalExit
+                    | UiAction::DisconnectSession(_)
+                    | UiAction::ToggleSuspendPid(..)
+                    | UiAction::ToggleSuspendSelected
+                    | UiAction::SuspendThread(_)
+                    | UiAction::ResumeThread(_)
+                    | UiAction::DeleteRule(_)
+                    | UiAction::RemoveWatchProgram(_)
+                    | UiAction::RestartService(_)
+                    | UiAction::ToggleStartup(_)
+                    | UiAction::SubmitRunModal
+                    | UiAction::RequestElevation
+                    | UiAction::SetDefaultRunAsAdmin(_)
+            )
+        {
+            if let Some(ui) = &self.ui {
+                let session = session_action_id(&action)
+                    .and_then(|id| ui.sessions.iter().find(|s| s.session_id == id))
+                    .cloned();
+                self.pressed_action = Some(PressedAction {
+                    action,
+                    process: self.state.selected_process,
+                    page: ui.page_generation,
+                    session,
+                });
+            }
             set_capture(hwnd);
             invalidate(hwnd);
             return;
@@ -557,6 +604,11 @@ impl WindowHandler for VeltApp {
                 ui.close_context_menu();
             }
             invalidate(hwnd);
+            return;
+        }
+
+        if action == UiAction::OpenUserSessionMenu {
+            self.on_mouse_right_up(hwnd, x, y);
             return;
         }
 
@@ -689,10 +741,16 @@ impl WindowHandler for VeltApp {
                     .and_then(|s| s.processes.iter().find(|p| p.pid == pid))
                     .map(|p| p.group_key())
                 {
+                    if let Some(ui) = &mut self.ui {
+                        ui.trigger_proc_group_expand(pid);
+                    }
                     self.state.toggle_group_expanded(&group_key);
                 }
             }
             DoubleClickAction::ToggleTreeNode(pid) => {
+                if let Some(ui) = &mut self.ui {
+                    ui.trigger_proc_group_expand(pid);
+                }
                 self.state.toggle_tree_node(pid);
             }
             DoubleClickAction::OpenProInspector(pid) => actions::open_pro_inspector(self, pid),
@@ -1159,7 +1217,40 @@ impl WindowHandler for VeltApp {
         }
 
         if ctrl && (vk == b'F' as u16) {
+            #[cfg(feature = "plus")]
+            if let Some(ui) = &mut self.ui
+                && ui.active_tab == ActiveTab::Kernel
+                && ui.plus.kernel_tab == velt_ui::PlusKernelTab::Drivers
+            {
+                ui.close_context_menu();
+                ui.close_kernel_driver_detail();
+                ui.set_focused_input(FocusedInput::PlusDriverSearch);
+                ui.select_all_focused_text(&self.state.search_query);
+                self.sync_caret_timer(hwnd, true);
+                invalidate(hwnd);
+                return;
+            }
             if let Some(ui) = &mut self.ui {
+                if ui.uses_left_nav() {
+                    let input = match ui.active_tab {
+                        ActiveTab::Processes | ActiveTab::Users | ActiveTab::Services => {
+                            FocusedInput::Search
+                        }
+                        ActiveTab::Hunter if ui.hunter_mode == HunterMode::Port => {
+                            FocusedInput::HunterPort
+                        }
+                        ActiveTab::Hunter => FocusedInput::HunterFile,
+                        ActiveTab::Settings => FocusedInput::SettingsSearch,
+                        _ if ui.is_fluent() && !ui.is_neutral() => FocusedInput::Search,
+                        _ => return,
+                    };
+                    ui.close_context_menu();
+                    ui.set_focused_input(input);
+                    ui.select_all_focused_text(&self.state.search_query);
+                    self.sync_caret_timer(hwnd, true);
+                    invalidate(hwnd);
+                    return;
+                }
                 ui.close_context_menu();
                 if ui.perf_compact() {
                     ui.set_perf_compact(false);
@@ -1173,6 +1264,12 @@ impl WindowHandler for VeltApp {
         }
 
         // Overlays above consume Esc before the drawer, compact view, and text inputs.
+        #[cfg(feature = "plus")]
+        if vk == 0x1B && self.ui.as_mut().is_some_and(VeltUi::escape_kernel_page) {
+            self.sync_caret_timer(hwnd, false);
+            invalidate(hwnd);
+            return;
+        }
         if vk == 0x1B {
             let mut handled = false;
             if let Some(ui) = &mut self.ui {
@@ -1233,6 +1330,9 @@ impl WindowHandler for VeltApp {
                     handled = true;
                 } else if ui.any_input_focused() {
                     ui.clear_text_focus();
+                    handled = true;
+                } else if ui.has_error_toast() {
+                    ui.dismiss_error_toast();
                     handled = true;
                 }
             }
@@ -1352,6 +1452,15 @@ impl WindowHandler for VeltApp {
             .is_some_and(|u| u.is_input_focused(FocusedInput::Search));
         if search_focused {
             if vk == 0x0D {
+                if let Some(ui) = &mut self.ui
+                    && ui.active_tab == ActiveTab::Users
+                {
+                    // This is a list filter; account paths are not file commands.
+                    ui.clear_text_focus();
+                    self.sync_caret_timer(hwnd, false);
+                    invalidate(hwnd);
+                    return;
+                }
                 let query = self.state.search_query.trim().to_owned();
                 if query.starts_with(':') {
                     let matches = self.state.matching_process_instances();
@@ -1448,6 +1557,9 @@ impl WindowHandler for VeltApp {
                             .find(|i| i.focus_key(self.state.mode) == Some(identity))
                             && item.has_children
                         {
+                            if let Some(ui) = &mut self.ui {
+                                ui.trigger_proc_group_expand(pid);
+                            }
                             if self.state.mode == ViewMode::Pro && self.state.tree_view {
                                 self.state.toggle_tree_node(pid);
                             } else {
@@ -1553,48 +1665,65 @@ impl WindowHandler for VeltApp {
             .ui
             .as_mut()
             .map_or((false, false), |ui| ui.tick_animations(&self.state));
-        let (widget_active, widget_finished) = {
+        let now = std::time::Instant::now();
+        // SAFETY: visibility is queried on the live main window on the UI thread.
+        let main_visible = unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() };
+        let (keep, pill, pill_done, taskbar, taskbar_done) = {
             let mut st = self.pill_shared.borrow_mut();
-            match st.theme_transition {
-                Some(tr) if tr.is_active() => (true, false),
-                Some(_) => {
-                    st.theme_transition = None;
-                    (false, true)
+            if !main_visible {
+                if let Some(tr) = &mut st.pill_transition {
+                    tr.start_without_curtain(now);
                 }
-                None => (false, false),
+                if let Some(tr) = &mut st.taskbar_transition {
+                    tr.start_without_curtain(now);
+                }
             }
+            let pill_done = st.pill_transition.is_some_and(|t| !t.is_active(now));
+            let taskbar_done = st.taskbar_transition.is_some_and(|t| !t.is_active(now));
+            if pill_done {
+                st.pill_transition = None;
+            }
+            if taskbar_done {
+                st.taskbar_transition = None;
+                st.taskbar_frame = None;
+            }
+            let pill = (pill_done || st.pill_transition.is_some_and(|t| t.is_running(now)))
+                .then_some(st.pill_hwnd)
+                .flatten();
+            let taskbar = st
+                .taskbar_transition
+                .is_some_and(|t| t.is_running(now))
+                .then_some(st.taskbar_hwnd)
+                .flatten();
+            (
+                st.pill_transition.is_some() || st.taskbar_transition.is_some(),
+                pill,
+                pill_done,
+                taskbar,
+                taskbar_done,
+            )
         };
-        let keep_going = ui_keep || widget_active;
-        if !keep_going {
+        if !ui_keep && !keep {
             self.animating = false;
             set_animation_timer(hwnd, false);
         }
-        if dirty || widget_active || widget_finished {
-            if dirty || widget_active {
-                invalidate(hwnd);
+        if dirty && main_visible {
+            invalidate(hwnd);
+        }
+        if let Some(p) = pill {
+            if pill_done {
+                layout_floating_pill(&self.pill_shared, p, now);
+            } else {
+                advance_floating_pill_frame(&self.pill_shared, p, now);
             }
-            let (ph, th) = {
-                let st = self.pill_shared.borrow();
-                (
-                    st.settings
-                        .floating_pill_enabled
-                        .then_some(st.pill_hwnd)
-                        .flatten(),
-                    st.settings
-                        .taskbar_display_enabled
-                        .then_some(st.taskbar_hwnd)
-                        .flatten(),
-                )
-            };
-            if let Some(p) = ph {
-                invalidate(p);
-            }
-            if let Some(t) = th {
-                invalidate(t);
-            }
+            invalidate(p);
+        }
+        if taskbar_done {
+            sync_taskbar_display_layout(&self.pill_shared);
+        } else if let Some(t) = taskbar {
+            invalidate(t);
         }
     }
-
     fn on_caret_timer(&mut self, hwnd: HWND) {
         let keep = self.ui.as_mut().is_some_and(|ui| ui.toggle_caret());
         if !keep {
@@ -1658,6 +1787,9 @@ impl WindowHandler for VeltApp {
             self.refresh_tab_data();
         }
         if let Some(pending) = self.locker_worker.as_ref().and_then(QueryWorker::take) {
+            if let Some(ui) = &mut self.ui {
+                dirty |= std::mem::take(&mut ui.hunter_query_pending);
+            }
             if let Some(ui) = &mut self.ui
                 && ui.active_tab == ActiveTab::Hunter
                 && ui.hunter_mode == HunterMode::File
@@ -1717,17 +1849,6 @@ impl WindowHandler for VeltApp {
                 velt_core::i18n::strings().app.copied_file_sha256,
             );
         }
-        if let Some(ui) = &mut self.ui
-            && std::mem::take(&mut self.pill_shared.borrow_mut().settings_save_failed)
-        {
-            ui.queue_alert(
-                velt_core::i18n::strings()
-                    .app
-                    .settings_save_failed_session_only
-                    .to_owned(),
-            );
-            dirty = true;
-        }
         if let Some(ui) = &mut self.ui {
             let mut results = std::mem::take(
                 &mut self
@@ -1738,19 +1859,30 @@ impl WindowHandler for VeltApp {
             );
             let n = results.len();
             let s = velt_core::i18n::strings();
-            while let Some(mut msg) = results.pop_front() {
+            while let Some((tone, mut msg)) = results.pop_front() {
                 if n > 1 && results.is_empty() {
                     msg.push_str(&format!(
                         "{}{n}{}",
                         s.app.alert_batch_prefix, s.app.alert_batch_suffix
                     ));
                 }
-                ui.show_toast(msg);
+                ui.show_toast_with_tone(tone, msg);
             }
             if n > 0 {
                 dirty = true;
                 self.ensure_animating(hwnd);
             }
+        }
+        if let Some(ui) = &mut self.ui
+            && std::mem::take(&mut self.pill_shared.borrow_mut().settings_save_failed)
+        {
+            ui.queue_error_alert(
+                velt_core::i18n::strings()
+                    .app
+                    .settings_save_failed_session_only
+                    .to_owned(),
+            );
+            dirty = true;
         }
         let copy_path = self.copy_path_worker.as_ref().and_then(QueryWorker::take);
         if let Some((ticket, path)) = copy_path {
@@ -1880,21 +2012,42 @@ impl WindowHandler for VeltApp {
             && let Some(ui) = &mut self.ui
             && page == ui.page_generation
         {
-            dirty = true;
             match result {
                 Ok(TabData::Startup(items)) if ui.active_tab == ActiveTab::Startup => {
-                    ui.set_startups(items)
+                    ui.set_startups(items);
+                    dirty = true;
                 }
                 Ok(TabData::Users(items)) if ui.active_tab == ActiveTab::Users => {
-                    ui.set_sessions(items)
+                    self.tab_poll_due =
+                        Some((page, std::time::Instant::now() + USER_SESSION_REFRESH));
+                    dirty |= ui.set_sessions(items);
+                }
+                Err(_) if ui.active_tab == ActiveTab::Users => {
+                    self.tab_poll_due =
+                        Some((page, std::time::Instant::now() + USER_SESSION_REFRESH));
+                    dirty |= ui.set_session_read_failed();
                 }
                 Ok(TabData::Services(items)) if ui.active_tab == ActiveTab::Services => {
-                    ui.set_services(items)
+                    use velt_core::ServiceStatus::{StartPending, StopPending};
+                    self.tab_poll_due = items
+                        .iter()
+                        .any(|s| matches!(s.status, StartPending | StopPending))
+                        .then(|| {
+                            (
+                                page,
+                                std::time::Instant::now() + std::time::Duration::from_secs(2),
+                            )
+                        });
+                    ui.set_services(items);
+                    dirty = true;
                 }
-                Err(e) => ui.show_toast(actions::fmt_err(
-                    velt_core::i18n::strings().errors.read_page_failed,
-                    &e,
-                )),
+                Err(e) => {
+                    ui.show_toast(actions::fmt_err(
+                        velt_core::i18n::strings().errors.read_page_failed,
+                        &e,
+                    ));
+                    dirty = true;
+                }
                 _ => {}
             }
         }
@@ -1911,7 +2064,7 @@ impl WindowHandler for VeltApp {
                     && let Some(ui) = &mut self.ui
                 {
                     shared.settings_save_failed = false;
-                    ui.queue_alert(
+                    ui.queue_error_alert(
                         velt_core::i18n::strings()
                             .app
                             .settings_save_failed_retry_hint
@@ -2228,18 +2381,27 @@ impl WindowHandler for VeltApp {
             }
             dirty = true;
         }
-        // SAFETY: visibility queries only inspect the live main window.
-        if dirty && unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() } {
-            self.ensure_animating(hwnd);
-            invalidate(hwnd);
+        if (dirty || self.tab_poll_due.is_some())
+            // SAFETY: visibility queries only inspect the live main window.
+            && unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
+        {
+            self.poll_tab_data(std::time::Instant::now(), true);
+            if dirty {
+                self.ensure_animating(hwnd);
+                invalidate(hwnd);
+            }
         }
     }
 
     fn on_hidden_to_tray(&mut self) {
-        self.animating = false;
         self.caret_timer_on = false;
+        let moving = {
+            let st = self.pill_shared.borrow();
+            st.pill_transition.is_some() || st.taskbar_transition.is_some()
+        };
+        self.animating = moving;
         if let Some(hwnd) = self.hwnd {
-            set_animation_timer(hwnd, false);
+            set_animation_timer(hwnd, moving);
             set_caret_timer(hwnd, false);
         }
         if let Some(tx) = &self.maintenance {
@@ -2258,6 +2420,11 @@ impl WindowHandler for VeltApp {
     }
 
     fn on_shown_from_tray(&mut self, hwnd: HWND) {
+        // The restore notification is deferred and can arrive after another minimize.
+        // SAFETY: only queries the live main window.
+        self.poll_tab_data(std::time::Instant::now(), unsafe {
+            IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool()
+        });
         self.sync_history_subscription();
         if let Some(pending_tag) = self.pending_update_popup_tag.clone()
             && let Some(ui) = &mut self.ui
@@ -2581,6 +2748,45 @@ impl WindowHandler for VeltApp {
                 }
             }
             TrayMenuCmd::ToggleMainWindow | TrayMenuCmd::Exit => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+    use velt_core::{SessionState, UserSession};
+
+    #[test]
+    fn a_session_action_pressed_before_a_new_login_cannot_target_it() {
+        let session = UserSession {
+            session_id: 7,
+            username: "Alex".into(),
+            domain: "HOST".into(),
+            session_name: "Console".into(),
+            state: SessionState::Active,
+            logon_time: 100,
+        };
+        for action in [
+            UiAction::DisconnectSession(7),
+            UiAction::ConfirmLogoffSession(7),
+        ] {
+            let pressed = PressedAction {
+                action,
+                process: None,
+                page: 1,
+                session: Some(session.clone()),
+            };
+            assert!(pressed.matches_session(std::slice::from_ref(&session)));
+            assert!(!pressed.matches_session(&[]));
+            assert!(!pressed.matches_session(&[UserSession {
+                logon_time: 200,
+                ..session.clone()
+            }]));
+            assert!(!pressed.matches_session(&[UserSession {
+                username: "Other".into(),
+                ..session.clone()
+            }]));
         }
     }
 }

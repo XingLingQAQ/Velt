@@ -30,9 +30,6 @@ fn start_type_label(t: ServiceStartType) -> &'static str {
 }
 
 pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
-    let hit_start = ui.hit_regions.len();
-    let dbl_start = ui.dbl_regions.len();
-    let rclick_start = ui.rclick_regions.len();
     let t = ui.theme;
     // Cache one Arc<str> per service row (allocation only when the list changes).
     if ui.service_name_keys.len() != ui.services.len() {
@@ -69,7 +66,7 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
             matches!(
                 s.status,
                 ServiceStatus::StartPending | ServiceStatus::StopPending
-            ),
+            ) || ui.service_start_pending(&s.name),
             s.status == ServiceStatus::Running,
             s.status == ServiceStatus::Stopped,
         )
@@ -89,13 +86,26 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
     let w_export = button_width(ui, export_l, Some(Icon::Download), false);
     let gap = 4.0;
     let right = area.x + area.w - 24.0;
-    let by = area.y + 16.0;
+    let title = tr("服务", "Services");
+    let mut content_y = kit::page_header(ui, area, title, None, 32.0);
+    let title_style = if kit::is_neutral(ui) {
+        kit::NTITLE
+    } else {
+        kit::TITLE
+    };
+    let title_end = area.x + 24.0 + ui.painter.measure_text_width(title, title_style);
+    let actions_w = w_start + w_stop + w_restart + w_export + 2.0 * gap + 8.0;
+    let by = if right - actions_w < title_end + 12.0 {
+        content_y += 42.0;
+        content_y - 42.0
+    } else {
+        area.y + 16.0
+    };
     let restart_r = Rect::new(right - w_restart, by, w_restart, 32.0);
     let stop_r = Rect::new(restart_r.x - gap - w_stop, by, w_stop, 32.0);
     let start_r = Rect::new(stop_r.x - gap - w_start, by, w_start, 32.0);
     let export_r = Rect::new(start_r.x - 8.0 - w_export, by, w_export, 32.0);
 
-    let content_y = kit::page_header(ui, area, tr("服务", "Services"), None, 32.0);
     kit::button(
         ui,
         export_r,
@@ -109,7 +119,7 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
 
     let start_action = picked_key
         .as_ref()
-        .map_or(UiAction::None, |k| UiAction::ToggleService(k.clone()));
+        .map_or(UiAction::None, |k| UiAction::StartService(k.clone()));
     let stop_action = picked_key
         .as_ref()
         .map_or(UiAction::None, |k| UiAction::ToggleService(k.clone()));
@@ -123,7 +133,7 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
         Some(Icon::Play),
         kit::ButtonTone::Subtle,
         false,
-        has_picked && !busy && !is_running,
+        has_picked && !busy && is_stopped,
         start_action,
     );
     kit::button(
@@ -133,7 +143,7 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
         Some(Icon::Stop),
         kit::ButtonTone::Subtle,
         false,
-        has_picked && !busy && !is_stopped,
+        has_picked && !busy && is_running,
         stop_action,
     );
     kit::button(
@@ -156,37 +166,32 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
         (tr("已停止", "Stopped"), Some(stopped as u32)),
         (tr("需留意", "Needs attention"), Some(missed as u32)),
     ];
-    kit::selector_tabs(ui, area.x + 20.0, bar_y, &tabs, view, |i| {
+    let selector = kit::selector_tabs(ui, area.x + 20.0, bar_y, &tabs, view, |i| {
         UiAction::FluentServiceView(i as u8)
     });
-    let search_w = 240.0_f32.min((area.w * 0.4).max(140.0));
-    let search_r = Rect::new(
-        area.x + area.w - 24.0 - search_w,
-        bar_y + 4.0,
-        search_w,
-        32.0,
-    );
-    kit::text_box(
-        ui,
-        search_r,
-        state.search_query.as_str(),
-        tr("搜索服务", "Search services"),
-        FocusedInput::Search,
-        UiAction::FocusSearch,
-        Some(UiAction::ClearSearch),
-    );
-
-    let list_top = content_y + 40.0;
-    let viewport = Rect::new(
-        area.x + 24.0,
-        list_top,
-        (area.w - 48.0).max(80.0),
-        (area.y + area.h - 16.0 - list_top).max(40.0),
-    );
+    let mut list_top = bar_y + 44.0;
+    if ui.is_neutral() || ui.search_rect.w == 0.0 {
+        let search_w = 240.0_f32.min((area.w * 0.4).max(140.0));
+        let search_x = area.x + area.w - 24.0 - search_w;
+        let search_y = if search_x < selector.x + selector.w + 10.0 {
+            bar_y + 44.0
+        } else {
+            bar_y + 4.0
+        };
+        let search_r = Rect::new(search_x, search_y, search_w, 32.0);
+        kit::text_box(
+            ui,
+            search_r,
+            state.search_query.as_str(),
+            tr("搜索服务", "Search services"),
+            FocusedInput::Search,
+            UiAction::FocusSearch,
+            Some(UiAction::ClearSearch),
+        );
+        list_top = list_top.max(search_r.y + search_r.h + 4.0);
+    }
     let header_h = 40.0;
     let row_h = 48.0;
-    let wide = viewport.w >= 760.0;
-    let slim = viewport.w < 520.0;
 
     // Filtered indices cached in `ui.cached_svc_indices` (no per-frame cap or allocation).
     let mut indices = std::mem::take(&mut ui.cached_svc_indices);
@@ -199,7 +204,7 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
         indices.clear();
         for (i, s) in ui.services.iter().enumerate() {
             let pass = match view {
-                1 => s.status != ServiceStatus::Stopped,
+                1 => s.status == ServiceStatus::Running,
                 2 => s.status == ServiceStatus::Stopped,
                 3 => service_is_missed(s),
                 _ => true,
@@ -213,25 +218,39 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
         ui.svc_cache_key = Some((total, view as u8, q.to_owned()));
     }
     let count = indices.len();
-    let content_h = header_h + count as f32 * row_h;
-    let scroll = kit::begin_scroll(ui, viewport, content_h + header_h);
+    let content_h = header_h
+        + if count == 0 {
+            88.0
+        } else {
+            count as f32 * row_h
+        };
+    let viewport = Rect::new(
+        area.x + 24.0,
+        list_top,
+        (area.w - 48.0).max(80.0),
+        (area.y + area.h - 16.0 - list_top).max(40.0).min(content_h),
+    );
+    let wide = viewport.w >= 760.0;
+    let slim = viewport.w < 520.0;
+    let scroll = kit::begin_scroll(ui, viewport, content_h);
 
     let card_r = Rect::new(viewport.x, viewport.y, viewport.w, viewport.h);
     kit::card_fill(ui, card_r, RADIUS_XL);
     let _clip = ui.painter.push_clip(viewport);
 
     // Grid columns.
-    let name_w = if wide {
-        viewport.w * 0.42
-    } else {
-        viewport.w - if slim { 110.0 } else { 240.0 }
-    }
-    .max(140.0);
-    let desc_x = viewport.x + name_w;
-    let status_w = 120.0;
-    let start_w = if slim { 0.0 } else { 130.0 };
-    let start_x = viewport.x + viewport.w - start_w;
+    let action_w = button_width(ui, start_l, None, false) + 20.0;
+    let warn_label = tr("应运行，已停止", "Expected to run · stopped");
+    let status_w = ui.painter.measure_text_width(warn_label, SMALL).ceil() + 32.0;
+    let start_w = if slim { 0.0 } else { 136.0 };
+    let start_x = viewport.x + viewport.w - action_w - start_w;
     let status_x = start_x - status_w;
+    let name_w = if wide {
+        viewport.w * 0.34
+    } else {
+        (status_x - viewport.x).max(0.0)
+    };
+    let desc_x = viewport.x + name_w;
 
     // Sticky header.
     let head_r = Rect::new(viewport.x, viewport.y, viewport.w, header_h);
@@ -247,7 +266,12 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
     );
     ui.painter.draw_text(
         tr("名称", "Name"),
-        Rect::new(head_r.x + 16.0, head_r.y, name_w - 16.0, header_h),
+        Rect::new(
+            head_r.x + 16.0,
+            head_r.y,
+            (name_w - 16.0).max(0.0),
+            header_h,
+        ),
         SMALL,
         TextAlign::Left,
         &t.text_2,
@@ -283,11 +307,22 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
         );
     }
 
+    let hit_start = ui.hit_regions.len();
+    let dbl_start = ui.dbl_regions.len();
+    let rclick_start = ui.rclick_regions.len();
+    let body = Rect::new(
+        viewport.x,
+        viewport.y + header_h,
+        viewport.w,
+        (viewport.h - header_h).max(0.0),
+    );
+    let _body_clip = ui.painter.push_clip(body);
     // Rows.
     let first = ((scroll - header_h).max(0.0) / row_h).floor() as usize;
     let visible = (viewport.h / row_h).ceil() as usize + 2;
     let selected_sel = ui.fluent.selected_service.clone();
     let row_end = (first + visible).min(count);
+    let now = ui.animation_time();
     for (pos, &idx) in indices
         .iter()
         .enumerate()
@@ -303,7 +338,7 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
         let selected = key
             .as_ref()
             .is_some_and(|k| selected_sel.as_ref().is_some_and(|s| s == k));
-        let hov = kit::hovered(ui, rr);
+        let hov = rr.intersect(body).is_some_and(|r| kit::hovered(ui, r));
         if selected {
             ui.painter.fill_rect(rr, &t.accent_soft);
             ui.painter.fill_rounded_rect(
@@ -324,7 +359,7 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
         kit::draw_ellipsis(
             ui,
             name,
-            Rect::new(rr.x + 16.0, rr.y + 5.0, name_w - 24.0, 20.0),
+            Rect::new(rr.x + 16.0, rr.y + 5.0, (name_w - 24.0).max(0.0), 20.0),
             BASE,
             TextAlign::Left,
             &t.text_1,
@@ -332,7 +367,7 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
         kit::draw_ellipsis(
             ui,
             &s.name,
-            Rect::new(rr.x + 16.0, rr.y + 25.0, name_w - 24.0, 16.0),
+            Rect::new(rr.x + 16.0, rr.y + 25.0, (name_w - 24.0).max(0.0), 16.0),
             SMALL,
             TextAlign::Left,
             &t.text_2,
@@ -349,8 +384,15 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
         }
         // Status.
         let sy = rr.y + row_h * 0.5;
-        let (status_text, status_col) = match s.status {
+        let pending = ui.service_start_pending(&s.name);
+        let status = if pending {
+            ServiceStatus::StartPending
+        } else {
+            s.status
+        };
+        let (status_text, status_col) = match status {
             ServiceStatus::Running => (tr("正在运行", "Running"), t.text_1),
+            ServiceStatus::Stopped if warn => (warn_label, t.amber),
             ServiceStatus::Stopped => (tr("已停止", "Stopped"), t.text_3),
             ServiceStatus::Paused => (tr("已暂停", "Paused"), t.text_1),
             ServiceStatus::StartPending => (tr("正在启动", "Starting"), t.text_1),
@@ -358,7 +400,7 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
             ServiceStatus::Other(_) => (tr("未知", "Unknown"), t.text_2),
         };
         let dot_x = status_x + 4.0;
-        if warn {
+        if warn && !pending {
             kit::draw_icon(
                 ui,
                 Icon::Glyph(crate::painter::UiGlyph::Warning),
@@ -366,22 +408,26 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
                 t.amber,
             );
         } else if matches!(
-            s.status,
+            status,
             ServiceStatus::StartPending | ServiceStatus::StopPending
         ) {
-            ui.painter.fill_circle(dot_x + 4.0, sy, 4.0, &t.accent);
+            if sy + 6.0 > body.y && sy - 6.0 < body.y + body.h {
+                ui.draw_service_progress(dot_x + 6.0, sy, now);
+            }
         } else if s.status == ServiceStatus::Running {
-            ui.painter.fill_circle(dot_x + 4.0, sy, 4.0, &t.ok);
+            let p = ui.service_running_mark(&s.name, now);
+            let color = kit::mix(t.accent, t.ok, p);
+            ui.painter.fill_circle(dot_x + 5.0, sy, 4.0, &color);
         } else {
             ui.painter
                 .stroke_circle(dot_x + 4.0, sy, 3.5, 1.2, &t.text_3);
         }
         ui.painter.draw_text(
             status_text,
-            Rect::new(status_x + 18.0, rr.y, status_w - 20.0, row_h),
+            Rect::new(status_x + 22.0, rr.y, status_w - 24.0, row_h),
             SMALL,
             TextAlign::Left,
-            if warn { &t.amber } else { &status_col },
+            &status_col,
         );
         if !slim {
             ui.painter.draw_text(
@@ -407,18 +453,36 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
                     running: s.status == ServiceStatus::Running,
                 },
             });
-            ui.push_hit(rr, UiAction::FluentSelectService(k));
+            let can_start = warn && !pending;
+            ui.push_hit(rr, UiAction::FluentSelectService(k.clone()));
+            if can_start {
+                kit::button(
+                    ui,
+                    Rect::new(
+                        rr.x + rr.w - action_w + 2.0,
+                        rr.y + 10.0,
+                        action_w - 14.0,
+                        28.0,
+                    ),
+                    start_l,
+                    None,
+                    kit::ButtonTone::Standard,
+                    false,
+                    true,
+                    UiAction::StartService(k),
+                );
+            }
         }
     }
     if count == 0 {
         ui.painter.draw_text(
             tr("没有匹配的服务", "No matching services"),
-            Rect::new(viewport.x, viewport.y + 72.0, viewport.w, 24.0),
+            body,
             BASE,
             TextAlign::Center,
             &t.text_2,
         );
     }
-    ui.clip_regions_since(hit_start, dbl_start, rclick_start, viewport);
+    ui.clip_regions_since(hit_start, dbl_start, rclick_start, body);
     ui.cached_svc_indices = indices;
 }

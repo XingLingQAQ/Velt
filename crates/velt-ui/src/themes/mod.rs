@@ -563,6 +563,20 @@ thread_local! {
 }
 
 impl Theme {
+    /// Solid warning action. The tint used for warning text on dark surfaces
+    /// is too light to use behind a white button label.
+    pub(crate) fn destructive_button_colors(self) -> (D2D1_COLOR_F, D2D1_COLOR_F) {
+        if self.high_contrast {
+            return (self.accent, self.accent_inv);
+        }
+        let fill = if self.mode == ThemeMode::Dark {
+            rgb(0xb91c1c)
+        } else {
+            self.danger
+        };
+        (fill, rgb(0xffffff))
+    }
+
     pub fn refresh_system_colors() {
         SYSTEM.set(system_colors());
     }

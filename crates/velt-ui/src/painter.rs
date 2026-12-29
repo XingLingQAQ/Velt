@@ -20,13 +20,15 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, D2D1_DASH_STYLE_CUSTOM,
     D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_HWND_RENDER_TARGET_PROPERTIES,
-    D2D1_LINE_JOIN_ROUND, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_PRESENT_OPTIONS_IMMEDIATELY,
+    D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS, D2D1_LINE_JOIN_ROUND,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_PRESENT_OPTIONS_IMMEDIATELY,
     D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_HARDWARE, D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT,
     D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
-    D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE, D2D1CreateFactory,
-    ID2D1Bitmap, ID2D1Factory, ID2D1GeometrySink, ID2D1HwndRenderTarget, ID2D1PathGeometry,
-    ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, D2D1_TEXT_ANTIALIAS_MODE,
+    D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory,
+    ID2D1Bitmap, ID2D1Factory, ID2D1GeometrySink, ID2D1HwndRenderTarget, ID2D1Layer,
+    ID2D1PathGeometry, ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -102,6 +104,8 @@ pub enum UiGlyph {
     ZoomOut,
     Scissors,
     Activity,
+    Taskbar,
+    Keyboard,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -363,6 +367,39 @@ impl Drop for ClipGuard {
     }
 }
 
+#[must_use = "OpacityGuard composites the layer when dropped"]
+pub(crate) struct OpacityGuard {
+    target: ID2D1RenderTarget,
+    depth: Rc<Cell<u32>>,
+    text_aa: D2D1_TEXT_ANTIALIAS_MODE,
+}
+
+impl Drop for OpacityGuard {
+    fn drop(&mut self) {
+        let depth = self.depth.get();
+        debug_assert_eq!(depth, 1, "unbalanced D2D opacity layer");
+        self.depth.set(depth.saturating_sub(1));
+        // SAFETY: Paired with push_opacity() on the active render target.
+        unsafe {
+            self.target.PopLayer();
+            self.target.SetTextAntialiasMode(self.text_aa);
+        }
+    }
+}
+
+#[must_use = "TranslationGuard restores the drawing origin when dropped"]
+pub(crate) struct TranslationGuard {
+    target: ID2D1RenderTarget,
+    original: Matrix3x2,
+}
+
+impl Drop for TranslationGuard {
+    fn drop(&mut self) {
+        // SAFETY: Restores the active target's transform saved by translate_y().
+        unsafe { self.target.SetTransform(&self.original) };
+    }
+}
+
 struct VectorCanvas<'a> {
     factory: &'a ID2D1Factory,
     target: &'a ID2D1RenderTarget,
@@ -392,6 +429,9 @@ pub struct Painter {
     bgra_buf: RefCell<Vec<u8>>,
     aa_mode: Cell<Option<D2D1_ANTIALIAS_MODE>>,
     clip_depth: Rc<Cell<u32>>,
+    opacity_depth: Rc<Cell<u32>>,
+    measure_only: Cell<bool>,
+    opacity_layer: RefCell<Option<ID2D1Layer>>,
     backend: RenderBackend,
     render_pref: RenderPreference,
     dpi: u32,
@@ -780,6 +820,9 @@ impl Painter {
                 bgra_buf: RefCell::new(Vec::with_capacity(4096)),
                 aa_mode: Cell::new(None),
                 clip_depth: Rc::new(Cell::new(0)),
+                opacity_depth: Rc::new(Cell::new(0)),
+                measure_only: Cell::new(false),
+                opacity_layer: RefCell::new(None),
                 backend: RenderBackend::Hardware,
                 render_pref: RenderPreference::Auto,
                 dpi: dpi.max(96),
@@ -969,6 +1012,8 @@ impl Painter {
         self.pixel_size = (0, 0);
         self.aa_mode.set(None);
         self.clip_depth.set(0);
+        self.opacity_depth.set(0);
+        *self.opacity_layer.get_mut() = None;
         self.brush = None;
         self.target = None;
         #[cfg(test)]
@@ -1127,6 +1172,11 @@ impl Painter {
 
     pub fn end(&mut self) {
         debug_assert_eq!(
+            self.opacity_depth.get(),
+            0,
+            "unbalanced D2D opacity layer at end()"
+        );
+        debug_assert_eq!(
             self.clip_depth.get(),
             0,
             "unbalanced D2D clip stack at end()"
@@ -1142,12 +1192,30 @@ impl Painter {
 
     #[cfg(test)]
     fn active_target(&self) -> Option<&ID2D1RenderTarget> {
+        if self.measure_only.get() {
+            return None;
+        }
         self.offscreen_target.as_ref().or(self.target.as_deref())
     }
 
     #[cfg(not(test))]
     fn active_target(&self) -> Option<&ID2D1RenderTarget> {
+        if self.measure_only.get() {
+            return None;
+        }
         self.target.as_deref()
+    }
+
+    /// Run a layout pass with DirectWrite metrics but without painting into the live target.
+    pub(crate) fn measure_only<T>(&self, f: impl FnOnce() -> T) -> T {
+        struct Restore<'a>(&'a Cell<bool>, bool);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+        let _restore = Restore(&self.measure_only, self.measure_only.replace(true));
+        f()
     }
 
     #[cfg(test)]
@@ -1192,6 +1260,11 @@ impl Painter {
 
     #[cfg(test)]
     pub(crate) fn end_offscreen(&mut self) -> windows_core::Result<()> {
+        debug_assert_eq!(
+            self.opacity_depth.get(),
+            0,
+            "unbalanced D2D opacity layer at end_offscreen()"
+        );
         debug_assert_eq!(
             self.clip_depth.get(),
             0,
@@ -1783,6 +1856,83 @@ impl Painter {
         draw_arc(active_segs.min(SEGS), fill);
     }
 
+    #[cfg(any(feature = "theme-fluent", feature = "theme-neutral"))]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_smooth_progress_ring(
+        &self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        stroke: f32,
+        ratio: f32,
+        track: D2D1_COLOR_F,
+        fill: D2D1_COLOR_F,
+    ) {
+        if radius <= 0.0 || stroke <= 0.0 {
+            return;
+        }
+        let ratio = if ratio.is_finite() {
+            ratio.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let Some((target, brush)) = self.set_color(if ratio == 1.0 { &fill } else { &track })
+        else {
+            return;
+        };
+        self.set_aa_mode(target, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        // SAFETY: target, brush and the geometry sink belong to this painter on the UI thread.
+        unsafe {
+            target.DrawEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2 { X: cx, Y: cy },
+                    radiusX: radius,
+                    radiusY: radius,
+                },
+                brush,
+                stroke,
+                None,
+            );
+            if !(0.0 < ratio && ratio < 1.0) {
+                return;
+            }
+            let Ok(path) = self.factory.CreatePathGeometry() else {
+                return;
+            };
+            let Ok(sink) = path.Open() else { return };
+            let angle = std::f32::consts::TAU * ratio;
+            sink.BeginFigure(
+                Vector2 {
+                    X: cx,
+                    Y: cy - radius,
+                },
+                D2D1_FIGURE_BEGIN_HOLLOW,
+            );
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: Vector2 {
+                    X: cx + radius * angle.sin(),
+                    Y: cy - radius * angle.cos(),
+                },
+                size: D2D_SIZE_F {
+                    width: radius,
+                    height: radius,
+                },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: if ratio > 0.5 {
+                    D2D1_ARC_SIZE_LARGE
+                } else {
+                    D2D1_ARC_SIZE_SMALL
+                },
+            });
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            if sink.Close().is_ok() {
+                brush.SetColor(&fill);
+                target.DrawGeometry(&path, brush, stroke, self.round_style.as_ref());
+            }
+        }
+    }
+
     /// Draws an open 240-degree dial gauge arc (150° clockwise to 390°).
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
@@ -1856,8 +2006,79 @@ impl Painter {
         }
     }
 
+    /// Offset a readout without recomputing its layout; clips and layers stay in viewport coordinates.
+    pub(crate) fn translate_y(&self, dy: f32) -> Option<TranslationGuard> {
+        self.translate(0.0, dy)
+    }
+
+    pub(crate) fn translate(&self, dx: f32, dy: f32) -> Option<TranslationGuard> {
+        if dx == 0.0 && dy == 0.0 {
+            return None;
+        }
+        let target = self.active_target()?;
+        let mut original = Matrix3x2::default();
+        // SAFETY: The target is live, and its transform is restored by the guard before EndDraw.
+        unsafe {
+            target.GetTransform(&mut original);
+            target.SetTransform(&Matrix3x2 {
+                M31: original.M31 + dx,
+                M32: original.M32 + dy,
+                ..original
+            });
+        }
+        Some(TranslationGuard {
+            target: target.clone(),
+            original,
+        })
+    }
+
     pub fn clip_depth(&self) -> u32 {
         self.clip_depth.get()
+    }
+
+    /// Composites a bounded, non-overlapping batch such as a fading list row.
+    /// The layer belongs to the current target and is reused across rows/frames.
+    pub(crate) fn push_opacity(&self, bounds: Rect, opacity: f32) -> Option<OpacityGuard> {
+        if opacity >= 1.0 || bounds.w <= 0.0 || bounds.h <= 0.0 {
+            return None;
+        }
+        let target = self.active_target()?;
+        debug_assert_eq!(self.opacity_depth.get(), 0, "nested D2D opacity layer");
+        let mut cache = self.opacity_layer.borrow_mut();
+        let text_aa;
+        // SAFETY: The target is live; the layer is drawn and popped before EndDraw.
+        unsafe {
+            if cache.is_none() {
+                *cache = Some(target.CreateLayer(None).ok()?);
+            }
+            let params = D2D1_LAYER_PARAMETERS {
+                contentBounds: D2D_RECT_F {
+                    left: bounds.x,
+                    top: bounds.y,
+                    right: bounds.x + bounds.w,
+                    bottom: bounds.y + bounds.h,
+                },
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_ALIASED,
+                maskTransform: Matrix3x2 {
+                    M11: 1.0,
+                    M22: 1.0,
+                    ..Default::default()
+                },
+                opacity: opacity.clamp(0.0, 1.0),
+                layerOptions: D2D1_LAYER_OPTIONS_NONE,
+                ..Default::default()
+            };
+            text_aa = target.GetTextAntialiasMode();
+            target.PushLayer(&params, cache.as_ref());
+            // ClearType assumes an opaque destination; the backing layer is transparent.
+            target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        }
+        self.opacity_depth.set(1);
+        Some(OpacityGuard {
+            target: target.clone(),
+            depth: Rc::clone(&self.opacity_depth),
+            text_aa,
+        })
     }
 
     #[inline(never)]
@@ -2086,8 +2307,8 @@ impl Painter {
                 M12: 0.0,
                 M21: 0.0,
                 M22: scale,
-                M31: rect.x + (rect.w - width * scale) * 0.5,
-                M32: rect.y + (rect.h - height * scale) * 0.5,
+                M31: original.M31 + rect.x + (rect.w - width * scale) * 0.5,
+                M32: original.M32 + rect.y + (rect.h - height * scale) * 0.5,
             });
         }
         self.draw_text(
@@ -3152,6 +3373,15 @@ impl VectorCanvas<'_> {
             C, 95, 42, 46, 36, C, 95, 42, 114, 36, L, 95, 56, 56, 134, 122, L, 95, 56, 104, 134, 38,
         ];
         const OPS_ACTIVITY: &[u8] = &[P, 100, 6, 18, 82, 46, 82, 64, 34, 92, 126, 112, 82, 142, 82];
+        const OPS_TASKBAR: &[u8] = &[
+            R, 100, 20, 28, 120, 104, 16, L, 100, 20, 100, 140, 100, L, 100, 44, 116, 57, 116, L,
+            100, 73, 116, 86, 116, L, 100, 102, 116, 115, 116,
+        ];
+        const OPS_KEYBOARD: &[u8] = &[
+            R, 100, 17, 37, 126, 86, 14, F, 44, 62, 12, F, 68, 62, 12, F, 92, 62, 12, F, 116, 62,
+            12, F, 44, 85, 12, F, 68, 85, 12, F, 92, 85, 12, F, 116, 85, 12, L, 100, 57, 107, 103,
+            107,
+        ];
 
         let ops = match glyph {
             UiGlyph::Eye => OPS_EYE,
@@ -3168,6 +3398,8 @@ impl VectorCanvas<'_> {
             UiGlyph::ZoomOut => OPS_ZOOM_OUT,
             UiGlyph::Scissors => OPS_SCISSORS,
             UiGlyph::Activity => OPS_ACTIVITY,
+            UiGlyph::Taskbar => OPS_TASKBAR,
+            UiGlyph::Keyboard => OPS_KEYBOARD,
         };
         self.draw_icon_ops(rect, color, (1.35, 1.05), ops);
 

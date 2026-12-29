@@ -4,13 +4,27 @@ use super::*;
 
 impl PillHandler for AppPillHandler {
     fn on_pill_paint(&mut self, hwnd: HWND) {
-        let (cfg, tb_cfg, theme, transition, hw_accel, metrics) = {
+        let now = std::time::Instant::now();
+        let floating_motion = if self.role == PillRole::Floating {
+            let st = self.shared.borrow();
+            st.pill_transition.zip(st.pill_frame_at).map(|(tr, at)| {
+                let anchor = st
+                    .pill_placement
+                    .map_or_else(PillAnchor::default, |p| p.anchor);
+                (tr, anchor, at)
+            })
+        } else {
+            None
+        };
+        let (cfg, tb_cfg, theme, taskbar_motion, hw_accel, metrics) = {
             let st = self.shared.borrow();
             (
                 pill_cfg_from_settings(&st.settings),
                 taskbar_cfg_from_settings(&st.settings, st.taskbar_vertical, st.taskbar_dark),
                 st.theme,
-                st.theme_transition.filter(|tr| tr.is_active()),
+                st.taskbar_transition
+                    .filter(|tr| tr.is_active(now))
+                    .map(|tr| (tr, now)),
                 st.settings.hardware_acceleration,
                 velt_ui::pill::PillMetrics {
                     cpu_pct: st.cpu_pct,
@@ -33,22 +47,6 @@ impl PillHandler for AppPillHandler {
             )
         };
         let scale = window_scale(hwnd);
-        if self.role == PillRole::Floating {
-            let (lw, lh) = pill_dimensions_for_theme(
-                &theme,
-                &cfg,
-                metrics.gpu_pct.is_some(),
-                metrics.disk_pct.is_some(),
-            );
-            let pw = (lw * scale).round() as i32;
-            let ph = (lh * scale).round() as i32;
-            let radius_px = pill_radius_px(&cfg, &theme, ph, scale);
-            if (pw, ph, radius_px) != self.last_dims {
-                self.last_dims = (pw, ph, radius_px);
-                resize_pill_window(hwnd, pw, ph);
-                apply_pill_region(hwnd, pw, ph, radius_px);
-            }
-        }
         if let Some(view) = &mut self.view {
             view.set_dpi((scale * 96.0).round() as u32);
             view.set_render_preference(if hw_accel {
@@ -57,17 +55,23 @@ impl PillHandler for AppPillHandler {
                 RenderPreference::Software
             });
             view.theme = theme;
-            view.transition = transition;
             match self.role {
-                PillRole::Floating => view.paint(hwnd, &cfg, metrics),
-                PillRole::Taskbar => view.paint_taskbar(hwnd, &tb_cfg, metrics),
+                PillRole::Floating => view.paint_floating(hwnd, &cfg, metrics, floating_motion),
+                PillRole::Taskbar => {
+                    let frame =
+                        view.paint_taskbar_with_motion(hwnd, &tb_cfg, metrics, taskbar_motion);
+                    self.shared.borrow_mut().taskbar_frame = frame;
+                }
             }
         }
     }
 
-    fn on_pill_dpi_changed(&mut self, _hwnd: HWND, dpi: u32) {
+    fn on_pill_dpi_changed(&mut self, hwnd: HWND, dpi: u32) {
         if let Some(view) = &mut self.view {
             view.set_dpi(dpi);
+        }
+        if self.role == PillRole::Floating && self.shared.borrow().pill_hwnd == Some(hwnd) {
+            layout_floating_pill(&self.shared, hwnd, std::time::Instant::now());
         }
     }
 
@@ -95,31 +99,25 @@ impl PillHandler for AppPillHandler {
                 spawn_pill_clean(&self.shared, CleanTrigger::Pill);
             }
             velt_core::PillDoubleClickAction::CycleStyle => {
-                {
-                    let mut st = self.shared.borrow_mut();
-                    st.settings.floating_pill_style = (st.settings.floating_pill_style + 1) % 4;
-                    st.save_settings();
-                }
-                sync_floating_pill_layout(&self.shared);
+                let next = (self.shared.borrow().settings.floating_pill_style + 1) % 4;
+                set_floating_style(&self.shared, next);
             }
         }
     }
-
     fn on_pill_moved(&mut self, x: i32, y: i32) {
         if self.role != PillRole::Floating {
             return;
         }
         let mut st = self.shared.borrow_mut();
         st.settings.floating_pill_pos = Some((x, y));
+        st.pill_placement = None;
         st.save_settings();
     }
 
     fn on_pill_workarea_changed(&mut self, _hwnd: HWND) {
         if self.role == PillRole::Taskbar && self.shared.borrow().settings.taskbar_display_enabled {
-            let dark = query_system_taskbar_dark_mode();
-            if let Some(d) = dark {
-                self.shared.borrow_mut().taskbar_dark = d;
-            }
+            // The main-window theme callback owns palette changes, since it can
+            // sample the old palette before either window receives the broadcast.
             sync_taskbar_display_layout(&self.shared);
         }
     }
@@ -253,6 +251,12 @@ impl PillHandler for AppPillHandler {
                     checked: style == 2,
                     danger: false,
                 },
+                PopupMenuEntry::Action {
+                    id: 11,
+                    label: PillStyle::Ring.label().to_owned(),
+                    checked: style == 3,
+                    danger: false,
+                },
                 PopupMenuEntry::Separator,
                 PopupMenuEntry::Action {
                     id: 5,
@@ -317,21 +321,8 @@ impl PillHandler for AppPillHandler {
                     CleanTrigger::Pill
                 },
             ),
-            2..=4 => {
-                let next_style = (cmd - 2) as u8;
-                let (main_hwnd, ph) = {
-                    let mut st = self.shared.borrow_mut();
-                    st.settings.floating_pill_style = next_style;
-                    st.save_settings();
-                    (st.main_hwnd, st.pill_hwnd)
-                };
-                if let Some(p) = ph {
-                    invalidate(p);
-                }
-                if let Some(mh) = main_hwnd {
-                    invalidate(mh);
-                }
-            }
+            2..=4 => set_floating_style(&self.shared, (cmd - 2) as u8),
+            11 => set_floating_style(&self.shared, 3),
             5..=8 => {
                 let next_op = match cmd {
                     5 => 100,
@@ -411,6 +402,14 @@ impl PillHandler for AppPillHandler {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn pill_input_blocked(&self) -> bool {
+        let st = self.shared.borrow();
+        match self.role {
+            PillRole::Floating => st.pill_transition.is_some(),
+            PillRole::Taskbar => st.taskbar_transition.is_some(),
         }
     }
 

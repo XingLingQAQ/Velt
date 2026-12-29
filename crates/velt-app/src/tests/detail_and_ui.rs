@@ -322,6 +322,76 @@ fn page_switches_return_while_enumeration_is_blocked() -> Result<(), Box<dyn std
 }
 
 #[test]
+fn visible_user_page_refreshes_in_place_and_recovers_after_a_failed_read()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut app = VeltApp::new_with_data_dir(None, None, None, None);
+    app.ui = Some(VeltUi::new(96)?);
+    let (started, running) = mpsc::channel();
+    let (result, reply) = mpsc::channel();
+    let (notify, ready) = mpsc::channel();
+    app.tab_worker = Some(QueryWorker::start(
+        move |(tab, page)| {
+            let _ = started.send(tab);
+            (page, reply.recv().unwrap_or(Err(CoreError::NotFound)))
+        },
+        move || {
+            let _ = notify.send(());
+        },
+    )?);
+    let wait = Duration::from_secs(2);
+    let session = velt_core::UserSession {
+        session_id: 2,
+        username: "Remote".into(),
+        domain: "HOST".into(),
+        session_name: "RDP-Tcp#2".into(),
+        state: velt_core::SessionState::Active,
+        logon_time: 100,
+    };
+    let hwnd = HWND::default();
+    app.select_tab(ActiveTab::Users);
+    assert_eq!(running.recv_timeout(wait)?, ActiveTab::Users);
+    result.send(Ok(TabData::Users(vec![session.clone()])))?;
+    ready.recv_timeout(wait)?;
+    app.on_snapshot_ready(hwnd);
+    assert_eq!(
+        app.ui.as_ref().unwrap().sessions.as_slice(),
+        std::slice::from_ref(&session)
+    );
+    let (page, due) = app.tab_poll_due.expect("user refresh scheduled");
+    app.poll_tab_data(due - Duration::from_millis(1), true);
+    app.poll_tab_data(due, false);
+    assert_eq!(app.tab_poll_due, Some((page, due)));
+    assert!(running.try_recv().is_err());
+
+    app.poll_tab_data(due, true);
+    assert_eq!(running.recv_timeout(wait)?, ActiveTab::Users);
+    app.poll_tab_data(due + Duration::from_secs(60), true);
+    assert!(app.tab_poll_due.is_none(), "wait for the outstanding read");
+    result.send(Err(CoreError::AccessDenied))?;
+    ready.recv_timeout(wait)?;
+    app.on_snapshot_ready(hwnd);
+    assert!(app.ui.as_ref().unwrap().sessions.is_empty());
+    let (_, retry) = app.tab_poll_due.expect("failed reads get a retry");
+
+    app.poll_tab_data(retry, true);
+    assert_eq!(running.recv_timeout(wait)?, ActiveTab::Users);
+    let disconnected = velt_core::UserSession {
+        state: velt_core::SessionState::Disconnected,
+        ..session
+    };
+    result.send(Ok(TabData::Users(vec![disconnected.clone()])))?;
+    ready.recv_timeout(wait)?;
+    app.on_snapshot_ready(hwnd);
+    assert_eq!(app.ui.as_ref().unwrap().sessions, [disconnected]);
+    let (_, due) = app.tab_poll_due.unwrap();
+    app.select_tab(ActiveTab::Processes);
+    app.poll_tab_data(due, true);
+    assert!(app.tab_poll_due.is_none());
+    assert!(running.try_recv().is_err());
+    Ok(())
+}
+
+#[test]
 fn search_box_ctrl_a_select_all_delete_backspace_and_replace()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut app = VeltApp::new_with_data_dir(None, None, None, None);
@@ -793,7 +863,7 @@ fn rule_memory_escape_keeps_search_and_save_errors_survive_other_toasts()
         .lock()
         .unwrap()
         .ready
-        .push_back("已完成".into());
+        .push_back((ToastTone::Success, "已完成".into()));
     app.on_snapshot_ready(HWND::default());
     let ui = app.ui.as_mut().unwrap();
     assert_eq!(ui.status_toast.as_deref(), Some("已完成"));
@@ -831,13 +901,21 @@ fn theme_switch_action_persists_starts_curtain_and_keeps_old_skin_visible()
     app.ui = Some(VeltUi::new(96)?);
     let hwnd = HWND::default();
     assert_eq!(app.ui.as_ref().unwrap().theme_id(), ThemeId::VeltPaper);
+    let motion = app.ui.as_ref().unwrap().motion_enabled();
 
     actions::dispatch(&mut app, hwnd, &UiAction::SetThemeId(ThemeId::Fluent));
     {
         let ui = app.ui.as_ref().unwrap();
         // The outgoing skin stays visible while the curtain sweeps in.
-        assert!(ui.theme_switch_active());
-        assert_eq!(ui.theme_id(), ThemeId::VeltPaper);
+        assert_eq!(ui.theme_switch_active(), motion);
+        assert_eq!(
+            ui.theme_id(),
+            if motion {
+                ThemeId::VeltPaper
+            } else {
+                ThemeId::Fluent
+            }
+        );
     }
     assert_eq!(app.pill_shared.borrow().settings.theme_id, "fluent");
 
@@ -1097,6 +1175,117 @@ fn onboarding_startup_trigger_and_completion_persistence() -> windows::core::Res
     assert!(!app.ui.as_ref().unwrap().onboarding_open);
 
     let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn user_filter_and_command_palette_keep_separate_inputs() -> windows::core::Result<()> {
+    let (mut app, window) = input_window()?;
+    let hwnd = window.0;
+    for &theme in ThemeId::ALL {
+        let ui = app.ui.as_mut().unwrap();
+        ui.set_theme_id(theme);
+        ui.set_active_tab(ActiveTab::Users);
+        app.state.search_query.clear();
+
+        app.on_key_down(hwnd, b'F' as u16, true);
+        assert!(
+            app.ui
+                .as_ref()
+                .unwrap()
+                .is_input_focused(FocusedInput::Search)
+        );
+        for ch in r"WORKSTATION\build-runner".chars() {
+            app.on_char(hwnd, ch);
+        }
+        assert_eq!(app.state.search_query, r"WORKSTATION\build-runner");
+
+        app.on_key_down(hwnd, b'K' as u16, true);
+        app.on_char(hwnd, 'p');
+        let ui = app.ui.as_ref().unwrap();
+        assert!(ui.palette_open);
+        assert_eq!(ui.palette_input, "p");
+        assert_eq!(app.state.search_query, r"WORKSTATION\build-runner");
+        app.on_key_down(hwnd, 0x1B, false);
+        assert!(!app.ui.as_ref().unwrap().palette_open);
+        assert_eq!(app.state.search_query, r"WORKSTATION\build-runner");
+    }
+    Ok(())
+}
+
+#[test]
+fn paper_user_filter_clear_and_command_clicks_do_not_overlap() -> windows::core::Result<()> {
+    let (mut app, window) = input_window()?;
+    let hwnd = window.0;
+    let ui = app.ui.as_mut().unwrap();
+    ui.set_theme_id(ThemeId::VeltPaper);
+    ui.set_active_tab(ActiveTab::Users);
+    app.state.search_query = "#2".into();
+    ui.paint(hwnd, &app.state);
+    let find = |ui, target| {
+        let (x, y, _) = find_action(ui, 1000, 180, |action| *action == target)
+            .expect("user page control is clickable");
+        (x, y)
+    };
+    let (command_x, command_y) = find(ui, UiAction::OpenPalette);
+    let (filter_x, filter_y) = find(ui, UiAction::FocusSearch);
+    let (clear_x, clear_y) = find(ui, UiAction::ClearSearch);
+    assert!(command_y < filter_y);
+    app.on_mouse_down(hwnd, command_x, command_y);
+    app.on_mouse_up(hwnd, command_x, command_y);
+    assert!(app.ui.as_ref().unwrap().palette_open);
+    assert_eq!(app.state.search_query, "#2");
+    app.on_key_down(hwnd, 0x1B, false);
+    app.ui.as_mut().unwrap().paint(hwnd, &app.state);
+
+    app.on_mouse_down(hwnd, filter_x, filter_y);
+    app.on_mouse_up(hwnd, filter_x, filter_y);
+    assert!(
+        app.ui
+            .as_ref()
+            .unwrap()
+            .is_input_focused(FocusedInput::Search)
+    );
+    app.on_mouse_down(hwnd, clear_x, clear_y);
+    app.on_mouse_up(hwnd, clear_x, clear_y);
+    assert!(app.state.search_query.is_empty());
+    let ui = app.ui.as_ref().unwrap();
+    assert_eq!(ui.active_tab, ActiveTab::Users);
+    assert!(ui.is_input_focused(FocusedInput::Search));
+    assert!(!ui.palette_open);
+    Ok(())
+}
+
+#[test]
+fn user_filter_enter_keeps_the_page_and_never_runs_process_or_file_search()
+-> windows::core::Result<()> {
+    let (mut app, window) = input_window()?;
+    for &theme in ThemeId::ALL {
+        let ui = app.ui.as_mut().unwrap();
+        ui.set_theme_id(theme);
+        ui.set_active_tab(ActiveTab::Users);
+        for query in [
+            "",
+            "build-runner",
+            r"WORKSTATION\build-runner",
+            "#2",
+            ":8080",
+        ] {
+            app.state.search_query = query.to_owned();
+            app.on_key_down(window.0, b'F' as u16, true);
+            assert!(
+                app.ui
+                    .as_ref()
+                    .unwrap()
+                    .is_input_focused(FocusedInput::Search)
+            );
+            app.on_key_down(window.0, 0x0D, false);
+            let ui = app.ui.as_ref().unwrap();
+            assert_eq!(ui.active_tab, ActiveTab::Users);
+            assert!(!ui.has_focused_text_input());
+            assert_eq!(app.state.search_query, query);
+        }
+    }
     Ok(())
 }
 

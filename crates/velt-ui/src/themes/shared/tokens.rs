@@ -168,8 +168,3 @@ pub fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, x: f32) -> f32 {
     }
     bez(t, y1, y2)
 }
-
-/// Fluent motion curves from the prototype (`DECEL = [0.1, 0.9, 0.2, 1]`).
-pub fn decel(x: f32) -> f32 {
-    cubic_bezier(0.1, 0.9, 0.2, 1.0, x)
-}

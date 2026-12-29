@@ -98,28 +98,29 @@ impl VeltUi {
         self.theme_switch.is_some()
     }
 
-    /// Seconds until the curtain swaps the visible skin (0 when already past
-    /// the switch point or when no curtain is running).
+    /// Seconds until the curtain fully covers the content; the skin swaps
+    /// shortly after that while the curtain stays closed.
     pub fn theme_switch_remaining_to_switch(&self) -> Option<f32> {
-        #[cfg(feature = "theme-switcher")]
-        {
-            let t = self.theme_switch.as_ref()?;
-            if t.switched {
-                return Some(0.0);
-            }
-            let tm = timing(t.to);
-            Some((tm.settle - t.started.elapsed().as_secs_f32()).max(0.0))
+        let t = self.theme_switch.as_ref()?;
+        if t.switched {
+            return Some(0.0);
         }
-        #[cfg(not(feature = "theme-switcher"))]
-        {
-            None
-        }
+        let tm = timing(t.to);
+        Some((tm.cover - t.started.elapsed().as_secs_f32()).max(0.0))
     }
 
     /// Starts the animated full-screen curtain toward `to`. The visible theme
     /// stays on the old one until the curtain fully covers the frame.
     pub fn begin_theme_switch(&mut self, to: ThemeId) {
+        if !self.motion_enabled {
+            self.theme_switch = None;
+            self.set_theme_id(to);
+            return;
+        }
         if self.theme.id == to {
+            // The requested skin is already visible: cancel an unfinished cover
+            // that was about to swap to a different target.
+            self.theme_switch = None;
             return;
         }
         // Label ink: on-ink of the target theme in the current mode.
@@ -136,6 +137,13 @@ impl VeltUi {
         });
         self.reset_strip_geometry();
         self.list_scroll.reset();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn finish_theme_switch(&mut self) {
+        if let Some(t) = self.theme_switch.take() {
+            self.set_theme_id(t.to_id);
+        }
     }
 
     pub(crate) fn tick_theme_switch(&mut self) -> bool {

@@ -3,6 +3,30 @@
 use super::*;
 
 impl VeltUi {
+    #[cfg(feature = "plus")]
+    pub fn kernel_body_scroll_offset(&self) -> f32 {
+        self.list_scroll.offset
+    }
+
+    #[cfg(feature = "plus")]
+    pub fn close_kernel_driver_detail(&mut self) -> bool {
+        if !self.plus.kernel_driver_detail_open {
+            return false;
+        }
+        self.plus.kernel_driver_detail_open = false;
+        if self.plus.kernel_driver_detail_scroll.viewport.w == 0.0 {
+            self.list_scroll.offset = self.plus.kernel_driver_list_offset;
+            self.list_scroll.target = self.list_scroll.offset;
+        }
+        self.plus.reset_kernel_driver_detail_scroll();
+        true
+    }
+
+    #[cfg(feature = "plus")]
+    fn in_kernel_driver_list(&self) -> bool {
+        self.active_tab == ActiveTab::Kernel && self.plus.kernel_tab == PlusKernelTab::Drivers
+    }
+
     #[inline]
     pub(crate) fn apply_scroll_input(
         offset: &mut f32,
@@ -86,6 +110,17 @@ impl VeltUi {
         }
         if self.any_overlay_open() || self.col_menu_open {
             return false;
+        }
+        #[cfg(feature = "plus")]
+        if self.in_kernel_driver_list()
+            && self
+                .plus
+                .kernel_driver_detail_scroll
+                .viewport
+                .contains(x, y)
+        {
+            let detail = &mut self.plus.kernel_driver_detail_scroll;
+            return detail.apply_input(detail.max_scroll(), -wheel_steps * 72.0, true);
         }
         if self.active_tab == ActiveTab::Processes
             && self.metric_stage_rect.contains(x, y)
@@ -621,6 +656,10 @@ impl VeltUi {
         if self.any_overlay_open() || self.col_menu_open {
             return false;
         }
+        #[cfg(feature = "plus")]
+        if self.in_kernel_driver_list() && self.plus.kernel_driver_detail_scroll.start_drag(x, y) {
+            return true;
+        }
         if self.active_tab == ActiveTab::Performance && self.perf_nav_scroll.start_drag(x, y) {
             return true;
         }
@@ -633,10 +672,16 @@ impl VeltUi {
     }
 
     pub fn drag_scrollbar(&mut self, y: f32) -> bool {
+        #[cfg(feature = "plus")]
+        if self.in_kernel_driver_list() && self.plus.kernel_driver_detail_scroll.drag(y) {
+            return true;
+        }
         self.perf_nav_scroll.drag(y) || self.list_scroll.drag(y)
     }
 
     pub fn stop_scrollbar_drag(&mut self) {
+        #[cfg(feature = "plus")]
+        self.plus.kernel_driver_detail_scroll.stop_drag();
         self.process_hscroll.stop_drag();
         self.watch_hscroll.stop_drag();
         self.list_scroll.stop_drag();

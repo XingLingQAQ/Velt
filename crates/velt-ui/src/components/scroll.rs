@@ -71,6 +71,8 @@ impl HorizontalScroll {
 /// Alias emphasizing the unified scrollable viewport model.
 pub type ScrollView = ScrollState;
 
+pub(crate) const SCROLL_GUTTER: f32 = 12.0;
+
 /// Single source of truth for a scrollable region's offset, target, viewport, and scrollbar thumb.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ScrollState {
@@ -165,6 +167,25 @@ impl ScrollState {
     #[inline]
     pub fn stop_drag(&mut self) {
         self.dragging = false;
+    }
+
+    /// Full-width hit target in the reserved gutter; the painted thumb may be narrower.
+    pub(crate) fn gutter_thumb(&self) -> Rect {
+        let max_scroll = self.max_scroll();
+        if max_scroll <= 1.0 || self.viewport.h <= 0.0 || self.viewport.w < SCROLL_GUTTER {
+            return Rect::default();
+        }
+        let h = (self.viewport.h * self.viewport.h / self.content_h)
+            .max(28.0)
+            .min(self.viewport.h);
+        let y = self.viewport.y
+            + self.offset.clamp(0.0, max_scroll) / max_scroll * (self.viewport.h - h);
+        Rect::new(
+            self.viewport.x + self.viewport.w - SCROLL_GUTTER,
+            y,
+            SCROLL_GUTTER,
+            h,
+        )
     }
 
     /// Renders the main list scrollbar and updates `self.thumb` for hit-testing.

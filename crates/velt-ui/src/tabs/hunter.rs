@@ -9,9 +9,14 @@ use crate::painter::{FontStyle, Rect, TextAlign, UiGlyph};
 use crate::theme::ThemeMode;
 use crate::*;
 use velt_core::PortProtocol;
-use velt_state::{AppState, PortDisplayItem, PortProtoFilter, PortStateFilter};
+use velt_state::{
+    AppState, PortDisplayItem, PortProtoFilter, PortStateFilter, is_wildcard_port_address,
+};
 
-fn empty_ports_message(status: velt_core::SampleStatus, unfiltered: bool) -> &'static str {
+pub(crate) fn empty_ports_message(
+    status: velt_core::SampleStatus,
+    unfiltered: bool,
+) -> &'static str {
     let hs = &velt_core::i18n::strings().ui_hunter;
     match status {
         velt_core::SampleStatus::Unavailable => hs.ports_unavailable,
@@ -19,11 +24,6 @@ fn empty_ports_message(status: velt_core::SampleStatus, unfiltered: bool) -> &'s
         velt_core::SampleStatus::Ready if unfiltered => hs.ports_empty_all,
         velt_core::SampleStatus::Ready => hs.ports_empty_filtered,
     }
-}
-
-#[inline]
-fn is_lan_addr(addr: &str) -> bool {
-    addr == "0.0.0.0" || addr == "::" || addr == "*"
 }
 
 #[test]
@@ -56,18 +56,46 @@ impl VeltUi {
     }
 
     pub(crate) fn hunter_filtered_port_indices(&self, state: &AppState) -> Vec<usize> {
+        let mut indices = Vec::new();
+        self.collect_filtered_port_indices(state, &mut indices);
+        indices
+    }
+
+    pub(crate) fn collect_filtered_port_indices(&self, state: &AppState, out: &mut Vec<usize>) {
         let Some(snap) = &state.latest else {
-            return Vec::new();
+            out.clear();
+            return;
         };
-        velt_state::filter_port_indices(
+        velt_state::filter_port_indices_into(
             &snap.ports,
             &self.hunter_port_input,
-            self.port_proto_filter,
             self.port_state_filter,
-        )
+            |port| {
+                #[cfg(any(feature = "theme-fluent", feature = "theme-neutral"))]
+                if self.uses_left_nav() {
+                    let wildcard = is_wildcard_port_address(&port.local_addr);
+                    let binding = match self.fluent.ports_scope {
+                        1 => wildcard,
+                        2 => !wildcard,
+                        _ => true,
+                    };
+                    let protocol = match self.fluent.ports_proto {
+                        1 => port.protocol == PortProtocol::Tcp,
+                        2 => port.protocol == PortProtocol::Udp,
+                        _ => true,
+                    };
+                    return binding && protocol;
+                }
+                self.port_proto_filter.matches(port)
+            },
+            out,
+        );
     }
 
     pub(crate) fn ensure_port_display_cache(&mut self, state: &AppState) {
+        if !self.hunter_port_input.trim().is_empty() && self.port_expand_anim.take().is_some() {
+            self.port_display_cache_key = None;
+        }
         if self.port_display_cache_key.as_ref().is_some_and(|k| {
             (k.0, k.1.as_str(), k.2, k.3, k.4)
                 == (
@@ -87,14 +115,20 @@ impl VeltUi {
             self.port_state_filter,
             self.port_group_by_app,
         );
+        let mut retained = None;
         let (items, matched_count) = if let Some(snap) = &state.latest {
+            if let Some(anim) = self.port_expand_anim.as_ref().filter(|a| !a.open) {
+                let mut groups = self.expanded_port_groups.clone();
+                groups.insert(anim.key.to_string());
+                retained = Some(groups);
+            }
             velt_state::build_port_display_items(
                 &snap.ports,
                 &self.hunter_port_input,
                 self.port_proto_filter,
                 self.port_state_filter,
                 self.port_group_by_app,
-                &self.expanded_port_groups,
+                retained.as_ref().unwrap_or(&self.expanded_port_groups),
             )
         } else {
             (Vec::new(), 0)
@@ -170,7 +204,7 @@ impl VeltUi {
         let (total_ports, wide_ports) = state.latest.as_ref().map_or((0, 0), |snap| {
             let mut wide = 0usize;
             for p in &snap.ports {
-                if is_lan_addr(&p.local_addr) {
+                if is_wildcard_port_address(&p.local_addr) {
                     wide += 1;
                 }
             }
@@ -202,11 +236,7 @@ impl VeltUi {
                 TextAlign::Left,
                 &t.text_1,
             );
-            let mid = if is_en {
-                " listening, "
-            } else {
-                "在监听，"
-            };
+            let mid = if is_en { ", " } else { "，" };
             let mid_w = self.painter.measure_text_width(mid, FontStyle::Headline);
             let mut cur_x = hx + n1_w + s1_w;
             self.painter.draw_text(
@@ -242,9 +272,9 @@ impl VeltUi {
                 cur_x += ge_w;
             }
             let tail = if is_en {
-                " open to the network"
+                " on all interfaces"
             } else {
-                "对局域网开放"
+                "绑定所有接口"
             };
             self.painter.draw_text(
                 tail,
@@ -462,15 +492,30 @@ impl VeltUi {
                     self.label_buf = label_buf;
                     return;
                 }
+                if self.hunter_query_pending {
+                    self.painter.draw_text(
+                        if is_en {
+                            "Checking for locks…"
+                        } else {
+                            "正在检查占用…"
+                        },
+                        Rect::new(drop_x, list_y + 16.0, drop_w, 28.0),
+                        FontStyle::Body,
+                        TextAlign::Center,
+                        &t.text_2,
+                    );
+                    self.label_buf = label_buf;
+                    return;
+                }
                 if self.hunter_queried_path.is_none() {
                     self.label_buf = label_buf;
                     return;
                 }
                 if self.hunter_lockers.is_empty() {
                     let ok_msg = if is_en {
-                        "Not in use — safe to move or delete."
+                        "No locking processes found."
                     } else {
-                        "没有被占用，可以放心删除或移动。"
+                        "未发现占用此路径的进程。"
                     };
                     self.painter.draw_text(
                         ok_msg,
@@ -685,24 +730,12 @@ impl VeltUi {
                     pw
                 };
 
-                // Leading `:` glyph
                 let has_inp = !self.hunter_port_input.is_empty();
                 let focused = self.is_input_focused(FocusedInput::HunterPort);
-                self.painter.draw_text(
-                    ":",
-                    Rect::new(px, search_y, 14.0, search_h),
-                    FontStyle::Headline,
-                    TextAlign::Left,
-                    if has_inp || focused {
-                        &t.text_1
-                    } else {
-                        &t.text_3
-                    },
-                );
                 let inp_r = Rect::new(
-                    px + 14.0,
+                    px,
                     search_y + 2.0,
-                    (inp_block_w - 14.0 - query_btn_w - 8.0).max(90.0),
+                    (inp_block_w - query_btn_w - 8.0).max(90.0),
                     search_h - 4.0,
                 );
                 let port_txt = std::mem::take(&mut self.hunter_port_input);
@@ -830,9 +863,42 @@ impl VeltUi {
                 let csv_w = if is_en { 72.0 } else { 64.0 };
                 let dns_w = if is_en { 82.0 } else { 78.0 };
                 let grp_w = if is_en { 98.0 } else { 88.0 };
-                let csv_r = Rect::new((px + pw - csv_w).round(), filter_y, csv_w, bar_h);
-                let dns_r = Rect::new(csv_r.x - 6.0 - dns_w, filter_y, dns_w, bar_h);
-                let grp_r = Rect::new(dns_r.x - 6.0 - grp_w, filter_y, grp_w, bar_h);
+                let protocols = [
+                    (PortProtoFilter::All, hs.filter_all_proto),
+                    (PortProtoFilter::Tcp, "TCP"),
+                    (PortProtoFilter::TcpV6, "TCPv6"),
+                    (PortProtoFilter::Udp, "UDP"),
+                    (PortProtoFilter::UdpV6, "UDPv6"),
+                ];
+                let states = [
+                    (PortStateFilter::All, hs.filter_all_state),
+                    (PortStateFilter::Listening, "LISTENING"),
+                    (PortStateFilter::Bound, "BOUND"),
+                ];
+                let pill_width = |label| {
+                    self.painter
+                        .measure_text_width(label, FontStyle::Small)
+                        .ceil()
+                        + 16.0
+                };
+                let filter_width: f32 = protocols
+                    .iter()
+                    .map(|(_, label)| pill_width(label) + 4.0)
+                    .sum::<f32>()
+                    + states
+                        .iter()
+                        .map(|(_, label)| pill_width(label) + 4.0)
+                        .sum::<f32>()
+                    + 4.0;
+                let action_width = csv_w + dns_w + grp_w + 12.0;
+                let actions_y = if filter_width + action_width + 12.0 > pw {
+                    filter_y + bar_h + 6.0
+                } else {
+                    filter_y
+                };
+                let csv_r = Rect::new((px + pw - csv_w).round(), actions_y, csv_w, bar_h);
+                let dns_r = Rect::new(csv_r.x - 6.0 - dns_w, actions_y, dns_w, bar_h);
+                let grp_r = Rect::new(dns_r.x - 6.0 - grp_w, actions_y, grp_w, bar_h);
 
                 // Group by app button (solid ink when active, ghost when off)
                 let ghov = allow_hover && grp_r.contains(self.hover_pos.0, self.hover_pos.1);
@@ -880,17 +946,9 @@ impl VeltUi {
 
                 // Left-aligned pure-ink protocol + state filter pills
                 let mut fx = px;
-                for (pf, lbl, pw_pill) in [
-                    (PortProtoFilter::All, hs.filter_all_proto, 62.0),
-                    (PortProtoFilter::Tcp, "TCP", 42.0),
-                    (PortProtoFilter::TcpV6, "TCPv6", 54.0),
-                    (PortProtoFilter::Udp, "UDP", 42.0),
-                    (PortProtoFilter::UdpV6, "UDPv6", 54.0),
-                ] {
+                for (pf, lbl) in protocols {
+                    let pw_pill = pill_width(lbl);
                     let pr = Rect::new(fx, filter_y + 2.0, pw_pill, 24.0);
-                    if pr.x + pr.w > grp_r.x - 10.0 {
-                        break;
-                    }
                     widgets::draw_filter_pill(
                         &self.painter,
                         &t,
@@ -907,15 +965,9 @@ impl VeltUi {
                     fx += pw_pill + 4.0;
                 }
                 fx += 8.0;
-                for (sf, lbl, sw_pill) in [
-                    (PortStateFilter::All, hs.filter_all_state, 62.0),
-                    (PortStateFilter::Listening, "LISTENING", 74.0),
-                    (PortStateFilter::Bound, "BOUND", 56.0),
-                ] {
+                for (sf, lbl) in states {
+                    let sw_pill = pill_width(lbl);
                     let sr = Rect::new(fx, filter_y + 2.0, sw_pill, 24.0);
-                    if sr.x + sr.w > grp_r.x - 10.0 {
-                        break;
-                    }
                     widgets::draw_filter_pill(
                         &self.painter,
                         &t,
@@ -933,7 +985,7 @@ impl VeltUi {
                 }
 
                 // Hairline divider above port list (`border-t border-line`)
-                let list_top = filter_y + bar_h + 10.0;
+                let list_top = actions_y + bar_h + 10.0;
                 let top_line_y = list_top.floor() + 0.5;
                 self.painter
                     .draw_line(px, top_line_y, px + pw, top_line_y, 1.0, &t.border);
@@ -968,7 +1020,23 @@ impl VeltUi {
                 let row_h = 52.0_f32;
                 let top_pad = 6.0_f32;
                 let bottom_pad = 24.0_f32;
-                let total_h = top_pad + self.cached_port_items.len() as f32 * row_h + bottom_pad;
+                let mut group_keys = self.port_group_keys.iter();
+                let branch = self.port_expand_anim.as_ref().and_then(|anim| {
+                    self.cached_port_items
+                        .iter()
+                        .enumerate()
+                        .find_map(|(i, item)| {
+                            let PortDisplayItem::GroupHeader { count, .. } = item else {
+                                return None;
+                            };
+                            let key = group_keys.next()?;
+                            (anim.key == *key)
+                                .then(|| anim.layout(i, *count, row_h, self.animation_time()))
+                        })
+                });
+                let extent = branch.map_or(0.0, |b| -b.hiding_height());
+                let total_h =
+                    top_pad + self.cached_port_items.len() as f32 * row_h + bottom_pad + extent;
                 self.list_scroll.content_h = total_h;
                 self.list_scroll.clamp(list_h, total_h);
                 let scroll_y = self.list_scroll.offset;
@@ -991,28 +1059,44 @@ impl VeltUi {
                 let port_group_keys = std::mem::take(&mut self.port_group_keys);
 
                 let first = ((scroll_y - top_pad) / row_h).floor().max(0.0) as usize;
-                let visible_count = (list_h / row_h).ceil() as usize + 2;
                 let mut group_key_idx = port_items[..first.min(port_items.len())]
                     .iter()
                     .filter(|item| matches!(item, PortDisplayItem::GroupHeader { .. }))
                     .count();
-
-                for (idx, item) in port_items
-                    .iter()
-                    .enumerate()
-                    .skip(first)
-                    .take(visible_count)
-                {
-                    let port_anim = self.port_expand_anim.clamp(0.0, 1.0);
-                    let y = list_top + top_pad + idx as f32 * row_h - scroll_y;
-                    if y + row_h < list_top || y > list_top + list_h {
+                let rows_top = list_top + top_pad - scroll_y;
+                let parent_bottom =
+                    branch.map_or(0.0, |b| rows_top + (b.parent + 1) as f32 * row_h);
+                let mut branch_frame = table_disclosure::BranchFrame::with_parent_bottom(
+                    branch,
+                    self.list_scroll.viewport,
+                    parent_bottom,
+                );
+                let first = if branch.is_some() { 0 } else { first };
+                if branch.is_some() {
+                    group_key_idx = 0;
+                }
+                for (idx, item) in port_items.iter().enumerate().skip(first) {
+                    let row_frame = branch_frame.row(idx, rows_top + idx as f32 * row_h, row_h);
+                    let y = row_frame.y;
+                    if y > list_top + list_h {
+                        if row_frame.suppress_hits {
+                            continue;
+                        }
+                        break;
+                    }
+                    if y + row_h < list_top
+                        || row_frame.opacity <= 0.0
+                        || row_frame.crop.is_some_and(|r| r.h <= 0.0)
+                    {
                         if matches!(item, PortDisplayItem::GroupHeader { .. }) {
                             group_key_idx += 1;
                         }
                         continue;
                     }
                     let rr = Rect::new(px - 10.0, y, pw + 20.0, row_h);
-
+                    let _row_clip = row_frame.crop.map(|r| self.painter.push_clip(r));
+                    let _opacity = row_frame.opacity_layer(&self.painter);
+                    let checkpoint = row_frame.checkpoint(self);
                     if let PortDisplayItem::GroupHeader {
                         process_name,
                         pid,
@@ -1027,15 +1111,7 @@ impl VeltUi {
                         if hovered {
                             self.painter.fill_rounded_rect(rr, 8.0, &t.hover);
                         }
-                        let is_anim_grp = port_anim < 0.998
-                            && current_group_key
-                                .as_deref()
-                                .is_some_and(|k| self.port_expand_hash == Some(Self::fnv1a_str(k)));
-                        let chev_t = if *expanded {
-                            if is_anim_grp { port_anim } else { 1.0 }
-                        } else {
-                            0.0
-                        };
+                        let chev_t = row_frame.chevron.unwrap_or(f32::from(*expanded));
                         widgets::draw_chevron_t(
                             &self.painter,
                             Rect::new(px, (y + (row_h - 14.0) * 0.5).round(), 14.0, 14.0),
@@ -1118,17 +1194,17 @@ impl VeltUi {
                         );
                         vx += proto_w;
 
-                        let lan = is_lan_addr(&p.local_addr);
+                        let lan = is_wildcard_port_address(&p.local_addr);
                         let scope_lbl = if lan {
                             if is_en {
-                                "Open to network"
+                                "All interfaces"
                             } else {
-                                "对外开放"
+                                "所有接口"
                             }
                         } else if is_en {
-                            "This PC only"
+                            "Specific address"
                         } else {
-                            "仅本机"
+                            "指定地址"
                         };
                         self.painter.draw_text(
                             scope_lbl,
@@ -1268,6 +1344,9 @@ impl VeltUi {
                             is_tcp: p.protocol == PortProtocol::Tcp,
                         },
                     });
+                    if let Some(checkpoint) = checkpoint {
+                        self.discard_table_hits(checkpoint);
+                    }
                 }
                 if self.context_menu.open
                     && let Some(ContextAnchor::HunterPort(key)) = &self.context_menu.anchor

@@ -435,8 +435,27 @@ impl EtwDiagAggregator {
                 isr_max_us: acc.isr_max_us,
             })
             .collect();
-        dpc_isr_top.sort_unstable_by_key(|e| std::cmp::Reverse(e.total_us()));
+        // Keep the largest observed DPC and ISR even if a frequently invoked
+        // routine has greater total time. Retain over-limit routines next.
+        if dpc_isr_top.len() > MAX_DPC_ISR_ENTRIES {
+            let peak_dpc = dpc_isr_top
+                .iter()
+                .max_by_key(|e| (e.dpc_max_us, e.total_us()))
+                .filter(|e| e.dpc_count > 0)
+                .map(|e| e.routine_address);
+            let peak_isr = dpc_isr_top
+                .iter()
+                .max_by_key(|e| (e.isr_max_us, e.total_us()))
+                .filter(|e| e.isr_count > 0)
+                .map(|e| e.routine_address);
+            dpc_isr_top.sort_unstable_by_key(|e| {
+                let peak = e.dpc_max_us.max(e.isr_max_us);
+                let addr = Some(e.routine_address);
+                std::cmp::Reverse((addr == peak_dpc || addr == peak_isr, peak, e.total_us()))
+            });
+        }
         dpc_isr_top.truncate(MAX_DPC_ISR_ENTRIES);
+        dpc_isr_top.sort_unstable_by_key(|e| std::cmp::Reverse(e.total_us()));
 
         let mut process_activity_top: Vec<ProcessEtwActivity> = by_pid.into_values().collect();
         process_activity_top.sort_unstable_by_key(|p| std::cmp::Reverse(p.score()));

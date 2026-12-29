@@ -209,6 +209,70 @@ fn isolated_input_process_export_uses_instances_not_display_folds() -> windows::
 }
 
 #[test]
+fn isolated_input_port_csv_respects_visible_filters_and_exact_query() -> windows::core::Result<()> {
+    use velt_core::{PortProtocol, SampleStatus};
+    use velt_ui::theme::ThemeId;
+
+    let (mut app, window) = input_window()?;
+    let mut snap = app.state.latest.as_deref().unwrap().clone();
+    snap.summary.port_status = SampleStatus::Ready;
+    snap.ports = [
+        (
+            PortProtocol::Tcp,
+            "127.0.0.1",
+            8080,
+            "loopback.exe",
+            "LISTENING",
+        ),
+        (PortProtocol::Tcp, "::", 808, "wild-tcp.exe", "LISTENING"),
+        (PortProtocol::Udp, "0.0.0.0", 808, "wild-udp.exe", "BOUND"),
+        (
+            PortProtocol::Udp,
+            "192.0.2.5",
+            808,
+            "specific-udp.exe",
+            "BOUND",
+        ),
+    ]
+    .map(
+        |(protocol, addr, local_port, name, state)| velt_core::ListeningPort {
+            protocol,
+            local_addr: addr.into(),
+            local_port,
+            pid: 1001,
+            process_name: name.into(),
+            state,
+        },
+    )
+    .into();
+    app.state.apply_snapshot(Arc::new(snap));
+    let export = |app: &mut VeltApp| {
+        actions::dispatch(app, window.0, &UiAction::ExportCsv(ActiveTab::Hunter));
+        app.input_probe.as_mut().unwrap().csv.take().unwrap()
+    };
+    for &id in ThemeId::ALL {
+        let ui = app.ui.as_mut().unwrap();
+        ui.set_theme_id(id);
+        ui.set_active_tab(ActiveTab::Hunter);
+        ui.hunter_port_input = ":808".into();
+        ui.set_port_proto_filter(velt_state::PortProtoFilter::Udp);
+        ui.set_port_state_filter(velt_state::PortStateFilter::Bound);
+        let left_nav = ui.uses_left_nav();
+        if left_nav {
+            actions::dispatch(&mut app, window.0, &UiAction::FluentPortsScope(1));
+            actions::dispatch(&mut app, window.0, &UiAction::FluentPortsProto(2));
+        }
+        let csv = export(&mut app);
+        assert!(csv.contains("wild-udp.exe"));
+        assert_eq!(csv.contains("specific-udp.exe"), !left_nav);
+        assert!(!csv.contains("loopback.exe") && !csv.contains("wild-tcp.exe"));
+        assert_eq!(csv.lines().count(), if left_nav { 2 } else { 3 });
+    }
+    assert_eq!(app.input_probe.as_ref().unwrap().tasks, 0);
+    Ok(())
+}
+
+#[test]
 fn isolated_input_exited_rows_cannot_target_reused_or_hidden_instances() -> windows::core::Result<()>
 {
     use velt_core::ProcessCategory::App;

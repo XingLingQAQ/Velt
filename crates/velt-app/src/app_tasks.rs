@@ -4,6 +4,13 @@ use super::*;
 
 impl VeltApp {
     pub(crate) fn run_task(&mut self, task: impl FnOnce() -> String + Send + 'static) -> bool {
+        self.run_notice_task(move || (ToastTone::Info, task()))
+    }
+
+    pub(crate) fn run_notice_task(
+        &mut self,
+        task: impl FnOnce() -> (ToastTone, String) + Send + 'static,
+    ) -> bool {
         #[cfg(test)]
         if let Some(probe) = &mut self.input_probe {
             probe.tasks += 1;
@@ -14,7 +21,7 @@ impl VeltApp {
 
     // Share the completion adapter instead of specializing it for every action.
     #[inline(never)]
-    pub(crate) fn run_boxed_task(&mut self, task: Box<dyn FnOnce() -> String + Send>) -> bool {
+    fn run_boxed_task(&mut self, task: Box<dyn FnOnce() -> (ToastTone, String) + Send>) -> bool {
         let id = self
             .pending_toast
             .lock()
@@ -22,21 +29,38 @@ impl VeltApp {
             .start();
         let Some(id) = id else {
             if let Some(ui) = &mut self.ui {
-                ui.show_toast(velt_core::i18n::strings().app.task_queue_full);
+                ui.show_toast_with_tone(
+                    ToastTone::Warning,
+                    velt_core::i18n::strings().app.task_queue_full,
+                );
             }
             return false;
         };
         let slot = self.pending_toast.clone();
         let hwnd = self.hwnd.map_or(0, |h| h.0 as isize);
+        self.spawn_receipt_worker(id, slot.clone(), hwnd, task);
+        true
+    }
+
+    fn spawn_receipt_worker(
+        &mut self,
+        id: u64,
+        slot: Arc<Mutex<ActionReceipts>>,
+        hwnd: isize,
+        task: Box<dyn FnOnce() -> (ToastTone, String) + Send>,
+    ) {
         if let Err(err) = std::thread::Builder::new()
             .name("velt-action".into())
             .spawn(Box::new(move || {
                 let msg = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task))
                     .unwrap_or_else(|_| {
-                        velt_core::i18n::strings()
-                            .app
-                            .bg_task_interrupted
-                            .to_owned()
+                        (
+                            ToastTone::Error,
+                            velt_core::i18n::strings()
+                                .app
+                                .bg_task_interrupted
+                                .to_owned(),
+                        )
                     });
                 slot.lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -51,17 +75,17 @@ impl VeltApp {
                 .unwrap_or_else(|e| e.into_inner())
                 .finish(
                     id,
-                    format!(
-                        "{}{err}",
-                        velt_core::i18n::strings().app.task_start_failed_prefix
+                    (
+                        ToastTone::Error,
+                        format!(
+                            "{}{err}",
+                            velt_core::i18n::strings().app.task_start_failed_prefix
+                        ),
                     ),
                 );
             if hwnd != 0 {
                 post_snapshot_ready(hwnd);
             }
-            false
-        } else {
-            true
         }
     }
 

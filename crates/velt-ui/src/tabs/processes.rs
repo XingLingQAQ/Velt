@@ -1098,14 +1098,8 @@ impl VeltUi {
         );
     }
 
-    #[inline(never)]
-    pub(crate) fn draw_process_subbar(&mut self, r: Rect, state: &AppState) {
-        let t = self.theme;
-        let line_y = (r.y + r.h).round() - 0.5;
-        self.painter
-            .draw_line(r.x, line_y, r.x + r.w, line_y, 1.0, &t.border);
-
-        // Left: borderless underline filter tabs with cached live counts
+    /// Count live processes, not the rows left after grouping or filtering.
+    pub(crate) fn process_filter_counts(&mut self, state: &AppState) -> (bool, [usize; 5]) {
         if self.subbar_counts_key != Some(state.view_rev) {
             self.cached_subbar_counts = if let Some(snap) = state.latest.as_ref() {
                 let mut app = 0usize;
@@ -1133,9 +1127,21 @@ impl VeltUi {
             };
             self.subbar_counts_key = Some(state.view_rev);
         }
+        let (ready, all, app, background, system, high) = self.cached_subbar_counts;
+        (ready, [all, app, background, system, high])
+    }
+
+    #[inline(never)]
+    pub(crate) fn draw_process_subbar(&mut self, r: Rect, state: &AppState) {
+        let t = self.theme;
+        let line_y = (r.y + r.h).round() - 0.5;
+        self.painter
+            .draw_line(r.x, line_y, r.x + r.w, line_y, 1.0, &t.border);
+
+        let (has_snap, [all_cnt, app_cnt, bg_cnt, sys_cnt, high_cnt]) =
+            self.process_filter_counts(state);
         let sp = &velt_core::i18n::strings().ui_processes;
         let is_en = velt_core::i18n::is_en();
-        let (has_snap, all_cnt, app_cnt, bg_cnt, sys_cnt, high_cnt) = self.cached_subbar_counts;
         let filters = [
             (ProcessFilter::All, sp.filter_all, all_cnt),
             (ProcessFilter::App, sp.filter_app, app_cnt),
@@ -1890,7 +1896,10 @@ impl VeltUi {
         let list_h = (r.y + r.h - list_y).max(1.0);
         self.list_scroll.viewport = Rect::new(viewport.x, list_y, viewport.w, list_h);
         let stride = self.row_height() + 1.0;
-        self.list_scroll.content_h = items.len() as f32 * stride + 8.0;
+        let branch = self.process_disclosure_layout(items, stride, state);
+        let disclosure = branch.and(self.proc_expand_anim.take());
+        let extent = disclosure.as_ref().map_or(0.0, |d| d.layout_extent(branch));
+        self.list_scroll.content_h = items.len() as f32 * stride + 8.0 + extent;
         self.clamp_list_scroll(list_h, self.list_scroll.content_h);
 
         // Find #1 Peak row index per metric column (non-child rows, zero heap allocation).
@@ -1932,76 +1941,48 @@ impl VeltUi {
             }
         };
 
-        // Locate currently expanding process group / category so child rows smoothly unfold
-        let proc_anim = self.proc_expand_anim.clamp(0.0, 1.0);
-        let (anim_parent_idx, anim_child_start, anim_child_end) = if proc_anim < 0.998 {
-            if let Some(target_pid) = self.proc_expand_pid {
-                if let Some(pidx) = items.iter().position(|it| {
-                    it.category_header.is_none()
-                        && !it.is_group_child
-                        && it.row.pid == target_pid
-                        && it.is_expanded
-                }) {
-                    let mut end = pidx + 1;
-                    while end < items.len()
-                        && (items[end].is_group_child
-                            || (state.tree_view && items[end].row.depth > items[pidx].row.depth))
-                    {
-                        end += 1;
-                    }
-                    (Some(pidx), pidx + 1, end)
-                } else {
-                    (None, 0, 0)
-                }
-            } else if let Some(target_cat) = self.proc_expand_cat {
-                if let Some(cidx) = items.iter().position(|it| {
-                    it.category_header
-                        .is_some_and(|h| h.category as u8 == target_cat && !h.collapsed)
-                }) {
-                    let mut end = cidx + 1;
-                    while end < items.len() && items[end].category_header.is_none() {
-                        end += 1;
-                    }
-                    (Some(cidx), cidx + 1, end)
-                } else {
-                    (None, 0, 0)
-                }
-            } else {
-                (None, 0, 0)
-            }
-        } else {
-            (None, 0, 0)
-        };
-        let anim_child_cnt = anim_child_end.saturating_sub(anim_child_start);
-        let anim_shift_below = if anim_child_cnt > 0 {
-            -(anim_child_cnt as f32) * stride * (1.0 - proc_anim)
-        } else {
-            0.0
-        };
-
-        let first_idx = (self.list_scroll.offset / stride).floor().max(0.0) as usize;
-        let visible_cnt = ((list_h / stride).ceil() as usize) + 2 + anim_child_cnt.min(24);
+        self.start_process_table_frame(
+            self.list_scroll.viewport,
+            self.list_scroll.offset,
+            branch.is_some(),
+        );
         let hit_start = self.hit_regions.len();
         let dbl_start = self.dbl_regions.len();
         let rclick_start = self.rclick_regions.len();
-        let _clip = self.painter.push_clip(self.list_scroll.viewport);
-
-        for (offset_i, item) in items.iter().enumerate().skip(first_idx).take(visible_cnt) {
-            let in_anim_children =
-                anim_child_cnt > 0 && offset_i >= anim_child_start && offset_i < anim_child_end;
-            let base_ry = list_y + 2.0 + (offset_i as f32) * stride - self.list_scroll.offset;
-            let ry = if in_anim_children {
-                let parent_bot =
-                    list_y + 2.0 + (anim_child_start as f32) * stride - self.list_scroll.offset;
-                let rel = (offset_i - anim_child_start) as f32 * stride;
-                (parent_bot + rel * proc_anim).round()
-            } else if anim_child_cnt > 0 && offset_i >= anim_child_end {
-                (base_ry + anim_shift_below).round()
-            } else {
-                base_ry.round()
-            };
-            if ry + self.row_height() < list_y || ry > r.y + r.h {
+        let viewport = self.list_scroll.viewport;
+        let _clip = self.painter.push_clip(viewport);
+        let mut branch_frame = table_disclosure::BranchFrame::new(branch, viewport);
+        let row_iter =
+            crate::table_disclosure::process_paint_rows(items, disclosure.as_ref(), branch);
+        // Start at the first visible row when no branch changes vertical geometry.
+        let first = if branch.is_some() {
+            0
+        } else {
+            (self.list_scroll.offset / stride).floor().max(0.0) as usize
+        };
+        let mut rows = row_iter.enumerate().skip(first).peekable();
+        while let Some((offset_i, item)) = rows.next() {
+            let base_ry = list_y + 2.0 + offset_i as f32 * stride - self.list_scroll.offset;
+            let frame = branch_frame.row(offset_i, base_ry, self.row_height());
+            let ry = self.process_motion.row(item, frame.y, stride).round();
+            if ry + self.row_height() < list_y {
                 continue;
+            }
+            if frame.y > r.y + r.h {
+                if frame.suppress_hits {
+                    continue;
+                }
+                break;
+            }
+            if frame.opacity <= 0.0 || frame.crop.is_some_and(|r| r.h <= 0.0) {
+                continue;
+            }
+            let _row_clip = frame.crop.map(|r| self.painter.push_clip(r));
+            let _opacity = frame.opacity_layer(&self.painter);
+            let checkpoint = frame.checkpoint(self);
+            if (ry - frame.y.round()).abs() >= 1.0 {
+                self.painter
+                    .fill_rect(Rect::new(r.x + 10.0, ry, r.w - 22.0, stride), &t.surface);
             }
             if let Some(header) = item.category_header {
                 let rr = Rect::new(r.x + 10.0, ry, r.w - 22.0, self.row_height());
@@ -2012,15 +1993,7 @@ impl VeltUi {
                 if hovered {
                     self.painter.fill_rounded_rect(rr, 8.0, &t.hover);
                 }
-                let cat_chev_t = if !header.collapsed {
-                    if anim_parent_idx == Some(offset_i) {
-                        proc_anim
-                    } else {
-                        1.0
-                    }
-                } else {
-                    0.0
-                };
+                let cat_chev_t = frame.chevron.unwrap_or(f32::from(!header.collapsed));
                 widgets::draw_chevron_t(
                     &self.painter,
                     Rect::new(rr.x + 10.0, rr.y, 18.0, rr.h),
@@ -2127,15 +2100,7 @@ impl VeltUi {
                 if chev_hovered {
                     self.painter.fill_rounded_rect(chev_r, 5.0, &t.hover);
                 }
-                let grp_chev_t = if item.is_expanded {
-                    if anim_parent_idx == Some(offset_i) {
-                        proc_anim
-                    } else {
-                        1.0
-                    }
-                } else {
-                    0.0
-                };
+                let grp_chev_t = frame.chevron.unwrap_or(f32::from(item.is_expanded));
                 widgets::draw_chevron_t(
                     &self.painter,
                     chev_r,
@@ -2145,7 +2110,7 @@ impl VeltUi {
                 self.push_hit(chev_hit, UiAction::ToggleExpandPid(row.pid));
             } else if item.is_group_child || (state.tree_view && row.depth > 0) {
                 // Crisp vector tree connector (├─ / └─) + dot aligned to parent icon center (Processes.tsx)
-                let is_last_child = items.get(offset_i + 1).is_none_or(|nxt| {
+                let is_last_child = rows.peek().is_none_or(|(_, nxt)| {
                     !nxt.is_group_child && !(state.tree_view && nxt.row.depth >= row.depth)
                 });
                 let tree_x = (rr.x + 19.0).round() + 0.5;
@@ -2698,7 +2663,12 @@ impl VeltUi {
                     is_explorer: row.name.eq_ignore_ascii_case("explorer.exe"),
                 },
             });
+            if let Some(checkpoint) = checkpoint {
+                self.discard_table_hits(checkpoint);
+            }
         }
+        drop(rows);
+        self.proc_expand_anim = disclosure;
         drop(_clip);
         self.clip_regions_since(
             hit_start,
@@ -2706,6 +2676,7 @@ impl VeltUi {
             rclick_start,
             self.list_scroll.viewport,
         );
+        self.process_motion.end();
         self.process_hscroll.draw(&self.painter, t);
     }
 
@@ -2873,7 +2844,7 @@ impl VeltUi {
     }
 
     #[inline(never)]
-    pub(crate) fn draw_col_menu(&mut self, tree_view: bool) {
+    pub(crate) fn draw_col_menu(&mut self, state: &AppState) {
         let t = self.theme;
         let sp = &velt_core::i18n::strings().ui_processes;
         let cols_r = self.col_menu_anchor;
@@ -2882,7 +2853,9 @@ impl VeltUi {
             UiAction::ToggleColMenu,
         );
         let pop_w = 186.0;
-        let pop_h = 358.0;
+        let show_mode = self.uses_left_nav();
+        let shift = if show_mode { 30.0 } else { 0.0 };
+        let pop_h = 358.0 + shift;
         let pop_x =
             (cols_r.x + cols_r.w - pop_w).clamp(12.0, (self.width - pop_w - 12.0).max(12.0));
         let pop_y = (cols_r.y + cols_r.h + 4.0)
@@ -2898,7 +2871,7 @@ impl VeltUi {
             self.painter.fill_rounded_rect(tree_ir, 6.0, &t.hover);
         }
         self.painter.draw_text(
-            if tree_view { "✓" } else { "" },
+            if state.tree_view { "✓" } else { "" },
             Rect::new(tree_ir.x + 6.0, tree_ir.y, 16.0, tree_ir.h),
             FontStyle::Small,
             TextAlign::Center,
@@ -2913,7 +2886,36 @@ impl VeltUi {
         );
         self.push_hit(tree_ir, UiAction::ToggleTreeView);
 
-        let sep_y = (pop_r.y + 39.0).round() + 0.5;
+        if show_mode {
+            let ir = Rect::new(tree_ir.x, tree_ir.y + 30.0, tree_ir.w, tree_ir.h);
+            if ir.contains(self.hover_pos.0, self.hover_pos.1) {
+                self.painter.fill_rounded_rect(ir, 6.0, &t.hover);
+            }
+            let grouped = state.mode == ViewMode::Normal;
+            let en = velt_core::i18n::current_lang() == velt_core::i18n::ResolvedLang::EnUs;
+            self.painter.draw_text(
+                match (grouped, en) {
+                    (true, true) => "Show each process",
+                    (true, false) => "显示单个进程",
+                    (false, true) => "Group by app",
+                    (false, false) => "按应用分组",
+                },
+                Rect::new(ir.x + 24.0, ir.y, ir.w - 28.0, ir.h),
+                FontStyle::Small,
+                TextAlign::Left,
+                &t.text_1,
+            );
+            self.push_hit(
+                ir,
+                UiAction::SetMode(if grouped {
+                    ViewMode::Pro
+                } else {
+                    ViewMode::Normal
+                }),
+            );
+        }
+
+        let sep_y = (pop_r.y + 39.0 + shift).round() + 0.5;
         self.painter.draw_line(
             pop_r.x + 10.0,
             sep_y,
@@ -2933,7 +2935,7 @@ impl VeltUi {
         for (idx, lbl, on) in col_items {
             let ir = Rect::new(
                 pop_r.x + 6.0,
-                pop_r.y + 44.0 + idx as f32 * 30.0,
+                pop_r.y + 44.0 + shift + idx as f32 * 30.0,
                 pop_w - 12.0,
                 28.0,
             );
@@ -2958,7 +2960,7 @@ impl VeltUi {
             self.push_hit(ir, UiAction::ToggleProcCol(idx));
         }
 
-        let sep2_y = (pop_r.y + 198.0).round() + 0.5;
+        let sep2_y = (pop_r.y + 198.0 + shift).round() + 0.5;
         self.painter.draw_line(
             pop_r.x + 10.0,
             sep2_y,
@@ -2993,7 +2995,7 @@ impl VeltUi {
         for (idx, lbl, action) in ops {
             let ir = Rect::new(
                 pop_r.x + 6.0,
-                pop_r.y + 204.0 + idx as f32 * 30.0,
+                pop_r.y + 204.0 + shift + idx as f32 * 30.0,
                 pop_w - 12.0,
                 28.0,
             );
@@ -3082,7 +3084,8 @@ impl VeltUi {
         };
 
         let wave_h = if r.h >= 360.0 { 48.0 } else { 0.0 };
-        let top_h = 140.0 + wave_h;
+        let header_extra = if cfg!(feature = "plus") { 24.0 } else { 0.0 };
+        let top_h = 140.0 + wave_h + header_extra;
         let px = r.x + 18.0;
         let pw = r.w - 36.0;
 
@@ -3138,7 +3141,7 @@ impl VeltUi {
         );
         let sub_meta = format_text(
             &mut self.fmt_buf,
-            format_args!("{} · PID {}", row.name, row.pid),
+            format_args!("PID {} · {}", row.pid, row.name),
         );
         self.painter.draw_text(
             sub_meta,
@@ -3157,7 +3160,7 @@ impl VeltUi {
                 let label = format_text(&mut self.fmt_buf, format_args!("{prefix}·{signer}"));
                 let bw = (self.painter.measure_text_width(label, FontStyle::SmallMono) + 14.0)
                     .clamp(48.0, 112.0);
-                let br = Rect::new((title_x + title_w - bw).max(title_x), r.y + 29.0, bw, 18.0);
+                let br = Rect::new(px, r.y + 51.0, bw, 18.0);
                 let col = if danger { t.danger } else { t.amber };
                 let mut bg = col;
                 bg.a = 0.12;
@@ -3167,26 +3170,29 @@ impl VeltUi {
                     .draw_text(label, br, FontStyle::SmallMono, TextAlign::Center, &col);
             }
             // Quick entry to configure a "notify me when this process exits" rule.
-            let notify_r = Rect::new((watch_r.x - 108.0).max(title_x), r.y + 27.0, 102.0, 20.0);
-            if notify_r.x >= title_x {
-                let nhov = !self.any_overlay_open()
-                    && notify_r.contains(self.hover_pos.0, self.hover_pos.1);
-                if nhov {
-                    self.painter.fill_rounded_rect(notify_r, 5.0, &t.hover);
-                }
-                self.painter.draw_text(
-                    if velt_core::i18n::is_en() {
-                        "Notify on exit"
-                    } else {
-                        "完成后通知"
-                    },
-                    notify_r,
-                    FontStyle::Small,
-                    TextAlign::Center,
-                    &if nhov { t.text_1 } else { t.text_2 },
-                );
-                self.push_hit(notify_r, UiAction::PlusNotifyWhenDone);
-            }
+            let label = if velt_core::i18n::is_en() {
+                "Notify on exit"
+            } else {
+                "完成后通知"
+            };
+            let notify_w = self
+                .painter
+                .measure_text_width(label, FontStyle::Small)
+                .ceil()
+                + 16.0;
+            let notify_r = Rect::new(px + pw - notify_w, r.y + 49.0, notify_w, 22.0);
+            let nhov =
+                !self.any_overlay_open() && notify_r.contains(self.hover_pos.0, self.hover_pos.1);
+            self.painter
+                .fill_rounded_rect(notify_r, 5.0, &if nhov { t.hover } else { t.subtle });
+            self.painter.draw_text(
+                label,
+                notify_r,
+                FontStyle::Small,
+                TextAlign::Center,
+                &t.text_1,
+            );
+            self.push_hit(notify_r, UiAction::PlusNotifyWhenDone);
         }
 
         let active_hero = self.hero_metric_idx.min(4);
@@ -3209,7 +3215,7 @@ impl VeltUi {
             let mut wave_buf = [0.0; 60];
             let values = trend.samples.copy_values(&mut wave_buf);
             let max = (values.iter().copied().fold(0.0_f32, f32::max) * 1.15).max(1.0);
-            let wave = Rect::new(px, r.y + 56.0, pw, 38.0);
+            let wave = Rect::new(px, r.y + 56.0 + header_extra, pw, 38.0);
             self.painter.draw_line(
                 px,
                 wave.y + wave.h,
@@ -3227,7 +3233,7 @@ impl VeltUi {
                 &t.accent,
             );
         }
-        let strip_y = r.y + 54.0 + wave_h;
+        let strip_y = r.y + 54.0 + wave_h + header_extra;
         let strip_h = 38.0;
         let cell_w = pw / 5.0;
         let m_labels = ["CPU", sp.kpi_memory, "GPU", sp.kpi_disk, sp.kpi_network];
@@ -3239,7 +3245,7 @@ impl VeltUi {
                 self.painter
                     .fill_rounded_rect(mr, 6.0, &fade_color(t.ink, 0.045));
             }
-            let val_str = match i {
+            let mut val_str = match i {
                 0 => format_text(
                     &mut self.fmt_buf,
                     format_args!("{:.1}%", Fixed::new(row.cpu_percent)),
@@ -3256,7 +3262,7 @@ impl VeltUi {
                     }
                 }
                 3 => {
-                    if row.disk_bytes_per_sec >= 1024 {
+                    if row.disk_bytes_per_sec > 0 {
                         format_rate_unit_into(
                             &mut self.fmt_buf,
                             row.disk_bytes_per_sec,
@@ -3267,21 +3273,50 @@ impl VeltUi {
                     }
                 }
                 _ => {
-                    if row.net_bps >= 1024 {
+                    if row.net_bps > 0 {
                         format_rate_unit_into(&mut self.fmt_buf, row.net_bps, self.byte_unit)
                     } else {
                         "–"
                     }
                 }
             };
+            let value_w = (mr.w - 4.0).max(16.0);
+            let mut style = if on {
+                FontStyle::BodyMedium
+            } else {
+                FontStyle::SmallMono
+            };
+            if self.painter.measure_text_width(val_str, style) > value_w {
+                style = FontStyle::Small;
+            }
+            if i >= 3 && self.painter.measure_text_width(val_str, style) > value_w {
+                let rate = if i == 3 {
+                    row.disk_bytes_per_sec
+                } else {
+                    row.net_bps
+                };
+                let base = self.byte_unit.base();
+                let units = self.byte_unit.rate_units();
+                let unit = (1..units.len())
+                    .rev()
+                    .find(|&n| rate as f64 >= base.powi(n as i32))
+                    .unwrap_or(0);
+                let value = rate as f64 / base.powi(unit as i32);
+                val_str = format_text(
+                    &mut self.fmt_buf,
+                    format_args!("{:.1} {}", Fixed::new(value), units[unit]),
+                );
+                if self.painter.measure_text_width(val_str, style) > value_w {
+                    val_str = format_text(
+                        &mut self.fmt_buf,
+                        format_args!("{:.0} {}", Fixed::new(value), units[unit]),
+                    );
+                }
+            }
             self.painter.draw_text(
                 val_str,
-                Rect::new(mr.x + 2.0, mr.y + 3.0, (mr.w - 4.0).max(16.0), 18.0),
-                if on {
-                    FontStyle::BodyMedium
-                } else {
-                    FontStyle::SmallMono
-                },
+                Rect::new(mr.x + 2.0, mr.y + 3.0, value_w, 18.0),
+                style,
                 TextAlign::Left,
                 &if on { t.text_1 } else { t.text_3 },
             );

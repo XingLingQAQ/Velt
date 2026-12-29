@@ -294,7 +294,6 @@ impl VeltApp {
         let (lw, lh) = pill_dimensions_for_theme(&theme, &cfg, has_gpu, has_disk);
         let w = (lw * scale).round() as i32;
         let h = (lh * scale).round() as i32;
-        let radius_px = pill_radius_px(&cfg, &theme, h, scale);
         let mut view = FloatingPillView::new(self.dpi, theme).ok()?;
         view.set_render_preference(if hw_accel {
             RenderPreference::Auto
@@ -304,7 +303,6 @@ impl VeltApp {
         let handler = AppPillHandler {
             shared: self.pill_shared.clone(),
             view: Some(view),
-            last_dims: (w, h, radius_px),
             role: PillRole::Floating,
         };
         let ph = create_pill_window(w, h, pos, opacity, handler).ok()?;
@@ -342,7 +340,6 @@ impl VeltApp {
         let handler = AppPillHandler {
             shared: self.pill_shared.clone(),
             view: Some(view),
-            last_dims: (w, h, 0),
             role: PillRole::Taskbar,
         };
         let th = create_pill_window(w, h, None, 100, handler).ok()?;

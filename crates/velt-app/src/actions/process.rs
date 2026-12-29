@@ -93,6 +93,81 @@ pub(super) fn request_end(
     }
 }
 
+#[cfg(feature = "theme-neutral")]
+fn neutral_batch_preview(app: &VeltApp) -> Option<Vec<velt_ui::BatchProcessTarget>> {
+    let checked = app.ui.as_ref()?.neutral_checked();
+    if checked.is_empty() {
+        return None;
+    }
+    let snapshot = app.state.latest.as_ref()?;
+    let mut targets = Vec::with_capacity(checked.len());
+    for sample in &snapshot.processes {
+        let identity = (sample.pid, sample.create_time);
+        if checked.binary_search(&identity).is_ok() {
+            if !app.state.is_process_live(identity) {
+                return None;
+            }
+            targets.push(velt_ui::BatchProcessTarget {
+                identity,
+                name: sample.name.clone(),
+            });
+        }
+    }
+    if targets.len() != checked.len() {
+        return None;
+    }
+    targets.sort_unstable_by_key(|target| target.identity);
+    Some(targets)
+}
+
+#[cfg(feature = "theme-neutral")]
+fn refresh_neutral_batch_preview(app: &mut VeltApp) -> Option<Vec<velt_ui::BatchProcessTarget>> {
+    let ui = app.ui.as_mut()?;
+    let checked = ui.neutral_checked().len();
+    if checked == 0 {
+        return None;
+    }
+    ui.refresh_neutral_batch_scope(&app.state);
+    let preview = neutral_batch_preview(app).filter(|targets| targets.len() == checked);
+    if preview.is_none()
+        && let Some(ui) = &mut app.ui
+    {
+        ui.show_toast(velt_core::i18n::strings().app.process_scope_changed);
+    }
+    preview
+}
+
+#[cfg(feature = "theme-neutral")]
+fn run_neutral_batch(
+    app: &mut VeltApp,
+    targets: std::sync::Arc<[velt_ui::BatchProcessTarget]>,
+    efficiency: bool,
+) {
+    // One user request consumes one queue slot, even with hundreds of rows.
+    if app.run_task(move || {
+        let mut done = 0;
+        for target in targets.iter() {
+            let (pid, created) = target.identity;
+            let result = if efficiency {
+                set_efficiency_mode_for_instance(pid, Some(created), true)
+            } else {
+                velt_core::terminate_process_for_instance(pid, Some(created))
+            };
+            done += usize::from(result.is_ok());
+        }
+        let total = targets.len();
+        match (efficiency, velt_core::i18n::is_en()) {
+            (true, true) => format!("Efficiency mode enabled for {done} of {total} processes."),
+            (true, false) => format!("已为 {done} / {total} 个进程启用效率模式。"),
+            (false, true) => format!("Ended {done} of {total} processes."),
+            (false, false) => format!("已结束 {done} / {total} 个进程。"),
+        }
+    }) && let Some(ui) = &mut app.ui
+    {
+        ui.neutral_clear_checked();
+    }
+}
+
 #[inline(never)]
 fn kill_tree_task(app: &mut VeltApp, pid: u32, snap: std::sync::Arc<velt_core::SystemSnapshot>) {
     app.run_task(move || {
@@ -228,7 +303,10 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             }
         }
         UiAction::ToggleExpandPid(pid) => {
-            if app.state.tree_view {
+            if let Some(ui) = &mut app.ui {
+                ui.trigger_proc_group_expand(pid);
+            }
+            if app.state.mode == velt_state::ViewMode::Pro && app.state.tree_view {
                 app.state.toggle_tree_node(pid);
             } else if let Some(group_key) = app
                 .state
@@ -238,9 +316,6 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 .map(|p| p.group_key())
             {
                 app.state.toggle_group_expanded(&group_key);
-            }
-            if let Some(ui) = &mut app.ui {
-                ui.trigger_proc_group_expand(pid);
             }
             app.ensure_animating(hwnd);
         }
@@ -414,19 +489,13 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         #[cfg(feature = "theme-neutral")]
         UiAction::NeutralToggleChecked(pid, created) => {
             if let Some(ui) = &mut app.ui {
-                ui.neutral_toggle_checked(pid, created);
+                ui.neutral_toggle_checked(&app.state, (pid, created));
             }
         }
         #[cfg(feature = "theme-neutral")]
         UiAction::NeutralSetAllChecked(all) => {
             if let Some(ui) = &mut app.ui {
-                let samples: &[velt_core::ProcessSample] = app
-                    .state
-                    .latest
-                    .as_ref()
-                    .map(|s| s.processes.as_slice())
-                    .unwrap_or(&[]);
-                ui.neutral_select_all(all, samples);
+                ui.neutral_select_all(&app.state, all);
             }
         }
         #[cfg(feature = "theme-neutral")]
@@ -437,50 +506,55 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         }
         #[cfg(feature = "theme-neutral")]
         UiAction::NeutralBatchEfficiency => {
-            let list = app
-                .ui
-                .as_mut()
-                .map(|ui| ui.neutral_take_checked())
-                .unwrap_or_default();
-            for (pid, created) in list {
-                let already = app
-                    .state
-                    .latest
-                    .as_ref()
-                    .and_then(|s| {
-                        s.processes
-                            .iter()
-                            .find(|p| p.pid == pid && p.create_time == created)
+            let Some(list) = refresh_neutral_batch_preview(app) else {
+                return Some(DispatchFlow::Continue);
+            };
+            let list: Vec<_> = list
+                .into_iter()
+                .filter(|target| {
+                    app.state.latest.as_ref().is_some_and(|s| {
+                        s.processes.iter().any(|p| {
+                            (p.pid, p.create_time) == target.identity && !p.is_efficiency_mode
+                        })
                     })
-                    .is_some_and(|p| p.is_efficiency_mode);
-                if already {
-                    continue;
+                })
+                .collect();
+            if list.is_empty() {
+                if let Some(ui) = &mut app.ui {
+                    ui.show_toast(if velt_core::i18n::is_en() {
+                        "Efficiency mode is already on for the selected processes."
+                    } else {
+                        "选中的进程已启用效率模式。"
+                    });
                 }
-                app.run_task(move || {
-                    let s = velt_core::i18n::strings();
-                    match set_efficiency_mode_for_instance(pid, Some(created), true) {
-                        Ok(()) => super::fmt_u64("PID ", pid as u64, s.app.eco_mode_enabled_suffix),
-                        Err(e) => super::fmt_err(s.errors.set_eco_mode_failed, &e),
-                    }
-                });
+            } else {
+                run_neutral_batch(app, list.into(), true);
             }
         }
         #[cfg(feature = "theme-neutral")]
         UiAction::NeutralBatchEnd => {
-            let list = app
+            if let Some(list) = refresh_neutral_batch_preview(app)
+                && let Some(ui) = &mut app.ui
+            {
+                ui.open_batch_process_confirm(list);
+            }
+        }
+        #[cfg(feature = "theme-neutral")]
+        UiAction::ConfirmNeutralBatchEnd(ref expected) => {
+            if !app
                 .ui
                 .as_mut()
-                .map(|ui| ui.neutral_take_checked())
-                .unwrap_or_default();
-            for (pid, created) in list {
-                let live = app.state.latest.as_ref().is_some_and(|s| {
-                    s.processes
-                        .iter()
-                        .any(|p| p.pid == pid && p.create_time == created)
-                });
-                if live {
-                    app.terminate_pid_with_toast(pid, created);
-                }
+                .is_some_and(|ui| ui.take_delete_confirmation(action))
+            {
+                return Some(DispatchFlow::Continue);
+            }
+            if let Some(ui) = &mut app.ui {
+                ui.refresh_neutral_batch_scope(&app.state);
+            }
+            if neutral_batch_preview(app).as_deref() == Some(expected.as_ref()) {
+                run_neutral_batch(app, expected.clone(), false);
+            } else if let Some(ui) = &mut app.ui {
+                ui.show_toast(velt_core::i18n::strings().app.scope_changed_cancelled);
             }
         }
         #[cfg(feature = "theme-neutral")]
@@ -492,7 +566,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         #[cfg(feature = "theme-neutral")]
         UiAction::NeutralOpenColumnsMenu => {
             if let Some(ui) = &mut app.ui {
-                ui.open_neutral_columns_menu();
+                ui.open_neutral_columns_menu(app.state.mode);
             }
         }
         UiAction::NeutralBackToLive => {
@@ -568,7 +642,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                     ui.drawer_open = true;
                     ui.reset_drawer_scroll();
                     ui.scroll_to_pid(&app.state, key.pid);
-                    ui.clear_toast();
+                    ui.dismiss_anomaly_notifications(key);
                 }
                 app.refresh_selected_detail();
             } else if let Some(ui) = &mut app.ui {

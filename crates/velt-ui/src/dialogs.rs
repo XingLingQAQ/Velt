@@ -472,6 +472,39 @@ impl VeltUi {
         let sm = &velt_core::i18n::strings().ui_modals;
         let mut body_buf = std::mem::take(&mut self.fmt_buf);
         let (title, confirm_lbl, confirm_action) = match target {
+            #[cfg(feature = "theme-neutral")]
+            DeleteConfirmTarget::BatchProcess(targets) => {
+                let en = velt_core::i18n::is_en();
+                body_buf.clear();
+                let _ = if en {
+                    writeln!(
+                        body_buf,
+                        "End {} processes? Unsaved work may be lost.",
+                        targets.len()
+                    )
+                } else {
+                    writeln!(
+                        body_buf,
+                        "结束 {} 个进程？未保存的工作可能会丢失。",
+                        targets.len()
+                    )
+                };
+                for (index, target) in targets.iter().enumerate() {
+                    if index > 0 {
+                        body_buf.push('\n');
+                    }
+                    let _ = write!(body_buf, "PID {} · {}", target.identity.0, target.name);
+                }
+                (
+                    if en {
+                        "End selected processes"
+                    } else {
+                        "结束选中的进程"
+                    },
+                    sm.end_proc_confirm,
+                    UiAction::ConfirmNeutralBatchEnd(targets.clone()),
+                )
+            }
             DeleteConfirmTarget::Process(preview) => {
                 let warning = if preview.tree {
                     sm.end_tree_warn
@@ -496,8 +529,10 @@ impl VeltUi {
                 format_text(
                     &mut body_buf,
                     format_args!(
-                        "{}\n{} · {} {}",
+                        "{}\n{}{}{} · {} {}",
                         sm.logoff_warn_prefix,
+                        session.domain,
+                        if session.domain.is_empty() { "" } else { "\\" },
                         session.username,
                         sm.logoff_session_label,
                         session.session_id
@@ -568,6 +603,27 @@ impl VeltUi {
         confirm_action: UiAction,
     ) {
         let t = self.theme;
+        let destructive = cancel_action == UiAction::CancelDeleteConfirm;
+        let (warning, object) = body.split_once('\n').unwrap_or((body, ""));
+        let content_w = size.0 - 36.0;
+        let wrap_warning = destructive
+            && self
+                .painter
+                .measure_text_width(warning, FontStyle::BodyMedium)
+                > content_w;
+        let object_lines = if destructive {
+            overlay_navigation::count_wrapped_lines(&self.painter, object, content_w)
+        } else {
+            0
+        };
+        let object_top = if wrap_warning { 90.0 } else { 74.0 };
+        let object_h = 20.0 * object_lines.clamp(1, 4) as f32;
+        let size = if destructive {
+            let pager_h = if object_lines > 4 { 24.0 } else { 0.0 };
+            (size.0, object_top + object_h + pager_h + 68.0)
+        } else {
+            size
+        };
         let card = widgets::draw_modal_card(
             &self.painter,
             &t,
@@ -586,19 +642,29 @@ impl VeltUi {
             TextAlign::Left,
             &t.text_1,
         );
-        if self.delete_confirm.is_some() && matches!(cancel_action, UiAction::CancelDeleteConfirm) {
-            let (warning, object) = body.split_once('\n').unwrap_or((body, ""));
-            self.painter.draw_text(
-                warning,
-                Rect::new(px, card.y + 46., pw, 22.),
-                FontStyle::BodyMedium,
-                TextAlign::Left,
-                &t.text_1,
-            );
+        if destructive {
+            if !wrap_warning {
+                self.painter.draw_text(
+                    warning,
+                    Rect::new(px, card.y + 46., pw, 22.),
+                    FontStyle::BodyMedium,
+                    TextAlign::Left,
+                    &t.text_1,
+                );
+            } else {
+                overlay_navigation::draw_pages(
+                    &self.painter,
+                    warning,
+                    Rect::new(px, card.y + 46., pw, 40.),
+                    0,
+                    2,
+                    &t.text_1,
+                );
+            }
             self.overlay.pages = overlay_navigation::draw_pages(
                 &self.painter,
                 object,
-                Rect::new(px, card.y + 74., pw, 80.),
+                Rect::new(px, card.y + object_top, pw, object_h),
                 self.overlay.page,
                 4,
                 &t.text_2,
@@ -616,7 +682,7 @@ impl VeltUi {
                             sm.confirm_target_pager_suffix
                         ),
                     ),
-                    Rect::new(px, card.y + 158., pw, 22.),
+                    Rect::new(px, card.y + object_top + object_h + 4., pw, 22.),
                     FontStyle::Small,
                     TextAlign::Left,
                     &t.text_2,
@@ -633,22 +699,55 @@ impl VeltUi {
             );
         }
         let sm = &velt_core::i18n::strings().ui_modals;
-        let ok_w = 92.0;
+        let button_w = |label| {
+            (self.painter.measure_text_width(label, FontStyle::Small) + 24.0)
+                .ceil()
+                .max(80.0)
+        };
+        let ok_w = button_w(confirm_label);
         let ok_r = Rect::new(
             card.x + card.w - 18.0 - ok_w,
             card.y + card.h - 46.0,
             ok_w,
             30.0,
         );
-        let cancel_r = Rect::new(ok_r.x - 8.0 - 74.0, card.y + card.h - 46.0, 74.0, 30.0);
+        let cancel_w = button_w(sm.btn_cancel);
+        let cancel_r = Rect::new(ok_r.x - 8.0 - cancel_w, ok_r.y, cancel_w, ok_r.h);
+        if destructive {
+            self.painter.draw_line(
+                card.x + 1.0,
+                ok_r.y - 10.5,
+                card.x + card.w - 1.0,
+                ok_r.y - 10.5,
+                1.0,
+                &t.border,
+            );
+        }
         self.draw_outline_btn(cancel_r, sm.btn_cancel, false, false, cancel_action);
-        self.draw_primary_btn_inner(ok_r, confirm_label, confirm_action, true, 1.0);
-        if self.delete_confirm.is_some() {
+        if destructive {
+            let (fill, text) = t.destructive_button_colors();
+            let hovered = ok_r.contains(self.hover_pos.0, self.hover_pos.1);
+            self.painter.fill_rounded_rect(ok_r, 6.0, &fill);
+            if hovered || t.high_contrast {
+                let weight = if hovered && self.mouse_down { 2.0 } else { 1.0 };
+                self.painter
+                    .stroke_rounded_rect(ok_r, 6.0, weight, &t.focus);
+            }
+            self.painter.draw_text(
+                confirm_label,
+                ok_r,
+                FontStyle::Small,
+                TextAlign::Center,
+                &text,
+            );
+            self.push_hit(ok_r, confirm_action);
             self.focus_ring(if self.overlay.confirm == Some(1) {
                 ok_r
             } else {
                 cancel_r
             });
+        } else {
+            self.draw_primary_btn_inner(ok_r, confirm_label, confirm_action, true, 1.0);
         }
     }
 
@@ -889,7 +988,7 @@ impl VeltUi {
         if has_title {
             self.painter.draw_text(
                 &self.context_menu.title,
-                Rect::new(mx + 14.0, my + 4.0, MENU_W - 28.0, 22.0),
+                Rect::new(mx + 14.0, my + 4.0, menu_r.w - 28.0, 22.0),
                 FontStyle::SmallMono,
                 TextAlign::Left,
                 &fade_color(t.text_3, alpha),
@@ -898,7 +997,7 @@ impl VeltUi {
             self.painter.draw_line(
                 mx + 8.0,
                 div_y,
-                mx + MENU_W - 8.0,
+                mx + menu_r.w - 8.0,
                 div_y,
                 1.0,
                 &fade_color(t.border, alpha),
@@ -907,7 +1006,7 @@ impl VeltUi {
         let items_clip = Rect::new(
             mx,
             iy,
-            MENU_W,
+            menu_r.w,
             (menu_r.y + menu_r.h - MENU_PAD - iy).max(1.0),
         );
         let hit_start = self.hit_regions.len();
@@ -920,7 +1019,7 @@ impl VeltUi {
                 self.painter.draw_line(
                     mx + 8.0,
                     sy,
-                    mx + MENU_W - 8.0,
+                    mx + menu_r.w - 8.0,
                     sy,
                     1.0,
                     &fade_color(t.border, alpha),
@@ -928,7 +1027,7 @@ impl VeltUi {
                 iy += MENU_SEP_H;
             }
             let ih = ContextMenuState::item_height(item);
-            let ir = Rect::new(mx + 5.0, iy, MENU_W - 10.0, ih);
+            let ir = Rect::new(mx + 5.0, iy, menu_r.w - 10.0, ih);
             let is_submenu_parent = !item.submenu.is_empty();
             let is_submenu_open = self.context_menu.active_submenu == Some(idx);
             if is_submenu_open {

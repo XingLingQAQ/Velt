@@ -2,29 +2,148 @@
 
 use super::*;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ToastTone {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+type ToastTarget = (velt_core::ProcessKey, velt_state::AnomalyKind);
+
+pub(crate) struct PendingNotice {
+    message: String,
+    target: Option<ToastTarget>,
+    tone: ToastTone,
+}
+
 impl VeltUi {
     pub fn show_toast(&mut self, msg: impl Into<String>) {
+        self.show_toast_with_tone(ToastTone::Info, msg);
+    }
+
+    pub fn show_toast_with_tone(&mut self, tone: ToastTone, msg: impl Into<String>) {
+        let message = msg.into();
+        if self.has_error_toast() {
+            if tone == ToastTone::Error {
+                let index = self
+                    .pending_alerts
+                    .iter()
+                    .position(|notice| notice.tone != ToastTone::Error)
+                    .unwrap_or(self.pending_alerts.len());
+                self.enqueue_notice(
+                    index,
+                    PendingNotice {
+                        message,
+                        target: None,
+                        tone,
+                    },
+                );
+            } else {
+                self.remember_message(&message);
+                self.enqueue_notice(
+                    self.pending_alerts.len(),
+                    PendingNotice {
+                        message,
+                        target: None,
+                        tone,
+                    },
+                );
+            }
+            return;
+        }
         if self.toast_is_alert
             && let Some(alert) = self.status_toast.take()
         {
-            if self.pending_alerts.len() == 64 {
-                self.pending_alerts.pop_back();
-            }
-            self.pending_alerts
-                .push_front((alert, self.toast_target.take()));
+            let target = self.toast_target.take();
+            self.enqueue_notice(
+                0,
+                PendingNotice {
+                    message: alert,
+                    target,
+                    tone: self.toast_tone,
+                },
+            );
         }
-        self.toast_is_alert = false;
-        self.toast_target = None;
-        let msg = msg.into();
-        self.remember_message(&msg);
-        self.status_toast = Some(msg);
+        self.display_toast(
+            PendingNotice {
+                message,
+                target: None,
+                tone,
+            },
+            false,
+            Instant::now(),
+        );
+    }
+
+    pub fn has_error_toast(&self) -> bool {
+        self.toast_tone == ToastTone::Error && self.status_toast.is_some()
+    }
+
+    fn display_toast(&mut self, notice: PendingNotice, queued: bool, now: Instant) {
+        self.remember_message(&notice.message);
+        self.toast_tone = notice.tone;
+        self.toast_is_alert = queued && notice.tone != ToastTone::Error;
+        self.toast_target = notice.target;
+        self.status_toast = Some(notice.message);
         self.toast_alpha = 1.0;
-        self.toast_hold_ticks = 110;
+        self.toast_clock = Default::default();
+        if notice.tone != ToastTone::Error {
+            self.toast_clock.start(now);
+        }
+        self.toast_rect = None;
+    }
+
+    fn enqueue_notice(&mut self, mut index: usize, notice: PendingNotice) {
+        if self.pending_alerts.len() == 64 {
+            if let Some(old) = self
+                .pending_alerts
+                .iter()
+                .position(|n| n.tone != ToastTone::Error)
+            {
+                self.pending_alerts.remove(old);
+                index -= usize::from(old < index);
+            } else {
+                // Keep each pending failure in order and retain the overflow in history.
+                self.remember_message(&notice.message);
+                return;
+            }
+        }
+        self.pending_alerts.insert(index, notice);
+    }
+
+    pub(crate) fn advance_toast(&mut self, now: Instant) {
+        if self.status_toast.is_some() && !self.has_error_toast() {
+            self.toast_alpha = self.toast_clock.alpha(now, self.motion_enabled);
+            if self.toast_alpha <= 0.02 {
+                self.clear_toast();
+            }
+        }
+        if self.status_toast.is_none()
+            && let Some(notice) = self.pending_alerts.pop_front()
+        {
+            self.display_toast(notice, true, now);
+        }
     }
 
     /// Keeps simultaneous rule alerts visible one at a time.
     pub fn queue_alert(&mut self, message: String) {
         self.queue_targeted_alert(message, None);
+    }
+
+    pub fn queue_error_alert(&mut self, message: String) {
+        self.enqueue_notice(
+            self.pending_alerts.len(),
+            PendingNotice {
+                message,
+                target: None,
+                tone: ToastTone::Error,
+            },
+        );
+        if self.status_toast.is_none() {
+            self.advance_toast(Instant::now());
+        }
     }
 
     pub fn queue_anomaly_alert(&mut self, event: velt_state::AnomalyEvent) {
@@ -41,30 +160,35 @@ impl VeltUi {
         message: String,
         target: Option<(velt_core::ProcessKey, velt_state::AnomalyKind)>,
     ) {
+        let notice = PendingNotice {
+            message,
+            target,
+            tone: ToastTone::Warning,
+        };
         if self.status_toast.is_none() && self.pending_alerts.is_empty() {
-            self.show_toast(message);
-            self.toast_target = target;
-            self.toast_is_alert = true;
+            self.display_toast(notice, true, Instant::now());
+        } else if self.has_error_toast() {
+            self.enqueue_notice(0, notice);
         } else {
-            if self.pending_alerts.len() == 64 {
-                self.pending_alerts.pop_front();
-            }
-            self.pending_alerts.push_back((message, target));
+            self.enqueue_notice(self.pending_alerts.len(), notice);
         }
     }
 
     pub fn sync_anomaly_notifications(&mut self, detector: &velt_state::AnomalyDetector) {
         let active = |(key, kind)| detector.alerts_for(key).any(|a| a.kind == kind && !a.muted);
         self.pending_alerts
-            .retain(|(_, target)| target.is_none_or(active));
+            .retain(|notice| notice.target.is_none_or(active));
         if self.toast_target.is_some_and(|key| !active(key)) {
             self.clear_toast();
         }
     }
 
     pub fn dismiss_anomaly_notifications(&mut self, key: velt_core::ProcessKey) {
-        self.pending_alerts
-            .retain(|(_, target)| target.is_none_or(|(target_key, _)| target_key != key));
+        self.pending_alerts.retain(|notice| {
+            notice
+                .target
+                .is_none_or(|(target_key, _)| target_key != key)
+        });
         if self
             .toast_target
             .is_some_and(|(target_key, _)| target_key == key)
@@ -76,9 +200,18 @@ impl VeltUi {
     pub fn clear_toast(&mut self) {
         self.toast_target = None;
         self.toast_is_alert = false;
+        self.toast_tone = ToastTone::Info;
         self.status_toast = None;
         self.toast_alpha = 0.0;
-        self.toast_hold_ticks = 0;
+        self.toast_clock = Default::default();
+        self.toast_rect = None;
+    }
+
+    pub fn dismiss_error_toast(&mut self) {
+        if self.has_error_toast() {
+            self.clear_toast();
+            self.advance_toast(Instant::now());
+        }
     }
 
     pub fn is_context_menu_open(&self) -> bool {
@@ -222,6 +355,9 @@ impl VeltUi {
     pub fn reset_scroll(&mut self) {
         self.list_scroll.offset = 0.0;
         self.list_scroll.target = 0.0;
+        if self.port_expand_anim.take().is_some() {
+            self.port_display_cache_key = None;
+        }
     }
 
     pub fn set_settings_category(&mut self, idx: usize) {
@@ -269,7 +405,7 @@ impl VeltUi {
     }
 
     pub fn trigger_tab_fade(&mut self) {
-        self.tab_fade = 0.25;
+        self.tab_fade = if self.motion_enabled { 0.25 } else { 1.0 };
     }
 
     pub(crate) fn is_process_hover_sort_paused(&self) -> bool {
@@ -332,6 +468,14 @@ impl VeltUi {
         self.col_menu_open = false;
         self.reset_confirm_focus();
         self.delete_confirm = Some(DeleteConfirmTarget::Process(Arc::new(preview)));
+    }
+
+    #[cfg(feature = "theme-neutral")]
+    pub fn open_batch_process_confirm(&mut self, targets: Vec<BatchProcessTarget>) {
+        self.close_context_menu();
+        self.col_menu_open = false;
+        self.reset_confirm_focus();
+        self.delete_confirm = Some(DeleteConfirmTarget::BatchProcess(targets.into()));
     }
 
     pub fn open_delete_service_confirm(&mut self, name: Arc<str>) {
@@ -452,8 +596,35 @@ impl VeltUi {
             self.expanded_port_groups.insert(key.to_owned());
         }
         self.port_display_cache_key = None;
+        self.port_expand_anim = None;
     }
 
+    pub fn toggle_port_group_animated(&mut self, key: Arc<str>) {
+        self.toggle_port_group_at(key, Instant::now());
+    }
+
+    pub(crate) fn toggle_port_group_at(&mut self, key: Arc<str>, now: Instant) {
+        let previous = self
+            .port_expand_anim
+            .as_ref()
+            .filter(|anim| anim.key == key)
+            .map(|anim| anim.motion);
+        self.toggle_port_group(&key);
+        self.port_expand_anim = if self.motion_enabled
+            && self.port_group_by_app
+            && self.hunter_port_input.trim().is_empty()
+        {
+            let is_open = self.expanded_port_groups.contains(key.as_ref());
+            let ease = motion::Ease::for_style(self.theme.style());
+            Some(table_disclosure::PortDisclosure {
+                key,
+                open: is_open,
+                motion: table_disclosure::Disclosure::new(is_open, previous, now, ease),
+            })
+        } else {
+            None
+        };
+    }
     pub fn toggle_close_modal_remember(&mut self) {
         self.close_modal_remember = !self.close_modal_remember;
     }
@@ -513,6 +684,27 @@ impl VeltUi {
     pub fn update_hover(&mut self, x: f32, y: f32) -> bool {
         let old_pos = self.hover_pos;
         self.hover_pos = (x, y);
+        let settle_reorder = self.process_motion.is_reordering()
+            && self.active_tab == ActiveTab::Processes
+            && self.list_scroll.viewport.contains(x, y);
+        if settle_reorder {
+            self.process_motion.suppress_reorder();
+        }
+        #[cfg(feature = "plus")]
+        let kernel_events_changed = {
+            let over_events = self.active_tab == ActiveTab::Kernel
+                && self.plus.kernel_tab == PlusKernelTab::Latency
+                && !self.any_overlay_open()
+                && self
+                    .plus
+                    .kernel_events_rect
+                    .is_some_and(|r| r.contains(x, y))
+                && self.list_scroll.viewport.contains(x, y);
+            self.plus.set_kernel_events_hovered(over_events)
+        };
+        #[cfg(not(feature = "plus"))]
+        let kernel_events_changed = false;
+        self.sync_toast_hover();
         if old_pos != (x, y) && self.context_menu.open {
             self.overlay.menu = None;
             self.overlay.submenu = None;
@@ -544,7 +736,7 @@ impl VeltUi {
                             iy += MENU_SEP_H;
                         }
                         let ih = ContextMenuState::item_height(item);
-                        let ir = Rect::new(main_r.x + 5.0, iy, MENU_W - 10.0, ih);
+                        let ir = Rect::new(main_r.x + 5.0, iy, main_r.w - 10.0, ih);
                         if ir.contains(x, y) {
                             next_sub = if item.enabled && !item.submenu.is_empty() {
                                 Some(idx)
@@ -571,6 +763,7 @@ impl VeltUi {
             }
         }
         let action = self.hit_test(x, y);
+        let title_tooltip_changed = self.update_title_tooltip_at(Instant::now());
         let row_idx = if self.any_overlay_open() {
             None
         } else {
@@ -611,6 +804,9 @@ impl VeltUi {
             && self.cpu_grid.hit(old_pos.0, old_pos.1) != self.cpu_grid.hit(x, y))
             || visual_hover(old_pos) != visual_hover((x, y))
             || submenu_changed
+            || title_tooltip_changed
+            || kernel_events_changed
+            || settle_reorder
             || action != self.last_hover_action
             || row_idx != self.last_hover_row
             || history_idx != self.history_hover_idx
@@ -623,5 +819,52 @@ impl VeltUi {
         self.last_hover_action = action;
         self.last_hover_row = row_idx;
         changed
+    }
+
+    pub fn pointer_left(&mut self) {
+        // Do not send outside coordinates through the drag handlers.
+        self.hover_pos = (-1.0, -1.0);
+        #[cfg(feature = "plus")]
+        self.plus.set_kernel_events_hovered(false);
+        self.last_hover_action = UiAction::None;
+        self.title_tooltip = None;
+        self.last_hover_row = None;
+        self.history_hover_idx = None;
+        self.sync_toast_hover();
+    }
+
+    pub(crate) fn sync_toast_hover(&mut self) {
+        let hovered = !self.any_overlay_open()
+            && self
+                .toast_rect
+                .is_some_and(|r| r.contains(self.hover_pos.0, self.hover_pos.1));
+        self.toast_clock.set_hovered(hovered, Instant::now());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use velt_state::AppState;
+
+    #[test]
+    fn failed_actions_stay_visible_and_details_open_on_that_result() -> windows::core::Result<()> {
+        let mut ui = VeltUi::new(96)?;
+        let now = Instant::now();
+        ui.show_toast_with_tone(ToastTone::Error, "Service failed");
+        assert!(ui.has_error_toast());
+        ui.show_toast_with_tone(ToastTone::Success, "Other action completed");
+        ui.show_toast_with_tone(ToastTone::Error, "Second failure");
+        ui.tick_animations_at(&AppState::default(), now + Duration::from_secs(90));
+        assert_eq!(ui.status_toast.as_deref(), Some("Service failed"));
+        ui.toggle_message_details();
+        assert_eq!(ui.visible_message(), Some("Service failed"));
+        ui.toggle_message_details();
+        ui.dismiss_error_toast();
+        assert_eq!(ui.status_toast.as_deref(), Some("Second failure"));
+        ui.dismiss_error_toast();
+        assert_eq!(ui.status_toast.as_deref(), Some("Other action completed"));
+        Ok(())
     }
 }

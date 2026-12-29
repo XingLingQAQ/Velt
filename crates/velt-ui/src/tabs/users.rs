@@ -4,11 +4,12 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::Arc;
 
+use super::user_tree::{TreeDimensions, UserTreeMotion, layout_rows};
 use crate::components::widgets;
 use crate::painter::{FontStyle, Rect, TextAlign};
 use crate::theme::ThemeMode;
 use crate::*;
-use velt_core::SessionState;
+use velt_core::{SessionState, SystemSummary};
 use velt_state::{AppState, UserSessionRow};
 
 fn split_num_unit(s: &str) -> (&str, &str) {
@@ -32,12 +33,158 @@ fn split_num_unit(s: &str) -> (&str, &str) {
     (&s[..end], s[end..].trim_start())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UserMetric {
+    Cpu,
+    Mem,
+    Disk,
+    Net,
+    Gpu,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct UserMetrics {
+    pub cpu: f32,
+    pub mem: u64,
+    pub activity: UserProcessActivity,
+}
+
+pub(crate) fn metric_columns(width: f32, col_width: f32, name_width: f32) -> &'static [UserMetric] {
+    use UserMetric::*;
+    if width >= name_width + 5.0 * col_width {
+        &[Cpu, Mem, Disk, Net, Gpu]
+    } else if width >= name_width + 2.0 * col_width {
+        &[Cpu, Mem]
+    } else {
+        &[Mem]
+    }
+}
+
+impl UserMetric {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Cpu => "CPU",
+            Self::Mem => velt_core::i18n::strings().ui_users.col_memory,
+            Self::Disk => velt_core::i18n::choose("磁盘", "Disk"),
+            Self::Net => velt_core::i18n::choose("网络", "Network"),
+            Self::Gpu => "GPU",
+        }
+    }
+
+    pub(crate) fn format_row<'a>(
+        self,
+        fmt: &'a mut String,
+        m: UserMetrics,
+        summary: Option<&SystemSummary>,
+        unit: ByteUnit,
+    ) -> (&'a str, bool) {
+        let Some(s) = summary else {
+            return ("—", true);
+        };
+        if self != Self::Mem && (s.telemetry_pending || m.activity.rates_pending) {
+            return ("—", true);
+        }
+        fmt.clear();
+        let quiet = match self {
+            Self::Cpu if !s.cpu_pending && m.cpu.is_finite() => {
+                let _ = write!(fmt, "{:.1}%", m.cpu);
+                m.cpu < 0.05
+            }
+            Self::Mem => {
+                write_mem_unit(fmt, m.mem, unit);
+                m.mem == 0
+            }
+            Self::Disk => {
+                write_rate_unit(fmt, m.activity.disk, unit);
+                m.activity.disk == 0
+            }
+            Self::Net if !s.process_net_access_denied && !s.process_net_pending => {
+                write_rate_unit(fmt, m.activity.net, unit);
+                m.activity.net == 0
+            }
+            Self::Gpu if !s.gpu_pending && !s.gpu_name.is_empty() && m.activity.gpu.is_finite() => {
+                let _ = write!(fmt, "{:.1}%", m.activity.gpu);
+                m.activity.gpu < 0.05
+            }
+            _ => return ("—", true),
+        };
+        (fmt, quiet)
+    }
+
+    fn format_total(self, fmt: &mut String, s: Option<&SystemSummary>, unit: ByteUnit) {
+        fmt.clear();
+        if let Some(s) = s {
+            match self {
+                Self::Cpu => {
+                    if let Some(cpu) = s.cpu_time_rate().or_else(|| s.cpu_rate()) {
+                        let _ = write!(fmt, "{cpu:.0}%");
+                    }
+                }
+                Self::Mem => write_mem_unit(fmt, s.memory_used_bytes, unit),
+                Self::Disk if !s.telemetry_pending && s.disk_throughput_available => {
+                    write_rate_unit(fmt, s.disk_total_bytes_per_sec, unit);
+                }
+                Self::Net => {
+                    if let Some((rx, tx)) = s.network_rates() {
+                        write_rate_unit(fmt, rx.saturating_add(tx), unit);
+                    }
+                }
+                Self::Gpu if !s.telemetry_pending && !s.gpu_pending && !s.gpu_name.is_empty() => {
+                    let _ = write!(fmt, "{:.0}%", s.gpu_utilization_percent);
+                }
+                _ => {}
+            }
+        }
+        if fmt.is_empty() {
+            fmt.push('—');
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PaperMetrics<'a> {
+    columns: &'static [UserMetric],
+    cell_width: f32,
+    x: f32,
+    summary: Option<&'a SystemSummary>,
+}
+
+impl PaperMetrics<'_> {
+    fn draw_row(self, ui: &mut VeltUi, y: f32, h: f32, data: UserMetrics, active: bool) {
+        let t = ui.theme;
+        for (i, metric) in self.columns.iter().enumerate() {
+            let (value, quiet) =
+                metric.format_row(&mut ui.fmt_buf, data, self.summary, ui.byte_unit);
+            let color = if quiet {
+                t.text_3
+            } else if active {
+                t.accent
+            } else {
+                t.text_2
+            };
+            ui.painter.draw_text(
+                value,
+                Rect::new(
+                    self.x + i as f32 * self.cell_width,
+                    y,
+                    self.cell_width - 8.0,
+                    h,
+                ),
+                FontStyle::Mono,
+                TextAlign::Right,
+                &color,
+            );
+        }
+    }
+}
+
 struct SessionProcessChild<'a> {
     pid: u32,
     name: String,
     icon_exe_path: Arc<str>,
     cpu_percent: f32,
     memory_bytes: u64,
+    activity: UserProcessActivity,
     _marker: std::marker::PhantomData<&'a ()>,
 }
 
@@ -47,6 +194,7 @@ struct SessionProcessGroup<'a> {
     children: Vec<SessionProcessChild<'a>>,
     total_cpu: f32,
     total_mem: u64,
+    activity: UserProcessActivity,
 }
 
 fn user_process_display_name(p: &velt_core::ProcessSample) -> String {
@@ -69,17 +217,41 @@ fn user_process_icon_path(p: &velt_core::ProcessSample) -> Arc<str> {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn build_users_flat_rows(
     cached_users: &[UserSessionRow],
     expanded_sessions: &HashSet<u32>,
     expanded_user_groups: &HashSet<(u32, Arc<str>)>,
     state: &AppState,
 ) -> Vec<UserFlatEntry> {
+    build_user_tree(
+        cached_users,
+        expanded_sessions,
+        expanded_user_groups,
+        state,
+        &UserTreeMotion::default(),
+    )
+}
+
+fn build_user_tree(
+    cached_users: &[UserSessionRow],
+    expanded_sessions: &HashSet<u32>,
+    expanded_user_groups: &HashSet<(u32, Arc<str>)>,
+    state: &AppState,
+    motion: &UserTreeMotion,
+) -> Vec<UserFlatEntry> {
     let mut flat = Vec::new();
+    let pending: HashSet<_> = state
+        .latest
+        .iter()
+        .flat_map(|snap| snap.summary.pid_rates_pending.iter().copied())
+        .collect();
     for (idx, u) in cached_users.iter().enumerate() {
         let expanded = expanded_sessions.contains(&u.session_id);
         flat.push(UserFlatEntry::Session { idx, expanded });
-        if expanded && let Some(snap) = state.latest.as_ref() {
+        if (expanded || motion.shows_session_children(u.session_id))
+            && let Some(snap) = state.latest.as_ref()
+        {
             let mut by_key: HashMap<String, Vec<SessionProcessChild<'_>>> = HashMap::new();
             for p in snap
                 .processes
@@ -95,6 +267,12 @@ pub(crate) fn build_users_flat_rows(
                         icon_exe_path: user_process_icon_path(p),
                         cpu_percent: p.cpu_percent,
                         memory_bytes: p.private_working_set,
+                        activity: UserProcessActivity {
+                            disk: p.disk_bytes_per_sec,
+                            net: p.net_bps,
+                            gpu: p.gpu_percent,
+                            rates_pending: pending.contains(&velt_core::ProcessKey::from(p)),
+                        },
                         _marker: std::marker::PhantomData,
                     });
             }
@@ -108,6 +286,19 @@ pub(crate) fn build_users_flat_rows(
                     });
                     let total_cpu: f32 = children.iter().map(|c| c.cpu_percent).sum();
                     let total_mem: u64 = children.iter().map(|c| c.memory_bytes).sum();
+                    let activity = children.iter().fold(
+                        UserProcessActivity {
+                            rates_pending: true,
+                            ..Default::default()
+                        },
+                        |mut total, c| {
+                            total.disk = total.disk.saturating_add(c.activity.disk);
+                            total.net = total.net.saturating_add(c.activity.net);
+                            total.gpu += c.activity.gpu;
+                            total.rates_pending &= c.activity.rates_pending;
+                            total
+                        },
+                    );
                     let icon_exe_path = children
                         .iter()
                         .find(|c| !c.icon_exe_path.is_empty())
@@ -119,6 +310,7 @@ pub(crate) fn build_users_flat_rows(
                         children,
                         total_cpu,
                         total_mem,
+                        activity,
                     }
                 })
                 .collect();
@@ -137,6 +329,7 @@ pub(crate) fn build_users_flat_rows(
                         icon_exe_path: child.icon_exe_path,
                         cpu_percent: child.cpu_percent,
                         memory_bytes: child.memory_bytes,
+                        activity: child.activity,
                         in_group: false,
                     });
                 } else {
@@ -146,15 +339,16 @@ pub(crate) fn build_users_flat_rows(
                     let display_name = group.children[0].name.clone();
                     flat.push(UserFlatEntry::ProcessGroup {
                         session_id: u.session_id,
-                        group_key,
+                        group_key: Arc::clone(&group_key),
                         name: display_name,
                         icon_exe_path: group.icon_exe_path,
                         count: group.children.len(),
                         expanded: group_expanded,
                         cpu_percent: group.total_cpu,
                         memory_bytes: group.total_mem,
+                        activity: group.activity,
                     });
-                    if group_expanded {
+                    if group_expanded || motion.shows_group_children(u.session_id, &group_key) {
                         for child in group.children {
                             flat.push(UserFlatEntry::Process {
                                 pid: child.pid,
@@ -162,6 +356,7 @@ pub(crate) fn build_users_flat_rows(
                                 icon_exe_path: child.icon_exe_path,
                                 cpu_percent: child.cpu_percent,
                                 memory_bytes: child.memory_bytes,
+                                activity: child.activity,
                                 in_group: true,
                             });
                         }
@@ -174,18 +369,79 @@ pub(crate) fn build_users_flat_rows(
 }
 
 impl VeltUi {
-    pub fn toggle_expand_user_group(&mut self, session_id: u32, group_key: Arc<str>) {
-        let key = (session_id, group_key);
-        if !self.expanded_user_groups.remove(&key) {
-            self.expanded_user_groups.insert(key);
-        }
-        self.users_expanded_rev = self.users_expanded_rev.wrapping_add(1);
+    pub fn toggle_expand_user_session(&mut self, session_id: u32) -> bool {
+        self.toggle_expand_user_session_at(session_id, Instant::now())
     }
 
-    #[inline(never)]
-    pub(crate) fn draw_users_tab(&mut self, r: Rect, state: &AppState) {
-        let t = self.theme;
-        let first_build = self.user_cache_key.is_none();
+    pub(crate) fn toggle_expand_user_session_at(&mut self, session_id: u32, now: Instant) -> bool {
+        let open = !self.expanded_sessions.remove(&session_id);
+        if open {
+            self.expanded_sessions.insert(session_id);
+        }
+        self.users_expanded_rev = self.users_expanded_rev.wrapping_add(1);
+        if !open && self.active_tab == ActiveTab::Users {
+            // Input can arrive before the next paint. Drop targets beneath the
+            // closing header now, while keeping the header available to reverse.
+            self.hit_regions.retain(|hit| match &hit.action {
+                UiAction::ToggleExpandUserGroup(id, _) => *id != session_id,
+                UiAction::OpenProInspectorPid(_) => false,
+                UiAction::DisconnectSession(id) | UiAction::RequestLogoffSession(id) => {
+                    *id != session_id || !self.theme.style().uses_left_nav()
+                }
+                _ => true,
+            });
+        }
+        if self.active_tab == ActiveTab::Users && self.motion_enabled {
+            self.users_motion.change_session(
+                session_id,
+                open,
+                now,
+                motion::Ease::for_style(self.theme.style()),
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn toggle_expand_user_group(&mut self, session_id: u32, group_key: Arc<str>) -> bool {
+        self.toggle_expand_user_group_at(session_id, group_key, Instant::now())
+    }
+
+    pub(crate) fn toggle_expand_user_group_at(
+        &mut self,
+        session_id: u32,
+        group_key: Arc<str>,
+        now: Instant,
+    ) -> bool {
+        let key = (session_id, group_key);
+        let open = !self.expanded_user_groups.remove(&key);
+        if open {
+            self.expanded_user_groups.insert(key.clone());
+        }
+        self.users_expanded_rev = self.users_expanded_rev.wrapping_add(1);
+        if !open && self.active_tab == ActiveTab::Users {
+            self.hit_regions
+                .retain(|hit| !matches!(hit.action, UiAction::OpenProInspectorPid(_)));
+        }
+        if self.active_tab == ActiveTab::Users
+            && self.motion_enabled
+            && self.expanded_sessions.contains(&session_id)
+        {
+            self.users_motion.change_group(
+                session_id,
+                key.1,
+                open,
+                now,
+                motion::Ease::for_style(self.theme.style()),
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn prepare_user_rows(&mut self, state: &AppState) {
         if !self.user_cache_key.as_ref().is_some_and(|k| {
             (k.0, k.1, k.2.as_str())
                 == (
@@ -200,17 +456,15 @@ impl VeltUi {
                 state.search_query.clone(),
             );
             self.cached_users = state.aggregate_user_sessions(&self.sessions);
-            // Auto-expand only on the first render of a visit; later live
-            // samples must respect a user-collapsed (empty) expansion set.
-            if first_build
-                && self.expanded_sessions.is_empty()
-                && let Some(first) = self
-                    .cached_users
-                    .iter()
-                    .find(|u| u.state == SessionState::Active)
-                    .or_else(|| self.cached_users.first())
-            {
-                self.expanded_sessions.insert(first.session_id);
+            // With multiple logins, show the session overview before any process tree.
+            // Only the first nonempty enumeration can choose a default for this visit.
+            if !self.users_initial_expansion_done && !self.sessions.is_empty() {
+                self.users_initial_expansion_done = true;
+                if let [only] = self.sessions.as_slice()
+                    && self.expanded_sessions.is_empty()
+                {
+                    self.expanded_sessions.insert(only.session_id);
+                }
             }
             self.user_cache_key = Some(ukey);
             self.users_flat_key = None;
@@ -224,11 +478,12 @@ impl VeltUi {
                     state.search_query.as_str(),
                 )
         }) {
-            self.users_flat_rows = build_users_flat_rows(
+            self.users_flat_rows = build_user_tree(
                 &self.cached_users,
                 &self.expanded_sessions,
                 &self.expanded_user_groups,
                 state,
+                &self.users_motion,
             );
             self.users_flat_key = Some((
                 state.view_rev,
@@ -237,7 +492,12 @@ impl VeltUi {
                 state.search_query.clone(),
             ));
         }
+    }
 
+    #[inline(never)]
+    pub(crate) fn draw_users_tab(&mut self, r: Rect, state: &AppState) {
+        let t = self.theme;
+        self.prepare_user_rows(state);
         let rows = std::mem::take(&mut self.cached_users);
         let flat = std::mem::take(&mut self.users_flat_rows);
         let mut label_buf = std::mem::take(&mut self.label_buf);
@@ -252,7 +512,13 @@ impl VeltUi {
             .filter(|u| u.state == SessionState::Active)
             .count();
         let body = self.draw_page_header(r, "", "", "");
-        {
+        let filter_w = (r.w * 0.44).min(320.0);
+        let filter = Rect::new(r.x + r.w - 28.0 - filter_w, r.y + 12.0, filter_w, 32.0);
+        let title_w = (filter.x - r.x - 44.0).max(1.0);
+        let title_clip = self
+            .painter
+            .push_clip(Rect::new(r.x + 28.0, r.y + 12.0, title_w, 32.0));
+        if self.session_read_state == SessionReadState::Ready {
             let hx = r.x + 28.0;
             let hy = r.y + 12.0;
             let hh = 32.0;
@@ -266,7 +532,13 @@ impl VeltUi {
                 TextAlign::Left,
                 &t.text_1,
             );
-            let s1 = if is_en { " sessions" } else { " 个会话" };
+            let s1 = if is_en && total_sessions == 1 {
+                " session"
+            } else if is_en {
+                " sessions"
+            } else {
+                " 个会话"
+            };
             let s1_w = self.painter.measure_text_width(s1, FontStyle::Headline);
             self.painter.draw_text(
                 s1,
@@ -304,31 +576,42 @@ impl VeltUi {
             let tail = if is_en { " in use" } else { "正在使用" };
             self.painter.draw_text(
                 tail,
-                Rect::new(ax + a_w, hy, (r.x + r.w - 40.0 - (ax + a_w)).max(60.0), hh),
+                Rect::new(ax + a_w, hy, (hx + title_w - (ax + a_w)).max(1.0), hh),
                 FontStyle::Headline,
                 TextAlign::Left,
                 &t.text_2,
             );
+        } else {
+            self.painter.draw_text(
+                velt_core::i18n::choose("用户会话", "User sessions"),
+                Rect::new(r.x + 28.0, r.y + 12.0, title_w, 32.0),
+                FontStyle::Headline,
+                TextAlign::Left,
+                &t.text_1,
+            );
         }
+        drop(title_clip);
+        self.draw_users_filter(filter, &state.search_query);
 
         // ── 2. Column Header with Rolling System Totals (`Users.tsx` lines 54–62) ──
         let pad_x = 26.0;
         let content_x = body.x + pad_x;
         let content_w = (body.w - pad_x * 2.0).max(160.0);
-        let compact = content_w < 560.0;
-        let act_w = if compact {
-            0.0
-        } else if is_en {
-            168.0
-        } else {
-            132.0
+        let scale = self.painter.font_scale().max(1.0);
+        let wide_action_w = if is_en { 168.0 * scale } else { 132.0 * scale };
+        let cell_width = (104.0 * scale).ceil();
+        let name_width = 246.0 * scale;
+        let compact = content_w < name_width + 2.0 * cell_width + wide_action_w;
+        let act_w = if compact { 42.0 } else { wide_action_w };
+        let columns = metric_columns(content_w - act_w, cell_width, name_width);
+        let user_w = (content_w - columns.len() as f32 * cell_width - act_w).max(0.0);
+        let metrics = PaperMetrics {
+            columns,
+            cell_width,
+            x: content_x + user_w,
+            summary: state.latest.as_ref().map(|s| &s.summary),
         };
-        let cpu_w = if compact { 0.0 } else { 104.0 };
-        let mem_w = if compact { 104.0 } else { 116.0 };
-        let user_w = (content_w - cpu_w - mem_w - act_w).max(140.0);
-        let cpu_x = content_x + user_w;
-        let mem_x = cpu_x + cpu_w;
-        let act_x = mem_x + mem_w;
+        let act_x = content_x + content_w - act_w;
 
         let hdr_y = body.y + 8.0;
         let hdr_h = 48.0;
@@ -344,78 +627,36 @@ impl VeltUi {
             &t.text_3,
         );
 
-        let (sys_cpu, sys_mem_b) = state.latest.as_ref().map_or((0.0_f32, 0_u64), |snap| {
-            (
-                snap.summary.cpu_rate().unwrap_or(0.0),
-                snap.summary.memory_used_bytes,
-            )
-        });
-        if !compact {
-            // CPU rolling total + label
-            label_buf.clear();
-            let _ = write!(label_buf, "{:.0}%", Fixed::new(sys_cpu as f64));
-            let (cn, cu) = split_num_unit(&label_buf);
-            let cu_w = self.painter.measure_text_width(cu, FontStyle::Small);
-            let c_right = cpu_x + cpu_w - 8.0;
-            self.draw_rolling_text(
-                0,
-                cn,
-                Rect::new(
-                    cpu_x,
-                    hdr_y + 2.0,
-                    (c_right - cu_w - 2.0 - cpu_x).max(24.0),
-                    24.0,
-                ),
-                FontStyle::SubFigure,
-                TextAlign::Right,
-                &t.text_1,
-            );
-            self.painter.draw_text(
-                cu,
-                Rect::new(c_right - cu_w, hdr_y + 7.0, cu_w + 2.0, 16.0),
-                FontStyle::Small,
-                TextAlign::Right,
-                &fade_color(t.text_1, 0.70),
-            );
-            self.painter.draw_text(
-                "CPU",
-                Rect::new(cpu_x, hdr_y + hdr_h - 20.0, cpu_w - 8.0, 16.0),
-                FontStyle::Small,
-                TextAlign::Right,
-                &t.text_3,
-            );
-        }
-        {
-            // Memory rolling total + label
-            label_buf.clear();
-            write_mem_unit(&mut label_buf, sys_mem_b, self.byte_unit);
-            let (mn, mu) = split_num_unit(&label_buf);
-            let mu_w = if mu.is_empty() {
+        for (i, metric) in columns.iter().enumerate() {
+            metric.format_total(&mut label_buf, metrics.summary, self.byte_unit);
+            let x = metrics.x + i as f32 * cell_width;
+            let right = x + cell_width - 8.0;
+            let (number, unit) = split_num_unit(&label_buf);
+            let unit_w = if unit.is_empty() {
                 0.0
             } else {
-                self.painter.measure_text_width(mu, FontStyle::Small) + 3.0
+                self.painter.measure_text_width(unit, FontStyle::Small) + 3.0
             };
-            let m_right = mem_x + mem_w - 8.0;
             self.draw_rolling_text(
-                1,
-                mn,
-                Rect::new(mem_x, hdr_y + 2.0, (m_right - mu_w - mem_x).max(24.0), 24.0),
+                7 + *metric as usize,
+                number,
+                Rect::new(x, hdr_y + 2.0, (right - unit_w - x).max(1.0), 26.0),
                 FontStyle::SubFigure,
                 TextAlign::Right,
                 &t.text_1,
             );
-            if !mu.is_empty() {
+            if unit_w > 0.0 {
                 self.painter.draw_text(
-                    mu,
-                    Rect::new(m_right - mu_w + 2.0, hdr_y + 7.0, mu_w, 16.0),
+                    unit,
+                    Rect::new(right - unit_w + 2.0, hdr_y + 7.0, unit_w, 18.0),
                     FontStyle::Small,
                     TextAlign::Right,
-                    &fade_color(t.text_1, 0.70),
+                    &t.text_2,
                 );
             }
             self.painter.draw_text(
-                us.col_memory,
-                Rect::new(mem_x, hdr_y + hdr_h - 20.0, mem_w - 8.0, 16.0),
+                metric.label(),
+                Rect::new(x, hdr_y + hdr_h - 20.0, cell_width - 8.0, 17.0),
                 FontStyle::Small,
                 TextAlign::Right,
                 &t.text_3,
@@ -441,13 +682,57 @@ impl VeltUi {
             body.w,
             (body.y + body.h - list_top).max(40.0),
         );
-        let mut total_h = 0.0_f32;
-        for entry in &flat {
-            total_h += match entry {
-                UserFlatEntry::Session { .. } => SESSION_H,
-                _ => CHILD_H,
+        if rows.is_empty() {
+            self.list_scroll.viewport = list_vp;
+            self.list_scroll.content_h = 0.0;
+            self.list_scroll.clamp(list_vp.h, 0.0);
+            let (message, hint) = match self.session_read_state {
+                SessionReadState::Loading => (us.loading_sessions, ""),
+                SessionReadState::Failed => (us.session_read_failed, us.session_read_retry),
+                SessionReadState::Ready if state.search_query.trim().is_empty() => (
+                    velt_core::i18n::choose("暂无用户会话", "No user sessions"),
+                    "",
+                ),
+                SessionReadState::Ready => (
+                    velt_core::i18n::choose("未找到匹配的用户会话", "No matching user sessions"),
+                    "",
+                ),
             };
+            self.painter.draw_text(
+                message,
+                Rect::new(content_x, list_top + 28.0, content_w, 32.0),
+                FontStyle::BodyMedium,
+                TextAlign::Center,
+                &t.text_2,
+            );
+            if !hint.is_empty() {
+                self.painter.draw_text(
+                    hint,
+                    Rect::new(content_x, list_top + 60.0, content_w, 24.0),
+                    FontStyle::Small,
+                    TextAlign::Center,
+                    &t.text_2,
+                );
+            }
+            self.cached_users = rows;
+            self.users_flat_rows = flat;
+            self.label_buf = label_buf;
+            return;
         }
+        let mut geometry = std::mem::take(&mut self.users_row_geometry);
+        let total_h = layout_rows(
+            &mut geometry,
+            &flat,
+            &rows,
+            &self.users_motion,
+            self.own_session_id,
+            TreeDimensions {
+                session: SESSION_H,
+                process: CHILD_H,
+                footer: 0.0,
+                gap: 0.0,
+            },
+        );
         self.list_scroll.viewport = list_vp;
         self.list_scroll.content_h = total_h + 16.0;
         self.list_scroll.clamp(list_vp.h, total_h + 16.0);
@@ -461,120 +746,45 @@ impl VeltUi {
         let expanded_bg = fade_color(t.ink, if is_dark { 0.048 } else { 0.028 });
         // 20px chevron + 14px gap (`Users.tsx` `gap-3.5`) + 18px avatar radius
         let avatar_cx = content_x + 20.0 + 14.0 + 18.0;
-        let sess_anim = self.users_expand_anim.clamp(0.0, 1.0);
-        let sess_anim_sid = if sess_anim < 0.998 {
-            self.users_expand_session
-        } else {
-            None
-        };
-        let grp_anim = self.users_group_expand_anim.clamp(0.0, 1.0);
-        let grp_anim_target = if grp_anim < 0.998 {
-            self.users_group_expand_sid
-                .map(|sid| (sid, self.users_group_expand_hash))
-        } else {
-            None
-        };
-
-        // Helper: effective height for each flat row during expand animations
-        let row_height_for =
-            |entry: &UserFlatEntry, cur_sid: Option<u32>, cur_grp_animating: bool| -> f32 {
-                match entry {
-                    UserFlatEntry::Session { .. } => SESSION_H,
-                    UserFlatEntry::ProcessGroup { .. } => {
-                        if cur_sid.is_some() && cur_sid == sess_anim_sid {
-                            CHILD_H * sess_anim
-                        } else {
-                            CHILD_H
-                        }
-                    }
-                    UserFlatEntry::Process { in_group, .. } => {
-                        let mut h = CHILD_H;
-                        if cur_sid.is_some() && cur_sid == sess_anim_sid {
-                            h *= sess_anim;
-                        }
-                        if *in_group && cur_grp_animating {
-                            h *= grp_anim;
-                        }
-                        h
-                    }
-                }
-            };
-
-        // First pass: draw one seamless rounded container per expanded session group (`Users.tsx` `rounded-2xl bg-fill/45`)
-        {
-            let mut scan_y = list_top - scroll_off;
-            let mut i = 0;
-            while i < flat.len() {
-                if let UserFlatEntry::Session {
-                    idx,
-                    expanded: true,
-                } = &flat[i]
+        let origin_y = list_top - scroll_off;
+        let visible_top = list_vp.y - origin_y;
+        let visible_bottom = visible_top + list_vp.h;
+        for (entry, g) in flat.iter().zip(&geometry) {
+            if let UserFlatEntry::Session { expanded, .. } = entry {
+                let top = origin_y + g.top;
+                let bottom = origin_y + g.bottom + 6.0;
+                if (*expanded || g.chevron > 0.0)
+                    && bottom >= list_vp.y
+                    && top <= list_vp.y + list_vp.h
                 {
-                    let sid = rows.get(*idx).map(|u| u.session_id);
-                    let group_start_y = scan_y;
-                    scan_y += SESSION_H;
-                    i += 1;
-                    let mut cur_grp_animating = false;
-                    while i < flat.len() && !matches!(flat[i], UserFlatEntry::Session { .. }) {
-                        if let UserFlatEntry::ProcessGroup {
-                            session_id,
-                            group_key,
-                            ..
-                        } = &flat[i]
-                        {
-                            cur_grp_animating =
-                                grp_anim_target == Some((*session_id, Self::fnv1a_str(group_key)));
-                        }
-                        scan_y += row_height_for(&flat[i], sid, cur_grp_animating);
-                        i += 1;
-                    }
-                    let group_h = (scan_y - group_start_y) + 6.0;
-                    if group_start_y + group_h >= list_vp.y - 4.0
-                        && group_start_y <= list_vp.y + list_vp.h + 4.0
-                    {
-                        self.painter.fill_rounded_rect(
-                            Rect::new(content_x - 10.0, group_start_y, content_w + 20.0, group_h),
-                            14.0,
-                            &expanded_bg,
-                        );
-                    }
-                } else {
-                    scan_y += match &flat[i] {
-                        UserFlatEntry::Session { .. } => SESSION_H,
-                        _ => CHILD_H,
-                    };
-                    i += 1;
+                    self.painter.fill_rounded_rect(
+                        Rect::new(content_x - 10.0, top, content_w + 20.0, bottom - top),
+                        14.0,
+                        &fade_color(expanded_bg, g.chevron),
+                    );
                 }
             }
         }
 
-        let mut cur_y = list_top - scroll_off;
-        let mut cur_sid: Option<u32> = None;
-        let mut cur_grp_animating = false;
-
-        for (disp_i, entry) in flat.iter().enumerate() {
-            if let UserFlatEntry::Session { idx, .. } = entry {
-                cur_sid = rows.get(*idx).map(|u| u.session_id);
-                cur_grp_animating = false;
-            } else if let UserFlatEntry::ProcessGroup {
-                session_id,
-                group_key,
-                ..
-            } = entry
-            {
-                cur_grp_animating =
-                    grp_anim_target == Some((*session_id, Self::fnv1a_str(group_key)));
-            }
-            let row_h = row_height_for(entry, cur_sid, cur_grp_animating);
-            let ry = cur_y;
-            cur_y += row_h;
-            if row_h < 1.0 || ry + row_h < list_vp.y - 4.0 || ry > list_vp.y + list_vp.h + 4.0 {
+        for (disp_i, (entry, g)) in flat.iter().zip(&geometry).enumerate() {
+            if !g.is_visible(visible_top, visible_bottom) {
                 continue;
             }
+            let ry = origin_y + g.top;
+            let is_session = matches!(entry, UserFlatEntry::Session { .. });
+            let row_h = if is_session { SESSION_H } else { CHILD_H };
             let rr = Rect::new(content_x - 8.0, ry, content_w + 16.0, row_h);
-            let hovered = !self.any_overlay_open()
+            let hovered = g.branch.interactive
+                && !self.any_overlay_open()
                 && !self.col_menu_open
+                && list_vp.contains(self.hover_pos.0, self.hover_pos.1)
                 && rr.contains(self.hover_pos.0, self.hover_pos.1);
+            let top = g.visible_top.max(visible_top);
+            let bottom = g.visible_bottom.min(visible_bottom);
+            let crop = Rect::new(list_vp.x, origin_y + top, list_vp.w, bottom - top);
+            let _row_clip =
+                (!is_session && g.branch.fraction < 1.0).then(|| self.painter.push_clip(crop));
+            let _opacity = self.painter.push_opacity(crop, g.branch.opacity);
 
             match entry {
                 UserFlatEntry::Session { idx, expanded } => {
@@ -582,6 +792,7 @@ impl VeltUi {
                         continue;
                     };
                     let is_active = u.state == SessionState::Active;
+                    let is_own = self.own_session_id == Some(u.session_id);
                     let is_ctx = self.is_context_session(u.session_id);
                     if !*expanded && (is_ctx || hovered) {
                         self.painter.fill_rounded_rect(
@@ -614,19 +825,11 @@ impl VeltUi {
                             &fade_color(t.ink, if is_dark { 0.10 } else { 0.06 }),
                         );
                     }
-                    let chev_t = if *expanded {
-                        if sess_anim_sid == Some(u.session_id) {
-                            sess_anim
-                        } else {
-                            1.0
-                        }
-                    } else {
-                        0.0
-                    };
+
                     widgets::draw_chevron_t(
                         &self.painter,
                         Rect::new(chev_box.x + 2.0, chev_box.y + 2.0, 16.0, 16.0),
-                        chev_t,
+                        g.chevron,
                         if *expanded || hovered {
                             t.text_1
                         } else {
@@ -634,19 +837,22 @@ impl VeltUi {
                         },
                     );
                     self.push_hit(
-                        Rect::new(content_x, ry, user_w + cpu_w + mem_w, row_h),
+                        Rect::new(content_x, ry, act_x - content_x, row_h),
                         UiAction::ToggleExpandSession(u.session_id),
                     );
 
                     // 36px circular user avatar matching `Users.tsx`
                     let av_cy = ry + row_h * 0.5;
                     let av_r = 18.0;
-                    let initial_col = match u.state {
-                        SessionState::Active => {
+                    let initial_col = match (is_own, u.state) {
+                        (true, _) => {
                             self.painter.fill_circle(avatar_cx, av_cy, av_r, &t.ink);
                             t.ink_inv
                         }
-                        SessionState::Connected | SessionState::Idle => {
+                        (
+                            false,
+                            SessionState::Active | SessionState::Connected | SessionState::Idle,
+                        ) => {
                             self.painter.fill_circle(
                                 avatar_cx,
                                 av_cy,
@@ -683,35 +889,43 @@ impl VeltUi {
 
                     // Two-line user identity + soft process-count pill
                     let info_x = avatar_cx + av_r + 14.0;
-                    let info_w = (content_x + user_w - info_x - 8.0).max(48.0);
-                    let uname = if u.domain.is_empty() {
-                        u.username.as_str()
-                    } else {
-                        format_text(
-                            &mut self.fmt_buf,
-                            format_args!("{}\\{}", u.domain, u.username),
-                        )
-                    };
+                    let info_w = (content_x + user_w - info_x - 8.0).max(1.0);
+                    let uname = u.username.as_str();
                     label_buf.clear();
-                    let _ = write!(label_buf, "{} {}", u.process_count, us.proc_count_suffix);
+                    if state.latest.is_some() {
+                        let _ = write!(
+                            label_buf,
+                            "{} {}",
+                            u.process_count,
+                            if is_en && u.process_count == 1 {
+                                "proc"
+                            } else {
+                                us.proc_count_suffix
+                            }
+                        );
+                    }
                     let pill_w = (self
                         .painter
                         .measure_text_width(&label_buf, FontStyle::Small)
                         + 12.0)
                         .max(42.0);
-                    let uname_w = self
+                    let intrinsic_name_w = self
                         .painter
                         .measure_text_width(uname, FontStyle::BodyMedium)
-                        .min((info_w - pill_w - 8.0).max(40.0));
+                        .ceil()
+                        + 2.0;
+                    let show_pill =
+                        !label_buf.is_empty() && intrinsic_name_w + pill_w + 8.0 <= info_w;
+                    let uname_w = intrinsic_name_w.min(info_w);
                     self.painter.draw_text(
                         uname,
-                        Rect::new(info_x, ry + 17.0, uname_w + 4.0, 20.0),
+                        Rect::new(info_x, ry + 17.0, uname_w, 20.0),
                         FontStyle::BodyMedium,
                         TextAlign::Left,
                         &t.text_1,
                     );
                     let pill_x = info_x + uname_w + 8.0;
-                    if pill_x + pill_w <= info_x + info_w + 4.0 {
+                    if show_pill {
                         let pill_r = Rect::new(pill_x, ry + 18.0, pill_w, 18.0);
                         self.painter.fill_rounded_rect(
                             pill_r,
@@ -737,10 +951,14 @@ impl VeltUi {
                         SessionState::Other(_) => us.state_other,
                     };
                     label_buf.clear();
-                    if !u.session_name.is_empty() {
-                        let _ = write!(label_buf, "{} · {}", u.session_name, st_label);
+                    if is_own {
+                        label_buf.push_str(velt_core::i18n::choose("当前会话", "Current session"));
                     } else {
                         label_buf.push_str(st_label);
+                    }
+                    let _ = write!(label_buf, " · #{}", u.session_id);
+                    if !u.session_name.is_empty() {
+                        let _ = write!(label_buf, " · {}", u.session_name);
                     }
                     self.painter.draw_text(
                         &label_buf,
@@ -750,66 +968,41 @@ impl VeltUi {
                         &t.text_3,
                     );
 
-                    // Metric cells (`CPU`, `Memory`) with Cobalt `--peak` on active session (`Users.tsx`)
-                    if !compact {
-                        let cpu_quiet = u.cpu_percent < 0.05;
-                        let cpu_col = if cpu_quiet {
-                            t.text_3
-                        } else if is_active {
-                            t.accent
-                        } else {
-                            t.text_1
-                        };
-                        let cpu_txt = if cpu_quiet {
-                            "–"
-                        } else {
-                            format_text(
-                                &mut self.fmt_buf,
-                                format_args!("{:.1}%", Fixed::new(u.cpu_percent)),
-                            )
-                        };
-                        self.painter.draw_text(
-                            cpu_txt,
-                            Rect::new(cpu_x, ry, (cpu_w - 8.0).max(20.0), row_h),
-                            FontStyle::Mono,
-                            TextAlign::Right,
-                            &cpu_col,
-                        );
-                    }
-                    {
-                        let mem_quiet = u.memory_bytes < 1024 * 1024;
-                        let mem_col = if mem_quiet {
-                            t.text_3
-                        } else if is_active {
-                            t.accent
-                        } else {
-                            t.text_1
-                        };
-                        let mem_txt = if mem_quiet {
-                            "–"
-                        } else {
-                            format_mem_unit_into(&mut self.fmt_buf, u.memory_bytes, self.byte_unit)
-                        };
-                        self.painter.draw_text(
-                            mem_txt,
-                            Rect::new(mem_x, ry, (mem_w - 8.0).max(20.0), row_h),
-                            FontStyle::Mono,
-                            TextAlign::Right,
-                            &mem_col,
-                        );
-                    }
+                    metrics.draw_row(
+                        self,
+                        ry,
+                        row_h,
+                        UserMetrics {
+                            cpu: u.cpu_percent,
+                            mem: u.memory_bytes,
+                            activity: UserProcessActivity {
+                                disk: u.disk_bytes_per_sec,
+                                net: u.net_bytes_per_sec,
+                                gpu: u.gpu_percent,
+                                rates_pending: u.all_rates_pending,
+                            },
+                        },
+                        is_active,
+                    );
 
-                    // Right action column: "Current user" for active, soft pills for other sessions
-                    if !compact {
-                        if is_active {
-                            self.painter.draw_text(
-                                if is_en { "This is you" } else { "当前用户" },
-                                Rect::new(act_x, ry, act_w - 4.0, row_h),
-                                FontStyle::Small,
-                                TextAlign::Right,
-                                &t.text_3,
+                    // Keep the management actions visible without losing metrics on narrow windows.
+                    if !is_own {
+                        if compact {
+                            let menu = Rect::new(act_x + 8.0, av_cy - 16.0, 32.0, 32.0);
+                            let menu_hover =
+                                hovered && menu.contains(self.hover_pos.0, self.hover_pos.1);
+                            self.painter.fill_rounded_rect(
+                                menu,
+                                8.0,
+                                &fade_color(t.ink, if menu_hover || is_ctx { 0.12 } else { 0.055 }),
                             );
+                            for dx in [-5.0, 0.0, 5.0] {
+                                self.painter
+                                    .fill_circle(menu.x + 16.0 + dx, av_cy, 1.4, &t.text_2);
+                            }
+                            self.push_hit(menu, UiAction::OpenUserSessionMenu);
                         } else {
+                            let verified = self.user_session_can_manage(u.session_id);
                             let btn_h = 26.0;
                             let btn_y = ry + (row_h - btn_h) * 0.5;
                             let logoff_w = if is_en { 66.0 } else { 52.0 };
@@ -828,9 +1021,14 @@ impl VeltUi {
                                 logoff_r,
                                 FontStyle::Small,
                                 TextAlign::Center,
-                                &t.danger,
+                                &if verified { t.danger } else { t.text_3 },
                             );
-                            self.push_hit(logoff_r, UiAction::RequestLogoffSession(u.session_id));
+                            if verified {
+                                self.push_hit(
+                                    logoff_r,
+                                    UiAction::RequestLogoffSession(u.session_id),
+                                );
+                            }
 
                             if u.state != SessionState::Disconnected {
                                 let disc_w = if is_en { 74.0 } else { 52.0 };
@@ -849,15 +1047,23 @@ impl VeltUi {
                                     disc_r,
                                     FontStyle::Small,
                                     TextAlign::Center,
-                                    &t.text_1,
+                                    &if verified { t.text_1 } else { t.text_3 },
                                 );
-                                self.push_hit(disc_r, UiAction::DisconnectSession(u.session_id));
+                                if verified {
+                                    self.push_hit(
+                                        disc_r,
+                                        UiAction::DisconnectSession(u.session_id),
+                                    );
+                                }
                             }
                         }
                     }
 
                     let title_start = self.context_titles.len();
-                    let _ = write!(self.context_titles, "{} · S{}", u.username, u.session_id);
+                    if !u.domain.is_empty() {
+                        let _ = write!(self.context_titles, "{}\\", u.domain);
+                    }
+                    let _ = write!(self.context_titles, "{} · #{}", u.username, u.session_id);
                     self.rclick_regions.push(RClickRegion {
                         rect: rr,
                         title: title_start..self.context_titles.len(),
@@ -872,9 +1078,10 @@ impl VeltUi {
                     name,
                     icon_exe_path,
                     count,
-                    expanded,
                     cpu_percent,
                     memory_bytes,
+                    activity,
+                    ..
                 } => {
                     let is_last_child = flat
                         .get(disp_i + 1)
@@ -900,21 +1107,19 @@ impl VeltUi {
                         .draw_line(gx, cy, gx + 14.0, cy, 1.0, &t.border);
 
                     let chev_r = Rect::new(avatar_cx + 16.0, ry + (row_h - 14.0) * 0.5, 14.0, 14.0);
-                    let grp_chev_t = if *expanded {
-                        if cur_grp_animating { grp_anim } else { 1.0 }
-                    } else {
-                        0.0
-                    };
+
                     widgets::draw_chevron_t(
                         &self.painter,
                         chev_r,
-                        grp_chev_t,
+                        g.chevron,
                         if hovered { t.text_1 } else { t.text_3 },
                     );
-                    self.push_hit(
-                        Rect::new(content_x + 40.0, ry, (content_w - 40.0).max(40.0), row_h),
-                        UiAction::ToggleExpandUserGroup(*session_id, Arc::clone(group_key)),
-                    );
+                    if g.branch.interactive {
+                        self.push_hit(
+                            Rect::new(content_x + 40.0, ry, (content_w - 40.0).max(40.0), row_h),
+                            UiAction::ToggleExpandUserGroup(*session_id, Arc::clone(group_key)),
+                        );
+                    }
 
                     let icon_r = Rect::new(
                         chev_r.x + chev_r.w + 4.0,
@@ -960,34 +1165,16 @@ impl VeltUi {
                         );
                     }
 
-                    if !compact {
-                        let cpu_quiet = *cpu_percent < 0.05;
-                        self.painter.draw_text(
-                            if cpu_quiet {
-                                "–"
-                            } else {
-                                format_text(
-                                    &mut self.fmt_buf,
-                                    format_args!("{:.1}%", Fixed::new(*cpu_percent)),
-                                )
-                            },
-                            Rect::new(cpu_x, ry, (cpu_w - 8.0).max(20.0), row_h),
-                            FontStyle::Mono,
-                            TextAlign::Right,
-                            &if cpu_quiet { t.text_3 } else { t.text_2 },
-                        );
-                    }
-                    let mem_quiet = *memory_bytes < 512 * 1024;
-                    self.painter.draw_text(
-                        if mem_quiet {
-                            "–"
-                        } else {
-                            format_mem_unit_into(&mut self.fmt_buf, *memory_bytes, self.byte_unit)
+                    metrics.draw_row(
+                        self,
+                        ry,
+                        row_h,
+                        UserMetrics {
+                            cpu: *cpu_percent,
+                            mem: *memory_bytes,
+                            activity: *activity,
                         },
-                        Rect::new(mem_x, ry, (mem_w - 8.0).max(20.0), row_h),
-                        FontStyle::Mono,
-                        TextAlign::Right,
-                        &if mem_quiet { t.text_3 } else { t.text_2 },
+                        false,
                     );
                 }
                 UserFlatEntry::Process {
@@ -996,7 +1183,9 @@ impl VeltUi {
                     icon_exe_path,
                     cpu_percent,
                     memory_bytes,
+                    activity,
                     in_group,
+                    ..
                 } => {
                     let is_last_child = flat
                         .get(disp_i + 1)
@@ -1065,39 +1254,23 @@ impl VeltUi {
                             &t.text_3,
                         );
                     }
-                    self.push_hit(
-                        Rect::new(content_x + 40.0, ry, (content_w - 40.0).max(40.0), row_h),
-                        UiAction::OpenProInspectorPid(*pid),
-                    );
-
-                    if !compact {
-                        let cpu_quiet = *cpu_percent < 0.05;
-                        self.painter.draw_text(
-                            if cpu_quiet {
-                                "–"
-                            } else {
-                                format_text(
-                                    &mut self.fmt_buf,
-                                    format_args!("{:.1}%", Fixed::new(*cpu_percent)),
-                                )
-                            },
-                            Rect::new(cpu_x, ry, (cpu_w - 8.0).max(20.0), row_h),
-                            FontStyle::Mono,
-                            TextAlign::Right,
-                            &if cpu_quiet { t.text_3 } else { t.text_2 },
+                    if g.branch.interactive {
+                        self.push_hit(
+                            Rect::new(content_x + 40.0, ry, (content_w - 40.0).max(40.0), row_h),
+                            UiAction::OpenProInspectorPid(*pid),
                         );
                     }
-                    let mem_quiet = *memory_bytes < 512 * 1024;
-                    self.painter.draw_text(
-                        if mem_quiet {
-                            "–"
-                        } else {
-                            format_mem_unit_into(&mut self.fmt_buf, *memory_bytes, self.byte_unit)
+
+                    metrics.draw_row(
+                        self,
+                        ry,
+                        row_h,
+                        UserMetrics {
+                            cpu: *cpu_percent,
+                            mem: *memory_bytes,
+                            activity: *activity,
                         },
-                        Rect::new(mem_x, ry, (mem_w - 8.0).max(20.0), row_h),
-                        FontStyle::Mono,
-                        TextAlign::Right,
-                        &if mem_quiet { t.text_3 } else { t.text_2 },
+                        false,
                     );
                 }
             }
@@ -1112,7 +1285,43 @@ impl VeltUi {
         );
         self.cached_users = rows;
         self.users_flat_rows = flat;
+        self.users_row_geometry = geometry;
         self.label_buf = label_buf;
+    }
+
+    fn draw_users_filter(&mut self, rect: Rect, query: &str) {
+        let t = self.theme;
+        let focused = self.is_input_focused(FocusedInput::Search);
+        self.search_rect = rect;
+        self.sync_search_caret_bounds(query);
+        self.draw_text_input(TextInputSpec {
+            rect,
+            input: InputSlot::Search,
+            text: query,
+            placeholder: velt_core::i18n::strings().ui_nav.search_users_placeholder,
+            font: FontStyle::Small,
+            radius: 8.0,
+            bg: if focused {
+                t.raised
+            } else {
+                fade_color(t.raised, 0.68)
+            },
+            border: if focused { t.focus } else { t.border },
+            pad_left: 28.0,
+            pad_right: 10.0,
+            focused,
+            alpha: 1.0,
+            focus_action: Some(UiAction::FocusSearch),
+            clear_action: (!query.is_empty()).then_some((
+                UiAction::ClearSearch,
+                widgets::CloseBtnStyle::Pill,
+                !self.any_overlay_open() && !self.col_menu_open,
+            )),
+        });
+        let (cx, cy) = (rect.x + 13.0, rect.y + 15.0);
+        self.painter.stroke_circle(cx, cy, 4.0, 1.25, &t.text_3);
+        self.painter
+            .draw_line(cx + 2.8, cy + 2.8, cx + 5.5, cy + 5.5, 1.25, &t.text_3);
     }
 }
 

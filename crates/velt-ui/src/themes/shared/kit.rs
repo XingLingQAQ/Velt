@@ -509,54 +509,11 @@ pub fn button(
 ) -> bool {
     let t = ui.theme;
     let hov = enabled && hovered(ui, r);
-    if is_neutral(ui) {
+    let pressed = hov && ui.mouse_down;
+    let neutral = is_neutral(ui);
+    let (bg, fg) = button_colors(ui, tone, enabled, hov, pressed);
+    if neutral {
         let radius = 8.0;
-        let pressed = hov && ui.mouse_down;
-        let mut bg = match tone {
-            ButtonTone::Standard => {
-                if hov {
-                    t.control_hover
-                } else {
-                    t.control
-                }
-            }
-            ButtonTone::Accent => {
-                if hov {
-                    mix(t.accent, t.surface, 0.12)
-                } else {
-                    t.accent
-                }
-            }
-            ButtonTone::Subtle => {
-                if hov {
-                    t.track
-                } else {
-                    alpha(t.track, 0.0)
-                }
-            }
-            ButtonTone::Danger => {
-                let base = match t.mode {
-                    crate::themes::ThemeMode::Light => t.danger,
-                    crate::themes::ThemeMode::Dark => crate::themes::rgb(0xb91c1c),
-                };
-                if hov {
-                    mix(base, rgb_black(), 0.12)
-                } else {
-                    base
-                }
-            }
-        };
-        let mut fg = match tone {
-            ButtonTone::Standard | ButtonTone::Subtle => t.text_1,
-            ButtonTone::Accent => t.accent_inv,
-            ButtonTone::Danger => rgb_white(),
-        };
-        if !enabled {
-            bg.a *= 0.4;
-            fg.a *= 0.4;
-        } else if pressed && tone != ButtonTone::Accent && tone != ButtonTone::Danger {
-            fg = t.text_2;
-        }
         if !small
             && enabled
             && tone != ButtonTone::Subtle
@@ -568,7 +525,7 @@ pub fn button(
         if bg.a > 0.01 {
             ui.painter.fill_rounded_rect(r, radius, &bg);
         }
-        if tone == ButtonTone::Standard {
+        if tone == ButtonTone::Standard && (enabled || t.high_contrast) {
             ui.painter
                 .stroke_rounded_rect(r, radius, 1.0, &t.control_line);
         }
@@ -615,51 +572,11 @@ pub fn button(
         }
         return hov;
     }
-    let pressed = hov && ui.mouse_down;
-    let mut bg = match tone {
-        ButtonTone::Standard => {
-            if hov {
-                t.control_hover
-            } else {
-                t.control
-            }
-        }
-        ButtonTone::Accent => {
-            if hov {
-                alpha_mul(t.accent, 0.9)
-            } else {
-                t.accent
-            }
-        }
-        ButtonTone::Subtle => {
-            if hov {
-                t.subtle
-            } else {
-                alpha(t.subtle, 0.0)
-            }
-        }
-        ButtonTone::Danger => {
-            if hov {
-                alpha_mul(t.accent, 0.9)
-            } else {
-                t.accent
-            }
-        }
-    };
-    let mut fg = match tone {
-        ButtonTone::Standard | ButtonTone::Subtle => t.text_1,
-        ButtonTone::Accent | ButtonTone::Danger => t.accent_inv,
-    };
-    if !enabled {
-        bg.a *= 0.4;
-        fg.a *= 0.4;
-    } else if pressed && tone != ButtonTone::Accent && tone != ButtonTone::Danger {
-        fg = t.text_2;
-    }
     if bg.a > 0.01 {
         ui.painter.fill_rounded_rect(r, RADIUS_MD, &bg);
     }
     match tone {
+        _ if !enabled && !t.high_contrast => {}
         ButtonTone::Standard => {
             let line = t.control_line;
             ui.painter.stroke_rounded_rect(r, RADIUS_MD, 1.0, &line);
@@ -760,6 +677,55 @@ pub enum ButtonTone {
     Subtle,
     /// Destructive solid button (Neutral `data-tone="danger"`).
     Danger,
+}
+
+fn button_colors(
+    ui: &VeltUi,
+    tone: ButtonTone,
+    enabled: bool,
+    hovered: bool,
+    pressed: bool,
+) -> (D2D1_COLOR_F, D2D1_COLOR_F) {
+    let t = ui.theme;
+    if !enabled {
+        let fill = if t.high_contrast {
+            t.surface
+        } else {
+            mix(t.surface, t.ink, 0.06)
+        };
+        return (fill, t.text_3);
+    }
+    match tone {
+        ButtonTone::Danger => {
+            let (fill, text) = t.destructive_button_colors();
+            let fill = if hovered && !t.high_contrast {
+                mix(fill, rgb_black(), 0.12)
+            } else {
+                fill
+            };
+            (fill, text)
+        }
+        ButtonTone::Accent => {
+            let fill = if !hovered || t.high_contrast {
+                t.accent
+            } else if is_neutral(ui) {
+                mix(t.accent, t.surface, 0.12)
+            } else {
+                alpha_mul(t.accent, 0.9)
+            };
+            (fill, t.accent_inv)
+        }
+        ButtonTone::Standard | ButtonTone::Subtle => {
+            let fill = if tone == ButtonTone::Standard {
+                if hovered { t.control_hover } else { t.control }
+            } else if hovered {
+                if is_neutral(ui) { t.track } else { t.subtle }
+            } else {
+                alpha(t.subtle, 0.0)
+            };
+            (fill, if pressed { t.text_2 } else { t.text_1 })
+        }
+    }
 }
 
 /// Measures a button width for a label + optional icon.
@@ -915,9 +881,9 @@ pub fn selector_tabs(
     }
     let h = 40.0;
     let mut cx = x;
-    let mut first = Rect::default();
     for (i, (label, count)) in labels.iter().enumerate() {
-        let tw = ui.painter.measure_text_width(label, BASE);
+        // Reserve the same width for both selection states.
+        let tw = ui.painter.measure_text_width(label, BASE_SEMI);
         let cw = count.map_or(0.0, |_| {
             let mut b = [0u8; 12];
             let s = fmt_u32(&mut b, count.unwrap_or(0));
@@ -925,9 +891,6 @@ pub fn selector_tabs(
         });
         let w = (tw + cw + 24.0).max(40.0).ceil();
         let r = Rect::new(cx, y, w, h);
-        if i == 0 {
-            first = r;
-        }
         let on = i == selected;
         let hov = hovered(ui, r);
         if hov && !on {
@@ -961,7 +924,30 @@ pub fn selector_tabs(
         ui.push_hit(r, make_action(i));
         cx += w;
     }
-    first
+    Rect::new(x, y, cx - x, h)
+}
+
+/// Make room for a side inspector without hiding the active sort metric.
+pub(crate) fn fit_inspector_columns(
+    cols: &mut [velt_state::SortColumn],
+    len: &mut usize,
+    active: velt_state::SortColumn,
+    available: f32,
+    col_width: f32,
+) {
+    use velt_state::SortColumn::*;
+    let capacity = ((available - 220.0) / col_width).floor().max(1.0) as usize;
+    for metric in [Net, Gpu, Disk, Threads, Cpu, Memory] {
+        if *len <= capacity {
+            break;
+        }
+        if metric != active
+            && let Some(i) = cols[..*len].iter().position(|&m| m == metric)
+        {
+            cols.copy_within(i + 1..*len, i);
+            *len -= 1;
+        }
+    }
 }
 
 #[inline]
@@ -1097,6 +1083,7 @@ pub fn segmented_width(ui: &VeltUi, options: &[&str]) -> f32 {
 /// WinUI toggle switch: 40×20 outlined pill, 12px thumb, accent fill when on.
 pub fn switch(ui: &mut VeltUi, r: Rect, on: bool, action: UiAction) {
     let t = ui.theme;
+    let pos = ui.switch_position(&action, on);
     if is_neutral(ui) {
         // Neutral base switch (`.ui-switch`): 40×22 pill, 16px thumb, ink fill.
         let track = Rect::new(r.x, r.y + (r.h - 22.0) * 0.5, 40.0, 22.0);
@@ -1107,11 +1094,7 @@ pub fn switch(ui: &mut VeltUi, r: Rect, on: bool, action: UiAction) {
             let bg = alpha(t.ink, if hov { 0.28 } else { 0.20 });
             ui.painter.fill_rounded_rect(track, 11.0, &bg);
         }
-        let tx = if on {
-            track.x + 3.0 + 18.0 + 8.0
-        } else {
-            track.x + 3.0 + 8.0
-        };
+        let tx = track.x + 11.0 + 18.0 * pos;
         let cy = track.y + 11.0;
         let thumb_col = if on {
             t.accent_inv
@@ -1142,11 +1125,7 @@ pub fn switch(ui: &mut VeltUi, r: Rect, on: bool, action: UiAction) {
         }
     }
     let thumb_r = if hov { 6.9 } else { 6.0 };
-    let tx = if on {
-        track.x + 24.0 + 6.0
-    } else {
-        track.x + 4.0 + 6.0
-    };
+    let tx = track.x + 10.0 + 20.0 * pos;
     let cy = track.y + 10.0;
     let thumb_col = if on { t.accent_inv } else { t.text_2 };
     ui.painter.fill_circle(tx, cy, thumb_r, &thumb_col);
@@ -1283,8 +1262,8 @@ pub fn text_box(
     hov
 }
 
-/// Draws the fixed Fluent page header (title 28px semibold + optional note)
-/// and returns the y coordinate below it.
+/// Draws the shared Fluent/Neutral header (title + optional note) and returns
+/// the y coordinate below it.
 pub fn page_header(
     ui: &mut VeltUi,
     area: Rect,
@@ -1294,20 +1273,23 @@ pub fn page_header(
 ) -> f32 {
     let t = ui.theme;
     let neutral = is_neutral(ui);
-    let min_h = if neutral {
-        // Neutral: title 24px (line 32) at pt-16, note 13px (line 20) 2px below,
-        // pb-8 → 78px; header keeps min-h-64.
-        if note.is_some() { 78.0_f32 } else { 64.0_f32 }.max(actions_h + 24.0)
+    let scale = ui.painter.font_scale().max(1.0);
+    let title_y = if neutral { 14.0 } else { 12.0 };
+    let title_h = (36.0 * scale).ceil();
+    let note_y = title_y + title_h + 4.0;
+    let note_h = (18.0 * scale).ceil();
+    let base = if note.is_some() {
+        note_y + note_h + 8.0
     } else {
-        64.0_f32.max(actions_h + 24.0)
+        64.0
     };
     ui.painter.draw_text(
         title,
         Rect::new(
             area.x + 24.0,
-            area.y + if neutral { 14.0 } else { 12.0 },
+            area.y + title_y,
             (area.w - 48.0).max(80.0),
-            36.0,
+            title_h,
         ),
         if neutral { NTITLE } else { TITLE },
         TextAlign::Left,
@@ -1318,16 +1300,16 @@ pub fn page_header(
             n,
             Rect::new(
                 area.x + 24.0,
-                area.y + if neutral { 46.0 } else { 44.0 },
+                area.y + note_y,
                 (area.w - 48.0).max(80.0),
-                18.0,
+                note_h,
             ),
             if neutral { NSM } else { BASE },
             TextAlign::Left,
             &t.text_2,
         );
     }
-    area.y + min_h
+    area.y + base.max(actions_h + 24.0)
 }
 
 /// Standard scroll viewport helper: clamps scroll state, clips drawing and

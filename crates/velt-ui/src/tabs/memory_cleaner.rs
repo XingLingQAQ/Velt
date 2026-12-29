@@ -10,7 +10,7 @@ use velt_core::{MemoryCleanTargets, format_unix_local_into};
 use velt_state::AppState;
 
 /// Estimate reclaimable bytes for each of the 6 clean targets from live memory overview.
-fn estimate_target_bytes(ov: &velt_core::MemoryOverview) -> [u64; 6] {
+pub(crate) fn estimate_target_bytes(ov: &velt_core::MemoryOverview) -> [u64; 6] {
     let active = ov.phys_used_bytes.saturating_sub(
         ov.kernel_paged_bytes
             .saturating_add(ov.kernel_nonpaged_bytes),
@@ -27,7 +27,7 @@ fn estimate_target_bytes(ov: &velt_core::MemoryOverview) -> [u64; 6] {
     ]
 }
 
-fn estimate_selected_reclaim(targets: &MemoryCleanTargets, est: &[u64; 6]) -> u64 {
+pub(crate) fn estimate_selected_reclaim(targets: &MemoryCleanTargets, est: &[u64; 6]) -> u64 {
     let mut sum = 0u64;
     if targets.working_sets {
         sum = sum.saturating_add(est[0]);
@@ -192,7 +192,12 @@ impl VeltUi {
         let left_section_h = grid_h + 22.0 + 52.0;
         let row_h = 46.0_f32;
         let row_gap = 4.0_f32;
-        let right_section_h = 34.0 + 6.0 * (row_h + row_gap) + 14.0 + 46.0;
+        let right_base_h = 34.0 + 6.0 * (row_h + row_gap) + 14.0 + 46.0;
+        #[cfg(feature = "plus")]
+        let advanced_h = 12.0 + crate::plus::pages::memory_list_strip_height(self);
+        #[cfg(not(feature = "plus"))]
+        let advanced_h = 0.0;
+        let right_section_h = right_base_h + advanced_h;
         let top_block_h = if two_col {
             left_section_h.max(right_section_h)
         } else {
@@ -208,28 +213,11 @@ impl VeltUi {
             auto_h + 28.0 + log_h
         };
 
-        let strip_alloc = if cfg!(feature = "plus") {
-            #[cfg(feature = "plus")]
-            {
-                crate::plus::pages::memory_list_strip_height(self, pw) + 10.0
-            }
-            #[cfg(not(feature = "plus"))]
-            {
-                0.0
-            }
-        } else {
-            0.0
-        };
-        let total_content_h = 18.0 + strip_alloc + top_block_h + 40.0 + bottom_block_h + 28.0;
+        let total_content_h = 18.0 + top_block_h + 40.0 + bottom_block_h + 28.0;
         self.list_scroll.content_h = total_content_h.max(body.h);
         self.clamp_list_scroll(body.h, self.list_scroll.content_h);
 
-        #[allow(unused_mut)]
-        let mut top_y = (body.y + 18.0 - self.list_scroll.offset).round();
-        #[cfg(feature = "plus")]
-        {
-            top_y = crate::plus::pages::draw_memory_list_strip(self, px, top_y, pw);
-        }
+        let top_y = (body.y + 18.0 - self.list_scroll.offset).round();
 
         let hit_start = self.hit_regions.len();
         let dbl_start = self.dbl_regions.len();
@@ -751,6 +739,14 @@ impl VeltUi {
         }
 
         // ── 4. BOTTOM TWO-COLUMN SECTION: Auto-Clean (left) & Recent History (right) ──
+        #[cfg(feature = "plus")]
+        crate::plus::pages::draw_memory_list_strip(
+            self,
+            rx,
+            right_top_y + right_base_h + 12.0,
+            right_w,
+            body,
+        );
         let bottom_top = top_y + top_block_h + 40.0;
         let mut ay = bottom_top;
 
@@ -970,6 +966,5 @@ impl VeltUi {
 
         drop(_clip);
         self.clip_regions_since(hit_start, dbl_start, rclick_start, body);
-        self.draw_scrollbar();
     }
 }

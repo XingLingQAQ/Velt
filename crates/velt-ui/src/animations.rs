@@ -4,6 +4,10 @@ use super::*;
 
 impl VeltUi {
     pub fn tick_animations(&mut self, state: &AppState) -> (bool, bool) {
+        self.tick_animations_at(state, Instant::now())
+    }
+
+    pub(crate) fn tick_animations_at(&mut self, state: &AppState, now: Instant) -> (bool, bool) {
         let before_a = (
             self.drawer_progress,
             self.dock_progress,
@@ -37,11 +41,21 @@ impl VeltUi {
             self.drawer_scroll.offset,
         );
         let toast_before = (self.toast_alpha, self.status_toast.is_some());
-        let now = Instant::now();
-        let dt = self
+        let memory_thumb_dirty = self.memory_scroll_width.is_some_and(|leg| {
+            self.last_tick.is_some_and(|prev| leg.is_running(prev)) || leg.is_running(now)
+        });
+        #[cfg(feature = "theme-fluent")]
+        let sort_flip_before = self
             .last_tick
-            .map_or(1.0 / 60.0, |prev| now.duration_since(prev).as_secs_f32())
+            .is_some_and(|prev| self.fluent.sort_chevron_moving(prev));
+        let elapsed = self
+            .last_tick
+            .map_or(1.0 / 60.0, |prev| {
+                now.saturating_duration_since(prev).as_secs_f32()
+            })
             .clamp(0.001, 0.05);
+        // Settle interpolation in one tick while keeping report dwell times independent.
+        let dt = if self.motion_enabled { elapsed } else { 2.0 };
         self.last_tick = Some(now);
 
         let scroll_decay = 1.0 - (-38.0 * dt).exp();
@@ -49,6 +63,17 @@ impl VeltUi {
         let glide_decay = 1.0 - (-17.5 * dt).exp();
         let stage_decay = 1.0 - (-15.0 * dt).exp();
         let mut active = false;
+        let service_progress = self.service_progress_animating();
+        active |= service_progress;
+        active |= self
+            .memory_scroll_width
+            .is_some_and(|leg| leg.is_running(now));
+        let (tooltip_pending, tooltip_changed) = self.tick_title_tooltip(now);
+        active |= tooltip_pending;
+        let service_mark_changed = !self.service_start_marks.is_empty();
+        self.service_start_marks
+            .retain(|(_, mark)| mark.is_running(now));
+        active |= !self.service_start_marks.is_empty();
         // Animations owned by the theme layer (Fluent page/nav/dialog transitions,
         // the Neutral page/sidebar/curtain motion and the Velt+ theme-switch
         // curtain) are not reflected in the paper state tuples below — surface
@@ -71,6 +96,9 @@ impl VeltUi {
             let changed = self.fluent.tick(dt, self.width);
             active |= changed;
             theme_dirty |= changed;
+            // Include the frame at the exact end of a sort flip (not just the moving samples).
+            active |= self.fluent.sort_chevron_moving(now);
+            theme_dirty |= sort_flip_before;
         }
         #[cfg(feature = "theme-neutral")]
         if self.is_neutral() {
@@ -83,6 +111,15 @@ impl VeltUi {
             let changed = self.tick_theme_switch();
             active |= changed;
             theme_dirty |= changed;
+        }
+        #[cfg(any(feature = "theme-fluent", feature = "theme-neutral"))]
+        if let Some(tween) = self.page_motion {
+            let running = tween.is_running(now);
+            if !running {
+                self.page_motion = None;
+            }
+            active |= running;
+            theme_dirty = true;
         }
 
         let drawer_target = if self.active_tab == ActiveTab::Processes && self.drawer_open {
@@ -183,21 +220,29 @@ impl VeltUi {
         }
         let mut mem_anim_changed = false;
         if self.mem_clean_phase == 1 {
-            self.mem_clean_elapsed += dt;
-            self.mem_sweep_progress = (self.mem_clean_elapsed / 1.12).clamp(0.0, 1.0);
-            active = true;
-            mem_anim_changed = true;
-            if self.mem_clean_elapsed >= 1.42 && self.mem_clean_report_ready {
+            self.mem_clean_elapsed += elapsed;
+            self.mem_sweep_progress = if self.motion_enabled {
+                (self.mem_clean_elapsed / 1.12).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            active |= self.motion_enabled || self.mem_clean_report_ready;
+            mem_anim_changed |= self.motion_enabled;
+            if (!self.motion_enabled || self.mem_clean_elapsed >= 1.42)
+                && self.mem_clean_report_ready
+            {
+                mem_anim_changed = true;
                 self.mem_clean_phase = 2;
                 self.mem_clean_elapsed = 0.0;
                 self.mem_btn_label_anim = 0.0;
                 self.mem_prev_used = None;
             }
         } else if self.mem_clean_phase == 2 {
-            self.mem_clean_elapsed += dt;
+            self.mem_clean_elapsed += elapsed;
             active = true;
-            mem_anim_changed = true;
+            mem_anim_changed = self.motion_enabled;
             if self.mem_clean_elapsed >= 2.18 {
+                mem_anim_changed = true;
                 self.mem_clean_phase = 0;
                 self.mem_clean_elapsed = 0.0;
                 self.mem_sweep_progress = 1.0;
@@ -251,22 +296,31 @@ impl VeltUi {
                 }
             }
         }
-        let mut expand_changed = false;
-        {
-            let expand_decay = 1.0 - (-12.5 * dt).exp();
-            for anim in [
-                &mut self.users_expand_anim,
-                &mut self.users_group_expand_anim,
-                &mut self.proc_expand_anim,
-                &mut self.port_expand_anim,
-            ] {
-                let prev = *anim;
-                if step_toward(anim, 1.0, expand_decay) {
-                    active = true;
-                }
-                if (*anim - prev).abs() > 1e-4 {
-                    expand_changed = true;
-                }
+        let process_rows_changed = self.process_motion.is_active();
+        active |= process_rows_changed;
+        let mut expand_changed = self.users_motion.is_active();
+        if expand_changed {
+            if self.users_motion.tick(now) {
+                self.users_flat_key = None;
+            }
+            active |= self.users_motion.is_active();
+        }
+        if let Some(anim) = &self.proc_expand_anim {
+            expand_changed = true;
+            if anim.motion.active(now) {
+                active = true;
+            } else {
+                self.proc_expand_anim = None;
+            }
+        }
+        if let Some(anim) = &self.port_expand_anim {
+            expand_changed = true;
+            if anim.motion.active(now) {
+                active = true;
+            } else {
+                self.port_expand_anim = None;
+                // Purge the now fully hidden, paint-only children.
+                self.port_display_cache_key = None;
             }
         }
         if let Some(ref mut ax) = self.settings_anchor_x {
@@ -369,11 +423,14 @@ impl VeltUi {
             }
         }
         let mut switch_changed = false;
-        for entry in self.switch_anims.values_mut() {
+        for entry in self
+            .switch_anims
+            .values_mut()
+            .filter(|entry| entry.last_gen == self.switch_anim_gen)
+        {
             let prev = entry.pos;
-            if step_toward(&mut entry.pos, entry.target, fast_decay) {
-                active = true;
-            }
+            entry.pos = entry.tween.value(now);
+            active |= entry.tween.is_running(now);
             if entry.pos != prev {
                 switch_changed = true;
             }
@@ -431,28 +488,8 @@ impl VeltUi {
             self.drawer_scroll.offset = self.drawer_scroll.target;
         }
 
-        if self.status_toast.is_some() {
-            if self.toast_hold_ticks > 0 {
-                self.toast_hold_ticks -= 1;
-                active = true;
-            } else if self.toast_alpha > 0.02 {
-                self.toast_alpha = (self.toast_alpha - dt * 4.5).max(0.0);
-                active = true;
-            } else {
-                self.status_toast = None;
-                self.toast_is_alert = false;
-                self.toast_alpha = 0.0;
-            }
-        }
-
-        if self.status_toast.is_none()
-            && let Some((message, target)) = self.pending_alerts.pop_front()
-        {
-            self.show_toast(message);
-            self.toast_target = target;
-            self.toast_is_alert = true;
-            active = true;
-        }
+        self.advance_toast(now);
+        active |= self.toast_clock.deadline.is_some();
 
         if !active {
             self.last_tick = None;
@@ -497,11 +534,16 @@ impl VeltUi {
                 || before_c != after_c
                 || theme_dirty
                 || switch_changed
+                || tooltip_changed
+                || service_mark_changed
+                || service_progress
+                || memory_thumb_dirty
                 || rolling_changed
                 || horizon_changed
                 || perf_bars_changed
                 || mem_anim_changed
                 || expand_changed
+                || process_rows_changed
                 || toast_before != (self.toast_alpha, self.status_toast.is_some()),
         )
     }

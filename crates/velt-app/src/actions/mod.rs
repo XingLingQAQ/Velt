@@ -58,8 +58,10 @@ pub(crate) fn dispatch(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Disp
         UiAction::None
         | UiAction::StartWindowSpy
         | UiAction::CloseContextMenu
+        | UiAction::OpenUserSessionMenu
         | UiAction::OpenContextSubmenu(..) => return DispatchFlow::Continue,
         UiAction::ToggleMessageDetails
+        | UiAction::DismissErrorToast
         | UiAction::SelectTab(..)
         | UiAction::SelectMetric(..)
         | UiAction::SelectHeroMetric(..)
@@ -166,6 +168,8 @@ pub(crate) fn dispatch(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Disp
         | UiAction::ToggleWindowTopmostPid(..)
         | UiAction::CenterWindowPid(..)
         | UiAction::ToggleWatchProcessPid(..) => process::handle(app, hwnd, action),
+        #[cfg(feature = "theme-neutral")]
+        UiAction::ConfirmNeutralBatchEnd(..) => process::handle(app, hwnd, action),
         UiAction::ToggleLeakDetection
         | UiAction::RestoreLeakIgnored(..)
         | UiAction::RestoreAllLeakIgnored
@@ -303,6 +307,7 @@ pub(crate) fn dispatch(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Disp
         | UiAction::RequestLogoffSession(..)
         | UiAction::ConfirmLogoffSession(..)
         | UiAction::ToggleService(..)
+        | UiAction::StartService(..)
         | UiAction::RestartService(..)
         | UiAction::SetServiceFilter(..)
         | UiAction::CopyServiceName(..)
@@ -341,9 +346,14 @@ pub(crate) fn dispatch(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Disp
         | UiAction::PlusSelectKernelTab(..)
         | UiAction::PlusResetKernelStats
         | UiAction::PlusPinKernelSample(..)
+        | UiAction::PlusToggleKernelEvents
         | UiAction::PlusFocusKernelDriver(..)
         | UiAction::PlusSetKernelLatencyGroup(..)
         | UiAction::PlusSelectKernelDriver(..)
+        | UiAction::PlusCloseKernelDriver
+        | UiAction::PlusSortKernelDrivers
+        | UiAction::PlusClearDriverSearch
+        | UiAction::PlusTogglePoolTag(..)
         | UiAction::PlusFocusDriverSearch
         | UiAction::PlusTogglePoolGrowingOnly
         | UiAction::PlusCopyKernelText(..)
@@ -372,7 +382,8 @@ pub(crate) fn dispatch(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Disp
         | UiAction::PlusArmForceClose(..)
         | UiAction::PlusCancelForceClose
         | UiAction::PlusNotifyWhenDone
-        | UiAction::PlusMemoryListCommand(..) => plus::handle(app, hwnd, action),
+        | UiAction::PlusMemoryListCommand(..)
+        | UiAction::TogglePlusMemoryAdvanced => plus::handle(app, hwnd, action),
     };
     handled.unwrap_or_else(|| {
         if let Some(ui) = &mut app.ui {

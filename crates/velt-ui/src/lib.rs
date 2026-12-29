@@ -19,14 +19,20 @@ mod context_menu;
 mod dialogs;
 mod header;
 mod input_host;
+mod motion;
 mod onboarding;
 mod overlay_navigation;
 mod paint;
+mod process_motion;
 mod scroll_ops;
 mod shell_layout;
+mod table_disclosure;
 mod tabs;
+mod toast;
 mod ui_ctor;
 mod ui_feedback;
+pub use ui_feedback::ToastTone;
+mod title_tooltip;
 mod ui_misc;
 mod ui_shell;
 mod ui_state_ops;
@@ -141,6 +147,22 @@ impl ActiveTab {
             _ => Self::Processes,
         }
     }
+
+    pub(crate) fn startup_label(idx: u8) -> &'static str {
+        let s = &velt_core::i18n::strings().ui_settings;
+        match Self::from_nav_index(idx) {
+            Self::Processes => s.default_tab_proc,
+            Self::Performance => s.default_tab_perf,
+            Self::Startup => s.default_tab_startup,
+            Self::Users => s.default_tab_users,
+            Self::Services => s.default_tab_svc,
+            Self::Hunter => s.default_tab_hunter,
+            Self::MemoryCleaner => s.default_tab_mem,
+            Self::Settings => s.default_tab_settings,
+            #[cfg(feature = "plus")]
+            Self::Kernel => s.default_tab_kernel,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,6 +236,7 @@ pub(crate) enum UserFlatEntry {
         expanded: bool,
         cpu_percent: f32,
         memory_bytes: u64,
+        activity: UserProcessActivity,
     },
     Process {
         pid: u32,
@@ -221,8 +244,17 @@ pub(crate) enum UserFlatEntry {
         icon_exe_path: Arc<str>,
         cpu_percent: f32,
         memory_bytes: u64,
+        activity: UserProcessActivity,
         in_group: bool,
     },
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct UserProcessActivity {
+    disk: u64,
+    net: u64,
+    gpu: f32,
+    rates_pending: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -346,8 +378,25 @@ pub enum RunIdentityMode {
 mod ui_action;
 pub use ui_action::{DoubleClickAction, UiAction};
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum SessionReadState {
+    #[default]
+    Loading,
+    Ready,
+    Failed,
+}
+
+#[cfg(feature = "theme-neutral")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchProcessTarget {
+    pub identity: (u32, i64),
+    pub name: String,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum DeleteConfirmTarget {
+    #[cfg(feature = "theme-neutral")]
+    BatchProcess(Arc<[BatchProcessTarget]>),
     Process(Arc<ProcessEndPreview>),
     Logoff {
         session: UserSession,
@@ -364,6 +413,11 @@ pub(crate) enum DeleteConfirmTarget {
 
 fn confirmation_matches(target: Option<&DeleteConfirmTarget>, action: &UiAction) -> bool {
     match (target, action) {
+        #[cfg(feature = "theme-neutral")]
+        (
+            Some(DeleteConfirmTarget::BatchProcess(expected)),
+            UiAction::ConfirmNeutralBatchEnd(requested),
+        ) => Arc::ptr_eq(expected, requested),
         (Some(DeleteConfirmTarget::Process(expected)), UiAction::ConfirmEndProcess(requested)) => {
             expected == requested
         }
@@ -499,6 +553,7 @@ pub(crate) struct ContextMenuState {
     y: f32,
     title: String,
     anchor: Option<ContextAnchor>,
+    preferred_width: Option<f32>,
     items: Vec<ContextMenuItem>,
     active_submenu: Option<usize>,
     submenu_rect: Option<Rect>,
@@ -564,9 +619,13 @@ impl ContextMenuState {
         let full_h = MENU_PAD * 2.0 + header_h + Self::compute_items_height(&self.items);
         let max_h = (viewport_h - MENU_MARGIN * 2.0).max(120.0);
         let menu_h = full_h.min(max_h);
-        let max_x = (viewport_w - MENU_W - MENU_MARGIN).max(MENU_MARGIN);
-        let mx = if self.x + MENU_W + MENU_MARGIN > viewport_w {
-            (self.x - MENU_W).max(MENU_MARGIN)
+        let width = self
+            .preferred_width
+            .unwrap_or(MENU_W)
+            .min((viewport_w - 2.0 * MENU_MARGIN).max(1.0));
+        let max_x = (viewport_w - width - MENU_MARGIN).max(MENU_MARGIN);
+        let mx = if self.x + width + MENU_MARGIN > viewport_w {
+            (self.x - width).max(MENU_MARGIN)
         } else {
             self.x.max(MENU_MARGIN)
         }
@@ -581,7 +640,7 @@ impl ContextMenuState {
         .min(max_y);
         let my = (base_y + (1.0 - alpha) * 4.0).round();
         let items_top_y = if has_title { my + 32.0 } else { my + MENU_PAD };
-        (Rect::new(mx, my, MENU_W, menu_h), items_top_y, full_h)
+        (Rect::new(mx, my, width, menu_h), items_top_y, full_h)
     }
 
     pub(crate) fn compute_submenu_rect(
@@ -623,7 +682,7 @@ impl ContextMenuState {
                 iy += MENU_SEP_H;
             }
             let ih = Self::item_height(item);
-            let ir = Rect::new(main_r.x + 5.0, iy, MENU_W - 10.0, ih);
+            let ir = Rect::new(main_r.x + 5.0, iy, main_r.w - 10.0, ih);
             if i == idx {
                 return Some(ir);
             }
@@ -727,6 +786,7 @@ pub struct VeltUi {
     pub(crate) text_input_overflow: [Cell<f32>; InputSlot::COUNT],
     pub caret_visible: bool,
     pub list_scroll: ScrollState,
+    memory_scroll_width: Option<motion::Tween>,
     pub(crate) process_hscroll: components::scroll::HorizontalScroll,
     pub(crate) watch_hscroll: components::scroll::HorizontalScroll,
     pub(crate) perf_nav_scroll: ScrollState,
@@ -738,10 +798,7 @@ pub struct VeltUi {
     pub status_toast: Option<String>,
     overlay: overlay_navigation::OverlayNavigation,
     ax_feed: Option<Arc<accessibility::Feed>>,
-    pending_alerts: VecDeque<(
-        String,
-        Option<(velt_core::ProcessKey, velt_state::AnomalyKind)>,
-    )>,
+    pending_alerts: VecDeque<ui_feedback::PendingNotice>,
     toast_target: Option<(velt_core::ProcessKey, velt_state::AnomalyKind)>,
     anomaly_hover_text: String,
     pub selected_detail: Option<ProcessDetail>,
@@ -770,8 +827,14 @@ pub struct VeltUi {
     pub(crate) startup_id_keys: Vec<Arc<str>>,
     pub services: Vec<ServiceInfo>,
     pub(crate) service_name_keys: Vec<Arc<str>>,
+    pub(crate) service_starts: Vec<(Arc<str>, Arc<std::sync::atomic::AtomicBool>)>,
+    pub(crate) service_start_marks: Vec<(Arc<str>, motion::Tween)>,
+    service_progress_visible: std::cell::Cell<bool>,
+    service_progress_epoch: std::cell::Cell<Option<Instant>>,
     pub(crate) port_addr_cache: Vec<Arc<str>>,
     pub sessions: Vec<UserSession>,
+    pub(crate) session_read_state: SessionReadState,
+    pub(crate) own_session_id: Option<u32>,
     pub ifeo_enabled: bool,
     pub is_elevated: bool,
     pub close_behavior: CloseBehavior,
@@ -922,6 +985,7 @@ pub struct VeltUi {
     pub hunter_mode: HunterMode,
     pub hunter_file_input: String,
     pub hunter_queried_path: Option<String>,
+    pub hunter_query_pending: bool,
     pub hunter_selected_summary: Option<String>,
     pub hunter_lockers: Vec<HunterLockRow>,
     pub hunter_error: Option<String>,
@@ -946,6 +1010,7 @@ pub struct VeltUi {
     pub(crate) proc_leak_filter: bool,
     proc_anomaly_timestamp: u64,
     pub(crate) cached_proc_items: Vec<ProcessListItem>,
+    pub(crate) process_motion: process_motion::ProcessTableMotion,
     pub(crate) port_cache_key: Option<(u64, String, PortProtoFilter, PortStateFilter)>,
     pub(crate) cached_ports: Vec<usize>,
     pub(crate) port_proto_filter: PortProtoFilter,
@@ -975,17 +1040,21 @@ pub struct VeltUi {
     pub(crate) process_index_rev: u64,
     pub(crate) user_cache_key: Option<(u64, usize, String)>,
     pub(crate) cached_users: Vec<UserSessionRow>,
+    pub(crate) users_initial_expansion_done: bool,
     pub expanded_sessions: HashSet<u32>,
     pub expanded_user_groups: HashSet<(u32, Arc<str>)>,
     pub users_expanded_rev: u64,
     pub(crate) users_flat_key: Option<(u64, usize, u64, String)>,
     pub(crate) users_flat_rows: Vec<UserFlatEntry>,
+    pub(crate) users_row_geometry: Vec<tabs::user_tree::RowGeometry>,
+    pub(crate) users_motion: tabs::user_tree::UserTreeMotion,
     pub selected_cpu_core: usize,
     pub anomaly_banner_dismissed_count: usize,
     pub(crate) layout_cache_key: Option<(u32, u32)>,
     shell_layout: ShellLayout,
     pub(crate) cached_shell_layout: (Rect, Rect, Rect),
     pub(crate) last_hover_action: UiAction,
+    title_tooltip: Option<title_tooltip::TitleTooltip>,
     pub(crate) last_hover_row: Option<isize>,
     pub(crate) selected_row_key: Option<(u64, Option<(u32, i64)>)>,
     pub(crate) selected_row_index: Option<usize>,
@@ -1022,8 +1091,10 @@ pub struct VeltUi {
     pub(crate) palette_progress: f32,
     pub(crate) menu_progress: f32,
     pub(crate) toast_alpha: f32,
-    pub(crate) toast_hold_ticks: u16,
+    pub(crate) toast_clock: motion::ToastClock,
+    pub(crate) toast_rect: Option<Rect>,
     toast_is_alert: bool,
+    toast_tone: ToastTone,
     pub(crate) nav_indicator_y: Option<f32>,
     pub(crate) nav_glider_x: Option<f32>,
     pub(crate) nav_glider_w: Option<f32>,
@@ -1055,16 +1126,8 @@ pub struct VeltUi {
     pub(crate) mem_hover_target: Option<usize>,
     pub(crate) mem_cell_lit: [f32; 448],
     pub(crate) mem_cell_lit_target: [u8; 448],
-    pub(crate) users_expand_anim: f32,
-    pub(crate) users_expand_session: Option<u32>,
-    pub(crate) users_group_expand_anim: f32,
-    pub(crate) users_group_expand_sid: Option<u32>,
-    pub(crate) users_group_expand_hash: u64,
-    pub(crate) proc_expand_anim: f32,
-    pub(crate) proc_expand_pid: Option<u32>,
-    pub(crate) proc_expand_cat: Option<u8>,
-    pub(crate) port_expand_anim: f32,
-    pub(crate) port_expand_hash: Option<u64>,
+    pub(crate) proc_expand_anim: Option<table_disclosure::ProcessDisclosure>,
+    pub(crate) port_expand_anim: Option<table_disclosure::PortDisclosure>,
     pub(crate) metric_stage_rect: Rect,
     pub(crate) dtab_indicator_x: f32,
     pub(crate) hunter_seg_x: f32,
@@ -1101,6 +1164,9 @@ pub struct VeltUi {
     pub(crate) switch_anim_gen: u64,
     pub(crate) tab_fade: f32,
     pub(crate) last_tick: Option<Instant>,
+    pub(crate) motion_enabled: bool,
+    #[cfg(any(feature = "theme-fluent", feature = "theme-neutral"))]
+    pub(crate) page_motion: Option<motion::Tween>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1229,7 +1295,7 @@ impl SwapText {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SwitchAnimState {
     pub pos: f32,
-    pub target: f32,
+    pub tween: motion::Tween,
     pub last_gen: u64,
 }
 
@@ -1350,7 +1416,18 @@ impl VeltUi {
             + 7.5
     }
 
+    fn process_motion_blocks_at(&self, x: f32, y: f32) -> bool {
+        self.active_tab == ActiveTab::Processes
+            && self.process_motion.is_reordering()
+            && self.list_scroll.viewport.contains(x, y)
+            && !self.any_overlay_open()
+    }
+
     pub fn hit_test(&self, x: f32, y: f32) -> UiAction {
+        if self.process_motion_blocks_at(x, y) && !self.toast_rect.is_some_and(|r| r.contains(x, y))
+        {
+            return UiAction::None;
+        }
         for region in self.hit_regions.iter().rev() {
             if region.rect.contains(x, y) {
                 return region.action.clone();
@@ -1360,7 +1437,16 @@ impl VeltUi {
     }
 
     pub fn double_click_at(&self, x: f32, y: f32) -> Option<DoubleClickAction> {
-        if self.any_overlay_open() || self.col_menu_open {
+        if self.any_overlay_open() || self.col_menu_open || self.process_motion_blocks_at(x, y) {
+            return None;
+        }
+        #[cfg(feature = "theme-neutral")]
+        if self.is_neutral()
+            && matches!(
+                self.hit_test(x, y),
+                UiAction::NeutralToggleChecked(..) | UiAction::NeutralSetAllChecked(_)
+            )
+        {
             return None;
         }
         for region in self.dbl_regions.iter().rev() {
@@ -1440,14 +1526,25 @@ impl VeltUi {
             .draw_line(x + 3.2, cy + 3.0, x + 6.0, cy + 3.0, 1.0, color);
     }
 
-    pub(crate) fn draw_pill_switch(&mut self, sw_r: Rect, on: bool, action: UiAction) {
-        let key = switch_anim_key(&action);
+    pub(crate) fn switch_position(&mut self, action: &UiAction, on: bool) -> f32 {
+        let key = switch_anim_key(action);
         let target = if on { 1.0 } else { 0.0 };
         let anim_gen = self.switch_anim_gen;
-        let pos = if let Some(entry) = self.switch_anims.get_mut(&key) {
-            entry.target = target;
+        let now = Instant::now();
+        let ease = motion::Ease::for_style(self.theme.style());
+        let duration = if self.motion_enabled {
+            std::time::Duration::from_millis(160)
+        } else {
+            std::time::Duration::ZERO
+        };
+        if let Some(entry) = self.switch_anims.get_mut(&key) {
+            entry.tween.retarget(target, now, duration, ease);
+            if !self.motion_enabled {
+                entry.tween.finish();
+            }
             entry.last_gen = anim_gen;
-            entry.pos.clamp(0.0, 1.0)
+            entry.pos = entry.tween.value(now);
+            entry.pos
         } else {
             if self.switch_anims.len() >= 64
                 && let Some((&evict_key, _)) =
@@ -1459,12 +1556,16 @@ impl VeltUi {
                 key,
                 SwitchAnimState {
                     pos: target,
-                    target,
+                    tween: motion::Tween::new(target, target, now, duration, ease),
                     last_gen: anim_gen,
                 },
             );
             target
-        };
+        }
+    }
+
+    pub(crate) fn draw_pill_switch(&mut self, sw_r: Rect, on: bool, action: UiAction) {
+        let pos = self.switch_position(&action, on);
         widgets::draw_pill_switch(
             &self.painter,
             &self.theme,

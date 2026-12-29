@@ -102,6 +102,7 @@ fn memory_overview_freezes_with_sampling_and_list_pause() -> Result<(), Box<dyn 
 fn isolated_input_watch_rejects_stale_clicks_and_does_not_overwrite_failed_load()
 -> windows::core::Result<()> {
     let (mut app, window) = input_window()?;
+    app.input_probe = None;
     let p = std::env::temp_dir().join(format!("velt-pending-watch-{}.bin", std::process::id()));
     let original = b"VLWT";
     std::fs::write(&p, original).unwrap();
@@ -312,12 +313,13 @@ fn isolated_input_copy_tickets_ignore_stale_hashes_and_external_changes()
 #[test]
 fn isolated_input_receipts_keep_both_results_before_a_single_wakeup() -> windows::core::Result<()> {
     let (mut app, window) = input_window()?;
+    app.input_probe = None;
     let (tx, rx) = std::sync::mpsc::channel();
-    app.run_boxed_task(Box::new(move || {
+    app.run_notice_task(move || {
         rx.recv().unwrap();
-        "error:first".into()
-    }));
-    app.run_boxed_task(Box::new(|| "ok:second".into()));
+        (ToastTone::Error, "error:first".into())
+    });
+    app.run_notice_task(|| (ToastTone::Success, "ok:second".into()));
     let wait_for = |n| {
         let limit = std::time::Instant::now() + std::time::Duration::from_secs(3);
         while app.pending_toast.lock().unwrap().ready.len() != n {
@@ -330,6 +332,7 @@ fn isolated_input_receipts_keep_both_results_before_a_single_wakeup() -> windows
     wait_for(2);
     app.on_snapshot_ready(window.0);
     let ui = app.ui.as_mut().unwrap();
+    assert!(ui.has_error_toast());
     ui.toggle_message_details();
     assert!(ui.visible_message().unwrap().contains("#1 · error:first"));
     ui.overlay_key(0x27, false);
@@ -337,11 +340,11 @@ fn isolated_input_receipts_keep_both_results_before_a_single_wakeup() -> windows
     let mut q = ActionReceipts::default();
     for _ in 0..12 {
         let id = q.start().unwrap();
-        q.finish(id, "error".into());
+        q.finish(id, (ToastTone::Error, "error".into()));
     }
     assert!(q.start().is_none());
     assert_eq!(q.ready.len(), 12);
-    assert!(q.ready.pop_back().unwrap().contains("#12"));
+    assert!(q.ready.pop_back().unwrap().1.contains("#12"));
     assert!(q.start().is_some());
     Ok(())
 }

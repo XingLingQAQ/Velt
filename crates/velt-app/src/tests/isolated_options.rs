@@ -2,6 +2,100 @@
 
 use super::*;
 
+#[cfg(all(feature = "theme-neutral", feature = "theme-switcher"))]
+#[test]
+fn neutral_batch_selects_only_real_filtered_rows_and_requires_fresh_consent()
+-> windows::core::Result<()> {
+    let (mut app, window) = input_window()?;
+    let hwnd = window.0;
+    let mut snapshot = app.state.latest.as_ref().unwrap().as_ref().clone();
+    snapshot.processes[0].name = "alpha.exe".into();
+    snapshot.processes[1].name = "alpha.exe".into();
+    let mut unknown = make_proc(1003, "unverified.exe", velt_core::ProcessCategory::App);
+    unknown.create_time = 0;
+    snapshot.processes.push(unknown);
+    snapshot.processes.push(make_proc(
+        1004,
+        "hidden.exe",
+        velt_core::ProcessCategory::Background,
+    ));
+    app.state.mode = velt_state::ViewMode::Normal;
+    app.state.apply_snapshot(Arc::new(snapshot.clone()));
+    let ui = app.ui.as_mut().unwrap();
+    ui.set_theme_id(velt_ui::theme::ThemeId::Neutral);
+    ui.set_active_tab(ActiveTab::Processes);
+    ui.paint(hwnd, &app.state);
+    assert!(
+        find_action(ui, 1000, 720, |a| matches!(
+            a,
+            UiAction::NeutralToggleChecked(1001 | 1002 | 1003, _)
+        ))
+        .is_none()
+    );
+    app.state.search_query = "alpha.exe".into();
+    let ui = app.ui.as_mut().unwrap();
+    ui.paint(hwnd, &app.state);
+    let (sx, sy, _) = find_action(ui, 1000, 720, |a| {
+        *a == UiAction::NeutralSetAllChecked(true)
+    })
+    .unwrap();
+    app.on_mouse_down(hwnd, sx, sy);
+    app.on_mouse_up(hwnd, sx, sy);
+    assert_eq!(
+        app.ui.as_ref().unwrap().neutral_checked(),
+        &[(1001, 100), (1002, 100)]
+    );
+    let ui = app.ui.as_mut().unwrap();
+    ui.paint(hwnd, &app.state);
+    let (ex, ey, _) = find_action(ui, 1000, 720, |a| *a == UiAction::NeutralBatchEnd).unwrap();
+    app.on_mouse_down(hwnd, ex, ey);
+    assert!(!app.ui.as_ref().unwrap().any_overlay_open());
+    app.on_mouse_up(hwnd, ex, ey);
+    let ui = app.ui.as_mut().unwrap();
+    ui.paint(hwnd, &app.state);
+    let (cx, cy, confirm) = find_action(ui, 1000, 720, |a| {
+        matches!(a, UiAction::ConfirmNeutralBatchEnd(_))
+    })
+    .unwrap();
+    let UiAction::ConfirmNeutralBatchEnd(ref expected) = confirm else {
+        unreachable!()
+    };
+    assert_eq!(
+        expected
+            .iter()
+            .map(|p| (p.identity, p.name.as_str()))
+            .collect::<Vec<_>>(),
+        [((1001, 100), "alpha.exe"), ((1002, 100), "alpha.exe")]
+    );
+
+    key(&mut app, hwnd, 13, false); // Default focus is cancel; no action ran.
+    app.on_mouse_down(hwnd, cx, cy);
+    app.on_mouse_up(hwnd, -1.0, -1.0);
+    assert_eq!(app.input_probe.as_ref().unwrap().tasks, 0);
+    assert!(app.ui.as_ref().unwrap().any_overlay_open());
+
+    snapshot.processes[1].create_time = 200;
+    app.state.apply_snapshot(Arc::new(snapshot));
+    app.on_mouse_down(hwnd, cx, cy);
+    app.on_mouse_up(hwnd, cx, cy);
+    assert_eq!(app.input_probe.as_ref().unwrap().tasks, 0);
+    assert!(!app.ui.as_ref().unwrap().any_overlay_open());
+    actions::dispatch(&mut app, hwnd, &UiAction::NeutralSetAllChecked(true));
+    actions::dispatch(&mut app, hwnd, &UiAction::NeutralBatchEnd);
+    let ui = app.ui.as_mut().unwrap();
+    ui.paint(hwnd, &app.state);
+    let (cx, cy, _) = find_action(ui, 1000, 720, |a| {
+        matches!(a, UiAction::ConfirmNeutralBatchEnd(_))
+    })
+    .unwrap();
+    actions::dispatch(&mut app, hwnd, &confirm); // A superseded confirmation cannot authorize this request.
+    assert_eq!(app.input_probe.as_ref().unwrap().tasks, 0);
+    app.on_mouse_down(hwnd, cx, cy);
+    app.on_mouse_up(hwnd, cx, cy);
+    assert_eq!(app.input_probe.as_ref().unwrap().tasks, 1);
+    assert!(app.ui.as_ref().unwrap().neutral_checked().is_empty());
+    Ok(())
+}
 #[test]
 fn isolated_input_port_scope_requires_verified_release_and_fresh_confirmation()
 -> windows::core::Result<()> {
@@ -287,7 +381,7 @@ fn missing_dock_plan_hides_both_pills_without_moving_and_recovers_when_ready()
             AppPillHandler {
                 shared: shared.clone(),
                 view: None,
-                last_dims: (160, 38, 19),
+
                 role,
             },
         )

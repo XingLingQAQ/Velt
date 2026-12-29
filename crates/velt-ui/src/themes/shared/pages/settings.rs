@@ -3,7 +3,7 @@
 
 use std::fmt::Write as _;
 
-use crate::painter::{FontStyle, Rect, TextAlign, UiGlyph};
+use crate::painter::{FontStyle, Rect, SidebarIcon, TextAlign, UiGlyph};
 use crate::themes::shared::kit::{self, BASE, BASE_MED, BASE_SEMI, Icon, SECTION, SMALL, tr};
 use crate::themes::shared::tokens::RADIUS_XL;
 use crate::themes::{Theme as TkTheme, ThemeMode};
@@ -68,14 +68,14 @@ fn cat_desc(i: usize) -> &'static str {
     }
 }
 
-fn cat_icon(i: usize) -> UiGlyph {
+fn cat_icon(i: usize) -> Icon {
     match i {
-        0 => UiGlyph::Eye,
-        1 => UiGlyph::Activity,
-        2 => UiGlyph::Copy,
-        3 => UiGlyph::ShieldCheck,
-        4 => UiGlyph::Scissors,
-        _ => UiGlyph::Warning,
+        0 => Icon::Glyph(UiGlyph::Eye),
+        1 => Icon::Glyph(UiGlyph::Activity),
+        2 => Icon::Glyph(UiGlyph::Taskbar),
+        3 => Icon::Glyph(UiGlyph::ShieldCheck),
+        4 => Icon::Glyph(UiGlyph::Keyboard),
+        _ => Icon::Sidebar(SidebarIcon::Settings),
     }
 }
 
@@ -431,6 +431,81 @@ fn draw_mode_preview(ui: &mut VeltUi, r: Rect, mode: Option<ThemeMode>) {
                 1.5,
                 &kit::alpha(tk.text_1, 0.25),
             );
+        } else if tk.style() == crate::themes::ThemeStyle::Neutral {
+            ui.painter.fill_rect(rr, &tk.panel);
+            let win = Rect::new(
+                rr.x + rr.w * 0.08,
+                rr.y + rr.h * 0.13,
+                rr.w * 0.84,
+                rr.h * 0.74,
+            );
+            ui.painter.fill_rounded_rect(win, 6.0, &tk.surface);
+            ui.painter.stroke_rounded_rect(win, 6.0, 1.0, &tk.border);
+            let sidebar = win.w * 0.26;
+            let title_h = win.h * 0.19;
+            let text_line = kit::alpha(tk.text_1, 0.35);
+            ui.painter.draw_line(
+                win.x + sidebar,
+                win.y + 2.0,
+                win.x + sidebar,
+                win.y + win.h - 2.0,
+                1.0,
+                &tk.border,
+            );
+            ui.painter.draw_line(
+                win.x + sidebar,
+                win.y + title_h,
+                win.x + win.w - 2.0,
+                win.y + title_h,
+                1.0,
+                &tk.border,
+            );
+            let sbx = win.x + sidebar * 0.16;
+            for i in 0..4 {
+                let sy = win.y + win.h * (0.25 + 0.14 * i as f32);
+                if i == 0 {
+                    ui.painter.fill_rounded_rect(
+                        Rect::new(sbx - 2.0, sy - 2.0, sidebar * 0.82, 7.0),
+                        2.0,
+                        &tk.track,
+                    );
+                }
+                ui.painter.fill_rounded_rect(
+                    Rect::new(sbx, sy, sidebar * 0.52, 2.5),
+                    1.25,
+                    &text_line,
+                );
+            }
+            let gx = win.x + sidebar + win.w * 0.06;
+            let gw = win.x + win.w - gx - win.w * 0.06;
+            let gy = win.y + win.h * 0.29;
+            for i in 0..3 {
+                let cw = (gw - 6.0) / 3.0;
+                let x = gx + i as f32 * (cw + 3.0);
+                ui.painter
+                    .fill_rounded_rect(Rect::new(x, gy, cw, win.h * 0.21), 3.0, &tk.track);
+                ui.painter.fill_rounded_rect(
+                    Rect::new(x + cw * 0.17, gy + win.h * 0.07, cw * 0.48, 3.0),
+                    1.5,
+                    &text_line,
+                );
+            }
+            let table = Rect::new(gx, win.y + win.h * 0.58, gw, win.h * 0.31);
+            ui.painter.fill_rounded_rect(table, 3.0, &tk.card);
+            ui.painter.stroke_rounded_rect(table, 3.0, 1.0, &tk.border);
+            for i in 0..3 {
+                let y = table.y + table.h * (0.17 + i as f32 * 0.29);
+                ui.painter.fill_rounded_rect(
+                    Rect::new(table.x + gw * 0.08, y, gw * 0.28, 2.0),
+                    1.0,
+                    &text_line,
+                );
+                ui.painter.fill_rounded_rect(
+                    Rect::new(table.x + gw * 0.74, y, gw * 0.16, 2.0),
+                    1.0,
+                    &text_line,
+                );
+            }
         } else {
             ui.painter.fill_rect(rr, &tk.sky_top);
             ui.painter.fill_rect(
@@ -460,14 +535,12 @@ fn draw_mode_preview(ui: &mut VeltUi, r: Rect, mode: Option<ThemeMode>) {
     match mode {
         Some(m) => paint_one(ui, r, m),
         None => {
-            let half = Rect::new(r.x, r.y, r.w * 0.5, r.h);
             paint_one(ui, r, ThemeMode::Light);
             let c2 = ui
                 .painter
                 .push_clip(Rect::new(r.x + r.w * 0.5, r.y, r.w * 0.5, r.h));
             paint_one(ui, r, ThemeMode::Dark);
             drop(c2);
-            let _ = half;
         }
     }
     drop(clip);
@@ -516,7 +589,7 @@ fn draw_home(ui: &mut VeltUi, state: &AppState, area: Rect) {
             }
             kit::draw_icon(
                 ui,
-                Icon::Glyph(cat_icon(i)),
+                cat_icon(i),
                 Rect::new(r.x + 20.0, r.y + (r.h - 20.0) * 0.5, 20.0, 20.0),
                 t.text_2,
             );
@@ -2797,7 +2870,7 @@ fn draw_cat_monitor(ui: &mut VeltUi, _state: &AppState, ctx: &DetailCtx, y: &mut
                             card_r.x + card_r.w - pad,
                             ry.floor() + 0.5,
                             1.0,
-                            &kit::alpha(t.border, 0.6),
+                            &t.border,
                         );
                     }
                     kit::draw_ellipsis(
@@ -3196,17 +3269,7 @@ fn draw_cat_hotkeys(ui: &mut VeltUi, _state: &AppState, ctx: &DetailCtx, y: &mut
                     });
                 }
                 _ => {
-                    let ss = &velt_core::i18n::strings().ui_settings;
-                    let label = match ui.default_tab {
-                        0 => ss.default_tab_proc,
-                        1 => ss.default_tab_perf,
-                        2 => ss.default_tab_hist,
-                        3 => ss.default_tab_net,
-                        4 => ss.default_tab_svc,
-                        5 => ss.default_tab_startup,
-                        6 => ss.default_tab_mem,
-                        _ => ss.default_tab_users,
-                    };
+                    let label = crate::ActiveTab::startup_label(ui.default_tab);
                     let w = kit::button_width(ui, label, None, true);
                     setting_row(ui, ctx, ry, title, desc, w, |ui, r| {
                         kit::button(

@@ -165,9 +165,8 @@ fn anomaly_toasts_preserve_instance_targets_across_ordinary_messages() -> window
     );
     ui.show_toast("已保存");
     assert_eq!(ui.toast_target, None);
-    ui.toast_hold_ticks = 0;
-    ui.toast_alpha = 0.0;
-    ui.tick_animations(&state);
+    let end = ui.toast_clock.deadline.unwrap() + motion::TOAST_FADE;
+    ui.tick_animations_at(&state, end);
     assert_eq!(
         ui.toast_target,
         Some((event.anomaly.key, event.anomaly.kind))

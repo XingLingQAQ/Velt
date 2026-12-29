@@ -535,6 +535,7 @@ fn port_group_keys_and_palette_use_unicode_lowercase() -> Result<(), Box<dyn std
 #[test]
 fn fluent_page_switch_reports_dirty_while_transition_animates() -> windows_core::Result<()> {
     let mut ui = VeltUi::new(96)?;
+    ui.set_motion_enabled(true);
     ui.set_theme_id(ThemeId::Fluent);
     assert!(ui.is_fluent());
     let state = AppState::new();
@@ -550,14 +551,61 @@ fn fluent_page_switch_reports_dirty_while_transition_animates() -> windows_core:
         "Fluent page transition must request a repaint while animating"
     );
 
-    let mut ticks = 0;
-    loop {
-        let (keep, _dirty) = ui.tick_animations(&state);
-        if !keep {
-            break;
-        }
-        ticks += 1;
-        assert!(ticks < 2_000, "Fluent page transition never settled");
-    }
+    let end = Instant::now() + std::time::Duration::from_millis(301);
+    assert_eq!(ui.tick_animations_at(&state, end), (false, true));
+    assert!(!ui.has_pending_animation());
+    ui.set_active_tab(ActiveTab::Users);
+    assert!(ui.has_pending_animation());
+    ui.set_motion_enabled(false);
+    assert!(!ui.has_pending_animation());
+    ui.set_active_tab(ActiveTab::Startup);
+    assert_eq!(ui.page_entrance(), 1.0);
+    assert!(!ui.has_pending_animation());
+    Ok(())
+}
+
+#[test]
+fn service_start_mark_waits_for_running_and_respects_reduced_motion() -> windows_core::Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use velt_core::{ServiceStartType, ServiceStatus};
+
+    let mut ui = VeltUi::new(96)?;
+    ui.set_active_tab(ActiveTab::Services);
+    ui.set_motion_enabled(true);
+    let t = Instant::now();
+    let rows = |status| {
+        vec![ServiceInfo {
+            name: "sync".into(),
+            display_name: "Workspace Sync Service".into(),
+            description: String::new(),
+            start_type: ServiceStartType::Auto,
+            status,
+            pid: None,
+        }]
+    };
+    ui.set_services_at(rows(ServiceStatus::Stopped), t);
+    let working = Arc::new(AtomicBool::new(true));
+    ui.track_service_start(Arc::from("sync"), Arc::clone(&working));
+    working.store(false, Ordering::Release);
+    ui.set_services_at(rows(ServiceStatus::StartPending), t);
+    assert!(ui.service_start_marks.is_empty());
+    let running = t + Duration::from_secs(2);
+    ui.set_services_at(rows(ServiceStatus::Running), running);
+    assert_eq!(ui.service_running_mark("sync", running), 0.0);
+    let half = running + Duration::from_millis(100);
+    assert!((0.0..1.0).contains(&ui.service_running_mark("sync", half)));
+    assert!(ui.tick_animations_at(&AppState::new(), half).1);
+    ui.set_services_at(rows(ServiceStatus::Running), half);
+    assert!(
+        ui.service_running_mark("sync", half) > 0.0,
+        "refresh must not restart the mark"
+    );
+    ui.set_motion_enabled(false);
+    assert_eq!(ui.service_running_mark("sync", half), 1.0);
+    ui.set_services_at(rows(ServiceStatus::Stopped), half);
+    ui.track_service_start(Arc::from("sync"), working);
+    ui.set_services_at(rows(ServiceStatus::Running), half);
+    assert!(ui.service_start_marks.is_empty());
     Ok(())
 }

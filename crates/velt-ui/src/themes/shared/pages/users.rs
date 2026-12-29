@@ -1,590 +1,642 @@
-//! Fluent / Neutral "Users" page (prototype `fluent/Users.tsx`).
+//! Shared Fluent / Neutral user sessions and their process tree.
 
 use std::fmt::Write as _;
 
-use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
-
-use crate::painter::{Rect, TextAlign};
-use crate::themes::shared::kit::{self, BASE, BASE_SEMI, Icon, SMALL, tr};
-use crate::themes::shared::tokens::RADIUS_XL;
+use crate::components::widgets;
+use crate::painter::{FontStyle, Rect, SidebarIcon, TextAlign};
+use crate::tabs::user_tree::{RowGeometry, TreeDimensions, layout_rows};
+use crate::themes::shared::kit::{self, BASE, BASE_SEMI, Icon, NSM, SMALL, tr};
 use crate::{
-    ContextTarget, RClickRegion, UiAction, UserFlatEntry, VeltUi, format_mem_unit_into,
-    format_rate_unit_into,
+    ContextTarget, RClickRegion, SessionReadState, UiAction, UserFlatEntry, UserProcessActivity,
+    VeltUi,
 };
-use velt_core::SessionState;
+use velt_core::{SessionState, SystemSummary};
 use velt_state::AppState;
 
-const ROW_H: f32 = 68.0; // h-17
-const APP_ROW_H: f32 = 36.0; // h-9
+const HEADER_H: f32 = 32.0;
+const SESSION_H: f32 = 64.0;
+const ROW_H: f32 = 36.0;
 const FOOTER_H: f32 = 52.0;
-const COL_W: f32 = 104.0; // 6.5rem
+const CARD_GAP: f32 = 8.0;
+
+use crate::tabs::users::{UserMetric, UserMetrics, metric_columns};
 
 #[derive(Clone, Copy)]
-enum Col {
-    Cpu,
-    Mem,
-    Disk,
-    Net,
-    Gpu,
+struct MetricLayout<'a> {
+    cols: &'static [UserMetric],
+    x: f32,
+    width: f32,
+    summary: Option<&'a SystemSummary>,
 }
 
-fn columns_for(w: f32) -> ([Col; 5], usize) {
-    let mut out = [Col::Mem; 5];
-    let n = if w < 720.0 {
-        out[0] = Col::Mem;
-        1
-    } else if w < 1080.0 {
-        out[0] = Col::Cpu;
-        out[1] = Col::Mem;
-        2
-    } else {
-        out[0] = Col::Cpu;
-        out[1] = Col::Mem;
-        out[2] = Col::Disk;
-        out[3] = Col::Net;
-        out[4] = Col::Gpu;
-        5
-    };
-    (out, n)
-}
+impl MetricLayout<'_> {
+    fn draw(self, ui: &VeltUi, row: Rect, m: UserMetrics, fmt: &mut String) {
+        let t = ui.theme;
 
-fn col_label(c: Col) -> &'static str {
-    match c {
-        Col::Cpu => "CPU",
-        Col::Mem => tr("内存", "Memory"),
-        Col::Disk => tr("磁盘", "Disk"),
-        Col::Net => tr("网络", "Network"),
-        Col::Gpu => "GPU",
-    }
-}
-
-#[derive(Clone, Copy, Default)]
-struct SessionMetrics {
-    cpu: f32,
-    mem: u64,
-    disk: u64,
-    net: u64,
-    gpu: f32,
-}
-
-fn session_metrics(state: &AppState, session_id: u32) -> SessionMetrics {
-    let mut out = SessionMetrics::default();
-    if let Some(snap) = &state.latest {
-        for p in &snap.processes {
-            if p.session_id != session_id {
-                continue;
+        for (i, col) in self.cols.iter().enumerate() {
+            let cell = Rect::new(self.x + i as f32 * self.width, row.y, self.width, row.h);
+            let (text, quiet) = col.format_row(fmt, m, self.summary, ui.byte_unit);
+            let load = match (col, self.summary) {
+                (UserMetric::Cpu, Some(s)) if !quiet && !s.telemetry_pending && !s.cpu_pending => {
+                    m.cpu / 100.0
+                }
+                (UserMetric::Mem, Some(s)) => m.mem as f32 / s.memory_total_bytes.max(1) as f32,
+                _ => 0.0,
+            };
+            // Highlight the share of total CPU / memory without tinting every zero cell.
+            if load > 0.001 && !t.high_contrast {
+                let tint = if ui.is_neutral() { t.ink } else { t.accent };
+                ui.painter.fill_rect(
+                    Rect::new(cell.x + 2.0, cell.y + 1.0, cell.w - 4.0, cell.h - 2.0),
+                    &kit::alpha(tint, load.min(1.0) * 0.12),
+                );
             }
-            out.cpu += p.cpu_percent;
-            out.mem = out.mem.saturating_add(p.private_working_set);
-            out.disk = out.disk.saturating_add(p.disk_bytes_per_sec);
-            out.net = out.net.saturating_add(p.net_bps);
-            out.gpu += p.gpu_percent;
+            ui.painter.draw_text(
+                text,
+                Rect::new(cell.x + 4.0, cell.y, cell.w - 20.0, cell.h),
+                FontStyle::SmallMono,
+                TextAlign::Right,
+                &if quiet { t.text_2 } else { t.text_1 },
+            );
         }
     }
-    out
 }
 
 pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
-    let hit_start = ui.hit_regions.len();
-    let dbl_start = ui.dbl_regions.len();
-    let rclick_start = ui.rclick_regions.len();
     let t = ui.theme;
-
-    let first_build = ui.user_cache_key.is_none();
-    if !ui.user_cache_key.as_ref().is_some_and(|k| {
-        (k.0, k.1, k.2.as_str())
-            == (
-                state.view_rev,
-                ui.sessions.len(),
-                state.search_query.as_str(),
-            )
-    }) {
-        let ukey = (
-            state.view_rev,
-            ui.sessions.len(),
-            state.search_query.clone(),
-        );
-        ui.cached_users = state.aggregate_user_sessions(&ui.sessions);
-        // Auto-expand the first active session only on the first render of a
-        // visit — never on later live samples, otherwise collapsing the last
-        // expanded card would immediately spring back open.
-        if first_build
-            && ui.expanded_sessions.is_empty()
-            && let Some(first) = ui
-                .cached_users
-                .iter()
-                .find(|u| u.state == SessionState::Active)
-                .or_else(|| ui.cached_users.first())
-        {
-            ui.expanded_sessions.insert(first.session_id);
-        }
-        ui.user_cache_key = Some(ukey);
-        ui.users_flat_key = None;
-    }
-    let flat_key = (
-        state.view_rev,
-        ui.sessions.len(),
-        ui.users_expanded_rev,
-        state.search_query.clone(),
-    );
-    if ui.users_flat_key.as_ref() != Some(&flat_key) {
-        ui.users_flat_rows = crate::tabs::users::build_users_flat_rows(
-            &ui.cached_users,
-            &ui.expanded_sessions,
-            &ui.expanded_user_groups,
-            state,
-        );
-        ui.users_flat_key = Some(flat_key);
-    }
+    ui.prepare_user_rows(state);
     let users = std::mem::take(&mut ui.cached_users);
     let flat = std::mem::take(&mut ui.users_flat_rows);
 
-    let mut f = kit::StackFmt::<64>::new();
-    if kit::is_en() {
-        let _ = write!(f, "{} sessions", users.len());
-    } else {
-        let _ = write!(f, "{} 个会话", users.len());
-    }
-    let content_y = kit::page_header(ui, area, tr("用户", "Users"), Some(f.as_str()), 0.0);
-    let content_x = area.x + 24.0;
-    let content_w = (area.w - 48.0).max(80.0);
-    let viewport = Rect::new(
-        content_x,
-        content_y,
-        content_w,
-        (area.y + area.h - 16.0 - content_y).max(40.0),
-    );
-
-    let (cols, col_count) = columns_for(ui.width);
-    let metrics_w = COL_W * col_count as f32;
-    let metrics_x = content_x + content_w - metrics_w;
-    let ops_x = metrics_x - 34.0;
-
-    let mut content_h = 32.0_f32;
-    let mut fi = 0usize;
-    while fi < flat.len() {
-        if let UserFlatEntry::Session { idx, expanded } = flat[fi] {
-            let mut h = ROW_H;
-            fi += 1;
-            while fi < flat.len() && !matches!(flat[fi], UserFlatEntry::Session { .. }) {
-                h += APP_ROW_H;
-                fi += 1;
-            }
-            if expanded && users[idx].state != SessionState::Active {
-                h += FOOTER_H;
-            }
-            content_h += h + 4.0;
-        } else {
-            fi += 1;
+    let mut note = kit::StackFmt::<64>::new();
+    match (kit::is_en(), users.len()) {
+        (true, 1) => {
+            let _ = write!(note, "1 session");
+        }
+        (true, n) => {
+            let _ = write!(note, "{n} sessions");
+        }
+        (false, n) => {
+            let _ = write!(note, "{n} 个会话");
         }
     }
-    let scroll = kit::begin_scroll(ui, viewport, content_h + 8.0);
-    let fmt_buf = std::mem::take(&mut ui.fmt_buf);
-    let mut fmt_buf = fmt_buf;
-    let _clip = ui.painter.push_clip(viewport);
+    let content_y = kit::page_header(
+        ui,
+        area,
+        tr("用户", "Users"),
+        (ui.session_read_state == SessionReadState::Ready).then_some(note.as_str()),
+        0.0,
+    );
+    let content_x = area.x + 24.0;
+    let content_w = (area.w - 48.0).max(1.0);
+    if ui.is_neutral() || ui.search_rect.w == 0.0 {
+        let search_w = (content_w * 0.42).min(240.0);
+        kit::text_box(
+            ui,
+            Rect::new(
+                content_x + content_w - search_w,
+                area.y + 16.0,
+                search_w,
+                34.0,
+            ),
+            &state.search_query,
+            velt_core::i18n::strings().ui_nav.search_users_placeholder,
+            crate::FocusedInput::Search,
+            UiAction::FocusSearch,
+            Some(UiAction::ClearSearch),
+        );
+    }
+    let header_h = if users.is_empty() { 0.0 } else { HEADER_H };
+    let viewport_y = content_y + header_h;
+    let viewport = Rect::new(
+        content_x,
+        viewport_y,
+        content_w,
+        (area.y + area.h - 16.0 - viewport_y).max(0.0),
+    );
+    let scale = ui.painter.font_scale().max(1.0);
+    let col_w = (104.0 * scale).ceil();
+    let cols = metric_columns(content_w, col_w, 248.0);
+    let layout = MetricLayout {
+        cols,
+        x: content_x + content_w - col_w * cols.len() as f32,
+        width: col_w,
+        summary: state.latest.as_ref().map(|s| &s.summary),
+    };
+    let child_h = (ROW_H * scale).ceil();
+    let mut geometry = std::mem::take(&mut ui.users_row_geometry);
+    let content_h = layout_rows(
+        &mut geometry,
+        &flat,
+        &users,
+        &ui.users_motion,
+        ui.own_session_id,
+        TreeDimensions {
+            session: SESSION_H,
+            process: child_h,
+            footer: FOOTER_H,
+            gap: CARD_GAP,
+        },
+    );
+    let scroll = kit::begin_scroll(ui, viewport, content_h);
 
-    // Column headers (right aligned metric names).
+    if users.is_empty() {
+        draw_empty(ui, state.search_query.trim().is_empty(), viewport);
+        ui.cached_users = users;
+        ui.users_flat_rows = flat;
+        ui.users_row_geometry = geometry;
+        return;
+    }
+
     ui.painter.draw_text(
-        tr("用户", "User"),
+        tr("会话 / 进程", "Session / Process"),
         Rect::new(
             content_x + 16.0,
-            viewport.y,
-            (metrics_x - content_x - 24.0).max(60.0),
-            32.0,
+            content_y,
+            (layout.x - content_x - 24.0).max(0.0),
+            header_h,
         ),
         SMALL,
         TextAlign::Left,
         &t.text_2,
     );
-    for (c, &col) in cols.iter().enumerate().take(col_count) {
-        let cx = metrics_x + c as f32 * COL_W;
+    for (i, &col) in cols.iter().enumerate() {
         ui.painter.draw_text(
-            col_label(col),
-            Rect::new(cx, viewport.y, COL_W - 12.0, 32.0),
+            col.label(),
+            Rect::new(
+                layout.x + i as f32 * col_w,
+                content_y,
+                col_w - 16.0,
+                header_h,
+            ),
             SMALL,
             TextAlign::Right,
             &t.text_2,
         );
     }
 
-    let mut y = viewport.y + 32.0 - scroll;
-    let mem_total = state
-        .latest
-        .as_ref()
-        .map_or(1, |s| s.summary.memory_total_bytes.max(1));
-    let mut fi = 0usize;
-    while fi < flat.len() {
-        let UserFlatEntry::Session { idx, expanded } = flat[fi] else {
-            fi += 1;
-            continue;
-        };
-        let child_start = fi + 1;
-        let mut child_end = child_start;
-        while child_end < flat.len() && !matches!(flat[child_end], UserFlatEntry::Session { .. }) {
-            child_end += 1;
+    let hit_start = ui.hit_regions.len();
+    let dbl_start = ui.dbl_regions.len();
+    let rclick_start = ui.rclick_regions.len();
+    let mut fmt = std::mem::take(&mut ui.fmt_buf);
+    let _clip = ui.painter.push_clip(viewport);
+    let origin_y = viewport.y - scroll;
+    let visible_bottom = scroll + viewport.h;
+    let mut next = 0;
+    while let Some(UserFlatEntry::Session { idx, expanded }) = flat.get(next) {
+        let u = &users[*idx];
+        let g = geometry[next];
+        let child_start = next + 1;
+        next = child_start;
+        while next < flat.len() && !matches!(flat[next], UserFlatEntry::Session { .. }) {
+            next += 1;
         }
-        fi = child_end;
-        let u = &users[idx];
-        let mut h = ROW_H;
-        if expanded {
-            h += (child_end - child_start) as f32 * APP_ROW_H;
-            if u.state != SessionState::Active {
-                h += FOOTER_H;
+        let is_own = Some(u.session_id) == ui.own_session_id;
+        let card = Rect::new(content_x, origin_y + g.top, content_w, g.bottom - g.top);
+        if card.y >= viewport.y + viewport.h {
+            break;
+        }
+        if card.y + card.h <= viewport.y {
+            continue;
+        }
+        kit::card(ui, card);
+        let session = Rect::new(card.x, card.y, card.w, SESSION_H);
+        if session.y + session.h > viewport.y {
+            if kit::hovered(ui, session) && viewport.contains(ui.hover_pos.0, ui.hover_pos.1) {
+                ui.painter.fill_rounded_rect(
+                    Rect::new(
+                        session.x + 1.0,
+                        session.y + 1.0,
+                        session.w - 2.0,
+                        session.h - 2.0,
+                    ),
+                    8.0,
+                    &t.hover,
+                );
             }
-        }
-        let card_r = Rect::new(content_x, y.round(), content_w, h);
-        if card_r.y + card_r.h < viewport.y - 2.0 || card_r.y > viewport.y + viewport.h + 2.0 {
-            y += h + 4.0;
-            continue;
-        }
-        let _card_clip = ui.painter.push_clip(card_r);
-        kit::card(ui, card_r);
-        let title_start = ui.context_titles.len();
-        let _ = write!(ui.context_titles, "{}", u.username);
-        let title_end = ui.context_titles.len();
-        ui.rclick_regions.push(RClickRegion {
-            rect: Rect::new(card_r.x, card_r.y, card_r.w, ROW_H),
-            title: title_start..title_end,
-            target: ContextTarget::UserSession {
-                session_id: u.session_id,
-            },
-        });
-        let row_r = Rect::new(card_r.x, card_r.y, card_r.w, ROW_H);
-        if kit::hovered(ui, row_r) {
-            ui.painter.fill_rounded_rect(
-                Rect::new(row_r.x + 1.0, row_r.y + 1.0, row_r.w - 2.0, row_r.h - 2.0),
-                RADIUS_XL,
-                &t.subtle,
+            kit::avatar(
+                ui,
+                Rect::new(session.x + 16.0, session.y + 16.0, 32.0, 32.0),
+                &u.username,
+                is_own,
             );
-        }
-        let active = u.state == SessionState::Active;
-        kit::avatar(
-            ui,
-            Rect::new(card_r.x + 16.0, card_r.y + 18.0, 32.0, 32.0),
-            &u.username,
-            active,
-        );
-        let name_w = (ops_x - card_r.x - 72.0).max(80.0);
-        let mut name_buf = kit::StackFmt::<96>::new();
-        let _ = write!(name_buf, "{} ({})", u.username, u.process_count);
-        kit::draw_ellipsis(
-            ui,
-            name_buf.as_str(),
-            Rect::new(card_r.x + 60.0, card_r.y + 13.0, name_w - 20.0, 22.0),
-            BASE,
-            TextAlign::Left,
-            &t.text_1,
-        );
-        let state_label = match u.state {
-            SessionState::Active => tr("活动会话", "Active session"),
-            SessionState::Connected => tr("已连接", "Connected"),
-            SessionState::Disconnected => tr("已断开", "Disconnected"),
-            _ => tr("其他会话", "Other session"),
-        };
-        let mut sub_buf = kit::StackFmt::<64>::new();
-        let _ = write!(sub_buf, "{} · #{}", state_label, u.session_id);
-        kit::draw_ellipsis(
-            ui,
-            sub_buf.as_str(),
-            Rect::new(card_r.x + 60.0, card_r.y + 35.0, name_w - 20.0, 18.0),
-            SMALL,
-            TextAlign::Left,
-            &t.text_2,
-        );
-        kit::draw_icon(
-            ui,
-            if expanded {
-                Icon::ChevronUp
+            let identity_x = session.x + 60.0;
+            let menu_x = layout.x - 36.0;
+            let ops_x = if is_own {
+                layout.x - 32.0
             } else {
-                Icon::ChevronDown
-            },
-            Rect::new(ops_x, card_r.y + 24.0, 16.0, 20.0),
-            t.text_2,
-        );
-        ui.push_hit(row_r, UiAction::ToggleExpandSession(u.session_id));
-
-        // Header metric cells: CPU / Memory / Disk / Network / GPU.
-        let sm = session_metrics(state, u.session_id);
-        let mut tmp = kit::StackFmt::<24>::new();
-        for (c, &col) in cols.iter().enumerate().take(col_count) {
-            let cell = Rect::new(metrics_x + c as f32 * COL_W, card_r.y, COL_W, ROW_H);
-            let (load, color) = match col {
-                Col::Cpu => {
-                    tmp.clear();
-                    let _ = write!(tmp, "{:.1}%", sm.cpu);
-                    (sm.cpu / 100.0, t.text_1)
-                }
-                Col::Mem => {
-                    let txt = format_mem_unit_into(&mut fmt_buf, sm.mem, ui.byte_unit);
-                    tmp.clear();
-                    let _ = write!(tmp, "{txt}");
-                    (sm.mem as f32 / mem_total as f32, t.text_1)
-                }
-                Col::Disk => {
-                    let txt = format_rate_unit_into(&mut fmt_buf, sm.disk, ui.byte_unit);
-                    tmp.clear();
-                    let _ = write!(tmp, "{txt}");
-                    (sm.disk as f32 / (8.0 * 1024.0 * 1024.0), t.text_2)
-                }
-                Col::Net => {
-                    let txt = format_rate_unit_into(&mut fmt_buf, sm.net, ui.byte_unit);
-                    tmp.clear();
-                    let _ = write!(tmp, "{txt}");
-                    (sm.net as f32 / (6.0 * 1024.0 * 1024.0), t.text_2)
-                }
-                Col::Gpu => {
-                    tmp.clear();
-                    let _ = write!(tmp, "{:.1}%", sm.gpu);
-                    (sm.gpu / 100.0, t.text_2)
+                menu_x - 24.0
+            };
+            let identity_w = (ops_x - identity_x - 8.0).max(0.0);
+            kit::draw_ellipsis(
+                ui,
+                &u.username,
+                Rect::new(identity_x, session.y + 10.0, identity_w, 24.0),
+                BASE_SEMI,
+                TextAlign::Left,
+                &t.text_1,
+            );
+            let status = if is_own {
+                tr("当前会话", "Current session")
+            } else {
+                match u.state {
+                    SessionState::Active => tr("活动", "Active"),
+                    SessionState::Connected => tr("已连接", "Connected"),
+                    SessionState::Disconnected => tr("已断开", "Disconnected"),
+                    SessionState::Idle => tr("空闲", "Idle"),
+                    _ => tr("其他", "Other"),
                 }
             };
-            heat_cell(ui, cell, load, tmp.as_str(), &color);
+            let mut meta = kit::StackFmt::<96>::new();
+            if state.latest.is_none() {
+                let _ = write!(meta, "{status} · #{}", u.session_id);
+            } else if kit::is_en() {
+                let unit = if u.process_count == 1 {
+                    "process"
+                } else {
+                    "processes"
+                };
+                let _ = write!(
+                    meta,
+                    "{status} · {} {unit} · #{}",
+                    u.process_count, u.session_id
+                );
+            } else {
+                let _ = write!(
+                    meta,
+                    "{status} · {} 个进程 · #{}",
+                    u.process_count, u.session_id
+                );
+            }
+            kit::draw_ellipsis(
+                ui,
+                meta.as_str(),
+                Rect::new(identity_x, session.y + 35.0, identity_w, 18.0),
+                SMALL,
+                TextAlign::Left,
+                &t.text_2,
+            );
+            widgets::draw_chevron_t(
+                &ui.painter,
+                Rect::new(ops_x, session.y + 24.0, 16.0, 16.0),
+                g.chevron,
+                t.text_2,
+            );
+            let title_start = ui.context_titles.len();
+            if !u.domain.is_empty() {
+                ui.context_titles.push_str(&u.domain);
+                ui.context_titles.push('\\');
+            }
+            ui.context_titles.push_str(&u.username);
+            ui.rclick_regions.push(RClickRegion {
+                rect: session,
+                title: title_start..ui.context_titles.len(),
+                target: ContextTarget::UserSession {
+                    session_id: u.session_id,
+                },
+            });
+            ui.push_hit(session, UiAction::ToggleExpandSession(u.session_id));
+            if !is_own {
+                let menu = Rect::new(menu_x, session.y + (SESSION_H - 28.0) * 0.5, 28.0, 28.0);
+                if ui.is_context_session(u.session_id) {
+                    ui.painter.fill_rounded_rect(menu, 6.0, &t.track);
+                }
+                kit::icon_button(ui, menu, Icon::Dots, UiAction::OpenUserSessionMenu);
+            }
+            layout.draw(
+                ui,
+                session,
+                UserMetrics {
+                    cpu: u.cpu_percent,
+                    mem: u.memory_bytes,
+                    activity: UserProcessActivity {
+                        disk: u.disk_bytes_per_sec,
+                        net: u.net_bytes_per_sec,
+                        gpu: u.gpu_percent,
+                        rates_pending: u.all_rates_pending,
+                    },
+                },
+                &mut fmt,
+            );
         }
 
-        // Expanded contents: same-name process groups (collapsible) and children.
-        if expanded {
-            let border_y = card_r.y + ROW_H - 0.5;
-            ui.painter.draw_line(
-                card_r.x + 1.0,
-                border_y,
-                card_r.x + card_r.w - 1.0,
-                border_y,
-                1.0,
-                &t.border,
-            );
-            let mut row_y = card_r.y + ROW_H;
-            for entry in &flat[child_start..child_end] {
-                let ar = Rect::new(card_r.x, row_y, card_r.w, APP_ROW_H);
-                let is_group = matches!(entry, UserFlatEntry::ProcessGroup { .. });
-                if kit::hovered(ui, ar) || is_group {
-                    ui.painter.fill_rect(ar, &t.subtle);
-                }
-                let (icon_path, display, cpu, mem, name_color, icon_x, name_x) = match entry {
-                    UserFlatEntry::ProcessGroup {
-                        name,
-                        count,
-                        expanded: group_open,
-                        cpu_percent,
-                        memory_bytes,
-                        session_id,
-                        group_key,
-                        ..
-                    } => {
-                        let mut nb = kit::StackFmt::<128>::new();
-                        let _ = write!(nb, "{name} ({count})");
-                        kit::draw_icon(
-                            ui,
-                            if *group_open {
-                                Icon::ChevronDown
-                            } else {
-                                Icon::ChevronRight
-                            },
-                            Rect::new(card_r.x + 58.0, ar.y + 11.0, 14.0, 14.0),
-                            t.text_2,
-                        );
-                        ui.push_hit(
-                            ar,
-                            UiAction::ToggleExpandUserGroup(*session_id, group_key.clone()),
-                        );
-                        // Name is drawn below from a temporary via direct call.
-                        kit::draw_ellipsis(
-                            ui,
-                            nb.as_str(),
-                            Rect::new(
-                                card_r.x + 104.0,
-                                ar.y,
-                                (ops_x - card_r.x - 112.0).max(60.0),
-                                APP_ROW_H,
-                            ),
-                            BASE_SEMI,
-                            TextAlign::Left,
-                            &t.text_1,
-                        );
-                        draw_user_metric_cells(
-                            ui,
-                            cols,
-                            col_count,
-                            metrics_x,
-                            ar.y,
-                            APP_ROW_H,
-                            *cpu_percent,
-                            *memory_bytes,
-                            mem_total,
-                            &mut fmt_buf,
-                            &mut tmp,
-                        );
-                        row_y += APP_ROW_H;
-                        continue;
-                    }
-                    UserFlatEntry::Process {
-                        name,
-                        icon_exe_path,
-                        cpu_percent,
-                        memory_bytes,
-                        in_group,
-                        ..
-                    } => (
-                        icon_exe_path.as_ref(),
-                        name.as_str(),
-                        *cpu_percent,
-                        *memory_bytes,
-                        if *in_group { t.text_2 } else { t.text_1 },
-                        if *in_group { 84.0 } else { 62.0 },
-                        if *in_group { 112.0 } else { 90.0 },
-                    ),
-                    UserFlatEntry::Session { .. } => continue,
-                };
-                ui.draw_process_icon(
-                    icon_path,
-                    Rect::new(card_r.x + icon_x, ar.y + 10.0, 16.0, 16.0),
-                );
-                kit::draw_ellipsis(
-                    ui,
-                    display,
-                    Rect::new(
-                        card_r.x + name_x,
-                        ar.y,
-                        (ops_x - card_r.x - name_x - 8.0).max(60.0),
-                        APP_ROW_H,
-                    ),
-                    BASE,
-                    TextAlign::Left,
-                    &name_color,
-                );
-                draw_user_metric_cells(
-                    ui,
-                    cols,
-                    col_count,
-                    metrics_x,
-                    ar.y,
-                    APP_ROW_H,
-                    cpu,
-                    mem,
-                    mem_total,
-                    &mut fmt_buf,
-                    &mut tmp,
-                );
-                if let UserFlatEntry::Process { pid, .. } = entry {
-                    ui.push_hit(ar, UiAction::OpenProInspectorPid(*pid));
-                }
-                row_y += APP_ROW_H;
+        let child_y = card.y + SESSION_H;
+        if child_start != next && g.chevron > 0.0 {
+            divider(ui, card, child_y);
+        }
+        for (entry, r) in flat[child_start..next]
+            .iter()
+            .zip(&geometry[child_start..next])
+        {
+            if !r.is_visible(scroll, visible_bottom) {
+                continue;
             }
-            if u.state != SessionState::Active {
-                let footer_y = card_r.y + h - FOOTER_H;
-                ui.painter.draw_line(
-                    card_r.x + 1.0,
-                    footer_y,
-                    card_r.x + card_r.w - 1.0,
-                    footer_y,
-                    1.0,
-                    &t.border,
-                );
-                let logoff_w = kit::button_width(ui, tr("注销", "Sign out"), None, false);
-                let disc_w = kit::button_width(ui, tr("断开连接", "Disconnect"), None, false);
-                let logoff_r = Rect::new(
-                    card_r.x + card_r.w - 12.0 - logoff_w,
-                    footer_y + 10.0,
-                    logoff_w,
-                    32.0,
-                );
-                let disc_r = Rect::new(logoff_r.x - 8.0 - disc_w, footer_y + 10.0, disc_w, 32.0);
-                kit::button(
+            let crop_y = r.visible_top.max(scroll);
+            let crop_h = r.visible_bottom.min(visible_bottom) - crop_y;
+            let crop = Rect::new(card.x, origin_y + crop_y, card.w, crop_h);
+            let _row_clip = (r.branch.fraction < 1.0).then(|| ui.painter.push_clip(crop));
+            let _opacity = ui.painter.push_opacity(crop, r.branch.opacity);
+            let row = Rect::new(card.x, origin_y + r.top, card.w, child_h);
+            draw_process_row(ui, viewport, row, entry, *r, layout, &mut fmt);
+        }
+        if let Some(footer) = g.footer {
+            let branch = ui.users_motion.session(u.session_id, *expanded);
+            let top = footer.max(scroll);
+            let bottom = g.bottom.min(visible_bottom);
+            if bottom > top && branch.opacity > 0.0 {
+                let footer_y = origin_y + footer;
+                let crop = Rect::new(card.x, origin_y + top, card.w, bottom - top);
+                let _footer_clip = ui.painter.push_clip(crop);
+                let _opacity = ui.painter.push_opacity(crop, branch.opacity);
+                divider(ui, card, footer_y);
+                draw_session_actions(
                     ui,
-                    disc_r,
-                    tr("断开连接", "Disconnect"),
-                    None,
-                    kit::ButtonTone::Standard,
-                    false,
-                    u.state != SessionState::Disconnected,
-                    UiAction::DisconnectSession(u.session_id),
-                );
-                kit::button(
-                    ui,
-                    logoff_r,
-                    tr("注销", "Sign out"),
-                    None,
-                    kit::ButtonTone::Standard,
-                    false,
-                    true,
-                    UiAction::RequestLogoffSession(u.session_id),
+                    card,
+                    footer_y,
+                    u.session_id,
+                    u.state,
+                    branch.interactive,
                 );
             }
         }
-        y += h + 4.0;
     }
     ui.clip_regions_since(hit_start, dbl_start, rclick_start, viewport);
     ui.cached_users = users;
     ui.users_flat_rows = flat;
-    ui.fmt_buf = fmt_buf;
+    ui.users_row_geometry = geometry;
+    ui.fmt_buf = fmt;
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_user_metric_cells(
+fn divider(ui: &VeltUi, card: Rect, y: f32) {
+    ui.painter.draw_line(
+        card.x + 1.0,
+        y - 0.5,
+        card.x + card.w - 1.0,
+        y - 0.5,
+        1.0,
+        &ui.theme.border,
+    );
+}
+
+fn draw_process_row(
     ui: &mut VeltUi,
-    cols: [Col; 5],
-    col_count: usize,
-    metrics_x: f32,
-    y: f32,
-    row_h: f32,
-    cpu: f32,
-    mem: u64,
-    mem_total: u64,
-    fmt_buf: &mut String,
-    tmp: &mut kit::StackFmt<24>,
+    viewport: Rect,
+    row: Rect,
+    entry: &UserFlatEntry,
+    geometry: RowGeometry,
+    layout: MetricLayout<'_>,
+    fmt: &mut String,
 ) {
     let t = ui.theme;
-    for (c, &col) in cols.iter().enumerate().take(col_count) {
-        let cell = Rect::new(metrics_x + c as f32 * COL_W, y, COL_W, row_h);
-        let (load, color) = match col {
-            Col::Cpu => {
-                tmp.clear();
-                let _ = write!(tmp, "{cpu:.1}%");
-                (cpu / 100.0, t.text_1)
-            }
-            Col::Mem => {
-                let txt = format_mem_unit_into(fmt_buf, mem, ui.byte_unit);
-                tmp.clear();
-                let _ = write!(tmp, "{txt}");
-                (mem as f32 / mem_total.max(1) as f32, t.text_1)
-            }
-            _ => {
-                tmp.clear();
-                let _ = write!(tmp, "—");
-                (0.0, t.text_2)
-            }
-        };
-        heat_cell(ui, cell, load, tmp.as_str(), &color);
+    let (name, icon, cpu, mem, activity, count, in_group, action) = match entry {
+        UserFlatEntry::ProcessGroup {
+            session_id,
+            group_key,
+            name,
+            icon_exe_path,
+            count,
+            cpu_percent,
+            memory_bytes,
+            activity,
+            ..
+        } => (
+            name,
+            icon_exe_path,
+            *cpu_percent,
+            *memory_bytes,
+            *activity,
+            Some(*count),
+            false,
+            UiAction::ToggleExpandUserGroup(*session_id, group_key.clone()),
+        ),
+        UserFlatEntry::Process {
+            pid,
+            name,
+            icon_exe_path,
+            cpu_percent,
+            memory_bytes,
+            activity,
+            in_group,
+        } => (
+            name,
+            icon_exe_path,
+            *cpu_percent,
+            *memory_bytes,
+            *activity,
+            None,
+            *in_group,
+            UiAction::OpenProInspectorPid(*pid),
+        ),
+        UserFlatEntry::Session { .. } => return,
+    };
+    let pid = match action {
+        UiAction::OpenProInspectorPid(pid) => Some(pid),
+        _ => None,
+    };
+    let hovered = geometry.branch.interactive
+        && kit::hovered(ui, row)
+        && viewport.contains(ui.hover_pos.0, ui.hover_pos.1);
+    if hovered {
+        ui.painter.fill_rounded_rect(
+            Rect::new(row.x + 4.0, row.y + 1.0, row.w - 8.0, row.h - 2.0),
+            6.0,
+            &t.hover,
+        );
+    }
+    let center = row.y + row.h * 0.5;
+    if count.is_some() {
+        widgets::draw_chevron_t(
+            &ui.painter,
+            Rect::new(row.x + 48.0, center - 7.0, 14.0, 14.0),
+            geometry.chevron,
+            t.text_2,
+        );
+    }
+    let indent = if in_group { 24.0 } else { 0.0 };
+    let icon_x = row.x + 68.0 + indent;
+    if in_group {
+        ui.painter
+            .draw_line(icon_x - 16.0, center, icon_x - 6.0, center, 1.0, &t.border);
+    }
+    ui.draw_process_icon(icon, Rect::new(icon_x, center - 8.0, 16.0, 16.0));
+    let name_x = icon_x + 24.0;
+    let label_w = (layout.x - name_x - 12.0).max(0.0);
+    let style = if ui.is_neutral() { NSM } else { BASE };
+    let mut badge = kit::StackFmt::<24>::new();
+    let mut name_w = label_w;
+    if let Some(pid) = pid {
+        // Children in a group can share the exact same name. Keep the PID
+        // visible even when the executable name needs to be abbreviated.
+        let _ = write!(badge, "PID {pid}");
+        let pid_w = ui
+            .painter
+            .measure_text_width(badge.as_str(), FontStyle::SmallMono)
+            .ceil()
+            + 2.0;
+        if label_w >= pid_w + 60.0 {
+            let natural = ui.painter.measure_text_width(name, style).ceil() + 2.0;
+            name_w = natural.min(label_w - pid_w - 8.0);
+            ui.painter.draw_text(
+                badge.as_str(),
+                Rect::new(name_x + name_w + 8.0, row.y, pid_w, row.h),
+                FontStyle::SmallMono,
+                TextAlign::Left,
+                &t.text_2,
+            );
+        }
+    }
+    if let Some(count) = count {
+        let _ = write!(badge, "{count}");
+        let badge_w = (ui
+            .painter
+            .measure_text_width(badge.as_str(), FontStyle::SmallMono)
+            .ceil()
+            + 12.0)
+            .max(24.0);
+        let badge_h = (18.0 * ui.painter.font_scale().max(1.0)).ceil();
+        if label_w >= badge_w + 28.0 {
+            let natural = ui.painter.measure_text_width(name, style).ceil() + 2.0;
+            name_w = natural.min(label_w - badge_w - 8.0);
+            let badge_r = Rect::new(
+                name_x + name_w + 8.0,
+                center - badge_h * 0.5,
+                badge_w,
+                badge_h,
+            );
+            ui.painter.fill_rounded_rect(badge_r, 6.0, &t.subtle);
+            ui.painter.draw_text(
+                badge.as_str(),
+                badge_r,
+                FontStyle::SmallMono,
+                TextAlign::Center,
+                &t.text_2,
+            );
+        }
+    }
+    kit::draw_ellipsis(
+        ui,
+        name,
+        Rect::new(name_x, row.y, name_w, row.h),
+        style,
+        TextAlign::Left,
+        &if in_group { t.text_2 } else { t.text_1 },
+    );
+    layout.draw(ui, row, UserMetrics { cpu, mem, activity }, fmt);
+    if geometry.branch.interactive {
+        ui.push_hit(row, action);
     }
 }
 
-fn heat_cell(ui: &mut VeltUi, r: Rect, load: f32, text: &str, color: &D2D1_COLOR_F) {
-    let t = ui.theme;
-    let load = load.clamp(0.0, 1.0);
-    if ui.is_neutral() {
-        // neutral.css `.fx-heat`: no left divider, ink tint = l * 13%.
-        if load > 0.001 {
-            ui.painter.fill_rect(r, &kit::alpha(t.ink, load * 0.13));
-        }
-        ui.painter.draw_text(
-            text,
-            Rect::new(r.x + 4.0, r.y, r.w - 16.0, r.h),
-            SMALL,
-            TextAlign::Right,
-            &t.text_1,
-        );
-        return;
-    }
-    let a = 0.04 + load * 0.34;
-    if a > 0.041 {
-        ui.painter.fill_rect(r, &kit::alpha(t.accent, a));
-    }
-    ui.painter
-        .draw_line(r.x, r.y, r.x, r.y + r.h, 1.0, &t.border);
-    ui.painter.draw_text(
-        text,
-        Rect::new(r.x + 4.0, r.y, r.w - 16.0, r.h),
-        SMALL,
-        TextAlign::Right,
-        color,
+fn draw_session_actions(
+    ui: &mut VeltUi,
+    card: Rect,
+    y: f32,
+    id: u32,
+    state: SessionState,
+    interactive: bool,
+) {
+    let logoff = tr("注销", "Sign out");
+    let disconnect = tr("断开连接", "Disconnect");
+    let verified = ui.user_session_can_manage(id);
+    let logoff_w = kit::button_width(ui, logoff, None, false);
+    let disconnect_w = kit::button_width(ui, disconnect, None, false);
+    let logoff_r = Rect::new(card.x + card.w - 16.0 - logoff_w, y + 10.0, logoff_w, 32.0);
+    let disconnect_r = Rect::new(
+        logoff_r.x - 8.0 - disconnect_w,
+        y + 10.0,
+        disconnect_w,
+        32.0,
     );
+    let hits_start = ui.hit_regions.len();
+    kit::button(
+        ui,
+        disconnect_r,
+        disconnect,
+        None,
+        kit::ButtonTone::Standard,
+        false,
+        verified && state != SessionState::Disconnected,
+        UiAction::DisconnectSession(id),
+    );
+    kit::button(
+        ui,
+        logoff_r,
+        logoff,
+        None,
+        kit::ButtonTone::Standard,
+        false,
+        verified,
+        UiAction::RequestLogoffSession(id),
+    );
+    if !interactive {
+        ui.hit_regions.truncate(hits_start);
+    }
+}
+
+fn draw_empty(ui: &VeltUi, no_query: bool, viewport: Rect) {
+    let t = ui.theme;
+    let _clip = ui.painter.push_clip(viewport);
+    let body = Rect::new(
+        viewport.x,
+        viewport.y + ((viewport.h - 108.0) * 0.35).max(8.0),
+        viewport.w,
+        108.0,
+    );
+    kit::draw_icon(
+        ui,
+        Icon::Sidebar(SidebarIcon::Users),
+        Rect::new(body.x + (body.w - 24.0) * 0.5, body.y, 24.0, 24.0),
+        t.text_2,
+    );
+    let s = &velt_core::i18n::strings().ui_users;
+    let (title, help) = match ui.session_read_state {
+        SessionReadState::Loading => (s.loading_sessions, ""),
+        SessionReadState::Failed => (s.session_read_failed, s.session_read_retry),
+        SessionReadState::Ready if no_query => (
+            tr("暂无用户会话", "No user sessions to show"),
+            tr(
+                "本机的登录会话会显示在这里。",
+                "Sign-ins on this PC will appear here.",
+            ),
+        ),
+        SessionReadState::Ready => (
+            tr("没有匹配的会话", "No matching sessions"),
+            tr(
+                "试试其他用户名或会话编号。",
+                "Try another user name or session ID.",
+            ),
+        ),
+    };
+    ui.painter.draw_text(
+        title,
+        Rect::new(body.x, body.y + 32.0, body.w, 28.0),
+        BASE_SEMI,
+        TextAlign::Center,
+        &t.text_1,
+    );
+    kit::draw_ellipsis(
+        ui,
+        help,
+        Rect::new(body.x, body.y + 60.0, body.w, 24.0),
+        SMALL,
+        TextAlign::Center,
+        &t.text_2,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn user_metric_columns_preserve_the_name_column_at_each_breakpoint() {
+        for col_w in [104.0, 115.0] {
+            for (w, num) in [(380.0, 1), (590.0, 2), (932.0, 5)] {
+                let cols = metric_columns(w, col_w, 248.0);
+                assert_eq!(cols.len(), num);
+                assert!(cols.contains(&UserMetric::Mem));
+                assert!(w - cols.len() as f32 * col_w >= 248.0);
+            }
+        }
+    }
 }

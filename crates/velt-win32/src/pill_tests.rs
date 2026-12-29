@@ -982,3 +982,121 @@ fn custom_toolbar_span_is_reserved_and_crowded_taskbar_still_shows_pill() {
     assert_eq!(rect.0, 428);
     assert_eq!(rect.2, 34);
 }
+
+#[test]
+fn animated_clip_keeps_hwnd_fixed_and_ignores_input_until_settled() {
+    use windows::Win32::Graphics::Gdi::{GetWindowRgnBox, UpdateWindow};
+    use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
+
+    struct TestPill {
+        blocked: Rc<Cell<bool>>,
+        actions: Rc<Cell<u32>>,
+        paints: Rc<Cell<u32>>,
+    }
+    impl PillHandler for TestPill {
+        fn on_pill_dpi_changed(&mut self, _: HWND, _: u32) {}
+        fn on_pill_paint(&mut self, _: HWND) {
+            self.paints.set(self.paints.get() + 1);
+        }
+        fn on_pill_double_click(&mut self) {
+            self.actions.set(self.actions.get() + 1);
+        }
+        fn on_pill_moved(&mut self, _: i32, _: i32) {}
+        fn on_pill_right_click(&mut self, _: HWND) {
+            self.actions.set(self.actions.get() + 1);
+        }
+        fn is_pill_locked(&self) -> bool {
+            false
+        }
+        fn pill_input_blocked(&self) -> bool {
+            self.blocked.get()
+        }
+    }
+
+    let blocked = Rc::new(Cell::new(true));
+    let actions = Rc::new(Cell::new(0));
+    let paints = Rc::new(Cell::new(0));
+    let hwnd = create_pill_window(
+        230,
+        148,
+        None,
+        100,
+        TestPill {
+            blocked: blocked.clone(),
+            actions: actions.clone(),
+            paints: paints.clone(),
+        },
+    )
+    .unwrap();
+    struct Owned(HWND);
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            destroy_pill_window(self.0);
+        }
+    }
+    let _owned = Owned(hwnd);
+    let bounds = || {
+        let mut r = RECT::default();
+        // SAFETY: hwnd is the live window created by this test.
+        unsafe {
+            GetWindowRect(hwnd, &mut r).unwrap();
+        }
+        r
+    };
+    let region = || {
+        let mut r = RECT::default();
+        // SAFETY: hwnd is live and r is a writable stack RECT.
+        assert_ne!(unsafe { GetWindowRgnBox(hwnd, &mut r) }.0, 0);
+        (r.left, r.top, r.right, r.bottom)
+    };
+    let before = bounds();
+    let (w, h) = (before.right - before.left, before.bottom - before.top);
+    for (dw, dh) in [(30, 90), (15, 45), (0, 0)] {
+        apply_animated_pill_region(hwnd, dw, dh, w - dw, h - dh, 10);
+        assert_eq!(region(), (dw, dh, w, h));
+        let current = bounds();
+        assert_eq!(
+            (current.left, current.top, current.right, current.bottom),
+            (before.left, before.top, before.right, before.bottom)
+        );
+    }
+    for msg in [WM_LBUTTONDOWN, WM_LBUTTONDBLCLK, WM_RBUTTONUP] {
+        // SAFETY: synchronous input to this test's window only.
+        unsafe {
+            SendMessageW(hwnd, msg, None, None);
+        }
+    }
+    assert!(!pill_is_dragging(hwnd));
+    assert_eq!(actions.get(), 0);
+
+    sync_pill_exact_rect(
+        hwnd,
+        before.left + 30,
+        before.top + 90,
+        w - 30,
+        h - 90,
+        false,
+    );
+    apply_pill_region(hwnd, w - 30, h - 90, 10);
+    blocked.set(false);
+    let after = bounds();
+    assert_eq!((after.right, after.bottom), (before.right, before.bottom));
+    assert_eq!(region(), (0, 0, w - 30, h - 90));
+    set_pill_visible(hwnd, true);
+    // SAFETY: messages and updates go to the test window, which is never activated.
+    unsafe {
+        SendMessageW(hwnd, WM_LBUTTONDBLCLK, None, None);
+        SendMessageW(hwnd, WM_RBUTTONUP, None, None);
+        crate::invalidate(hwnd);
+        let _ = UpdateWindow(hwnd);
+    }
+    assert_eq!(actions.get(), 2);
+    let painted = paints.get();
+    assert!(painted > 0);
+    apply_pill_region(hwnd, w - 30, h - 90, 10);
+    // SAFETY: hwnd is still owned by this test; a cached region must not invalidate again.
+    unsafe {
+        let _ = UpdateWindow(hwnd);
+    }
+    assert_eq!(paints.get(), painted);
+}

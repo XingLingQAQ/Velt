@@ -52,7 +52,7 @@ impl VeltUi {
             self.cached_svc_indices.clear();
             for (i, s) in self.services.iter().enumerate() {
                 let pass_filter = match filter {
-                    1 => s.status != ServiceStatus::Stopped,
+                    1 => s.status == ServiceStatus::Running,
                     2 => s.status == ServiceStatus::Stopped,
                     3 => service_is_missed(s),
                     _ => true,
@@ -293,7 +293,15 @@ impl VeltUi {
         let wide = content_w >= 960.0;
         let mark_w = 24.0;
         let act_w = 128.0;
-        let status_w = if compact { 0.0 } else { 76.0 };
+        let missed_label = velt_core::i18n::choose("应运行，已停止", "Expected to run · stopped");
+        let status_w = if compact {
+            0.0
+        } else {
+            self.painter
+                .measure_text_width(missed_label, FontStyle::Small)
+                .ceil()
+                + 6.0
+        };
         let start_w = if compact { 0.0 } else { 116.0 };
         let gap = 12.0;
         let fixed_w = mark_w
@@ -342,6 +350,7 @@ impl VeltUi {
             let fill_2 = fade_color(t.ink, if is_dark { 0.09 } else { 0.065 });
             let fill_2_hov = fade_color(t.ink, if is_dark { 0.15 } else { 0.115 });
             let ring_col = fade_color(t.ink, 0.30);
+            let now = self.animation_time();
 
             for (disp_i, &svc_idx) in matching_indices
                 .iter()
@@ -361,11 +370,16 @@ impl VeltUi {
                     self.painter.fill_rounded_rect(rr, 8.0, &t.hover);
                 }
 
-                let warn = service_is_missed(s);
-                let is_running = s.status == ServiceStatus::Running;
-                let is_stopped = s.status == ServiceStatus::Stopped;
+                let status = if self.service_start_pending(&s.name) {
+                    ServiceStatus::StartPending
+                } else {
+                    s.status
+                };
+                let is_running = status == ServiceStatus::Running;
+                let is_stopped = status == ServiceStatus::Stopped;
+                let warn = is_stopped && service_is_missed(s);
                 let is_busy = matches!(
-                    s.status,
+                    status,
                     ServiceStatus::StartPending | ServiceStatus::StopPending
                 );
 
@@ -374,8 +388,9 @@ impl VeltUi {
                 let mark_cx = (vx + mark_w * 0.5).round();
                 let mark_cy = (y + row_h * 0.5).round();
                 if is_busy {
-                    let dot_r = Rect::new(mark_cx - 4.0, mark_cy - 4.0, 8.0, 8.0);
-                    self.painter.stroke_rounded_rect(dot_r, 4.0, 1.5, &t.text_2);
+                    if mark_cy + 6.0 > list_top && mark_cy - 6.0 < list_top + list_h {
+                        self.draw_service_progress(mark_cx, mark_cy, now);
+                    }
                 } else if warn {
                     self.painter.draw_ui_glyph(
                         UiGlyph::Warning,
@@ -383,10 +398,11 @@ impl VeltUi {
                         t.amber,
                     );
                 } else if is_running {
+                    let progress = self.service_running_mark(&s.name, now);
                     self.painter.fill_rounded_rect(
                         Rect::new(mark_cx - 4.0, mark_cy - 4.0, 8.0, 8.0),
                         4.0,
-                        &t.ink,
+                        &fade_color(t.ink, 0.30 + 0.70 * progress),
                     );
                 } else {
                     self.painter.stroke_rounded_rect(
@@ -422,12 +438,29 @@ impl VeltUi {
                 } else {
                     label_buf.push_str(&s.name);
                 }
+                if compact {
+                    let status_label = match status {
+                        ServiceStatus::Running => svs.status_running,
+                        ServiceStatus::Stopped if warn => missed_label,
+                        ServiceStatus::Stopped => svs.status_stopped,
+                        ServiceStatus::Paused => svs.status_paused,
+                        ServiceStatus::StartPending => svs.status_start_pending,
+                        ServiceStatus::StopPending => svs.status_stop_pending,
+                        ServiceStatus::Other(_) => svs.status_other,
+                    };
+                    label_buf.clear();
+                    let _ = write!(label_buf, "{status_label}  ·  {}", s.name);
+                }
                 self.painter.draw_text(
                     &label_buf,
                     Rect::new(vx, y + 31.0, name_w, 16.0),
-                    FontStyle::SmallMono,
+                    if compact {
+                        FontStyle::Small
+                    } else {
+                        FontStyle::SmallMono
+                    },
                     TextAlign::Left,
-                    &t.text_3,
+                    &if compact && warn { t.amber } else { t.text_3 },
                 );
                 vx += name_w + gap;
 
@@ -470,11 +503,9 @@ impl VeltUi {
                     );
                     vx += start_w + gap;
 
-                    let (st_txt, st_col, st_style) = match s.status {
+                    let (st_txt, st_col, st_style) = match status {
                         ServiceStatus::Running => (svs.status_running, t.text_1, FontStyle::Small),
-                        ServiceStatus::Stopped if warn => {
-                            (svs.status_stopped, t.amber, FontStyle::BodyMedium)
-                        }
+                        ServiceStatus::Stopped if warn => (missed_label, t.amber, FontStyle::Small),
                         ServiceStatus::Stopped => (svs.status_stopped, t.text_3, FontStyle::Small),
                         ServiceStatus::Paused => (svs.status_paused, t.text_2, FontStyle::Small),
                         ServiceStatus::StartPending => {
@@ -500,7 +531,7 @@ impl VeltUi {
                     .get(svc_idx)
                     .cloned()
                     .unwrap_or_else(|| Arc::from(s.name.as_str()));
-                if hovered || warn || compact || is_ctx {
+                if !is_busy && (hovered || warn || compact || is_ctx) {
                     let act_right = content_x + content_w;
                     let btn_h = 28.0;
                     let btn_y = (y + (row_h - btn_h) * 0.5).round();
@@ -570,7 +601,11 @@ impl VeltUi {
                         widgets::push_hit(
                             &mut self.hit_regions,
                             start_r,
-                            UiAction::ToggleService(Arc::clone(&name_key)),
+                            if is_stopped {
+                                UiAction::StartService(Arc::clone(&name_key))
+                            } else {
+                                UiAction::ToggleService(Arc::clone(&name_key))
+                            },
                         );
                     }
                 }

@@ -40,9 +40,11 @@ impl VeltUi {
             }
             UiAction::FluentPortsScope(v) => {
                 self.fluent.ports_scope = (*v).min(2);
+                self.reset_scroll();
             }
             UiAction::FluentPortsProto(v) => {
                 self.fluent.ports_proto = (*v).min(2);
+                self.reset_scroll();
             }
             UiAction::FluentSettingsCat(idx) => {
                 if !(self.is_fluent() || self.is_neutral()) {

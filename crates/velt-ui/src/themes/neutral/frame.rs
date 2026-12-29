@@ -6,11 +6,9 @@ use crate::painter::{Rect, SidebarIcon, TextAlign};
 use crate::themes::neutral::state::ease;
 use crate::themes::neutral::tokens::*;
 use crate::themes::shared::kit::{self, Icon, NSM, NSM_MED, NSM_SEMI, SMALL, alpha};
-use crate::{ActiveTab, FocusedInput, UiAction, VeltUi};
+use crate::{ActiveTab, UiAction, VeltUi};
 use velt_core::i18n;
 use velt_state::AppState;
-
-const EASE_PAGE_DY: f32 = 12.0;
 
 fn page_label(tab: ActiveTab) -> &'static str {
     let en = i18n::is_en();
@@ -217,7 +215,7 @@ impl VeltUi {
                 .stroke_rounded_rect(sheet, RADIUS_CARD, 1.0, &t.border);
         }
 
-        let content_r = self.draw_neutral_header(sheet, minimal, state);
+        let content_r = self.draw_neutral_header(sheet, minimal);
 
         {
             let clip_r = if minimal {
@@ -231,10 +229,14 @@ impl VeltUi {
                 )
             };
             let _clip = self.painter.push_clip(clip_r);
-            let p = self.neutral.page_anim.clamp(0.0, 1.0);
-            let dy = ((1.0 - ease(p)) * EASE_PAGE_DY).round();
+            let p = self.page_entrance();
+            let dy = ((1.0 - p) * 8.0).round();
             let page_r = Rect::new(content_r.x, content_r.y + dy, content_r.w, content_r.h);
             super::pages::draw(self, state, page_r, &proc_items);
+            if p < 1.0 {
+                self.painter
+                    .fill_rect(clip_r, &kit::alpha_mul(t.surface, 1.0 - p));
+            }
         }
         let list_sb_covered = self.drawer_panel_rect.w > 0.0
             && self.list_scroll.viewport.w > 0.0
@@ -296,7 +298,7 @@ impl VeltUi {
         if self.menu_progress > 0.01 && self.context_menu.open {
             self.draw_context_menu();
         }
-        crate::themes::shared::toast::draw_toast(self);
+        crate::toast::draw(self);
         if self.overlay.details.is_some() {
             self.draw_message_details();
         }
@@ -317,7 +319,7 @@ impl VeltUi {
         self.paint_theme_switch();
     }
 
-    fn draw_neutral_header(&mut self, sheet: Rect, minimal: bool, state: &AppState) -> Rect {
+    fn draw_neutral_header(&mut self, sheet: Rect, minimal: bool) -> Rect {
         let t = self.theme;
         let w = self.width;
         let bar = Rect::new(sheet.x, sheet.y, sheet.w, TITLEBAR_H);
@@ -400,9 +402,14 @@ impl VeltUi {
         let sw = self.painter.measure_text_width(slash, NSM);
         let lw = self.painter.measure_text_width(label, NSM);
         let crumb_end = crumb_x + gw + 8.0 + sw + 8.0 + lw + 12.0;
-        let search_focused = self.is_input_focused(FocusedInput::Search);
-        let expanded_search = w >= 960.0 || search_focused;
-        let search_w = if expanded_search { 240.0 } else { 34.0 };
+        let palette_label = i18n::strings().ui_accessibility.palette_name;
+        let expanded_search = w >= 960.0;
+        let shortcut_w = self.painter.measure_text_width("Ctrl+K", SMALL).ceil() + 12.0;
+        let search_w = if expanded_search {
+            self.painter.measure_text_width(palette_label, NSM).ceil() + shortcut_w + 50.0
+        } else {
+            34.0
+        };
         let centered_sx = (bar.x + (bar.w - search_w) * 0.5).round();
         let max_sx = (tools_left - 12.0 - search_w).max(crumb_x);
         let search_x = if expanded_search && centered_sx >= crumb_end && centered_sx <= max_sx {
@@ -414,24 +421,26 @@ impl VeltUi {
 
         // Breadcrumb: group / page.
         let crumb_w = (search_r.x - 12.0 - crumb_x).max(0.0);
-        let g_clip = gw.min(crumb_w);
-        self.painter.draw_text(
-            group,
-            Rect::new(crumb_x, bar.y, g_clip, bar.h),
-            NSM,
-            TextAlign::Left,
-            &t.text_3,
-        );
-        let sx = crumb_x + gw + 8.0;
-        let slash_col = alpha(t.text_3, 0.5);
-        self.painter.draw_text(
-            slash,
-            Rect::new(sx, bar.y, sw + 2.0, bar.h),
-            NSM,
-            TextAlign::Left,
-            &slash_col,
-        );
-        let px = sx + sw + 8.0;
+        let group_w = gw.ceil() + 8.0 + sw.ceil() + 8.0;
+        let px = if crumb_w >= group_w + lw.ceil() + 2.0 {
+            self.painter.draw_text(
+                group,
+                Rect::new(crumb_x, bar.y, gw.ceil() + 2.0, bar.h),
+                NSM,
+                TextAlign::Left,
+                &t.text_3,
+            );
+            self.painter.draw_text(
+                slash,
+                Rect::new(crumb_x + gw.ceil() + 8.0, bar.y, sw.ceil() + 2.0, bar.h),
+                NSM,
+                TextAlign::Left,
+                &alpha(t.text_3, 0.5),
+            );
+            crumb_x + group_w
+        } else {
+            crumb_x
+        };
         let pw = (crumb_x + crumb_w - px).max(0.0);
         if pw > 1.0 {
             self.painter.draw_text(
@@ -443,40 +452,41 @@ impl VeltUi {
             );
         }
 
-        // Direct search field (`h-8 rounded-lg border border-line bg-fill`);
-        // collapses to an icon trigger on narrow windows until focused.
+        // The command palette is global; editable filters live on their pages.
+        let hover = kit::hovered(self, search_r);
+        self.painter.fill_rounded_rect(
+            search_r,
+            RADIUS_CONTROL,
+            &if hover { t.control_hover } else { t.subtle },
+        );
+        self.painter
+            .stroke_rounded_rect(search_r, RADIUS_CONTROL, 1.0, &t.border);
+        let fg = if hover { t.text_1 } else { t.text_2 };
+        kit::draw_icon(
+            self,
+            Icon::Search,
+            Rect::new(search_r.x + 10.0, search_r.y + 9.0, 14.0, 14.0),
+            fg,
+        );
         if expanded_search {
-            self.search_rect = search_r;
-            let snav = &i18n::strings().ui_nav;
-            let placeholder = match self.active_tab {
-                ActiveTab::Processes => snav.search_processes_placeholder,
-                ActiveTab::Hunter => snav.search_hunter_placeholder,
-                ActiveTab::Services => snav.search_services_placeholder,
-                _ => snav.search_default_placeholder,
-            };
-            kit::text_box(
-                self,
-                search_r,
-                state.search_query.as_str(),
-                placeholder,
-                FocusedInput::Search,
-                UiAction::FocusSearch,
-                Some(UiAction::ClearSearch),
+            let shortcut = Rect::new(
+                search_r.x + search_r.w - shortcut_w - 7.0,
+                by + 6.0,
+                shortcut_w,
+                20.0,
             );
-        } else {
-            let sr_hov = kit::hovered(self, search_r);
+            self.painter.fill_rounded_rect(shortcut, 4.0, &t.track);
             self.painter
-                .fill_rounded_rect(search_r, RADIUS_CONTROL, &t.subtle);
-            self.painter
-                .stroke_rounded_rect(search_r, RADIUS_CONTROL, 1.0, &t.border);
-            kit::draw_icon(
-                self,
-                Icon::Search,
-                Rect::new(search_r.x + 10.0, search_r.y + 9.0, 14.0, 14.0),
-                if sr_hov { t.text_1 } else { t.text_3 },
+                .draw_text("Ctrl+K", shortcut, SMALL, TextAlign::Center, &t.text_2);
+            self.painter.draw_text(
+                palette_label,
+                Rect::new(search_r.x + 32.0, by, shortcut.x - search_r.x - 40.0, 32.0),
+                NSM,
+                TextAlign::Left,
+                &fg,
             );
-            self.push_hit(search_r, UiAction::FocusSearch);
         }
+        self.push_hit(search_r, UiAction::OpenPalette);
 
         // WindowControls: 44px wide each, full header height.
         let actions = [

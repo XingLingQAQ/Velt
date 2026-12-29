@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateRoundRectRgn, DeleteObject, EndPaint, GetMonitorInfoW, HRGN,
+    BeginPaint, CreateRoundRectRgn, DeleteObject, EndPaint, GetMonitorInfoW,
     MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromRect, MonitorFromWindow,
     PAINTSTRUCT, SetWindowRgn,
 };
@@ -68,6 +68,9 @@ pub trait PillHandler: 'static {
         false
     }
     fn is_pill_locked(&self) -> bool;
+    fn pill_input_blocked(&self) -> bool {
+        false
+    }
     fn pill_snap_edge(&self) -> bool {
         true
     }
@@ -97,6 +100,23 @@ impl PillState {
             return None;
         };
         Some(f(handler.as_mut()))
+    }
+
+    fn input_blocked(&self) -> bool {
+        self.handler
+            .try_borrow()
+            .map_or(true, |h| h.pill_input_blocked())
+    }
+
+    fn cancel_drag(&self) -> bool {
+        if !self.dragging.replace(false) {
+            return false;
+        }
+        // SAFETY: The Win32 widget acquired capture when this drag began.
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        true
     }
 
     fn flush_updates(&self, hwnd: HWND) {
@@ -247,38 +267,49 @@ pub fn create_pill_window<P: PillHandler>(
 }
 
 thread_local! {
-    static PILL_REGION_CACHE: RefCell<Vec<(isize, i32, i32, i32)>> = const { RefCell::new(Vec::new()) };
+    static PILL_REGION_CACHE: RefCell<Vec<(isize, [i32; 6])>> = const { RefCell::new(Vec::new()) };
 }
 
 pub fn apply_pill_region(hwnd: HWND, width: i32, height: i32, radius_px: i32) {
-    // SAFETY: Queries actual window rect via GetWindowRect and transfers HRGN ownership to SetWindowRgn.
-    unsafe {
-        let mut rc = RECT::default();
-        let (w, h) = if GetWindowRect(hwnd, &mut rc).is_ok()
-            && (rc.right - rc.left) > 0
-            && (rc.bottom - rc.top) > 0
-        {
-            (rc.right - rc.left, rc.bottom - rc.top)
-        } else {
-            (width, height)
-        };
-        if w <= 0 || h <= 0 {
-            return;
-        }
-        let d = if radius_px <= 0 {
-            0
-        } else {
-            (radius_px * 2).min(h.max(2))
-        };
-        let key = (hwnd.0 as isize, w, h, d);
-        let unchanged = PILL_REGION_CACHE.with(|cache| cache.borrow().contains(&key));
-        if unchanged {
-            return;
-        }
-        let applied = if d == 0 {
+    // Use the actual HWND dimensions: DPI changes can adjust the requested size.
+    let mut rect = RECT::default();
+    // SAFETY: hwnd is a live pill window and rect is writable on this thread.
+    let actual = unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok();
+    let w = rect.right - rect.left;
+    let h = rect.bottom - rect.top;
+    let (w, h) = if actual && w > 0 && h > 0 {
+        (w, h)
+    } else {
+        (width, height)
+    };
+    apply_pill_region_inner(hwnd, 0, 0, w, h, radius_px, false);
+}
+
+/// Clip the enlarged floating HWND to the animated shell, including hit testing.
+/// Only its region changes during the morph; its window rectangle stays fixed.
+pub fn apply_animated_pill_region(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, radius_px: i32) {
+    apply_pill_region_inner(hwnd, x, y, w, h, radius_px, true);
+}
+
+fn apply_pill_region_inner(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, radius_px: i32, clip: bool) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let diameter = (radius_px * 2).clamp(0, w.min(h));
+    let region = [x, y, w, h, diameter, i32::from(clip && diameter == 0)];
+    let key = (hwnd.0 as isize, region);
+    if PILL_REGION_CACHE.with(|cache| cache.borrow().contains(&key)) {
+        return;
+    }
+    // SAFETY: SetWindowRgn takes ownership only on success. The bounds are in window pixels.
+    let applied = unsafe {
+        if diameter == 0 && !clip {
             SetWindowRgn(hwnd, None, true) != 0
         } else {
-            let rgn: HRGN = CreateRoundRectRgn(0, 0, w + 1, h + 1, d, d);
+            // GDI omits the terminal pixel of a rounded rectangle. Keep the
+            // region bounds aligned to the Direct2D shell on the right/bottom.
+            let rgn =
+                CreateRoundRectRgn(x, y, x + w + 1, y + h + 1, diameter.max(1), diameter.max(1));
             if rgn.is_invalid() {
                 false
             } else if SetWindowRgn(hwnd, Some(rgn), true) == 0 {
@@ -287,20 +318,32 @@ pub fn apply_pill_region(hwnd: HWND, width: i32, height: i32, radius_px: i32) {
             } else {
                 true
             }
-        };
-        if applied {
-            PILL_REGION_CACHE.with(|cache| {
-                let mut cache = cache.borrow_mut();
-                if let Some(slot) = cache.iter_mut().find(|entry| entry.0 == key.0) {
-                    *slot = key;
-                } else {
-                    cache.push(key);
-                }
-            });
         }
+    };
+    if applied {
+        PILL_REGION_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if let Some(slot) = cache.iter_mut().find(|entry| entry.0 == key.0) {
+                *slot = key;
+            } else {
+                cache.push(key);
+            }
+        });
     }
 }
 
+/// Current monitor's work area used by floating-widget anchoring.
+pub fn pill_work_area(hwnd: HWND) -> Option<RECT> {
+    // SAFETY: Reads only the monitor work area of the live HWND.
+    unsafe {
+        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        GetMonitorInfoW(mon, &mut mi).as_bool().then_some(mi.rcWork)
+    }
+}
 pub fn set_pill_opacity(hwnd: HWND, opacity_pct: u8) {
     let pct = opacity_pct.clamp(40, 100);
     let alpha = ((pct as u32 * 255) / 100) as u8;
@@ -418,6 +461,7 @@ struct TaskbarWindowEntry {
 }
 
 unsafe extern "system" fn enum_taskbar_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    // SAFETY: lparam is the caller-provided pointer to a live Vec for this enumeration.
     let list = unsafe { &mut *(lparam.0 as *mut Vec<TaskbarWindowEntry>) };
     // SAFETY: hwnd is provided by EnumWindows; visibility/class/rect queries are read-only.
     unsafe {
@@ -1406,7 +1450,19 @@ pub fn sync_floating_pill_position(
         Some((px, py)) => clamp_pos_to_nearest_monitor(px, py, pill_w, pill_h),
         None => default_pill_pos(pill_w, pill_h),
     };
-    sync_pill_exact_rect(hwnd, x, y, pill_w, pill_h, false);
+    if !pill_is_dragging(hwnd) {
+        sync_pill_exact_rect(hwnd, x, y, pill_w, pill_h, false);
+    }
+}
+
+/// True while this window owns an in-progress drag, before the new position was saved.
+pub fn pill_is_dragging(hwnd: HWND) -> bool {
+    // SAFETY: Only called for app-owned pill HWNDs on their UI thread. No messages
+    // are dispatched between reading the state pointer and reading this cell.
+    unsafe {
+        let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const PillState;
+        state.as_ref().is_some_and(|state| state.dragging.get())
+    }
 }
 
 pub fn toggle_main_window_visibility(hwnd: HWND) {
@@ -1597,6 +1653,9 @@ unsafe extern "system" fn pill_wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
+            if state.input_blocked() {
+                return LRESULT(0);
+            }
             let scale = state.dpi.get().max(96) as f32 / 96.0;
             let lx = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
             let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
@@ -1630,6 +1689,10 @@ unsafe extern "system" fn pill_wnd_proc(
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
+            if state.input_blocked() {
+                state.cancel_drag();
+                return LRESULT(0);
+            }
             if !state.tracking_leave.get() {
                 let mut tme = TRACKMOUSEEVENT {
                     cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -1682,59 +1745,55 @@ unsafe extern "system" fn pill_wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            if state.dragging.get() {
-                state.dragging.set(false);
-                // SAFETY: Releases mouse capture acquired in WM_LBUTTONDOWN.
-                unsafe {
-                    let _ = ReleaseCapture();
-                }
-                if state.moved_during_drag.get() {
-                    let mut rect = RECT::default();
-                    // SAFETY: hwnd is valid and rect is a stack-allocated RECT.
-                    if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok() {
-                        let w = rect.right - rect.left;
-                        let h = rect.bottom - rect.top;
-                        let snap_edge = state
-                            .handler
-                            .try_borrow()
-                            .map_or(true, |handler| handler.pill_snap_edge());
-                        let (sx, sy) =
-                            snap_to_monitor_edges(hwnd, rect.left, rect.top, w, h, snap_edge);
-                        // SAFETY: hwnd is a valid window handle on the UI thread.
-                        unsafe {
-                            let _ = SetWindowPos(
-                                hwnd,
-                                None,
-                                sx,
-                                sy,
-                                0,
-                                0,
-                                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                            );
-                        }
-                        state.with_handler(hwnd, |handler| handler.on_pill_moved(sx, sy));
+            let drag = state.cancel_drag();
+            if drag && !state.input_blocked() && state.moved_during_drag.get() {
+                let mut rect = RECT::default();
+                // SAFETY: hwnd is valid and rect is a stack-allocated RECT.
+                if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok() {
+                    let w = rect.right - rect.left;
+                    let h = rect.bottom - rect.top;
+                    let snap_edge = state
+                        .handler
+                        .try_borrow()
+                        .map_or(true, |handler| handler.pill_snap_edge());
+                    let (sx, sy) =
+                        snap_to_monitor_edges(hwnd, rect.left, rect.top, w, h, snap_edge);
+                    // SAFETY: hwnd is a valid window handle on the UI thread.
+                    unsafe {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            None,
+                            sx,
+                            sy,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
                     }
+                    state.with_handler(hwnd, |handler| handler.on_pill_moved(sx, sy));
                 }
             }
             LRESULT(0)
         }
         WM_LBUTTONDBLCLK => {
-            if state.dragging.get() {
-                state.dragging.set(false);
-                // SAFETY: Releases mouse capture if a drag was active before double-click.
-                unsafe {
-                    let _ = ReleaseCapture();
-                }
+            state.cancel_drag();
+            if !state.input_blocked() {
+                state.with_handler(hwnd, |handler| handler.on_pill_double_click());
             }
-            state.with_handler(hwnd, |handler| handler.on_pill_double_click());
             LRESULT(0)
         }
-        WM_CAPTURECHANGED | WM_CANCELMODE => {
+        WM_CANCELMODE => {
+            state.cancel_drag();
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
             state.dragging.set(false);
             LRESULT(0)
         }
         WM_RBUTTONUP => {
-            state.with_handler(hwnd, |handler| handler.on_pill_right_click(hwnd));
+            if !state.input_blocked() {
+                state.with_handler(hwnd, |handler| handler.on_pill_right_click(hwnd));
+            }
             LRESULT(0)
         }
         WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {

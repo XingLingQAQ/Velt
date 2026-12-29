@@ -171,6 +171,9 @@ impl VeltApp {
     }
 
     pub(crate) fn refresh_tab_data(&mut self) {
+        // Only completed list queries schedule a follow-up, so a slow query
+        // cannot be superseded by the polling interval itself.
+        self.tab_poll_due = None;
         if let Some(ui) = &mut self.ui {
             match ui.active_tab {
                 ActiveTab::Startup | ActiveTab::Users | ActiveTab::Services => {
@@ -188,6 +191,21 @@ impl VeltApp {
             }
         }
         self.sync_history_subscription();
+    }
+
+    pub(crate) fn poll_tab_data(&mut self, now: std::time::Instant, visible: bool) {
+        let Some((page, due)) = self.tab_poll_due else {
+            return;
+        };
+        if !self
+            .ui
+            .as_ref()
+            .is_some_and(|ui| ui.page_generation == page)
+        {
+            self.tab_poll_due = None;
+        } else if visible && now >= due {
+            self.refresh_tab_data();
+        }
     }
 
     pub(crate) fn invalidate_disk_smart_request(&mut self) {
@@ -520,15 +538,22 @@ impl VeltApp {
             ui.set_active_tab(ActiveTab::Hunter);
             ui.hunter_mode = HunterMode::File;
             ui.hunter_file_input = display_input.clone();
+            ui.hunter_queried_path = None;
+            ui.hunter_query_pending = self.locker_worker.is_some();
             ui.hunter_selected_summary = None;
+            ui.hunter_lockers.clear();
+            ui.hunter_error =
+                (!ui.hunter_query_pending).then(|| s.app.hunter_query_unavailable.to_owned());
             ui.clear_text_focus();
             ui.trigger_tab_fade();
             ui.reset_scroll();
-            ui.show_toast(actions::concat_str(
-                s.app.hunter_scanning_prefix,
-                &short_label,
-                s.app.hunter_scanning_suffix,
-            ));
+            if ui.hunter_query_pending {
+                ui.show_toast(actions::concat_str(
+                    s.app.hunter_scanning_prefix,
+                    &short_label,
+                    s.app.hunter_scanning_suffix,
+                ));
+            }
         }
         if let (Some(worker), Some(ui)) = (&self.locker_worker, &self.ui) {
             worker.request((paths, self.state.latest.clone(), ui.page_generation));
@@ -566,19 +591,23 @@ impl VeltApp {
         hwnd: HWND,
         system_dark_override: Option<Option<bool>>,
     ) {
-        let widget_delay: f32 = {
-            #[cfg(feature = "theme-switcher")]
-            {
+        let motion_enabled = self.ui.as_ref().is_none_or(VeltUi::motion_enabled);
+        #[cfg(feature = "theme-switcher")]
+        // SAFETY: hwnd is the main window on this thread, queried without changing it.
+        let widget_delay = std::time::Duration::from_secs_f32(
+            if unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() } {
                 self.ui
                     .as_ref()
-                    .and_then(|ui| ui.theme_switch_remaining_to_switch())
+                    .and_then(VeltUi::theme_switch_remaining_to_switch)
                     .unwrap_or(0.0)
-            }
-            #[cfg(not(feature = "theme-switcher"))]
-            {
+                    .max(0.0)
+            } else {
                 0.0
-            }
-        };
+            },
+        );
+        #[cfg(not(feature = "theme-switcher"))]
+        let widget_delay = std::time::Duration::ZERO;
+        let now = std::time::Instant::now();
         let (effective_dark, follow_system, theme_id, accent, custom_hex, pill_hwnd, taskbar_hwnd) = {
             let mut st = self.pill_shared.borrow_mut();
             let follow_system = st.settings.theme_follow_system;
@@ -597,17 +626,59 @@ impl VeltApp {
                 ThemeMode::Light
             };
             let theme = Theme::with_theme_custom_accent(theme_id, mode, accent, custom_hex);
-            if theme_identity_changed(&st.theme, &theme)
-                && (st.pill_hwnd.is_some() || st.taskbar_hwnd.is_some())
-            {
-                st.theme_transition = Some(WidgetThemeTransition {
-                    from: st.theme,
-                    started: std::time::Instant::now()
-                        + std::time::Duration::from_secs_f32(widget_delay.max(0.0)),
-                });
+            let taskbar_dark = query_system_taskbar_dark_mode().unwrap_or(effective_dark);
+            let skin_changed = st.theme.style() != theme.style();
+            let theme_changed = theme_identity_changed(&st.theme, &theme);
+            let widget_motion = motion_enabled && !theme.high_contrast && !st.theme.high_contrast;
+            st.widget_motion_enabled = motion_enabled && !theme.high_contrast;
+            if !widget_motion {
+                st.pill_transition = None;
+                st.taskbar_transition = None;
+                st.taskbar_frame = None;
+            } else {
+                let delay = if skin_changed {
+                    widget_delay
+                } else {
+                    std::time::Duration::ZERO
+                };
+                if theme_changed {
+                    let from = st.pill_face(st.theme);
+                    let to = st.pill_face(theme);
+                    st.begin_pill_motion(from, to, now, delay);
+                }
+                let taskbar_changed = skin_changed
+                    || st.theme.accent_color != theme.accent_color
+                    || st.theme.custom_accent_hex != theme.custom_accent_hex
+                    || st.taskbar_dark != taskbar_dark;
+                if taskbar_changed && st.settings.taskbar_display_enabled
+                    // SAFETY: the widget handles are owned by the app on this thread.
+                    && st.taskbar_hwnd.is_some_and(|h| unsafe { IsWindowVisible(h).as_bool() })
+                {
+                    let from = TaskbarFace {
+                        theme: st.theme,
+                        dark: st.taskbar_dark,
+                    };
+                    let to = TaskbarFace {
+                        theme,
+                        dark: taskbar_dark,
+                    };
+                    let offset = if skin_changed {
+                        std::time::Duration::from_millis(60)
+                    } else {
+                        std::time::Duration::ZERO
+                    };
+                    st.taskbar_transition = Some(TaskbarTransition::new(
+                        from,
+                        to,
+                        st.taskbar_frame.or_else(|| {
+                            st.taskbar_transition.map(TaskbarTransition::starting_frame)
+                        }),
+                        now + delay + offset,
+                    ));
+                }
             }
             st.theme = theme;
-            st.taskbar_dark = query_system_taskbar_dark_mode().unwrap_or(effective_dark);
+            st.taskbar_dark = taskbar_dark;
             (
                 effective_dark,
                 follow_system,
@@ -618,19 +689,18 @@ impl VeltApp {
                 st.taskbar_hwnd,
             )
         };
-        let widget_transitioning = self
-            .pill_shared
-            .borrow()
-            .theme_transition
-            .is_some_and(|tr| tr.is_active());
+        let widget_transitioning = {
+            let st = self.pill_shared.borrow();
+            st.pill_transition.is_some() || st.taskbar_transition.is_some()
+        };
         if widget_transitioning {
             self.ensure_widget_animating(hwnd);
         }
-        if let Some(ph) = pill_hwnd {
-            invalidate(ph);
+        if pill_hwnd.is_some() {
+            sync_floating_pill_layout(&self.pill_shared);
         }
-        if let Some(th) = taskbar_hwnd {
-            invalidate(th);
+        if taskbar_hwnd.is_some() {
+            sync_taskbar_display_layout(&self.pill_shared);
         }
         if let Some(ui) = &mut self.ui {
             ui.apply_theme(effective_dark, follow_system, accent, custom_hex);

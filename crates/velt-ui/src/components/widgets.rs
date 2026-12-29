@@ -12,6 +12,27 @@ use crate::painter::{FontStyle, Painter, Rect, TextAlign};
 use crate::theme::{Theme, ThemeMode};
 use crate::{HitRegion, UiAction, fade_color, lerp_color};
 
+pub(crate) fn draw_progress_ring(painter: &Painter, theme: Theme, x: f32, y: f32, phase: f32) {
+    let start = std::f32::consts::TAU * (phase - 0.25);
+    let at = |step| {
+        let angle = start + std::f32::consts::TAU * (step as f32 / 16.0);
+        let (s, c) = angle.sin_cos();
+        (x + c * 4.75, y + s * 4.75)
+    };
+    let ink = if theme.high_contrast {
+        theme.text_1
+    } else {
+        theme.accent
+    };
+    painter.stroke_circle(x, y, 4.75, 1.5, &theme.track);
+    let (mut px, mut py) = at(0);
+    for step in 1..=11 {
+        let (nx, ny) = at(step);
+        painter.draw_line(px, py, nx, ny, 1.7, &ink);
+        (px, py) = (nx, ny);
+    }
+}
+
 /// Draws an expand/collapse chevron vector icon via the painter.
 #[inline]
 pub fn draw_chevron(painter: &Painter, rect: Rect, expanded: bool, color: D2D1_COLOR_F) {

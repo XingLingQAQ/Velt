@@ -15,9 +15,10 @@ pub use hotkey::{
 mod pill;
 mod popup_menu;
 pub use pill::{
-    PillHandler, TaskbarDockLayout, TaskbarDockSide, TaskbarEdge, apply_pill_region,
-    compute_taskbar_dock_layout, compute_taskbar_dock_plan, compute_taskbar_dock_plan_on,
-    compute_taskbar_dock_rect, create_pill_window, destroy_pill_window, is_foreground_fullscreen,
+    PillHandler, TaskbarDockLayout, TaskbarDockSide, TaskbarEdge, apply_animated_pill_region,
+    apply_pill_region, compute_taskbar_dock_layout, compute_taskbar_dock_plan,
+    compute_taskbar_dock_plan_on, compute_taskbar_dock_rect, create_pill_window,
+    destroy_pill_window, is_foreground_fullscreen, pill_is_dragging, pill_work_area,
     query_taskbar_dpi, query_taskbar_dpi_on, query_taskbar_edge, query_taskbar_edge_on,
     query_taskbar_geometry, query_taskbar_geometry_on, resize_pill_window, set_pill_click_through,
     set_pill_opacity, set_pill_visible, sync_floating_pill_position, sync_pill_exact_rect,
@@ -65,7 +66,7 @@ use windows::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, GetSaveFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST,
     OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
-use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, GetDpiForSystem, GetDpiForWindow,
     MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
@@ -75,7 +76,8 @@ use windows::Win32::UI::Input::Ime::{
     ImmSetCandidateWindow, ImmSetCompositionWindow,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_SHIFT,
+    GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    VK_CONTROL, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{
     DragAcceptFiles, DragFinish, DragQueryFileW, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS,
@@ -97,18 +99,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IMAGE_ICON, IsIconic, IsWindowVisible, IsZoomed, KillTimer, LR_DEFAULTCOLOR, LR_DEFAULTSIZE,
     LR_SHARED, LoadCursorW, LoadIconW, LoadImageW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MSG,
     MSGFLT_ALLOW, MessageBoxW, NCCALCSIZE_PARAMS, PostMessageW, PostQuitMessage, RegisterClassExW,
-    RegisterWindowMessageW, SC_MAXIMIZE, SC_RESTORE, SIZE_MINIMIZED, SPI_SETHIGHCONTRAST, SW_HIDE,
-    SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WINDOWPLACEMENT, WM_APP,
-    WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_CONTEXTMENU, WM_CREATE, WM_DESTROY,
-    WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_HOTKEY,
-    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SETFOCUS, WM_SETICON, WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_SIZE,
-    WM_SYSCOLORCHANGE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_THEMECHANGED, WM_TIMER,
-    WNDCLASSEXW, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
-    WS_THICKFRAME, WindowFromPoint,
+    RegisterWindowMessageW, SC_MAXIMIZE, SC_RESTORE, SIZE_MINIMIZED, SPI_SETCLIENTAREAANIMATION,
+    SPI_SETHIGHCONTRAST, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNORMAL,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
+    SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TranslateMessage, WINDOWPLACEMENT, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
+    WM_CONTEXTMENU, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
+    WM_GETMINMAXINFO, WM_HOTKEY, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
+    WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETICON, WM_SETTINGCHANGE,
+    WM_SHOWWINDOW, WM_SIZE, WM_SYSCOLORCHANGE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+    WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WindowFromPoint,
 };
 use windows_core::{PCWSTR, PWSTR, w};
 
@@ -219,6 +221,7 @@ pub trait WindowHandler: 'static {
     fn on_resize(&mut self, hwnd: HWND, width: u32, height: u32);
     fn on_dpi_changed(&mut self, hwnd: HWND, dpi: u32);
     fn on_mouse_move(&mut self, hwnd: HWND, x: f32, y: f32);
+    fn on_mouse_leave(&mut self, _hwnd: HWND) {}
     fn on_mouse_down(&mut self, hwnd: HWND, x: f32, y: f32);
     fn on_mouse_up(&mut self, hwnd: HWND, x: f32, y: f32);
     fn on_mouse_right_up(&mut self, hwnd: HWND, x: f32, y: f32);
@@ -628,6 +631,7 @@ struct WindowState<H: WindowHandler> {
     resources_released: Cell<bool>,
     pending_surrogate: Cell<Option<u16>>,
     icon_pending: Cell<bool>,
+    tracking_mouse_leave: Cell<bool>,
     size: Cell<(u32, u32, u32)>,
     deferred_size: Cell<Option<(u32, u32, u32)>>,
     deferred_tray_recreated: Cell<bool>,
@@ -662,6 +666,7 @@ impl<H: WindowHandler> WindowState<H> {
             deferred_tray_recreated: Cell::new(false),
             pending_surrogate: Cell::new(None),
             icon_pending: Cell::new(false),
+            tracking_mouse_leave: Cell::new(false),
             size: Cell::new((0, 0, 0)),
             deferred_snapshot: Cell::new(false),
             deferred_icon_ready: Cell::new(false),
@@ -2604,6 +2609,7 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
         WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
             if msg != WM_SETTINGCHANGE
                 || wparam.0 as u32 == SPI_SETHIGHCONTRAST.0
+                || wparam.0 as u32 == SPI_SETCLIENTAREAANIMATION.0
                 || lparam.0 == 0
                 || is_immersive_color_set_lparam(lparam)
             {
@@ -2673,10 +2679,27 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
+            if !state.tracking_mouse_leave.get() {
+                let mut track = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                // SAFETY: track is a complete TRACKMOUSEEVENT for this window.
+                state
+                    .tracking_mouse_leave
+                    .set(unsafe { TrackMouseEvent(&mut track) }.is_ok());
+            }
             let dpi = state.dpi.get();
             let x = physical_to_dip((lparam.0 & 0xFFFF) as i16, dpi);
             let y = physical_to_dip(((lparam.0 >> 16) & 0xFFFF) as i16, dpi);
             state.with_handler(hwnd, |handler| handler.on_mouse_move(hwnd, x, y));
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            state.tracking_mouse_leave.set(false);
+            state.with_handler(hwnd, |handler| handler.on_mouse_leave(hwnd));
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {

@@ -752,10 +752,22 @@ fn taskbar_40dip_height_with_scaled_font_avoids_unnecessary_constrained_fallback
             }
             // With sufficient width at standard 40 DIP taskbar height, must NOT drop into constrained.
             assert!(!taskbar_should_use_constrained(
-                &cfg, true, true, 600.0, 40.0
+                Theme::light(),
+                &cfg,
+                true,
+                true,
+                600.0,
+                40.0
             ));
             // With insufficient width, MUST use constrained.
-            assert!(taskbar_should_use_constrained(&cfg, true, true, 80.0, 40.0));
+            assert!(taskbar_should_use_constrained(
+                Theme::light(),
+                &cfg,
+                true,
+                true,
+                80.0,
+                40.0
+            ));
         }
     }
 }

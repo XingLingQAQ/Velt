@@ -7,7 +7,7 @@ use std::ffi::c_void;
 use windows::Win32::Foundation::{ERROR_INVALID_DATA, ERROR_NOT_ENOUGH_MEMORY};
 
 use crate::CoreError;
-use crate::trust::{SignatureStatus, verify_process_trust};
+use crate::trust::{SignatureStatus, verify_kernel_driver_trust};
 
 const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xc000_0004_u32 as i32;
 const SYSTEM_MODULE_INFORMATION: u32 = 11;
@@ -229,11 +229,9 @@ pub fn enumerate_kernel_drivers(
     let mut drivers = parse_kernel_modules(&buf)?;
     if verify_signatures {
         for drv in &mut drivers {
-            if !drv.path.is_empty() {
-                let report = verify_process_trust(&drv.path, &drv.name);
-                drv.signature_status = Some(report.status);
-                drv.signer = report.signer;
-            }
+            let report = verify_kernel_driver_trust(&drv.path);
+            drv.signature_status = Some(report.status);
+            drv.signer = report.signer;
         }
     }
     Ok(drivers)

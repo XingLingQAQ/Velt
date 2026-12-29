@@ -19,6 +19,9 @@ const PERSONALIZE_KEY: PCWSTR =
 const APPS_USE_LIGHT_THEME_VALUE: PCWSTR = w!("AppsUseLightTheme");
 const SYSTEM_USES_LIGHT_THEME_VALUE: PCWSTR = w!("SystemUsesLightTheme");
 
+/// Largest persisted startup-page index supported by this edition.
+pub const DEFAULT_TAB_MAX: u8 = if cfg!(feature = "plus") { 8 } else { 7 };
+
 /// Bitmask of widget metrics.
 ///
 /// The width is stable across feature combinations so persisted settings and
@@ -1851,7 +1854,7 @@ pub(crate) fn parse_settings(content: &str) -> VeltSettings {
     }
     let bounded_u8: [(&str, &mut u8, u8); 6] = [
         ("floating_pill_style", &mut s.floating_pill_style, 3),
-        ("default_tab", &mut s.default_tab, 7),
+        ("default_tab", &mut s.default_tab, DEFAULT_TAB_MAX),
         ("accent_color", &mut s.accent_color, 6),
         ("row_density", &mut s.row_density, 2),
         ("sidebar_state", &mut s.sidebar_state, 2),

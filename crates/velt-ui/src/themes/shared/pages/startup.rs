@@ -1,15 +1,12 @@
 //! Fluent "Startup apps" page (prototype `fluent/Startup.tsx`).
 
 use crate::painter::{Rect, TextAlign};
-use crate::themes::shared::kit::{self, BASE, Icon, SMALL, SMALL_MED, button, button_width, tr};
+use crate::themes::shared::kit::{self, BASE, Icon, SMALL, button, button_width, tr};
 use crate::themes::shared::tokens::RADIUS_XL;
 use crate::{ActiveTab, ContextTarget, RClickRegion, UiAction, VeltUi};
 use velt_core::StartupSource;
 
 pub(crate) fn draw(ui: &mut VeltUi, area: Rect) {
-    let hit_start = ui.hit_regions.len();
-    let dbl_start = ui.dbl_regions.len();
-    let rclick_start = ui.rclick_regions.len();
     let t = ui.theme;
     let add_label = tr("添加启动项", "Add an app");
     let export_label = tr("导出 CSV", "Export CSV");
@@ -40,25 +37,23 @@ pub(crate) fn draw(ui: &mut VeltUi, area: Rect) {
     );
 
     // Boot estimate summary (same deterministic model as the Paper theme).
-    let (ready, all_ready, slow_idx, slow_cost) = {
+    let (ready, all_ready, enabled, max_cost) = {
         let mut cursor = crate::tabs::startup::SHELL_SECS;
         let mut ready = crate::tabs::startup::SHELL_SECS;
         let mut all_cursor = crate::tabs::startup::SHELL_SECS;
         let mut all_ready = crate::tabs::startup::SHELL_SECS;
-        let mut slow_idx: Option<usize> = None;
-        let mut slow_cost = 0.0_f32;
-        for (i, item) in ui.startups.iter().enumerate() {
+        let mut enabled = 0usize;
+        let mut max_cost = 0.5_f32;
+        for item in &ui.startups {
             let cost = crate::tabs::startup::startup_cost_secs(item);
+            max_cost = max_cost.max(cost);
             if item.enabled {
+                enabled += 1;
                 let to = cursor + cost;
                 if to > ready {
                     ready = to;
                 }
                 cursor += cost * crate::tabs::startup::OVERLAP_RATIO;
-                if cost > slow_cost {
-                    slow_cost = cost;
-                    slow_idx = Some(i);
-                }
             }
             let all_to = all_cursor + cost;
             if all_to > all_ready {
@@ -66,74 +61,83 @@ pub(crate) fn draw(ui: &mut VeltUi, area: Rect) {
             }
             all_cursor += cost * crate::tabs::startup::OVERLAP_RATIO;
         }
-        (ready, all_ready, slow_idx, slow_cost)
+        (ready, all_ready, enabled, max_cost)
     };
     let saved = (all_ready - ready).max(0.0);
-    let max_cost = ui
-        .startups
-        .iter()
-        .map(crate::tabs::startup::startup_cost_secs)
-        .fold(0.5_f32, f32::max);
 
     // Info bar: enabled / total + boot estimate.
     let count = ui.startups.len();
-    let enabled = ui.startups.iter().filter(|s| s.enabled).count();
     let mut f = kit::StackFmt::<256>::new();
     use std::fmt::Write as _;
     if kit::is_en() {
         let _ = write!(
             f,
-            "{enabled} of {count} startup apps are enabled. Ready about {ready:.1} s after sign-in."
+            "{enabled}/{count} enabled · Ready after sign-in (est.): {ready:.1} s"
         );
-        if saved > 0.05 {
-            let _ = write!(f, " Disabled apps save {saved:.1} s.");
-        }
-        if let Some(si) = slow_idx
-            && let Some(item) = ui.startups.get(si)
-        {
-            let _ = write!(f, " Slowest: {} ({slow_cost:.1} s).", item.name);
-        }
     } else {
         let _ = write!(
             f,
-            "已启用 {enabled} 个启动项，共 {count} 个。登录后约 {ready:.1} 秒可以开始使用。"
+            "已启用 {enabled}/{count} 项 · 预计登录后 {ready:.1} 秒就绪"
         );
-        if saved > 0.05 {
-            let _ = write!(f, "关掉的程序省下了 {saved:.1} 秒。");
-        }
-        if let Some(si) = slow_idx
-            && let Some(item) = ui.startups.get(si)
-        {
-            let _ = write!(f, "目前最慢的是 {}，要 {slow_cost:.1} 秒。", item.name);
-        }
     }
     let info_r = Rect::new(area.x + 24.0, content_y, (area.w - 48.0).max(80.0), 40.0);
-    kit::info_bar(ui, info_r, f.as_str(), kit::InfoTone::Info);
+    if saved > 0.05 {
+        let mut savings = kit::StackFmt::<64>::new();
+        if kit::is_en() {
+            let _ = write!(savings, " · Est. savings: {saved:.1} s");
+        } else {
+            let _ = write!(savings, " · 预计节省 {saved:.1} 秒");
+        }
+        let text_w = ui.painter.measure_text_width(f.as_str(), BASE)
+            + ui.painter.measure_text_width(savings.as_str(), BASE);
+        if text_w <= info_r.w - 48.0 {
+            let _ = f.write_str(savings.as_str());
+        }
+    }
+    if count > 0 {
+        kit::info_bar(ui, info_r, f.as_str(), kit::InfoTone::Info);
+    }
 
-    let list_top = info_r.y + info_r.h + 12.0;
+    let list_top = if count == 0 {
+        content_y
+    } else {
+        info_r.y + info_r.h + 12.0
+    };
+    let header_h = 40.0;
+    let row_h = 48.0;
+    let content_h = if count == 0 {
+        108.0
+    } else {
+        header_h + count as f32 * row_h
+    };
     let viewport = Rect::new(
         area.x + 24.0,
         list_top,
         (area.w - 48.0).max(80.0),
-        (area.y + area.h - 16.0 - list_top).max(40.0),
+        (area.y + area.h - 16.0 - list_top).max(40.0).min(content_h),
     );
-    let header_h = 40.0;
-    let row_h = 48.0;
-    let content_h = header_h + ui.startups.len() as f32 * row_h;
     let scroll = kit::begin_scroll(ui, viewport, content_h);
 
     let card_r = Rect::new(viewport.x, viewport.y, viewport.w, viewport.h);
     kit::card_fill(ui, card_r, RADIUS_XL);
+    if count == 0 {
+        ui.painter.draw_text(
+            tr("还没有启动应用", "No startup apps yet"),
+            card_r,
+            BASE,
+            TextAlign::Center,
+            &t.text_2,
+        );
+        return;
+    }
 
-    let wide = viewport.w >= 640.0;
-    let name_w = if wide {
-        (viewport.w * 0.56).max(160.0)
-    } else {
-        (viewport.w - 140.0).max(120.0)
-    };
-    let src_x = viewport.x + name_w;
-    let status_w = 140.0;
+    let wide = viewport.w >= 650.0;
+    let status_w = 114.0;
     let status_x = viewport.x + viewport.w - status_w;
+    let impact_w = if viewport.w >= 480.0 { 144.0 } else { 106.0 };
+    let impact_x = status_x - impact_w;
+    let src_x = impact_x - if wide { 136.0 } else { 0.0 };
+    let name_w = src_x - viewport.x;
 
     let _clip = ui.painter.push_clip(viewport);
     // Sticky header.
@@ -168,6 +172,13 @@ pub(crate) fn draw(ui: &mut VeltUi, area: Rect) {
         );
     }
     ui.painter.draw_text(
+        tr("启动影响（估算）", "Est. impact"),
+        Rect::new(impact_x, head_r.y, impact_w - 8.0, header_h),
+        SMALL,
+        TextAlign::Left,
+        &t.text_2,
+    );
+    ui.painter.draw_text(
         tr("状态", "Status"),
         Rect::new(status_x, head_r.y, status_w - 16.0, header_h),
         SMALL,
@@ -175,6 +186,16 @@ pub(crate) fn draw(ui: &mut VeltUi, area: Rect) {
         &t.text_2,
     );
 
+    let hit_start = ui.hit_regions.len();
+    let dbl_start = ui.dbl_regions.len();
+    let rclick_start = ui.rclick_regions.len();
+    let body = Rect::new(
+        viewport.x,
+        viewport.y + header_h,
+        viewport.w,
+        (viewport.h - header_h).max(0.0),
+    );
+    let _rows_clip = ui.painter.push_clip(body);
     // Rows.
     let startups = std::mem::take(&mut ui.startups);
     let startup_exes = std::mem::take(&mut ui.startup_exes);
@@ -190,7 +211,7 @@ pub(crate) fn draw(ui: &mut VeltUi, area: Rect) {
     {
         let y = head_r.y + header_h + i as f32 * row_h - scroll;
         let rr = Rect::new(viewport.x, y.round(), viewport.w, row_h);
-        let hov = kit::hovered(ui, rr);
+        let hov = rr.intersect(body).is_some_and(|r| kit::hovered(ui, r));
         if hov {
             ui.painter.fill_rect(rr, &t.subtle);
         }
@@ -223,11 +244,24 @@ pub(crate) fn draw(ui: &mut VeltUi, area: Rect) {
             TextAlign::Left,
             &t.text_1,
         );
-        // Estimated boot contribution bar under the name.
+        // Seconds and relative length use the same estimate as the boot timeline.
         {
             let cost = crate::tabs::startup::startup_cost_secs(item);
-            let bar_w = (name_w - 52.0).clamp(40.0, 96.0);
-            let track = Rect::new(rr.x + 46.0, rr.y + rr.h - 8.0, bar_w, 3.0);
+            let mut value = kit::StackFmt::<24>::new();
+            if kit::is_en() {
+                let _ = write!(value, "{cost:.1} s");
+            } else {
+                let _ = write!(value, "{cost:.1} 秒");
+            }
+            ui.painter.draw_text(
+                value.as_str(),
+                Rect::new(impact_x, rr.y + 7.0, impact_w - 8.0, 18.0),
+                SMALL,
+                TextAlign::Left,
+                &t.text_2,
+            );
+            let bar_w = impact_w - 24.0;
+            let track = Rect::new(impact_x, rr.y + 30.0, bar_w, 3.0);
             ui.painter.fill_rounded_rect(track, 1.5, &t.subtle);
             let frac = (cost / max_cost).clamp(0.05, 1.0);
             let fill_c = if enabled { t.accent } else { t.text_3 };
@@ -244,13 +278,13 @@ pub(crate) fn draw(ui: &mut VeltUi, area: Rect) {
             };
             ui.painter.draw_text(
                 src,
-                Rect::new(src_x, rr.y, 140.0, rr.h),
+                Rect::new(src_x, rr.y, 128.0, rr.h),
                 SMALL,
                 TextAlign::Left,
                 &t.text_2,
             );
         }
-        let sw_hit = Rect::new(status_x - 6.0, rr.y, 84.0, rr.h);
+        let sw_hit = Rect::new(status_x, rr.y, 44.0, rr.h);
         kit::switch(ui, sw_hit, enabled, {
             match &id_key {
                 Some(k) => UiAction::ToggleStartup(k.clone()),
@@ -263,7 +297,7 @@ pub(crate) fn draw(ui: &mut VeltUi, area: Rect) {
             } else {
                 tr("关", "Off")
             },
-            Rect::new(status_x + 40.0, rr.y, 40.0, rr.h),
+            Rect::new(status_x + 46.0, rr.y, 25.0, rr.h),
             SMALL,
             TextAlign::Left,
             &t.text_2,
@@ -296,9 +330,8 @@ pub(crate) fn draw(ui: &mut VeltUi, area: Rect) {
                 },
             });
         }
-        let _ = SMALL_MED;
     }
-    ui.clip_regions_since(hit_start, dbl_start, rclick_start, viewport);
+    ui.clip_regions_since(hit_start, dbl_start, rclick_start, body);
     ui.startups = startups;
     ui.startup_exes = startup_exes;
 }

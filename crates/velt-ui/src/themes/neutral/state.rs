@@ -13,8 +13,6 @@ pub(crate) struct NeutralState {
     pub overlay_nav: bool,
     /// 0..1 open progress of the narrow-window navigation overlay.
     pub overlay_anim: f32,
-    /// 0..1 entrance progress of the active page (fade + 12px rise).
-    pub page_anim: f32,
     /// 0..1 entrance progress of the active settings category group.
     pub settings_anim: f32,
     pub last_settings_cat: usize,
@@ -35,6 +33,8 @@ pub(crate) struct NeutralState {
     pub cols_sort: velt_state::SortColumn,
     /// Checked process rows for the batch toolbar: `(pid, create_time)`.
     pub checked: Vec<(u32, i64)>,
+    /// Sorted concrete identities in the current filtered / expanded list.
+    pub batch_candidates: Vec<(u32, i64)>,
 }
 
 impl NeutralState {
@@ -45,7 +45,6 @@ impl NeutralState {
             nav_init: false,
             overlay_nav: false,
             overlay_anim: 0.0,
-            page_anim: 1.0,
             settings_anim: 1.0,
             last_settings_cat: usize::MAX,
             last_settings_find: false,
@@ -58,6 +57,7 @@ impl NeutralState {
             cols_anchor: crate::painter::Rect::default(),
             cols_sort: velt_state::SortColumn::Memory,
             checked: Vec::new(),
+            batch_candidates: Vec::new(),
         }
     }
 
@@ -99,15 +99,14 @@ impl NeutralState {
     }
 
     pub fn on_tab_changed(&mut self) {
-        self.page_anim = 0.0;
         self.overlay_nav = false;
         self.overlay_anim = 0.0;
         self.batch_anim = 0.0;
         self.checked.clear();
+        self.batch_candidates.clear();
     }
 
     pub fn on_theme_changed(&mut self) {
-        self.page_anim = 1.0;
         self.nav_init = false;
         self.nav_w = 0.0;
         self.overlay_nav = false;
@@ -118,6 +117,8 @@ impl NeutralState {
         self.perf_anim = 1.0;
         self.last_perf_metric = 0xFF;
         self.batch_anim = 0.0;
+        self.checked.clear();
+        self.batch_candidates.clear();
     }
 
     pub fn tick(&mut self, dt: f32, width: f32) -> bool {
@@ -133,10 +134,6 @@ impl NeutralState {
             if (self.nav_w - target).abs() <= 0.4 {
                 self.nav_w = target;
             }
-            active = true;
-        }
-        if self.page_anim < 1.0 {
-            self.page_anim = (self.page_anim + dt / 0.30).min(1.0);
             active = true;
         }
         if self.settings_anim < 1.0 {
@@ -183,12 +180,11 @@ impl NeutralState {
         let glider_busy = self.settings_glider_init
             && self.last_settings_cat < SETTINGS_CATEGORY_COUNT
             && (self.settings_glider_y - self.last_settings_cat as f32 * 36.0).abs() > 0.3;
-        self.page_anim < 0.998
-            || self.settings_anim < 0.998
+        self.settings_anim < 0.998
             || glider_busy
             || self.perf_anim < 0.998
-            || (self.overlay_anim > 0.002 && self.overlay_nav)
-            || (!self.checked.is_empty() && self.batch_anim < 0.998)
+            || (self.overlay_anim - if self.overlay_nav { 1.0 } else { 0.0 }).abs() > 0.002
+            || (self.batch_anim - if self.checked.is_empty() { 0.0 } else { 1.0 }).abs() > 0.002
     }
 }
 

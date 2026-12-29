@@ -88,6 +88,53 @@ fn fluent_titlebar_search_is_direct_and_widget_hide_is_reachable() {
         "command palette must not open from titlebar search"
     );
 
+    for tab in [
+        ActiveTab::Performance,
+        ActiveTab::MemoryCleaner,
+        ActiveTab::Startup,
+    ] {
+        ui.set_active_tab(tab);
+        ui.resize(1280, 780, 96);
+        ui.paint(hwnd, &state);
+        let command = ui
+            .hit_regions
+            .iter()
+            .find(|hit| hit.action == UiAction::OpenPalette)
+            .expect("non-filter page has an explicit command entry point")
+            .rect;
+        assert_eq!(
+            ui.hit_test(command.x + command.w * 0.5, command.y + command.h * 0.5),
+            UiAction::OpenPalette
+        );
+        assert!(
+            !ui.hit_regions
+                .iter()
+                .any(|hit| hit.action == UiAction::FocusSearch)
+        );
+    }
+
+    for tab in [ActiveTab::Processes, ActiveTab::Users, ActiveTab::Services] {
+        ui.set_active_tab(tab);
+        for width in [1280, 720] {
+            ui.set_sidebar_state(1);
+            ui.fluent.nav_init = false;
+            ui.resize(width, 780, 96);
+            ui.paint(hwnd, &state);
+            let boxes: Vec<_> = ui
+                .hit_regions
+                .iter()
+                .filter(|hit| hit.action == UiAction::FocusSearch)
+                .collect();
+            assert_eq!(boxes.len(), 1, "{tab:?}, {width}px");
+            let r = boxes[0].rect;
+            assert_eq!(
+                ui.hit_test(r.x + r.w * 0.5, r.y + r.h * 0.5),
+                UiAction::FocusSearch
+            );
+            assert_eq!(r.y < ui.header_rect.h, width > 720);
+        }
+    }
+    ui.resize(1280, 780, 96);
     ui.set_active_tab(ActiveTab::Settings);
     ui.apply_fluent_action(&UiAction::FluentSettingsCat(1));
     ui.paint(hwnd, &state);
@@ -269,6 +316,7 @@ fn fluent_paint_all_tabs_and_switch_curtain_do_not_panic() {
     ui.resize(1280, 780, 96);
 
     // Switch curtain: Fluent -> Velt -> Fluent, crossing the settle point.
+    ui.set_motion_enabled(true);
     ui.begin_theme_switch(ThemeId::VeltPaper);
     assert!(ui.theme_switch_active());
     ui.paint(hwnd, &state);

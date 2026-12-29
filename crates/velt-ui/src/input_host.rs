@@ -166,7 +166,12 @@ impl VeltUi {
             InputSlot::PlusDriverSearch => {
                 #[cfg(feature = "plus")]
                 {
-                    edit(&mut field, &mut self.plus.driver_search)
+                    let changed = edit(&mut field, &mut self.plus.driver_search);
+                    if changed {
+                        self.plus.kernel_driver_reveal_selection = true;
+                        self.reset_scroll();
+                    }
+                    changed
                 }
                 #[cfg(not(feature = "plus"))]
                 {

@@ -818,7 +818,7 @@ impl VeltUi {
             any = true;
         }
         if self
-            .search_matches("主题 浅色 深色 暗色 跟随系统 陶瓷 深碳 外观 theme light dark system")
+            .search_matches("主题 颜色模式 浅色 深色 暗色 跟随系统 陶瓷 深碳 外观 theme color mode light dark system")
         {
             self.draw_appearance_theme_group(page);
             any = true;
@@ -939,7 +939,21 @@ impl VeltUi {
 
     fn draw_appearance_theme_group(&mut self, page: &mut Rect) {
         let ss = &velt_core::i18n::strings().ui_settings;
-        self.draw_group_header(page, ss.group_theme, None);
+        let neutral = self.is_neutral();
+        let lang = velt_core::i18n::current_lang();
+        let plain = |zh, en| match lang {
+            velt_core::i18n::ResolvedLang::ZhCn => zh,
+            velt_core::i18n::ResolvedLang::EnUs => en,
+        };
+        self.draw_group_header(
+            page,
+            if neutral {
+                plain("颜色模式", "Color mode")
+            } else {
+                ss.group_theme
+            },
+            None,
+        );
         let t = self.theme;
         let cols = if page.w >= 540.0 { 3 } else { 1 };
         let gap = 12.0;
@@ -948,24 +962,36 @@ impl VeltUi {
         } else {
             page.w
         };
-        let card_h = 136.0;
+        let card_h = if neutral { 124.0 } else { 136.0 };
         let cards = [
             (
-                ss.theme_light_title,
+                if neutral {
+                    plain("浅色", "Light")
+                } else {
+                    ss.theme_light_title
+                },
                 ss.theme_light_desc,
                 !self.theme_follow_system && t.mode == ThemeMode::Light,
                 UiAction::SetThemeDark(false),
                 0u8,
             ),
             (
-                ss.theme_dark_title,
+                if neutral {
+                    plain("深色", "Dark")
+                } else {
+                    ss.theme_dark_title
+                },
                 ss.theme_dark_desc,
                 !self.theme_follow_system && t.mode == ThemeMode::Dark,
                 UiAction::SetThemeDark(true),
                 1u8,
             ),
             (
-                ss.theme_system_title,
+                if neutral {
+                    plain("跟随系统", "System")
+                } else {
+                    ss.theme_system_title
+                },
                 ss.theme_system_desc,
                 self.theme_follow_system,
                 UiAction::SetThemeFollowSystem,
@@ -1016,13 +1042,15 @@ impl VeltUi {
                 TextAlign::Left,
                 &t.text_1,
             );
-            self.painter.draw_text(
-                desc,
-                Rect::new(cr.x + 12.0, cr.y + 110.0, cr.w - 24.0, 16.0),
-                FontStyle::Small,
-                TextAlign::Left,
-                &t.text_3,
-            );
+            if !neutral {
+                self.painter.draw_text(
+                    desc,
+                    Rect::new(cr.x + 12.0, cr.y + 110.0, cr.w - 24.0, 16.0),
+                    FontStyle::Small,
+                    TextAlign::Left,
+                    &t.text_3,
+                );
+            }
             if *selected {
                 let badge_cx = cr.x + cr.w - 20.0;
                 let badge_cy = cr.y + 100.0;
@@ -1039,6 +1067,11 @@ impl VeltUi {
     }
 
     fn draw_theme_mini_preview(&self, pre: Rect, kind: u8) {
+        #[cfg(feature = "theme-neutral")]
+        if self.is_neutral() {
+            self.draw_neutral_mode_preview(pre, kind);
+            return;
+        }
         // Miniature Sky-to-Sheet Horizon curve preview matching Settings.tsx ThemeTile
         const MINI_WAVE: [f32; 16] = [
             0.28, 0.30, 0.32, 0.36, 0.48, 0.68, 0.72, 0.54, 0.38, 0.36, 0.44, 0.50, 0.46, 0.38,
@@ -1110,6 +1143,78 @@ impl VeltUi {
                     .stroke_rounded_rect(pre, 8.0, 1.0, &self.theme.border);
             }
         }
+    }
+
+    #[cfg(feature = "theme-neutral")]
+    fn draw_neutral_mode_preview(&self, pre: Rect, kind: u8) {
+        let draw = |mode, clip| {
+            let t = Theme::for_theme(self.theme.id, mode, self.theme.accent_color, None);
+            let _clip = self.painter.push_clip(clip);
+            self.painter.fill_rounded_rect(pre, 8.0, &t.subtle);
+            let window = Rect::new(
+                pre.x + pre.w * 0.15,
+                pre.y + 13.0,
+                pre.w * 0.70,
+                pre.h - 26.0,
+            );
+            self.painter.fill_rounded_rect(window, 5.0, &t.panel);
+            self.painter
+                .stroke_rounded_rect(window, 5.0, 1.0, &t.border_strong);
+            let divider_x = window.x + 14.5;
+            self.painter.draw_line(
+                window.x,
+                window.y + 11.5,
+                window.x + window.w,
+                window.y + 11.5,
+                1.0,
+                &t.border,
+            );
+            self.painter.draw_line(
+                divider_x,
+                window.y + 12.0,
+                divider_x,
+                window.y + window.h,
+                1.0,
+                &t.border,
+            );
+            self.painter
+                .fill_circle(window.x + 7.5, window.y + 6.0, 1.5, &t.ink);
+            for (i, part) in [0.52, 0.72, 0.63].into_iter().enumerate() {
+                let line = Rect::new(
+                    divider_x + 7.0,
+                    window.y + 18.0 + i as f32 * 7.0,
+                    (window.w - 28.0).max(0.0) * part,
+                    2.0,
+                );
+                self.painter.fill_rounded_rect(
+                    line,
+                    1.0,
+                    if i == 0 { &t.ink } else { &t.border_strong },
+                );
+            }
+        };
+        if kind == 2 {
+            let mid = (pre.x + pre.w * 0.5).round();
+            draw(
+                ThemeMode::Light,
+                Rect::new(pre.x, pre.y, mid - pre.x, pre.h),
+            );
+            draw(
+                ThemeMode::Dark,
+                Rect::new(mid, pre.y, pre.x + pre.w - mid, pre.h),
+            );
+        } else {
+            draw(
+                if kind == 0 {
+                    ThemeMode::Light
+                } else {
+                    ThemeMode::Dark
+                },
+                pre,
+            );
+        }
+        self.painter
+            .stroke_rounded_rect(pre, 8.0, 1.0, &self.theme.border);
     }
 
     fn draw_appearance_typography_group(&mut self, page: &mut Rect) {
@@ -3489,16 +3594,7 @@ impl VeltUi {
             ss.row_default_tab_desc,
             (136.0, 30.0),
         );
-        let tab_label = match self.default_tab {
-            0 => ss.default_tab_proc,
-            1 => ss.default_tab_perf,
-            2 => ss.default_tab_hist,
-            3 => ss.default_tab_net,
-            4 => ss.default_tab_svc,
-            5 => ss.default_tab_startup,
-            6 => ss.default_tab_mem,
-            _ => ss.default_tab_users,
-        };
+        let tab_label = ActiveTab::startup_label(self.default_tab);
         self.draw_outline_btn(c1, tab_label, false, false, UiAction::CycleDefaultTab);
         ry += i1;
 

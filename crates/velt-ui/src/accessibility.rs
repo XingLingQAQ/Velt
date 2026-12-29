@@ -28,6 +28,7 @@ struct Node {
     value: Option<String>,
     selected: Option<bool>,
     checked: Option<bool>,
+    mixed: bool,
     expanded: Option<bool>,
     enabled: bool,
     focused: bool,
@@ -48,6 +49,7 @@ impl Node {
             value: None,
             selected: None,
             checked: None,
+            mixed: false,
             expanded: None,
             enabled: true,
             focused: false,
@@ -73,6 +75,7 @@ impl Node {
             UIA_SelectionItemIsSelectedPropertyId => {
                 self.selected.map(Into::into).unwrap_or_default()
             }
+            UIA_ToggleToggleStatePropertyId if self.mixed => ToggleState_Indeterminate.0.into(),
             UIA_ToggleToggleStatePropertyId => self
                 .checked
                 .map(|v| VARIANT::from(i32::from(v)))
@@ -82,6 +85,12 @@ impl Node {
                 .map(|v| VARIANT::from(i32::from(v)))
                 .unwrap_or_default(),
             UIA_ValueValuePropertyId => self.value.as_deref().map(Into::into).unwrap_or_default(),
+            UIA_ItemStatusPropertyId if self.mixed => if velt_core::i18n::is_en() {
+                "Partially selected"
+            } else {
+                "部分选中"
+            }
+            .into(),
             UIA_ItemStatusPropertyId if self.checked.is_some() => if self.checked == Some(true) {
                 velt_core::i18n::strings().ui_accessibility.state_checked
             } else {
@@ -386,6 +395,36 @@ impl VeltUi {
                 n.expanded = Some(!state.collapsed_categories[c.index()]);
                 n
             }
+            #[cfg(feature = "theme-neutral")]
+            A::NeutralSetAllChecked(_) => {
+                let count = self.neutral.checked.len();
+                let all = count == self.neutral.batch_candidates.len();
+                let mut n = toggle(
+                    "process.check_all",
+                    crate::themes::shared::kit::tr(
+                        "选择全部可操作进程",
+                        "Select all eligible processes",
+                    ),
+                    all,
+                );
+                n.mixed = count > 0 && !all;
+                n
+            }
+            #[cfg(feature = "theme-neutral")]
+            A::NeutralClearChecked => button(
+                "process.batch.clear",
+                crate::themes::shared::kit::tr("清除选择", "Clear selection"),
+            ),
+            #[cfg(feature = "theme-neutral")]
+            A::NeutralBatchEfficiency => button(
+                "process.batch.efficiency",
+                crate::themes::shared::kit::tr("效率模式", "Efficiency mode"),
+            ),
+            #[cfg(feature = "theme-neutral")]
+            A::NeutralBatchEnd => button(
+                "process.batch.end",
+                crate::themes::shared::kit::tr("结束任务", "End tasks"),
+            ),
             A::EndSelected => {
                 let mut n = button(
                     "process.end",
@@ -545,6 +584,19 @@ impl VeltUi {
             }
         } else if let Some(c) = &self.delete_confirm {
             match c {
+                #[cfg(feature = "theme-neutral")]
+                DeleteConfirmTarget::BatchProcess(targets) => {
+                    let names = targets
+                        .iter()
+                        .map(|t| t.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    if velt_core::i18n::is_en() {
+                        format!("End {} processes: {names}", targets.len())
+                    } else {
+                        format!("结束 {} 个进程：{names}", targets.len())
+                    }
+                }
                 DeleteConfirmTarget::Process(p) => format!(
                     "{}{} {}，PID {}{}{}",
                     a11y.confirm_end_prefix,
@@ -914,6 +966,8 @@ impl VeltUi {
             {
                 let label = match a {
                     A::ConfirmEndProcess(_) => ms.end_proc_confirm,
+                    #[cfg(feature = "theme-neutral")]
+                    A::ConfirmNeutralBatchEnd(_) => ms.end_proc_confirm,
                     A::ConfirmLogoffSession(_) => ms.logoff_confirm,
                     _ => ms.delete_confirm,
                 };
@@ -951,6 +1005,12 @@ impl VeltUi {
                 (A::WinClose, "close", ms.btn_close),
                 (A::ToggleAlwaysOnTop, "pin", a11y.win_pin),
                 (A::OpenPalette, "palette", a11y.palette_name),
+                (
+                    A::ToggleMessageDetails,
+                    "notice.details",
+                    i18n.ui_nav.details_f8,
+                ),
+                (A::DismissErrorToast, "notice.close", ms.btn_close),
                 (A::ToggleColMenu, "columns", a11y.col_options),
             ] {
                 if let Some(r) = hit(&a) {
@@ -1084,6 +1144,8 @@ impl VeltUi {
                 }
             }
             let mut visible = self.cached_proc_items.iter();
+            #[cfg(feature = "theme-neutral")]
+            let mut checks = self.cached_proc_items.iter();
             for h in &self.hit_regions {
                 match h.action {
                     A::SelectTab(tab) => {
@@ -1094,6 +1156,32 @@ impl VeltUi {
                             layout.rect(h.rect),
                         );
                         n.selected = Some(tab == self.active_tab);
+                        nodes.push(n);
+                    }
+                    #[cfg(feature = "theme-neutral")]
+                    A::NeutralToggleChecked(pid, created)
+                        if self.active_tab == ActiveTab::Processes =>
+                    {
+                        let Some(item) =
+                            checks.find(|it| it.focus_key(state.mode) == Some((pid, created)))
+                        else {
+                            continue;
+                        };
+                        let name = if velt_core::i18n::is_en() {
+                            format!("Select {}, PID {pid}", item.row.name)
+                        } else {
+                            format!("选择 {}，PID {pid}", item.row.name)
+                        };
+                        let mut n = Node::new(
+                            format!("process.check.{pid}.{created}"),
+                            name,
+                            UIA_CheckBoxControlTypeId,
+                            layout.rect(h.rect),
+                        );
+                        n.checked =
+                            Some(self.neutral.checked.binary_search(&(pid, created)).is_ok());
+                        n.enabled = !self.process_motion.is_reordering();
+                        n.keyboard_stop = false;
                         nodes.push(n);
                     }
                     A::SelectProcess(pid, created) if self.active_tab == ActiveTab::Processes => {

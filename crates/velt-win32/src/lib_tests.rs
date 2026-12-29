@@ -514,6 +514,7 @@ fn reentrant_updates_and_forced_close_defer_until_menu_handler_returns() -> wind
         deferred_tray_recreated: Cell::new(false),
         pending_surrogate: Cell::new(None),
         icon_pending: Cell::new(false),
+        tracking_mouse_leave: Cell::new(false),
         size: Cell::new((0, 0, 0)),
         deferred_snapshot: Cell::new(false),
         deferred_icon_ready: Cell::new(false),

@@ -296,6 +296,9 @@ fn settings_round_trip_serialization_and_parsing() {
             ..def
         }
     );
+    #[cfg(feature = "plus")]
+    assert_eq!(parse_settings(r#"{"default_tab": 8}"#).default_tab, 8);
+    #[cfg(not(feature = "plus"))]
     assert_eq!(parse_settings(r#"{"default_tab": 8}"#).default_tab, 0);
     assert_eq!(parse_settings(r#"{"default_tab": 99}"#).default_tab, 0);
 }

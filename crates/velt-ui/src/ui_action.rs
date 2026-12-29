@@ -5,6 +5,7 @@ use super::*;
 pub enum UiAction {
     None,
     ToggleMessageDetails,
+    DismissErrorToast,
     SelectTab(ActiveTab),
     SelectMetric(PerfMetric),
     SelectHeroMetric(usize),
@@ -31,6 +32,7 @@ pub enum UiAction {
     SelectCpuCore(usize),
     DismissAnomalyBanner,
     ToggleExpandSession(u32),
+    OpenUserSessionMenu,
     ToggleExpandUserGroup(u32, Arc<str>),
     ZoomHistoryIn,
     ZoomHistoryOut,
@@ -93,6 +95,8 @@ pub enum UiAction {
     NeutralClearChecked,
     NeutralBatchEfficiency,
     NeutralBatchEnd,
+    #[cfg(feature = "theme-neutral")]
+    ConfirmNeutralBatchEnd(Arc<[BatchProcessTarget]>),
     NeutralToggleColumn(u8),
     NeutralClearFilters,
     NeutralOpenColumnsMenu,
@@ -113,6 +117,7 @@ pub enum UiAction {
     RequestLogoffSession(u32),
     ConfirmLogoffSession(u32),
     ToggleService(Arc<str>),
+    StartService(Arc<str>),
     RestartService(Arc<str>),
     SetServiceFilter(u8),
     CopyServiceName(Arc<str>),
@@ -292,15 +297,25 @@ pub enum UiAction {
     #[cfg(feature = "plus")]
     PlusPinKernelSample(Option<u64>),
     #[cfg(feature = "plus")]
+    PlusToggleKernelEvents,
+    #[cfg(feature = "plus")]
     PlusFocusKernelDriver(Option<String>),
     #[cfg(feature = "plus")]
     PlusSetKernelLatencyGroup(bool),
     #[cfg(feature = "plus")]
     PlusSelectKernelDriver(String),
     #[cfg(feature = "plus")]
+    PlusCloseKernelDriver,
+    #[cfg(feature = "plus")]
+    PlusSortKernelDrivers,
+    #[cfg(feature = "plus")]
+    PlusClearDriverSearch,
+    #[cfg(feature = "plus")]
     PlusFocusDriverSearch,
     #[cfg(feature = "plus")]
     PlusTogglePoolGrowingOnly,
+    #[cfg(feature = "plus")]
+    PlusTogglePoolTag(String),
     #[cfg(feature = "plus")]
     PlusCopyKernelText(String),
     #[cfg(feature = "plus")]
@@ -365,6 +380,8 @@ pub enum UiAction {
     PlusUninstallPawnIo,
     #[cfg(feature = "plus")]
     PlusMemoryListCommand(u8),
+    #[cfg(feature = "plus")]
+    TogglePlusMemoryAdvanced,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

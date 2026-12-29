@@ -218,7 +218,11 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         UiAction::SetMode(mode) => {
             app.state.mode = *mode;
             if let Some(ui) = &mut app.ui {
-                ui.drawer_open = *mode == ViewMode::Pro;
+                if ui.uses_left_nav() {
+                    ui.col_menu_open = false;
+                } else {
+                    ui.drawer_open = *mode == ViewMode::Pro;
+                }
             }
             app.clear_selection_if_hidden();
             app.refresh_selected_detail();
@@ -238,11 +242,11 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             }
         }
         UiAction::ToggleCategory(category) => {
-            app.state.toggle_category_collapsed(*category);
-            app.clear_selection_if_hidden();
             if let Some(ui) = &mut app.ui {
                 ui.trigger_proc_cat_expand(*category as u8);
             }
+            app.state.toggle_category_collapsed(*category);
+            app.clear_selection_if_hidden();
             app.ensure_animating(hwnd);
         }
         UiAction::ToggleCpuGrid => {
@@ -271,32 +275,20 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             }
         }
         UiAction::ToggleExpandSession(session_id) => {
-            let mut expanded_now = false;
-            if let Some(ui) = &mut app.ui {
-                if !ui.expanded_sessions.remove(session_id) {
-                    ui.expanded_sessions.insert(*session_id);
-                    ui.trigger_users_session_expand(*session_id);
-                    expanded_now = true;
-                }
-                ui.users_expanded_rev = ui.users_expanded_rev.wrapping_add(1);
-            }
-            if expanded_now {
+            if app
+                .ui
+                .as_mut()
+                .is_some_and(|ui| ui.toggle_expand_user_session(*session_id))
+            {
                 app.ensure_animating(hwnd);
             }
         }
         UiAction::ToggleExpandUserGroup(session_id, group_key) => {
-            let mut expanded_now = false;
-            if let Some(ui) = &mut app.ui {
-                let was_expanded = ui
-                    .expanded_user_groups
-                    .contains(&(*session_id, std::sync::Arc::clone(group_key)));
-                ui.toggle_expand_user_group(*session_id, std::sync::Arc::clone(group_key));
-                if !was_expanded {
-                    ui.trigger_users_group_expand(*session_id, group_key);
-                    expanded_now = true;
-                }
-            }
-            if expanded_now {
+            if app
+                .ui
+                .as_mut()
+                .is_some_and(|ui| ui.toggle_expand_user_group(*session_id, group_key.clone()))
+            {
                 app.ensure_animating(hwnd);
             }
         }
@@ -672,6 +664,11 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         UiAction::ToggleMessageDetails => {
             if let Some(ui) = &mut app.ui {
                 ui.toggle_message_details();
+            }
+        }
+        UiAction::DismissErrorToast => {
+            if let Some(ui) = &mut app.ui {
+                ui.dismiss_error_toast();
             }
         }
         UiAction::OpenPalette => {

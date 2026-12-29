@@ -47,13 +47,14 @@ use velt_state::{AppState, CollectorLoop, DrawerTab, SharedSnapshot, ViewMode};
 use velt_ui::menu::{POPUP_MENU_WIDTH, PopupMenuEntry, PopupMenuView};
 use velt_ui::painter::RenderPreference;
 use velt_ui::pill::{
-    FloatingPillView, PillDisplayConfig, PillStyle, TaskbarDisplayConfig, WidgetThemeTransition,
-    pill_dimensions_for_theme, taskbar_dimensions_for_theme,
+    FloatingPillView, PillAnchor, PillDisplayConfig, PillFace, PillStyle, PillTransition,
+    TaskbarDisplayConfig, TaskbarFace, TaskbarFrame, TaskbarTransition, pill_dimensions_for_theme,
+    pill_window_radius, taskbar_dimensions_for_theme,
 };
 use velt_ui::theme::{AccentColor, Theme, ThemeId, ThemeMode};
 use velt_ui::{
-    ActiveTab, DoubleClickAction, FocusedInput, HunterLockRow, HunterMode, UiAction, UpdateStatus,
-    VeltUi,
+    ActiveTab, DoubleClickAction, FocusedInput, HunterLockRow, HunterMode, ToastTone, UiAction,
+    UpdateStatus, VeltUi,
 };
 use velt_win32::{
     CursorKind, PillHandler, PopupMenuHandler, SingleInstanceGuard, TaskbarDockLayout,
@@ -66,7 +67,7 @@ use velt_win32::{
     launch_native_taskmgr, open_file_location, pick_files_dialog, pick_folder_dialog,
     pick_open_json_dialog, pick_save_csv_dialog, pick_save_json_dialog, pick_startup_file_dialog,
     post_deferred_init, post_icon_ready, post_snapshot_ready, query_taskbar_edge_on,
-    read_from_clipboard_checked, relaunch_elevated_with_args, release_capture, resize_pill_window,
+    read_from_clipboard_checked, relaunch_elevated_with_args, release_capture,
     restore_and_focus_window, run_elevated_helper_and_wait, run_window, set_animation_timer,
     set_capture, set_caret_timer, set_pill_click_through, set_pill_opacity, set_pill_visible,
     set_window_dark_mode, set_window_topmost, show_message_box, show_popup_menu,
@@ -207,7 +208,12 @@ struct PillShared {
     settings_unwritten: bool,
     settings_revision: u64,
     theme: Theme,
-    theme_transition: Option<WidgetThemeTransition>,
+    pill_transition: Option<PillTransition>,
+    taskbar_transition: Option<TaskbarTransition>,
+    taskbar_frame: Option<TaskbarFrame>,
+    pill_placement: Option<FloatingPlacement>,
+    pill_frame_at: Option<std::time::Instant>,
+    widget_motion_enabled: bool,
     cpu_pct: Option<f32>,
     mem_pct: f32,
     mem_used_bytes: u64,
@@ -250,6 +256,11 @@ impl PillShared {
     fn apply_loaded_settings(&mut self, outcome: velt_core::SettingsLoadOutcome) {
         self.settings_load_failed = outcome.is_error();
         self.settings = outcome.into_settings();
+        self.pill_transition = None;
+        self.taskbar_transition = None;
+        self.taskbar_frame = None;
+        self.pill_placement = None;
+        self.pill_frame_at = None;
         velt_core::i18n::apply_language_setting(self.settings.language);
         self.settings_revision = self.settings_revision.wrapping_add(1);
         self.settings_dirty = false;
@@ -384,29 +395,117 @@ fn sync_pills_layout(shared: &Rc<RefCell<PillShared>>) {
     sync_taskbar_display_layout(shared);
 }
 
+#[derive(Clone, Copy)]
+struct FloatingPlacement {
+    anchor: PillAnchor,
+    origin: (i32, i32),
+}
+
+impl FloatingPlacement {
+    fn capture(hwnd: HWND, snap: bool, default_pos: bool) -> Option<Self> {
+        let b = get_window_bounds(hwnd)?;
+        let work = velt_win32::pill_work_area(hwnd)?;
+        let near = |gap: i32| (0..=18).contains(&gap);
+        let anchor = PillAnchor {
+            right: default_pos || snap && near(work.right - (b.x + b.w)) && !near(b.x - work.left),
+            bottom: default_pos || snap && near(work.bottom - (b.y + b.h)) && !near(b.y - work.top),
+        };
+        Some(Self {
+            origin: (
+                b.x + if anchor.right { b.w } else { 0 },
+                b.y + if anchor.bottom { b.h } else { 0 },
+            ),
+            anchor,
+        })
+    }
+
+    fn window_origin(self, width: i32, height: i32) -> (i32, i32) {
+        (
+            self.origin.0 - if self.anchor.right { width } else { 0 },
+            self.origin.1 - if self.anchor.bottom { height } else { 0 },
+        )
+    }
+}
+
+impl PillShared {
+    fn pill_face(&self, theme: Theme) -> PillFace {
+        PillFace::new(
+            theme,
+            pill_cfg_from_settings(&self.settings),
+            self.gpu_pct.is_some(),
+            self.disk_pct.is_some(),
+        )
+    }
+
+    fn begin_pill_motion(
+        &mut self,
+        from: PillFace,
+        to: PillFace,
+        now: std::time::Instant,
+        delay: std::time::Duration,
+    ) {
+        if let Some(hwnd) = self.pill_hwnd
+            && self.settings.floating_pill_enabled
+            // SAFETY: The handle belongs to the app and is queried on the UI thread.
+            && unsafe { IsWindowVisible(hwnd).as_bool() }
+            && self.widget_motion_enabled
+            && !velt_win32::pill_is_dragging(hwnd)
+        {
+            if self.pill_placement.is_none() {
+                self.pill_placement = FloatingPlacement::capture(
+                    hwnd,
+                    self.settings.floating_pill_snap_edge,
+                    self.settings.floating_pill_pos.is_none(),
+                );
+            }
+            self.pill_transition = Some(PillTransition::new(
+                from,
+                to,
+                self.pill_transition.zip(self.pill_frame_at),
+                now,
+                delay,
+            ));
+        } else {
+            self.pill_transition = None;
+        }
+    }
+}
+
+fn set_floating_style(shared: &Rc<RefCell<PillShared>>, style: u8) {
+    let (main, moving) = {
+        let mut st = shared.borrow_mut();
+        let style = style.min(3);
+        if st.settings.floating_pill_style == style {
+            return;
+        }
+        let from = st.pill_face(st.theme);
+        st.settings.floating_pill_style = style;
+        let to = st.pill_face(st.theme);
+        st.begin_pill_motion(
+            from,
+            to,
+            std::time::Instant::now(),
+            std::time::Duration::ZERO,
+        );
+        st.save_settings();
+        (st.main_hwnd, st.pill_transition.is_some())
+    };
+    if let Some(main) = main {
+        if moving {
+            set_animation_timer(main, true);
+        }
+        invalidate(main);
+    }
+    sync_floating_pill_layout(shared);
+}
+
 fn sync_floating_pill_layout(shared: &Rc<RefCell<PillShared>>) {
-    let (
-        enabled,
-        auto_hide,
-        click_through,
-        saved_pos,
-        cfg,
-        has_gpu,
-        has_disk,
-        theme,
-        main_hwnd,
-        ph,
-    ) = {
+    let (enabled, auto_hide, click_through, main_hwnd, ph) = {
         let st = shared.borrow();
         (
             st.settings.floating_pill_enabled,
             st.settings.floating_pill_auto_hide_fullscreen,
             st.settings.pill_click_through,
-            st.settings.floating_pill_pos,
-            pill_cfg_from_settings(&st.settings),
-            st.gpu_pct.is_some(),
-            st.disk_pct.is_some(),
-            st.theme,
             st.main_hwnd,
             st.pill_hwnd,
         )
@@ -415,23 +514,93 @@ fn sync_floating_pill_layout(shared: &Rc<RefCell<PillShared>>) {
         return;
     };
     if !enabled {
+        let mut st = shared.borrow_mut();
+        st.pill_transition = None;
+        st.pill_frame_at = None;
+        drop(st);
         set_pill_visible(ph, false);
         return;
     }
     set_pill_click_through(ph, click_through);
-    let hide_fs = auto_hide && main_hwnd.is_some_and(|mh| is_foreground_fullscreen(mh, ph));
-    let scale = window_scale(ph);
-    let (fw_f, fh_f) = pill_dimensions_for_theme(&theme, &cfg, has_gpu, has_disk);
-    let fw = (fw_f * scale).round() as i32;
-    let fh = (fh_f * scale).round() as i32;
-    sync_floating_pill_position(ph, fw, fh, saved_pos);
-    apply_pill_region(ph, fw, fh, pill_radius_px(&cfg, &theme, fh, scale));
-    set_pill_visible(ph, !hide_fs);
-    if !hide_fs {
+    let hidden = auto_hide && main_hwnd.is_some_and(|mh| is_foreground_fullscreen(mh, ph));
+    let now = std::time::Instant::now();
+    layout_floating_pill(shared, ph, now);
+    set_pill_visible(ph, !hidden);
+    if !hidden {
         invalidate(ph);
     }
 }
 
+/// Resize only on layout changes. WM_PAINT never moves a window under the pointer.
+fn layout_floating_pill(shared: &Rc<RefCell<PillShared>>, hwnd: HWND, now: std::time::Instant) {
+    if velt_win32::pill_is_dragging(hwnd) {
+        return;
+    }
+    let (face, saved, placement, transition) = {
+        let st = shared.borrow();
+        (
+            st.pill_face(st.theme),
+            st.settings.floating_pill_pos,
+            st.pill_placement,
+            st.pill_transition.filter(|t| t.is_active(now)),
+        )
+    };
+    let scale = window_scale(hwnd);
+    let pixels = |v: f32| (v * scale).round() as i32;
+    let canvas = transition.map_or(face.size, |t| t.canvas_size());
+    let (w, h) = (pixels(canvas.0), pixels(canvas.1));
+    if let Some(place) = placement {
+        let (mut x, mut y) = place.window_origin(w, h);
+        if let Some(work) = velt_win32::pill_work_area(hwnd) {
+            x = x.clamp(work.left, (work.right - w).max(work.left));
+            y = y.clamp(work.top, (work.bottom - h).max(work.top));
+        }
+        sync_pill_exact_rect(hwnd, x, y, w, h, false);
+    } else {
+        sync_floating_pill_position(hwnd, w, h, saved);
+    }
+    if transition.is_some() {
+        advance_floating_pill_frame(shared, hwnd, now);
+    } else {
+        shared.borrow_mut().pill_frame_at = None;
+        apply_pill_region(
+            hwnd,
+            w,
+            h,
+            pixels(pill_window_radius(&face.cfg, &face.theme, face.size.1)),
+        );
+    }
+}
+
+/// Update the clip and the painter's timestamp together, before invalidating the widget.
+fn advance_floating_pill_frame(
+    shared: &Rc<RefCell<PillShared>>,
+    hwnd: HWND,
+    now: std::time::Instant,
+) {
+    let (tr, anchor) = {
+        let st = shared.borrow();
+        let Some(tr) = st.pill_transition else { return };
+        (
+            tr,
+            st.pill_placement
+                .map_or_else(PillAnchor::default, |p| p.anchor),
+        )
+    };
+    let Some(bounds) = get_window_bounds(hwnd) else {
+        return;
+    };
+    let scale = window_scale(hwnd);
+    let pixels = |v: f32| (v * scale).round() as i32;
+    let (size, radius) = tr.shell_geometry(now);
+    let (w, h) = (pixels(size.0).min(bounds.w), pixels(size.1).min(bounds.h));
+    let (x, y) = (
+        if anchor.right { bounds.w - w } else { 0 },
+        if anchor.bottom { bounds.h - h } else { 0 },
+    );
+    shared.borrow_mut().pill_frame_at = Some(now);
+    velt_win32::apply_animated_pill_region(hwnd, x, y, w, h, pixels(radius));
+}
 fn sync_taskbar_display_layout(shared: &Rc<RefCell<PillShared>>) {
     let (enabled, auto_hide, dock_side, has_gpu, has_disk, theme, monitor, main_hwnd, th) = {
         let st = shared.borrow();
@@ -451,7 +620,11 @@ fn sync_taskbar_display_layout(shared: &Rc<RefCell<PillShared>>) {
         return;
     };
     if !enabled {
-        shared.borrow_mut().taskbar_vertical = false;
+        let mut st = shared.borrow_mut();
+        st.taskbar_vertical = false;
+        st.taskbar_transition = None;
+        st.taskbar_frame = None;
+        drop(st);
         set_pill_visible(th, false);
         return;
     }
@@ -464,7 +637,12 @@ fn sync_taskbar_display_layout(shared: &Rc<RefCell<PillShared>>) {
     set_pill_click_through(th, false);
     let hide_fs = auto_hide && main_hwnd.is_some_and(|mh| is_foreground_fullscreen(mh, th));
     let scale = velt_win32::query_taskbar_dpi_on(monitor) as f32 / 96.0;
-    let (tw_f, th_f) = taskbar_dimensions_for_theme(&theme, &tb_cfg, has_gpu, has_disk);
+    // The widget asks Explorer's dock planner for room for both readout layouts.
+    // Constrained slots still use the regular fit-to-slot layout.
+    let target = taskbar_dimensions_for_theme(&theme, &tb_cfg, has_gpu, has_disk);
+    let (tw_f, th_f) = shared.borrow().taskbar_transition.map_or(target, |tr| {
+        tr.include_dock_sizes(target, &tb_cfg, has_gpu, has_disk)
+    });
     let tw = (tw_f * scale).round() as i32;
     let th_px = (th_f * scale).round() as i32;
     let win32_side = match dock_side {
@@ -524,30 +702,10 @@ fn theme_identity_changed(a: &Theme, b: &Theme) -> bool {
         || a.custom_accent_hex != b.custom_accent_hex
 }
 
-fn pill_radius_px(cfg: &PillDisplayConfig, theme: &Theme, ph: i32, scale: f32) -> i32 {
-    let logical = match theme.style() {
-        velt_ui::theme::ThemeStyle::Fluent => match cfg.style {
-            PillStyle::Compact | PillStyle::Card | PillStyle::Ring => 8.0,
-            PillStyle::Micro => 4.0,
-        },
-        velt_ui::theme::ThemeStyle::Neutral => match cfg.style {
-            PillStyle::Compact => 12.0,
-            PillStyle::Card | PillStyle::Ring => 14.0,
-            PillStyle::Micro => 10.0,
-        },
-        _ => match cfg.style {
-            PillStyle::Compact => return ph / 2,
-            PillStyle::Card | PillStyle::Ring => 14.0,
-            PillStyle::Micro => 8.0,
-        },
-    };
-    (logical * scale).round() as i32
-}
-
 struct AppPillHandler {
     shared: Rc<RefCell<PillShared>>,
     view: Option<FloatingPillView>,
-    last_dims: (i32, i32, i32),
+
     role: PillRole,
 }
 
@@ -563,6 +721,13 @@ enum TabData {
     Startup(Vec<velt_core::StartupItem>),
     Users(Vec<velt_core::UserSession>),
     Services(Vec<ServiceInfo>),
+}
+
+struct PressedAction {
+    action: UiAction,
+    process: Option<(u32, i64)>,
+    page: u64,
+    session: Option<velt_core::UserSession>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -717,7 +882,7 @@ struct InputProbe {
 struct ActionReceipts {
     sequence: u64,
     in_flight: usize,
-    ready: VecDeque<String>,
+    ready: VecDeque<(ToastTone, String)>,
 }
 impl ActionReceipts {
     fn start(&mut self) -> Option<u64> {
@@ -729,10 +894,10 @@ impl ActionReceipts {
         self.in_flight += 1;
         Some(self.sequence)
     }
-    fn finish(&mut self, id: u64, message: String) {
+    fn finish(&mut self, id: u64, (tone, message): (ToastTone, String)) {
         self.in_flight = self.in_flight.saturating_sub(1);
         if !message.is_empty() {
-            self.ready.push_back(format!("#{id} · {message}"));
+            self.ready.push_back((tone, format!("#{id} · {message}")));
         }
     }
 }
@@ -857,6 +1022,10 @@ struct VeltApp {
     #[cfg(feature = "plus")]
     plus_audit_worker: Option<QueryWorker<velt_ui::PlusAuditView, actions::plus::PlusAuditResult>>,
     #[cfg(feature = "plus")]
+    plus_driver_digest_worker: Option<QueryWorker<String, actions::plus::DriverDigestResult>>,
+    #[cfg(feature = "plus")]
+    plus_driver_digest_pending: Option<String>,
+    #[cfg(feature = "plus")]
     plus_sensor_worker: Option<QueryWorker<(), actions::plus::PlusSensorResult>>,
     #[cfg(feature = "plus")]
     plus_service_update_worker: Option<QueryWorker<(), actions::plus::PlusServiceUpdateResult>>,
@@ -887,6 +1056,8 @@ struct VeltApp {
     #[cfg(feature = "plus")]
     plus_last_sensor_refresh: Option<std::time::Instant>,
     #[cfg(feature = "plus")]
+    plus_last_pool_refresh: Option<std::time::Instant>,
+    #[cfg(feature = "plus")]
     protection_worker: Option<ProtectionWorker>,
     #[cfg(feature = "plus")]
     plus_last_protection_scan: Option<std::time::Instant>,
@@ -898,6 +1069,7 @@ struct VeltApp {
     clean_in_flight: Arc<AtomicBool>,
     launched_command: Arc<Mutex<Option<String>>>,
     pending_services: Arc<Mutex<Option<()>>>,
+    tab_poll_due: Option<(u64, std::time::Instant)>,
     locker_worker: Option<LockerWorker>,
     icon_tx: Option<mpsc::Sender<String>>,
     icon_ready: IconReadyQueue,
@@ -916,7 +1088,7 @@ struct VeltApp {
     caret_timer_on: bool,
     deferred_start: InitStage,
     start_minimized: bool,
-    pressed_action: Option<(UiAction, Option<(u32, i64)>)>,
+    pressed_action: Option<PressedAction>,
     window_spy_active: bool,
     pending_window_pick: Option<WindowPick>,
     registered_hotkeys: [Option<velt_core::HotkeyConfig>; 4],
@@ -1360,6 +1532,11 @@ impl VeltApp {
             .ok();
             self.plus_audit_worker =
                 QueryWorker::start(actions::plus::run_audit_query, move || {
+                    post_snapshot_ready(raw_hwnd)
+                })
+                .ok();
+            self.plus_driver_digest_worker =
+                QueryWorker::start(actions::plus::read_driver_file_digest, move || {
                     post_snapshot_ready(raw_hwnd)
                 })
                 .ok();

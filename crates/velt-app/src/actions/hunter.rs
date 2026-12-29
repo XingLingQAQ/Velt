@@ -10,6 +10,10 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         UiAction::SetHunterMode(mode) => {
             if let Some(ui) = &mut app.ui {
                 if ui.hunter_mode != *mode {
+                    if let Some(worker) = &app.locker_worker {
+                        worker.cancel();
+                    }
+                    ui.hunter_query_pending = false;
                     ui.trigger_tab_fade();
                 }
                 ui.hunter_mode = *mode;
@@ -48,6 +52,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 ui.hunter_file_input.clear();
                 ui.reset_input_state(FocusedInput::HunterFile);
                 ui.hunter_queried_path = None;
+                ui.hunter_query_pending = false;
                 ui.hunter_selected_summary = None;
                 ui.hunter_lockers.clear();
                 ui.hunter_error = None;
@@ -110,8 +115,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         }
         UiAction::TogglePortGroup(key) => {
             if let Some(ui) = &mut app.ui {
-                ui.toggle_port_group(key);
-                ui.trigger_port_group_expand(key);
+                ui.toggle_port_group_animated(key.clone());
             }
             app.ensure_animating(hwnd);
         }

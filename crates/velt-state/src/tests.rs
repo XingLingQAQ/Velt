@@ -4,6 +4,9 @@ use std::time::Instant;
 
 use velt_core::SystemSummary;
 
+// These tests exercise the runtime (process-wide) locale, not thread-local fixtures.
+static PROCESS_LABEL_LANGUAGE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn telemetry_review_collector_stop_is_bounded_and_signals_immediately() {
     let (command_sender, commands) = mpsc::channel();
@@ -1619,6 +1622,14 @@ fn user_session_aggregation_and_service_filtering_work() {
     let agg = app.aggregate_user_sessions(&sessions);
     assert_eq!(agg.len(), 2);
     assert_eq!((agg[0].process_count, agg[0].memory_bytes), (1, 1000));
+    for query in [r" HoSt\bOb ", "rdp-tcp#1", "#2"] {
+        app.search_query = query.to_owned();
+        let rows = app.aggregate_user_sessions(&sessions);
+        assert_eq!(rows.len(), 1, "{query}");
+        assert_eq!(rows[0].session_id, 2);
+    }
+    app.search_query = "#".to_owned();
+    assert!(app.aggregate_user_sessions(&sessions).is_empty());
 
     let services = vec![
         ServiceInfo {
@@ -1734,7 +1745,29 @@ fn lifecycle_flash_tracks_new_and_exited_processes_for_two_seconds() {
 }
 
 #[test]
+fn group_name_does_not_follow_the_largest_subprocess_role() {
+    let mut main = process(100, "Docker Desktop.exe", 1024, 2.0);
+    main.file_description = "Docker Desktop".into();
+    main.window_title = "Docker Desktop Settings".into();
+    let mut renderer = main.clone();
+    renderer.pid = 101;
+    renderer.private_working_set *= 2;
+    renderer.window_title.clear();
+    renderer.subprocess_role = Some(velt_core::SubprocessRole::Renderer);
+    let state = state(vec![main, renderer]);
+    let groups = state.visible_rows();
+    assert_eq!(groups.len(), 1);
+    let group = &groups[0];
+    assert_eq!(group.pid, 101, "representative identity remains unchanged");
+    assert_eq!(
+        group.display_name(),
+        ("Docker Desktop", Some("Docker Desktop.exe"))
+    );
+}
+
+#[test]
 fn process_row_display_name_and_status_label_prioritize_friendly_names_and_states() {
+    let _lang = PROCESS_LABEL_LANGUAGE.lock().unwrap();
     let mut sample = process(100, "chrome.exe", 1024, 2.0);
     sample.file_description = "Google Chrome".into();
     sample.window_title = "Velt - GitHub".to_owned();
@@ -1766,6 +1799,7 @@ fn process_row_display_name_and_status_label_prioritize_friendly_names_and_state
 
 #[test]
 fn process_row_semantic_labels_refresh_immediately_on_language_switch() {
+    let _lang = PROCESS_LABEL_LANGUAGE.lock().unwrap();
     let prev = velt_core::i18n::current_lang();
     velt_core::i18n::set_current_lang(velt_core::i18n::ResolvedLang::ZhCn);
 
@@ -2598,6 +2632,62 @@ fn port_protocol_state_filters_and_group_by_app_with_search_auto_expand() {
 }
 
 #[test]
+fn port_filter_reuses_buffer_and_matches_exact_ports_and_unicode() {
+    let ports = [
+        (
+            PortProtocol::Tcp,
+            "127.0.0.1",
+            8080,
+            1234,
+            "Éditeur.exe",
+            "LISTENING",
+        ),
+        (PortProtocol::Tcp, "::", 808, 4444, "node.exe", "LISTENING"),
+        (PortProtocol::Udp, "*", 808, 5678, "dns.exe", "BOUND"),
+        (
+            PortProtocol::Udp,
+            "10.0.0.1",
+            53,
+            8765,
+            "DNS Cache",
+            "BOUND",
+        ),
+    ]
+    .map(
+        |(protocol, addr, local_port, pid, name, state)| ListeningPort {
+            protocol,
+            local_addr: addr.to_owned(),
+            local_port,
+            pid,
+            process_name: name.to_owned(),
+            state,
+        },
+    );
+    for (query, expected) in [
+        (":808", &[1, 2][..]),
+        ("808", &[0, 1, 2]),
+        (" ÉDITEUR ", &[0]),
+        ("node.EXE", &[1]),
+        ("4444", &[1]),
+        ("TCPV6", &[1]),
+        ("BOUND", &[2, 3]),
+    ] {
+        assert_eq!(
+            filter_port_indices(&ports, query, PortProtoFilter::All, PortStateFilter::All),
+            expected
+        );
+    }
+    let mut out = Vec::with_capacity(ports.len());
+    let buffer = out.as_ptr();
+    let wildcard = |p: &ListeningPort| is_wildcard_port_address(&p.local_addr);
+    filter_port_indices_into(&ports, ":808", PortStateFilter::Bound, wildcard, &mut out);
+    assert_eq!(out, [2]);
+    filter_port_indices_into(&ports, "1234", PortStateFilter::All, wildcard, &mut out);
+    assert!(out.is_empty());
+    assert_eq!(out.as_ptr(), buffer);
+}
+
+#[test]
 fn npu_history_tracks_sixty_seconds_and_switches_adapters() {
     let mut app = AppState::new();
     for tick in 1..=65_u64 {
@@ -2708,6 +2798,7 @@ fn meter_fix_cold_cpu_and_nic() {
 
 #[test]
 fn english_mode_status_csv_and_anomaly_labels_have_no_cjk() {
+    let _lang = PROCESS_LABEL_LANGUAGE.lock().unwrap();
     struct LangGuard(velt_core::i18n::ResolvedLang);
     impl Drop for LangGuard {
         fn drop(&mut self) {

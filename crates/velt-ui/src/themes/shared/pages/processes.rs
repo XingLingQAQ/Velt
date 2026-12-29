@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 
 use crate::painter::{Rect, TextAlign, UiGlyph};
-use crate::themes::shared::kit::{self, BASE, BASE_MED, BASE_SEMI, Icon, KPI, SMALL, tr};
+use crate::themes::shared::kit::{self, BASE, BASE_SEMI, Icon, KPI, SMALL, TITLE, tr};
 use crate::themes::shared::tokens::RADIUS_XL;
 use crate::{
     ContextTarget, DoubleClickAction, DoubleClickRegion, RClickRegion, UiAction, VeltUi,
@@ -89,13 +89,60 @@ fn sort_label(col: SortColumn) -> &'static str {
     }
 }
 
+fn draw_sort_label(
+    ui: &VeltUi,
+    column: Rect,
+    label: &str,
+    align: TextAlign,
+    y: f32,
+    arrow_angle: Option<f32>,
+) {
+    let t = ui.theme;
+    let (left, right) = (column.x + 12.0, column.x + column.w - 12.0);
+    let y = column.y + y;
+    let suffix = if arrow_angle.is_some() { 16.0 } else { 0.0 };
+    let w = ui
+        .painter
+        .measure_text_width(label, SMALL)
+        .ceil()
+        .min((right - left - suffix).max(0.0));
+    let x = if matches!(align, TextAlign::Right) {
+        right - w - suffix
+    } else {
+        left
+    };
+    let label_r = Rect::new(x, y, w + 1.0, 18.0);
+    let ink = if arrow_angle.is_some() {
+        t.text_1
+    } else {
+        t.text_2
+    };
+    kit::draw_ellipsis(ui, label, label_r, SMALL, TextAlign::Left, &ink);
+    if let Some(angle) = arrow_angle {
+        let cx = (x + w + 10.0).round();
+        let cy = y + 9.0;
+        let (sin, cos) = angle.sin_cos();
+        let turn = |dx: f32, dy: f32| (cx + dx * cos - dy * sin, cy + dx * sin + dy * cos);
+        let (ax, ay) = turn(-4.0, -2.0);
+        let (bx, by) = turn(0.0, 2.0);
+        let (dx, dy) = turn(4.0, -2.0);
+        ui.painter.draw_line(ax, ay, bx, by, 1.55, &ink);
+        ui.painter.draw_line(bx, by, dx, dy, 1.55, &ink);
+    }
+}
+
 pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[ProcessListItem]) {
     let hit_start = ui.hit_regions.len();
     let dbl_start = ui.dbl_regions.len();
     let rclick_start = ui.rclick_regions.len();
     let t = ui.theme;
     let active_metric = sort_metric(state.sort);
+    let now = ui.animation_time();
+    let angle = ui
+        .fluent
+        .sort_chevron_angle(state.sort, state.sort_asc, now, ui.motion_enabled);
     let pro = state.mode == ViewMode::Pro;
+    let show_drawer = ui.drawer_open && state.selected_process.is_some();
 
     // Selected process details for header commands.
     let selected = state.selected_process.and_then(|key| {
@@ -109,8 +156,7 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
         || state.leak_filter_only;
 
     // ── Header command bar ──────────────────────────────────────────────
-    let mut btn_x: f32;
-    let by = area.y + 16.0;
+    let title = tr("进程", "Processes");
     let run_l = tr("运行新任务", "Run new task");
     let end_l = tr("结束任务", "End task");
     let eco_l = tr("效率模式", "Efficiency mode");
@@ -121,9 +167,15 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
     let det_w = kit::button_width(ui, det_l, Some(Icon::Glyph(UiGlyph::Eye)), false);
     let pause_w = 32.0;
     let more_w = 32.0;
-    // Right-aligned cluster.
-    let total_w = run_w + 9.0 + end_w + eco_w + det_w + 9.0 + pause_w + 4.0 + more_w + 8.0;
-    btn_x = (area.x + area.w - 24.0 - total_w).max(area.x + 220.0);
+    let total_w = run_w + end_w + eco_w + det_w + pause_w + more_w + 22.0;
+    let tools_y = kit::page_header(ui, area, title, None, 32.0);
+    let title_w = ui.painter.measure_text_width(title, TITLE);
+    let (by, content_y) = if title_w + 64.0 + total_w > area.w {
+        (tools_y - 8.0, tools_y + 32.0)
+    } else {
+        (area.y + 16.0, tools_y)
+    };
+    let mut btn_x = area.x + area.w - 24.0 - total_w;
     let run_r = Rect::new(btn_x, by, run_w, 32.0);
     btn_x += run_w + 9.0;
     let end_r = Rect::new(btn_x, by, end_w, 32.0);
@@ -136,8 +188,6 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
     btn_x += pause_w + 4.0;
     let more_r = Rect::new(btn_x, by, more_w, 32.0);
     ui.col_menu_anchor = more_r;
-
-    let content_y = kit::page_header(ui, area, tr("进程", "Processes"), None, 32.0);
 
     kit::button(
         ui,
@@ -177,7 +227,7 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
         selected.is_some(),
         eco_action,
     );
-    if pro || kit::hovered(ui, det_r) {
+    if show_drawer {
         ui.painter.fill_rounded_rect(det_r, 4.0, &t.subtle);
     }
     kit::button(
@@ -187,12 +237,8 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
         Some(Icon::Glyph(UiGlyph::Eye)),
         kit::ButtonTone::Subtle,
         false,
-        true,
-        if pro {
-            UiAction::SetMode(ViewMode::Normal)
-        } else {
-            UiAction::SetMode(ViewMode::Pro)
-        },
+        state.selected_process.is_some(),
+        UiAction::ToggleDrawer,
     );
     // Pause/resume live list updates.
     {
@@ -229,43 +275,14 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
 
     // ── Filter tabs + search bar ────────────────────────────────────────
     let bar_y = content_y - 2.0;
-    let count_filter = |f: ProcessFilter| -> u32 {
-        items
-            .iter()
-            .filter(|i| {
-                i.category_header.is_none()
-                    && !i.is_group_child
-                    && match f {
-                        ProcessFilter::All => true,
-                        ProcessFilter::App => i.row.group == velt_core::ProcessGroup::App,
-                        ProcessFilter::Background => {
-                            i.row.group == velt_core::ProcessGroup::Background
-                        }
-                        ProcessFilter::System => {
-                            i.row.category == velt_core::ProcessCategory::Windows
-                                || i.row.group == velt_core::ProcessGroup::System
-                        }
-                        ProcessFilter::HighUsage => {
-                            i.row.cpu_percent >= 3.0 || i.row.memory_bytes >= 512 * 1024 * 1024
-                        }
-                    }
-            })
-            .count() as u32
-    };
-    let all_n = items
-        .iter()
-        .filter(|i| i.category_header.is_none() && !i.is_group_child)
-        .count() as u32;
-    let app_n = count_filter(ProcessFilter::App);
-    let bg_n = count_filter(ProcessFilter::Background);
-    let sys_n = count_filter(ProcessFilter::System);
-    let high_n = count_filter(ProcessFilter::HighUsage);
-    let tabs: [(&str, Option<u32>); 5] = [
-        (tr("全部", "All"), Some(all_n)),
-        (tr("应用", "Apps"), Some(app_n)),
-        (tr("后台", "Background"), Some(bg_n)),
-        ("Windows", Some(sys_n)),
-        (tr("高占用", "High usage"), Some(high_n)),
+    let (ready, counts) = ui.process_filter_counts(state);
+    let [all, apps, background, system, high] = counts.map(|n| ready.then_some(n as u32));
+    let tabs = [
+        (tr("全部", "All"), all),
+        (tr("应用", "Apps"), apps),
+        (tr("后台", "Background"), background),
+        ("Windows", system),
+        (tr("高占用", "High usage"), high),
     ];
     let sel_filter = match state.filter {
         ProcessFilter::All => 0,
@@ -281,27 +298,44 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
         ProcessFilter::System,
         ProcessFilter::HighUsage,
     ];
-    kit::selector_tabs(ui, area.x + 20.0, bar_y, &tabs, sel_filter, |i| {
+    let filter_bar = kit::selector_tabs(ui, area.x + 20.0, bar_y, &tabs, sel_filter, |i| {
         UiAction::SetFilter(filters[i])
     });
-    let search_w = 240.0_f32.min((area.w * 0.34).max(130.0));
-    let search_r = Rect::new(
-        area.x + area.w - 24.0 - search_w,
-        bar_y + 4.0,
-        search_w,
-        32.0,
-    );
-    kit::text_box(
-        ui,
-        search_r,
-        state.search_query.as_str(),
-        tr("按名称或 PID 筛选", "Filter by name or PID"),
-        crate::FocusedInput::Search,
-        UiAction::FocusSearch,
-        Some(UiAction::ClearSearch),
-    );
-
-    let content_top = content_y + 40.0;
+    let mut content_top = content_y + 40.0;
+    // The title search and table filter use the same input. Keep only one
+    // layout so click, focus ring and IME caret always refer to the same box.
+    if ui.search_rect.w == 0.0 {
+        let search_right = area.x + area.w - 24.0;
+        let available = search_right - filter_bar.x - filter_bar.w - 12.0;
+        let inline = available >= 160.0;
+        let search_w = if inline {
+            available.min(240.0)
+        } else {
+            240.0_f32.min(area.w - 48.0)
+        };
+        let search_r = Rect::new(
+            search_right - search_w,
+            if inline {
+                bar_y + 4.0
+            } else {
+                bar_y + filter_bar.h + 4.0
+            },
+            search_w,
+            32.0,
+        );
+        kit::text_box(
+            ui,
+            search_r,
+            state.search_query.as_str(),
+            velt_core::i18n::strings()
+                .ui_nav
+                .search_processes_placeholder,
+            crate::FocusedInput::Search,
+            UiAction::FocusSearch,
+            Some(UiAction::ClearSearch),
+        );
+        content_top = content_top.max(search_r.y + search_r.h + 6.0);
+    }
     let alerts = state.leak_alerts();
     let alert_count = alerts.len();
     let primary_alert = alerts
@@ -379,8 +413,7 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
         (area.y + area.h - 16.0 - content_top - banner_h).max(60.0),
     );
 
-    let show_drawer = ui.drawer_open && state.selected_process.is_some();
-    let side = inner.w >= 960.0;
+    let side = inner.w >= 840.0;
     let drawer_w = 356.0_f32.min((inner.w * 0.42).max(320.0));
     let list_w = if show_drawer && side {
         (inner.w - drawer_w - 12.0).max(260.0)
@@ -397,18 +430,28 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
     kit::card_fill(ui, card_r, RADIUS_XL);
 
     // Column model (respects the shared column-visibility settings).
+    let split = show_drawer && side;
+    let tight = split && list_w < 900.0;
+    let col_w = if tight { 100.0 } else { 112.0 };
+    let extra_w = if pro && list_w >= 980.0 && !tight {
+        72.0 + 104.0
+    } else if !pro && ui.show_col_status && list_w >= 900.0 && !tight {
+        84.0
+    } else {
+        0.0
+    };
     let mut cols: [SortColumn; 6] = [SortColumn::Cpu; 6];
-    let n_cols: usize = if list_w < 560.0 {
+    let n_cols: usize = if !split && list_w < 560.0 {
         cols[0] = active_metric;
         1
     } else {
         cols[0] = SortColumn::Cpu;
         cols[1] = SortColumn::Memory;
         let mut n = 2usize;
-        if list_w >= 820.0 {
+        if (if split { inner.w } else { list_w }) >= 820.0 {
             for (col, show) in [
-                (SortColumn::Gpu, ui.show_col_gpu),
                 (SortColumn::Disk, ui.show_col_disk),
+                (SortColumn::Gpu, ui.show_col_gpu),
                 (SortColumn::Net, ui.show_col_net),
                 (SortColumn::Threads, ui.show_col_threads),
             ] {
@@ -422,17 +465,16 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
             cols[n] = active_metric;
             n += 1;
         }
+        if split {
+            kit::fit_inspector_columns(
+                &mut cols,
+                &mut n,
+                active_metric,
+                list_w - extra_w - 12.0,
+                col_w,
+            );
+        }
         n
-    };
-    let tight = show_drawer && side && list_w < 900.0;
-    let col_w = if tight { 100.0 } else { 112.0 };
-    let show_status_col = !pro && ui.show_col_status;
-    let extra_w = if pro && list_w >= 980.0 && !tight {
-        72.0 + 104.0
-    } else if show_status_col && list_w >= 900.0 && !tight {
-        84.0
-    } else {
-        0.0
     };
     let metrics_right = card_r.x + card_r.w;
     let metrics_x = metrics_right - n_cols as f32 * col_w;
@@ -451,19 +493,16 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
         1.0,
         &t.border,
     );
-    ui.painter.draw_text(
+    let name_head = Rect::new(head_r.x, head_r.y, name_w + 8.0, HEADER_H);
+    draw_sort_label(
+        ui,
+        name_head,
         tr("名称", "Name"),
-        Rect::new(
-            head_r.x + 16.0,
-            head_r.y + HEADER_H - 26.0,
-            name_w - 16.0,
-            18.0,
-        ),
-        SMALL,
         TextAlign::Left,
-        &t.text_2,
+        34.0,
+        (state.sort == SortColumn::Name).then_some(angle),
     );
-
+    ui.push_hit(name_head, UiAction::SortBy(SortColumn::Name));
     let latest = state.latest.as_ref().map(|s| &s.summary);
     let total_mem = latest
         .map(|s| s.memory_total_bytes.max(1) as f32)
@@ -472,25 +511,13 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
     for (c, &col) in cols.iter().enumerate().take(n_cols) {
         let cx = metrics_x + c as f32 * col_w;
         let cr = Rect::new(cx, head_r.y, col_w, HEADER_H);
-        let on = col == active_metric;
+        let on = col == state.sort;
         let hov = kit::hovered(ui, cr);
         if on || hov {
             ui.painter.fill_rect(cr, &t.subtle);
         }
         ui.painter
             .draw_line(cr.x, cr.y + 1.0, cr.x, cr.y + cr.h - 1.0, 1.0, &t.border);
-        if on {
-            kit::draw_icon(
-                ui,
-                if state.sort_asc {
-                    Icon::ChevronUp
-                } else {
-                    Icon::ChevronDown
-                },
-                Rect::new((cr.x + cr.w * 0.5 - 6.0).round(), cr.y + 3.0, 12.0, 12.0),
-                t.text_2,
-            );
-        }
         // Big total value.
         fmt_buf.clear();
         let total_s: &str = match col {
@@ -533,19 +560,28 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
             }
             _ => "—",
         };
+        let total_w = cr.w - 16.0;
+        let total_style = if ui.painter.measure_text_width(total_s, KPI) <= total_w {
+            KPI
+        } else if ui.painter.measure_text_width(total_s, BASE_SEMI) <= total_w {
+            BASE_SEMI
+        } else {
+            SMALL
+        };
         ui.painter.draw_text(
             total_s,
-            Rect::new(cr.x + 4.0, cr.y + 16.0, cr.w - 16.0, 22.0),
-            KPI,
+            Rect::new(cr.x + 4.0, cr.y + 16.0, total_w, 22.0),
+            total_style,
             TextAlign::Right,
             &t.text_1,
         );
-        ui.painter.draw_text(
+        draw_sort_label(
+            ui,
+            cr,
             sort_label(col),
-            Rect::new(cr.x + 4.0, cr.y + 37.0, cr.w - 16.0, 16.0),
-            SMALL,
             TextAlign::Right,
-            &t.text_2,
+            37.0,
+            on.then_some(angle),
         );
         ui.push_hit(cr, UiAction::SortBy(col));
     }
@@ -553,34 +589,32 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
         if pro {
             let pid_r = Rect::new(extra_x, head_r.y, 72.0, HEADER_H);
             let user_r = Rect::new(extra_x + 72.0, head_r.y, 104.0, HEADER_H);
-            ui.painter.draw_text(
+            draw_sort_label(
+                ui,
+                pid_r,
                 "PID",
-                Rect::new(pid_r.x, pid_r.y + HEADER_H - 26.0, pid_r.w - 8.0, 18.0),
-                SMALL,
                 TextAlign::Right,
-                &t.text_2,
+                34.0,
+                (state.sort == SortColumn::Pid).then_some(angle),
             );
-            ui.painter.draw_text(
+            draw_sort_label(
+                ui,
+                user_r,
                 tr("用户", "User"),
-                Rect::new(
-                    user_r.x + 8.0,
-                    user_r.y + HEADER_H - 26.0,
-                    user_r.w - 12.0,
-                    18.0,
-                ),
-                SMALL,
                 TextAlign::Left,
-                &t.text_2,
+                34.0,
+                (state.sort == SortColumn::User).then_some(angle),
             );
             ui.push_hit(pid_r, UiAction::SortBy(SortColumn::Pid));
             ui.push_hit(user_r, UiAction::SortBy(SortColumn::User));
         } else {
-            ui.painter.draw_text(
+            draw_sort_label(
+                ui,
+                Rect::new(extra_x, head_r.y, extra_w, HEADER_H),
                 tr("状态", "Status"),
-                Rect::new(extra_x, head_r.y + HEADER_H - 26.0, extra_w - 8.0, 18.0),
-                SMALL,
                 TextAlign::Left,
-                &t.text_2,
+                34.0,
+                (state.sort == SortColumn::Status).then_some(angle),
             );
             ui.push_hit(
                 Rect::new(extra_x, head_r.y, extra_w, HEADER_H),
@@ -621,38 +655,60 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
             row_h
         };
     }
-    let scroll = kit::begin_scroll(ui, viewport, total_h);
+    let branch = ui.process_disclosure_layout(items, row_h, state);
+    let disclosure = branch.and(ui.proc_expand_anim.take());
+    let extent = disclosure.as_ref().map_or(0.0, |d| d.layout_extent(branch));
+    let scroll = kit::begin_scroll(ui, viewport, total_h + extent);
+    ui.start_process_table_frame(viewport, scroll, branch.is_some());
+    let row_hit_start = ui.hit_regions.len();
+    let row_dbl_start = ui.dbl_regions.len();
+    let row_rclick_start = ui.rclick_regions.len();
     let _clip = ui.painter.push_clip(viewport);
 
     let selected_key = state.selected_process;
     let mut y = viewport.y - scroll;
-    for it in items {
+    let mut branch_frame = crate::table_disclosure::BranchFrame::new(branch, viewport);
+    let row_iter = crate::table_disclosure::process_paint_rows(items, disclosure.as_ref(), branch);
+    for (index, it) in row_iter.enumerate() {
         let h = if it.category_header.is_some() {
             GROUP_H
         } else {
             row_h
         };
-        if y + h < viewport.y - 1.0 {
-            y += h;
+        let frame = branch_frame.row(index, y, h);
+        y += h;
+        let ry = ui.process_motion.row(it, frame.y, h).round();
+        if ry + h < viewport.y - 1.0 {
             continue;
         }
-        if y > viewport.y + viewport.h + 1.0 {
+        if frame.y > viewport.y + viewport.h + 1.0 {
+            if frame.suppress_hits {
+                continue;
+            }
             break;
         }
-        let ry = y.round();
+        if frame.opacity <= 0.0 || frame.crop.is_some_and(|r| r.h <= 0.0) {
+            continue;
+        }
+        let _row_clip = frame.crop.map(|r| ui.painter.push_clip(r));
+        let _opacity = frame.opacity_layer(&ui.painter);
+        let checkpoint = frame.checkpoint(ui);
+        if (ry - frame.y.round()).abs() >= 1.0 {
+            // A moving row is a card surface, not glyphs sliding over other glyphs.
+            let mut bg = kit::mix(t.surface, t.card, t.card.a);
+            bg.a = 1.0;
+            ui.painter
+                .fill_rect(Rect::new(card_r.x + 1.0, ry, card_r.w - 2.0, h), &bg);
+        }
         if let Some(header) = it.category_header {
             let rr = Rect::new(card_r.x, ry, card_r.w, GROUP_H);
             if kit::hovered(ui, rr) {
                 ui.painter.fill_rect(rr, &t.subtle);
             }
-            kit::draw_icon(
-                ui,
-                if header.collapsed {
-                    Icon::ChevronRight
-                } else {
-                    Icon::ChevronDown
-                },
+            crate::components::widgets::draw_chevron_t(
+                &ui.painter,
                 Rect::new(rr.x + 14.0, rr.y + 12.0, 14.0, 14.0),
+                frame.chevron.unwrap_or(f32::from(!header.collapsed)),
                 t.text_2,
             );
             let mut b = kit::StackFmt::<48>::new();
@@ -665,7 +721,6 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
                 &t.text_1,
             );
             ui.push_hit(rr, UiAction::ToggleCategory(header.category));
-            y += h;
             continue;
         }
         let row = &it.row;
@@ -696,14 +751,10 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
                     &t.subtle,
                 );
             }
-            kit::draw_icon(
-                ui,
-                if it.is_expanded {
-                    Icon::ChevronDown
-                } else {
-                    Icon::ChevronRight
-                },
+            crate::components::widgets::draw_chevron_t(
+                &ui.painter,
                 Rect::new(chev_r.x + 6.0, rr.y + (row_h - 14.0) * 0.5, 14.0, 14.0),
+                frame.chevron.unwrap_or(f32::from(it.is_expanded)),
                 if chov { t.text_1 } else { t.text_2 },
             );
             ui.push_hit(chev_r, UiAction::ToggleExpandPid(row.pid));
@@ -741,7 +792,9 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
         .max(24.0);
         #[cfg(not(feature = "plus"))]
         let name_avail = (extra_x - nx - 4.0).max(40.0);
-        let display_name = if pro {
+        let display_name = if it.has_children && !pro {
+            row.group_display_name()
+        } else if pro {
             row.name.as_str()
         } else if let Some(role) = row.subprocess_role {
             role.label()
@@ -844,6 +897,11 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
             let cr = Rect::new(cx, rr.y, col_w, row_h);
             let v = metric_value(row, col);
             let load = heat_load(col, v, total_mem);
+            let load = if let Some(metric) = crate::process_motion::metric_index(col) {
+                ui.process_motion.heat(it, metric, load)
+            } else {
+                load
+            };
             if load > 0.002 {
                 ui.painter
                     .fill_rect(cr, &kit::alpha(t.accent, 0.04 + load * 0.34));
@@ -903,9 +961,13 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
         if it.has_children {
             ui.push_hit(chev_r, UiAction::ToggleExpandPid(row.pid));
         }
-        y += h;
+        if let Some(checkpoint) = checkpoint {
+            ui.discard_table_hits(checkpoint);
+        }
     }
 
+    ui.proc_expand_anim = disclosure;
+    ui.process_motion.end();
     if items.is_empty() {
         ui.painter.draw_text(
             tr("没有匹配的进程", "No matching processes"),
@@ -930,6 +992,7 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
         }
     }
     drop(_clip);
+    ui.clip_regions_since(row_hit_start, row_dbl_start, row_rclick_start, viewport);
 
     // ── Details inspector (reuses the shared process drawer) ────────────
     if show_drawer {
@@ -986,6 +1049,4 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
     }
     ui.clip_regions_since(hit_start, dbl_start, rclick_start, area);
     ui.fmt_buf = fmt_buf;
-    let _ = BASE_MED;
-    let _ = Icon::Check;
 }

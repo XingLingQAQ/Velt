@@ -33,7 +33,20 @@ impl VeltUi {
         height: u32,
         state: &AppState,
     ) -> windows_core::Result<()> {
-        self.resize(width, height, 96);
+        self.paint_offscreen_at_dpi(target, width, height, 96, state)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn paint_offscreen_at_dpi(
+        &mut self,
+        target: windows::Win32::Graphics::Direct2D::ID2D1RenderTarget,
+        width: u32,
+        height: u32,
+        dpi: u32,
+        state: &AppState,
+    ) -> windows_core::Result<()> {
+        self.set_dpi(dpi);
+        self.resize(width, height, dpi);
         self.release_inactive_tab_data();
         let t = self.theme;
         let clear = if self.uses_left_nav() {
@@ -47,19 +60,27 @@ impl VeltUi {
     }
 
     pub(crate) fn paint_body(&mut self, state: &AppState) {
+        self.toast_rect = None;
+        self.service_progress_visible.set(false);
         #[cfg(feature = "theme-fluent")]
         if self.is_fluent() {
             self.paint_fluent_body(state);
+            self.sync_toast_hover();
+            self.paint_title_tooltip();
             return;
         }
         #[cfg(feature = "theme-neutral")]
         if self.is_neutral() {
             self.paint_neutral_body(state);
+            self.sync_toast_hover();
+            self.paint_title_tooltip();
             return;
         }
         self.paint_paper_body(state);
+        self.sync_toast_hover();
         #[cfg(feature = "theme-switcher")]
         self.paint_theme_switch();
+        self.paint_title_tooltip();
     }
 
     pub(crate) fn paint_paper_body(&mut self, state: &AppState) {
@@ -163,7 +184,7 @@ impl VeltUi {
             && self.col_menu_open
             && self.col_menu_anchor.w > 0.0
         {
-            self.draw_col_menu(state.tree_view);
+            self.draw_col_menu(state);
         }
 
         if self.modal_progress > 0.01 {
@@ -194,40 +215,7 @@ impl VeltUi {
             self.draw_context_menu();
         }
 
-        if !self.any_overlay_open()
-            && let Some(toast) = &self.status_toast
-        {
-            let alpha = self.toast_alpha.clamp(0.0, 1.0);
-            if alpha > 0.02 {
-                let details = self.toast_target.is_none();
-                let tw = (self.painter.measure_text_width(toast, FontStyle::Small)
-                    + if details { 104. } else { 24. })
-                .clamp(264., (self.width - 36.).clamp(264., 560.));
-                let th = 34.0;
-                let tr = Rect::new(self.width - tw - 18.0, self.height - th - 16.0, tw, th);
-                let mut bg = t.ink;
-                bg.a *= alpha;
-                let mut fg = t.ink_inv;
-                fg.a *= alpha;
-                self.painter.fill_rounded_rect(tr, 8.0, &bg);
-                let text_rect =
-                    Rect::new(tr.x + 12., tr.y, tw - if details { 96. } else { 24. }, tr.h);
-                self.painter
-                    .draw_text(toast, text_rect, FontStyle::Small, TextAlign::Left, &fg);
-                if let Some((key, _)) = self.toast_target {
-                    self.push_hit(tr, UiAction::RevealAnomaly(key));
-                } else {
-                    self.painter.draw_text(
-                        velt_core::i18n::strings().ui_nav.details_f8,
-                        Rect::new(tr.x + tw - 78., tr.y, 66., tr.h),
-                        FontStyle::Small,
-                        TextAlign::Right,
-                        &fg,
-                    );
-                    self.push_hit(tr, UiAction::ToggleMessageDetails);
-                }
-            }
-        }
+        crate::toast::draw(self);
 
         if self.overlay.details.is_some() {
             self.draw_message_details();

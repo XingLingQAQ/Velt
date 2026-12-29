@@ -1,0 +1,12 @@
+{
+  "name": "velt-promo",
+  "private": true,
+  "scripts": {
+    "icons": "node footage.cjs",
+    "preview": "node film.cjs preview",
+    "render": "node film.cjs render"
+  },
+  "dependencies": {
+    "@napi-rs/canvas": "0.1.100"
+  }
+}

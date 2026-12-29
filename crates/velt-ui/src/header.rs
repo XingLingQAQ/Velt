@@ -272,6 +272,44 @@ impl VeltUi {
 
     #[inline(never)]
     pub(crate) fn draw_scrollbar(&mut self) {
+        if self.active_tab == ActiveTab::MemoryCleaner {
+            self.list_scroll.thumb = self.list_scroll.gutter_thumb();
+            let target = self.list_scroll.thumb;
+            if target.w == 0.0 {
+                self.memory_scroll_width = None;
+                return;
+            }
+
+            let hovered = self.list_scroll.dragging
+                || (!self.any_overlay_open()
+                    && target.contains(self.hover_pos.0, self.hover_pos.1));
+            let wanted = if hovered { 8.0 } else { 3.0 };
+            let width = if self.motion_enabled && !self.theme.high_contrast {
+                let now = self.last_tick.unwrap_or_else(Instant::now);
+                let ease = motion::Ease::for_style(self.theme.style());
+                let duration = std::time::Duration::from_millis(120);
+                let width = self
+                    .memory_scroll_width
+                    .get_or_insert_with(|| motion::Tween::new(3.0, 3.0, now, duration, ease));
+                width.retarget(wanted, now, duration, ease);
+                width.value(now)
+            } else {
+                self.memory_scroll_width = None;
+                wanted
+            };
+            let rect = Rect::new(
+                target.x + (target.w - width) * 0.5,
+                target.y,
+                width,
+                target.h,
+            );
+            let mut color = self.theme.text_3;
+            if !self.theme.high_contrast {
+                color.a *= 0.44 + (width - 3.0) * 0.075;
+            }
+            self.painter.fill_rounded_rect(rect, width * 0.5, &color);
+            return;
+        }
         self.list_scroll
             .draw_scrollbar(&self.painter, self.theme, self.hover_pos);
     }
@@ -401,7 +439,7 @@ impl VeltUi {
         };
 
         // 3. Horizontal Primary Tab Strip with animated Glider pill.
-        // Reserve room for the inline search + Ctrl+K editor on windows >= 600px.
+        // Reserve room for search / commands on windows >= 600px.
         #[allow(unused_mut)]
         let mut primary_tabs: [(ActiveTab, SidebarIcon, &str); 8] = [
             (
@@ -817,6 +855,18 @@ impl VeltUi {
         }
 
         let search_avail = (gap_right - gap_left).max(0.0);
+        if self.active_tab == ActiveTab::Users {
+            self.search_rect = Rect::default();
+            self.search_text_rect = Rect::default();
+            let command_w = self.palette_shortcut_width();
+            if search_avail >= command_w {
+                let command = Rect::new(gap_right - command_w, ctrl_y + 2.0, command_w, 24.0);
+                self.draw_palette_shortcut(command);
+                #[cfg(test)]
+                self.header_control_rects.push(command);
+            }
+            return;
+        }
         if search_avail >= 96.0 {
             let search_focused = self.is_input_focused(FocusedInput::Search);
             let max_w = if search_focused { 260.0 } else { 220.0 };
@@ -843,13 +893,7 @@ impl VeltUi {
             );
 
             let has_query = !state.search_query.is_empty();
-            let palette_label = "Ctrl+K";
-            let pal_w = (self
-                .painter
-                .measure_text_width(palette_label, FontStyle::SmallMono)
-                .ceil()
-                + 10.)
-                .max(46.);
+            let pal_w = self.palette_shortcut_width();
             let show_palette = search_r.w >= 116.;
             let pal_btn_r = Rect::new(
                 search_r.x + search_r.w - 6. - if show_palette { pal_w } else { 0. },
@@ -858,24 +902,7 @@ impl VeltUi {
                 18.,
             );
             if show_palette {
-                let pal_hov = !self.any_overlay_open()
-                    && !self.col_menu_open
-                    && pal_btn_r.contains(self.hover_pos.0, self.hover_pos.1);
-                self.painter.fill_rounded_rect(
-                    pal_btn_r,
-                    5.0,
-                    &if pal_hov { t.hover } else { t.subtle },
-                );
-                self.painter
-                    .stroke_rounded_rect(pal_btn_r, 5.0, 1.0, &t.border);
-                self.painter.draw_text(
-                    palette_label,
-                    pal_btn_r,
-                    FontStyle::SmallMono,
-                    TextAlign::Center,
-                    &if pal_hov { t.text_1 } else { t.text_3 },
-                );
-                self.push_hit(pal_btn_r, UiAction::OpenPalette);
+                self.draw_palette_shortcut(pal_btn_r);
             }
             let text_right_pad =
                 search_r.x + search_r.w - pal_btn_r.x + if has_query { 24. } else { 6. };
@@ -959,6 +986,33 @@ impl VeltUi {
             self.search_rect = Rect::default();
             self.search_text_rect = Rect::default();
         }
+    }
+
+    fn palette_shortcut_width(&self) -> f32 {
+        (self
+            .painter
+            .measure_text_width("Ctrl+K", FontStyle::SmallMono)
+            .ceil()
+            + 10.0)
+            .max(46.0)
+    }
+
+    fn draw_palette_shortcut(&mut self, r: Rect) {
+        let t = self.theme;
+        let hovered = !self.any_overlay_open()
+            && !self.col_menu_open
+            && r.contains(self.hover_pos.0, self.hover_pos.1);
+        self.painter
+            .fill_rounded_rect(r, 5.0, &if hovered { t.hover } else { t.subtle });
+        self.painter.stroke_rounded_rect(r, 5.0, 1.0, &t.border);
+        self.painter.draw_text(
+            "Ctrl+K",
+            r,
+            FontStyle::SmallMono,
+            TextAlign::Center,
+            &if hovered { t.text_1 } else { t.text_3 },
+        );
+        self.push_hit(r, UiAction::OpenPalette);
     }
 
     #[inline(never)]
