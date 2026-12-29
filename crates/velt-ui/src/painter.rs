@@ -431,6 +431,8 @@ pub struct Painter {
     clip_depth: Rc<Cell<u32>>,
     opacity_depth: Rc<Cell<u32>>,
     measure_only: Cell<bool>,
+    end_draw_retry_used: Cell<bool>,
+    needs_retry_paint: Cell<bool>,
     opacity_layer: RefCell<Option<ID2D1Layer>>,
     backend: RenderBackend,
     render_pref: RenderPreference,
@@ -822,6 +824,8 @@ impl Painter {
                 clip_depth: Rc::new(Cell::new(0)),
                 opacity_depth: Rc::new(Cell::new(0)),
                 measure_only: Cell::new(false),
+                end_draw_retry_used: Cell::new(false),
+                needs_retry_paint: Cell::new(false),
                 opacity_layer: RefCell::new(None),
                 backend: RenderBackend::Hardware,
                 render_pref: RenderPreference::Auto,
@@ -1170,6 +1174,10 @@ impl Painter {
         Ok(())
     }
 
+    pub fn take_retry_paint(&self) -> bool {
+        self.needs_retry_paint.replace(false)
+    }
+
     pub fn end(&mut self) {
         debug_assert_eq!(
             self.opacity_depth.get(),
@@ -1186,6 +1194,12 @@ impl Painter {
             let res = unsafe { target.EndDraw(None, None) };
             if res.is_err() {
                 self.discard_resources();
+                if !self.end_draw_retry_used.replace(true) {
+                    self.needs_retry_paint.set(true);
+                }
+            } else {
+                self.end_draw_retry_used.set(false);
+                self.needs_retry_paint.set(false);
             }
         }
     }

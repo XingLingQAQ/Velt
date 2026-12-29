@@ -9,8 +9,9 @@ use std::time::Instant;
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
+    DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_CLOAKED, DWMWA_COLOR_NONE,
+    DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+    DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateRoundRectRgn, DeleteObject, EndPaint, GetMonitorInfoW,
@@ -24,8 +25,8 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, TreeScope_Descendants, UIA_ButtonControlTypeId,
-    UIA_ControlTypePropertyId, UIA_ListItemControlTypeId,
+    CUIAutomation, HWINEVENTHOOK, IUIAutomation, SetWinEventHook, TreeScope_Descendants,
+    UIA_ButtonControlTypeId, UIA_ControlTypePropertyId, UIA_ListItemControlTypeId, UnhookWinEvent,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -36,16 +37,17 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, EnumWindows, FindWindowExW, FindWindowW, GWL_EXSTYLE, GWLP_USERDATA,
-    GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow, GetShellWindow,
-    GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, IDC_ARROW, IsIconic, IsWindowVisible,
-    LWA_ALPHA, LoadCursorW, SIZE_MINIMIZED, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetLayeredWindowAttributes,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CREATE,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE, WNDCLASSEXW,
-    WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    DestroyWindow, EVENT_SYSTEM_CAPTUREEND, EVENT_SYSTEM_CAPTURESTART, EVENT_SYSTEM_FOREGROUND,
+    EnumWindows, FindWindowExW, FindWindowW, GW_HWNDPREV, GWL_EXSTYLE, GWLP_USERDATA,
+    GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow, GetShellWindow, GetWindow,
+    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HWND_TOPMOST, IDC_ARROW, IsIconic,
+    IsWindow, IsWindowVisible, LWA_ALPHA, LoadCursorW, SIZE_MINIMIZED, SW_HIDE, SW_SHOWNOACTIVATE,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CREATE, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE, WNDCLASSEXW, WS_CLIPCHILDREN,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows_core::{BOOL, PCWSTR, w};
 
@@ -57,6 +59,9 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 
 pub trait PillHandler: 'static {
     fn on_pill_paint(&mut self, hwnd: HWND);
+    fn take_pill_retry_paint(&mut self) -> bool {
+        false
+    }
     fn on_pill_size(&mut self, _hwnd: HWND, _width: u32, _height: u32) {}
     fn on_pill_dpi_changed(&mut self, hwnd: HWND, dpi: u32);
     fn on_pill_double_click(&mut self);
@@ -506,7 +511,7 @@ fn sorted_taskbar_windows() -> Vec<HWND> {
     entries.into_iter().map(|e| e.hwnd).collect()
 }
 
-fn taskbar_window_for_monitor(monitor: u8) -> Option<HWND> {
+pub fn taskbar_window_for_monitor(monitor: u8) -> Option<HWND> {
     let windows = sorted_taskbar_windows();
     windows
         .get(monitor as usize)
@@ -1414,6 +1419,320 @@ pub fn compute_taskbar_dock_rect(
     }
 }
 
+const ZORDER_WALK_LIMIT: usize = 512;
+const TASKBAR_TOPMOST_MIN_INTERVAL_MS: u64 = 16;
+
+fn is_window_topmost(hwnd: HWND) -> bool {
+    // SAFETY: Read-only extended style query on a valid/candidate HWND.
+    let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+    (ex & WS_EX_TOPMOST.0 as isize) != 0
+}
+
+/// Returns true when `target` appears above `reference` in the Z-order chain.
+pub fn is_window_above(target: HWND, reference: HWND) -> bool {
+    if target.is_invalid() || reference.is_invalid() || target == reference {
+        return false;
+    }
+    let mut cur = reference;
+    for _ in 0..ZORDER_WALK_LIMIT {
+        // SAFETY: Traverses the sibling Z-order chain with a strict step limit.
+        let Ok(prev) = (unsafe { GetWindow(cur, GW_HWNDPREV) }) else {
+            return false;
+        };
+        if prev.is_invalid() || prev == cur {
+            return false;
+        }
+        if prev == target {
+            return true;
+        }
+        cur = prev;
+    }
+    false
+}
+
+/// Places `taskbar_hwnd` immediately above `tray_hwnd` when it falls behind.
+/// Returns `true` when `SetWindowPos` was invoked to restore Z-order.
+pub fn ensure_above_taskbar(taskbar_hwnd: HWND, tray_hwnd: HWND) -> bool {
+    // SAFETY: Queries visibility/style and repositions only the app-owned taskbar readout window.
+    unsafe {
+        if taskbar_hwnd.is_invalid() || tray_hwnd.is_invalid() {
+            return false;
+        }
+        if !IsWindowVisible(taskbar_hwnd).as_bool()
+            || !IsWindow(Some(tray_hwnd)).as_bool()
+            || !IsWindowVisible(tray_hwnd).as_bool()
+        {
+            return false;
+        }
+        // If a fullscreen window has pushed the taskbar out of the topmost band,
+        // never lift the readout above that fullscreen window.
+        if !is_window_topmost(tray_hwnd) {
+            return false;
+        }
+        if is_window_above(taskbar_hwnd, tray_hwnd) {
+            return false;
+        }
+        let prev = GetWindow(tray_hwnd, GW_HWNDPREV).ok();
+        let inserted_relative = match prev {
+            Some(above)
+                if !above.is_invalid() && above != taskbar_hwnd && is_window_topmost(above) =>
+            {
+                let _ = SetWindowPos(
+                    taskbar_hwnd,
+                    Some(above),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+                true
+            }
+            _ => false,
+        };
+        if !inserted_relative || !is_window_above(taskbar_hwnd, tray_hwnd) {
+            let _ = SetWindowPos(
+                taskbar_hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+        true
+    }
+}
+
+thread_local! {
+    static TASKBAR_TOPMOST_HWND: Cell<isize> = const { Cell::new(0) };
+    static TASKBAR_TOPMOST_TRAY: Cell<isize> = const { Cell::new(0) };
+    static TASKBAR_TOPMOST_MONITOR: Cell<u8> = const { Cell::new(0) };
+    static TASKBAR_TOPMOST_TRAY_PID: Cell<u32> = const { Cell::new(0) };
+    static TASKBAR_TOPMOST_FG_HOOK: Cell<isize> = const { Cell::new(0) };
+    static TASKBAR_TOPMOST_CAPTURE_HOOK: Cell<isize> = const { Cell::new(0) };
+    static TASKBAR_TOPMOST_REENTRANT: Cell<bool> = const { Cell::new(false) };
+    static TASKBAR_TOPMOST_LAST_ADJUST: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+struct ReentrancyGuard;
+impl Drop for ReentrancyGuard {
+    fn drop(&mut self) {
+        TASKBAR_TOPMOST_REENTRANT.with(|flag| flag.set(false));
+    }
+}
+
+unsafe extern "system" fn taskbar_topmost_win_event_proc(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    _hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _id_event_thread: u32,
+    _event_time: u32,
+) {
+    if TASKBAR_TOPMOST_REENTRANT.with(|flag| flag.replace(true)) {
+        return;
+    }
+    let _guard = ReentrancyGuard;
+    let taskbar_raw = TASKBAR_TOPMOST_HWND.with(Cell::get);
+    if taskbar_raw == 0 {
+        return;
+    }
+    let taskbar_hwnd = HWND(taskbar_raw as *mut c_void);
+    // SAFETY: Visibility/validity queries only inspect live handles on the UI thread.
+    unsafe {
+        if !IsWindow(Some(taskbar_hwnd)).as_bool() || !IsWindowVisible(taskbar_hwnd).as_bool() {
+            return;
+        }
+    }
+    let now = Instant::now();
+    if TASKBAR_TOPMOST_LAST_ADJUST
+        .with(Cell::get)
+        .is_some_and(|at| {
+            now.saturating_duration_since(at).as_millis() < TASKBAR_TOPMOST_MIN_INTERVAL_MS as u128
+        })
+    {
+        return;
+    }
+    let mut tray_raw = TASKBAR_TOPMOST_TRAY.with(Cell::get);
+    let mut tray_hwnd = HWND(tray_raw as *mut c_void);
+    // SAFETY: Checks whether the cached taskbar window handle is still valid.
+    let tray_valid = tray_raw != 0 && unsafe { IsWindow(Some(tray_hwnd)).as_bool() };
+    if !tray_valid {
+        let monitor = TASKBAR_TOPMOST_MONITOR.with(Cell::get);
+        if let Some(resolved) = taskbar_window_for_monitor(monitor) {
+            tray_hwnd = resolved;
+            tray_raw = resolved.0 as isize;
+            TASKBAR_TOPMOST_TRAY.with(|cell| cell.set(tray_raw));
+        } else {
+            return;
+        }
+    }
+    if ensure_above_taskbar(taskbar_hwnd, tray_hwnd) {
+        TASKBAR_TOPMOST_LAST_ADJUST.with(|cell| cell.set(Some(now)));
+    }
+}
+
+fn unhook_cell(cell: &'static std::thread::LocalKey<Cell<isize>>) {
+    let raw = cell.with(|c| c.replace(0));
+    if raw != 0 {
+        // SAFETY: raw was returned by SetWinEventHook on this UI thread and not yet unhooked.
+        unsafe {
+            let _ = UnhookWinEvent(HWINEVENTHOOK(raw as *mut c_void));
+        }
+    }
+}
+
+fn window_process_id(hwnd: HWND) -> u32 {
+    let mut pid = 0u32;
+    // SAFETY: Read-only thread/process ID query for a valid HWND.
+    unsafe {
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    pid
+}
+
+/// Keeps the taskbar readout stacked directly above its target taskbar window
+/// using out-of-context WinEvent hooks without mutating cross-process ownership.
+#[derive(Default)]
+pub struct TaskbarTopmostGuard {
+    active: bool,
+}
+
+impl TaskbarTopmostGuard {
+    pub const fn new() -> Self {
+        Self { active: false }
+    }
+
+    pub fn sync(&mut self, taskbar_hwnd: Option<HWND>, monitor: u8, force_refresh_tray: bool) {
+        let Some(taskbar_hwnd) = taskbar_hwnd.filter(|h| !h.is_invalid()) else {
+            self.clear();
+            return;
+        };
+        // SAFETY: Validity check on the app-owned taskbar readout handle.
+        if !unsafe { IsWindow(Some(taskbar_hwnd)).as_bool() } {
+            self.clear();
+            return;
+        }
+        self.active = true;
+        TASKBAR_TOPMOST_HWND.with(|c| c.set(taskbar_hwnd.0 as isize));
+        let prev_monitor = TASKBAR_TOPMOST_MONITOR.with(|c| c.replace(monitor));
+        let cached_tray_raw = TASKBAR_TOPMOST_TRAY.with(Cell::get);
+        let tray_valid = cached_tray_raw != 0
+            // SAFETY: Validity check on the cached taskbar handle.
+            && unsafe { IsWindow(Some(HWND(cached_tray_raw as *mut c_void))).as_bool() };
+        let tray_hwnd = if force_refresh_tray || prev_monitor != monitor || !tray_valid {
+            let resolved = taskbar_window_for_monitor(monitor);
+            TASKBAR_TOPMOST_TRAY.with(|c| c.set(resolved.map_or(0, |h| h.0 as isize)));
+            resolved
+        } else {
+            Some(HWND(cached_tray_raw as *mut c_void))
+        };
+
+        if TASKBAR_TOPMOST_FG_HOOK.with(Cell::get) == 0 {
+            // SAFETY: Installs an out-of-context UI-thread WinEvent hook skipping our own process.
+            let hook = unsafe {
+                SetWinEventHook(
+                    EVENT_SYSTEM_FOREGROUND,
+                    EVENT_SYSTEM_FOREGROUND,
+                    None,
+                    Some(taskbar_topmost_win_event_proc),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                )
+            };
+            if !hook.is_invalid() {
+                TASKBAR_TOPMOST_FG_HOOK.with(|c| c.set(hook.0 as isize));
+            }
+        }
+
+        let tray_pid = tray_hwnd.map_or(0, window_process_id);
+        let prev_pid = TASKBAR_TOPMOST_TRAY_PID.with(Cell::get);
+        if tray_pid == 0 {
+            unhook_cell(&TASKBAR_TOPMOST_CAPTURE_HOOK);
+            TASKBAR_TOPMOST_TRAY_PID.with(|c| c.set(0));
+        } else if tray_pid != prev_pid || TASKBAR_TOPMOST_CAPTURE_HOOK.with(Cell::get) == 0 {
+            unhook_cell(&TASKBAR_TOPMOST_CAPTURE_HOOK);
+            // SAFETY: Hooks capture start/end only for explorer.exe hosting the target taskbar.
+            let hook = unsafe {
+                SetWinEventHook(
+                    EVENT_SYSTEM_CAPTURESTART,
+                    EVENT_SYSTEM_CAPTUREEND,
+                    None,
+                    Some(taskbar_topmost_win_event_proc),
+                    tray_pid,
+                    0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                )
+            };
+            if !hook.is_invalid() {
+                TASKBAR_TOPMOST_CAPTURE_HOOK.with(|c| c.set(hook.0 as isize));
+                TASKBAR_TOPMOST_TRAY_PID.with(|c| c.set(tray_pid));
+            } else {
+                TASKBAR_TOPMOST_TRAY_PID.with(|c| c.set(0));
+            }
+        }
+    }
+
+    pub fn cached_tray_hwnd(&self) -> Option<HWND> {
+        if !self.active {
+            return None;
+        }
+        let raw = TASKBAR_TOPMOST_TRAY.with(Cell::get);
+        if raw == 0 {
+            return None;
+        }
+        let hwnd = HWND(raw as *mut c_void);
+        // SAFETY: Read-only window validity check.
+        unsafe { IsWindow(Some(hwnd)).as_bool() }.then_some(hwnd)
+    }
+
+    pub fn clear(&mut self) {
+        if !self.active
+            && TASKBAR_TOPMOST_FG_HOOK.with(Cell::get) == 0
+            && TASKBAR_TOPMOST_CAPTURE_HOOK.with(Cell::get) == 0
+        {
+            return;
+        }
+        self.active = false;
+        unhook_cell(&TASKBAR_TOPMOST_FG_HOOK);
+        unhook_cell(&TASKBAR_TOPMOST_CAPTURE_HOOK);
+        TASKBAR_TOPMOST_HWND.with(|c| c.set(0));
+        TASKBAR_TOPMOST_TRAY.with(|c| c.set(0));
+        TASKBAR_TOPMOST_TRAY_PID.with(|c| c.set(0));
+        TASKBAR_TOPMOST_LAST_ADJUST.with(|c| c.set(None));
+    }
+}
+
+impl Drop for TaskbarTopmostGuard {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+/// Moves/resizes the taskbar readout without stealing Z-order above menus/previews,
+/// then restores it directly above its target taskbar window if needed.
+pub fn sync_taskbar_pill_rect(hwnd: HWND, tray_hwnd: Option<HWND>, x: i32, y: i32, w: i32, h: i32) {
+    // SAFETY: hwnd is a valid app-owned pill handle; cur is stack-allocated.
+    unsafe {
+        let mut cur = RECT::default();
+        let changed = GetWindowRect(hwnd, &mut cur).is_err()
+            || cur.left != x
+            || cur.top != y
+            || (cur.right - cur.left) != w
+            || (cur.bottom - cur.top) != h;
+        if changed {
+            let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+    if let Some(tray) = tray_hwnd {
+        let _ = ensure_above_taskbar(hwnd, tray);
+    }
+}
+
 pub fn sync_pill_exact_rect(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, keep_topmost: bool) {
     // SAFETY: hwnd is a valid pill window handle; cur is a stack-allocated RECT.
     unsafe {
@@ -1448,7 +1767,7 @@ pub fn sync_floating_pill_position(
 ) {
     let (x, y) = match saved_pos {
         Some((px, py)) => clamp_pos_to_nearest_monitor(px, py, pill_w, pill_h),
-        None => default_pill_pos(pill_w, pill_h),
+        None => default_pill_pos_on_window_monitor(hwnd, pill_w, pill_h),
     };
     if !pill_is_dragging(hwnd) {
         sync_pill_exact_rect(hwnd, x, y, pill_w, pill_h, false);
@@ -1476,27 +1795,79 @@ pub fn toggle_main_window_visibility(hwnd: HWND) {
     }
 }
 
-pub fn is_foreground_fullscreen(main_hwnd: HWND, pill_hwnd: HWND) -> bool {
-    // SAFETY: Queries foreground/shell window rects and monitor bounds with valid stack structs.
+fn is_window_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked: u32 = 0;
+    // SAFETY: DWMWA_CLOAKED writes a 4-byte u32 status for a live HWND.
+    let hr = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&raw mut cloaked).cast(),
+            size_of::<u32>() as u32,
+        )
+    };
+    hr.is_ok() && cloaked != 0
+}
+
+fn window_visible_rect(hwnd: HWND) -> Option<RECT> {
+    let mut rect = RECT::default();
+    // SAFETY: DWMWA_EXTENDED_FRAME_BOUNDS yields the visible frame without invisible resize borders.
+    let dwm_ok = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&raw mut rect).cast(),
+            size_of::<RECT>() as u32,
+        )
+    }
+    .is_ok();
+    if dwm_ok {
+        return Some(rect);
+    }
+    // SAFETY: Fallback to standard window bounds when DWM bounds are unavailable.
+    unsafe { GetWindowRect(hwnd, &mut rect) }
+        .is_ok()
+        .then_some(rect)
+}
+
+fn is_shell_or_desktop_class(hwnd: HWND) -> bool {
+    let class = taskbar_window_class(hwnd);
+    matches!(
+        class.as_str(),
+        "WorkerW" | "Progman" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+    )
+}
+
+fn foreground_fullscreen_window(excluded: &[HWND], same_monitor_as: Option<HWND>) -> bool {
+    // SAFETY: Queries foreground/shell window visibility, class, DWM bounds, and monitor info.
     unsafe {
         let fg = GetForegroundWindow();
-        if fg.is_invalid() || fg == main_hwnd || fg == pill_hwnd {
+        if fg.is_invalid() || excluded.contains(&fg) || fg == GetShellWindow() {
             return false;
         }
-        let shell = GetShellWindow();
-        if fg == shell {
+        if !IsWindowVisible(fg).as_bool() || IsIconic(fg).as_bool() || is_window_cloaked(fg) {
             return false;
         }
-        let mut fg_rect = RECT::default();
-        if GetWindowRect(fg, &mut fg_rect).is_err() {
+        if is_shell_or_desktop_class(fg) {
             return false;
         }
-        let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        let fg_mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        if let Some(target) = same_monitor_as
+            && !target.is_invalid()
+        {
+            let target_mon = MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST);
+            if fg_mon != target_mon {
+                return false;
+            }
+        }
+        let Some(fg_rect) = window_visible_rect(fg) else {
+            return false;
+        };
         let mut mi = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        if !GetMonitorInfoW(mon, &mut mi).as_bool() {
+        if !GetMonitorInfoW(fg_mon, &mut mi).as_bool() {
             return false;
         }
         let m = mi.rcMonitor;
@@ -1504,6 +1875,36 @@ pub fn is_foreground_fullscreen(main_hwnd: HWND, pill_hwnd: HWND) -> bool {
             && fg_rect.top <= m.top
             && fg_rect.right >= m.right
             && fg_rect.bottom >= m.bottom
+    }
+}
+
+/// Global fullscreen check across all monitors (used for sampling throttling and alert silencing).
+pub fn is_foreground_fullscreen_any(excluded: &[HWND]) -> bool {
+    foreground_fullscreen_window(excluded, None)
+}
+
+/// Same-monitor fullscreen check (used for auto-hiding floating/taskbar widgets).
+pub fn is_foreground_fullscreen_on(target_hwnd: HWND, excluded: &[HWND]) -> bool {
+    foreground_fullscreen_window(excluded, Some(target_hwnd))
+}
+
+pub fn is_foreground_fullscreen(main_hwnd: HWND, pill_hwnd: HWND) -> bool {
+    is_foreground_fullscreen_any(&[main_hwnd, pill_hwnd])
+}
+
+fn default_pill_pos_on_window_monitor(hwnd: HWND, width: i32, height: i32) -> (i32, i32) {
+    // SAFETY: Anchors default placement to the pill's current monitor instead of cursor position.
+    unsafe {
+        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(mon, &mut mi).as_bool() {
+            let work = mi.rcWork;
+            return (work.right - width - 16, work.bottom - height - 16);
+        }
+        default_pill_pos(width, height)
     }
 }
 
@@ -1615,8 +2016,11 @@ unsafe extern "system" fn pill_wnd_proc(
                 BeginPaint(hwnd, &mut ps);
             }
             if state
-                .try_with_handler(|handler| handler.on_pill_paint(hwnd))
-                .is_none()
+                .try_with_handler(|handler| {
+                    handler.on_pill_paint(hwnd);
+                    handler.take_pill_retry_paint()
+                })
+                .unwrap_or(true)
             {
                 state.deferred_repaint.set(true);
             }

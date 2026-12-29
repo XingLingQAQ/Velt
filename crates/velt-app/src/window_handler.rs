@@ -306,6 +306,10 @@ impl WindowHandler for VeltApp {
         self.queue_initialization(hwnd);
     }
 
+    fn take_retry_paint(&mut self) -> bool {
+        self.ui.as_ref().is_some_and(VeltUi::take_retry_paint)
+    }
+
     fn on_deferred_init(&mut self, hwnd: HWND) {
         if self.instance_guard.is_none() || !self.deferred_start.run_once() {
             return;
@@ -352,15 +356,27 @@ impl WindowHandler for VeltApp {
     }
 
     fn on_tray_recreated(&mut self, hwnd: HWND) {
-        let st = self.pill_shared.borrow();
+        let (cpu_pct, mem_pct, tray_style, cpu_spark, taskbar_active) = {
+            let st = self.pill_shared.borrow();
+            (
+                st.cpu_pct,
+                st.mem_pct,
+                to_win32_tray_style(st.settings.tray_icon_style),
+                st.cpu_spark,
+                st.settings.taskbar_display_enabled && st.taskbar_hwnd.is_some(),
+            )
+        };
         update_tray_icon_metrics(
             hwnd,
-            st.cpu_pct,
-            st.mem_pct,
-            to_win32_tray_style(st.settings.tray_icon_style),
-            &st.cpu_spark,
+            cpu_pct,
+            mem_pct,
+            tray_style,
+            &cpu_spark,
             self.state.leak_detector.active_process_count(),
         );
+        if taskbar_active {
+            sync_taskbar_display_layout_with_refresh(&self.pill_shared, true);
+        }
     }
 
     fn on_mouse_move(&mut self, hwnd: HWND, x: f32, y: f32) {
@@ -2334,10 +2350,14 @@ impl WindowHandler for VeltApp {
         }
         let (fs_throttle, fs_silence, base_interval_ms, fs_active) = {
             let st = self.pill_shared.borrow();
-            let peer = st.pill_hwnd.unwrap_or(hwnd);
+            let excluded = [
+                hwnd,
+                st.pill_hwnd.unwrap_or(hwnd),
+                st.taskbar_hwnd.unwrap_or(hwnd),
+            ];
             let fs = (st.settings.fullscreen_throttle_sampling
                 || st.settings.fullscreen_silence_alerts)
-                && is_foreground_fullscreen(hwnd, peer);
+                && is_foreground_fullscreen_any(&excluded);
             (
                 st.settings.fullscreen_throttle_sampling,
                 st.settings.fullscreen_silence_alerts,

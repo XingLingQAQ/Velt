@@ -58,21 +58,23 @@ use velt_ui::{
 };
 use velt_win32::{
     CursorKind, PillHandler, PopupMenuHandler, SingleInstanceGuard, TaskbarDockLayout,
-    TaskbarDockSide as Win32DockSide, TrayIconStyle, TrayMenuCmd, TrayMenuState, WindowBounds,
-    WindowConfig, WindowHandler, acquire_single_instance_checked, activate_existing_instance,
-    apply_pill_region, begin_window_spy, close_and_wait_takeover, close_window,
-    compute_taskbar_dock_plan_on, copy_to_clipboard_if_current, create_pill_window,
+    TaskbarDockSide as Win32DockSide, TaskbarTopmostGuard, TrayIconStyle, TrayMenuCmd,
+    TrayMenuState, WindowBounds, WindowConfig, WindowHandler, acquire_single_instance_checked,
+    activate_existing_instance, apply_pill_region, begin_window_spy, close_and_wait_takeover,
+    close_window, compute_taskbar_dock_plan_on, copy_to_clipboard_if_current, create_pill_window,
     end_window_spy_instance_at_cursor, force_close_window, get_window_bounds, hide_to_tray,
-    init_dpi_awareness, invalidate, is_foreground_fullscreen, is_shift_down, is_window_maximized,
-    launch_native_taskmgr, open_file_location, pick_files_dialog, pick_folder_dialog,
-    pick_open_json_dialog, pick_save_csv_dialog, pick_save_json_dialog, pick_startup_file_dialog,
-    post_deferred_init, post_icon_ready, post_snapshot_ready, query_taskbar_edge_on,
-    read_from_clipboard_checked, relaunch_elevated_with_args, release_capture,
-    restore_and_focus_window, run_elevated_helper_and_wait, run_window, set_animation_timer,
-    set_capture, set_caret_timer, set_pill_click_through, set_pill_opacity, set_pill_visible,
-    set_window_dark_mode, set_window_topmost, show_message_box, show_popup_menu,
-    sync_floating_pill_position, sync_pill_exact_rect, taskbar_monitor_count,
-    toggle_main_window_visibility, toggle_maximize_window, update_tray_icon_metrics,
+    init_dpi_awareness, invalidate, is_foreground_fullscreen_any, is_foreground_fullscreen_on,
+    is_shift_down, is_window_maximized, launch_native_taskmgr, open_file_location,
+    pick_files_dialog, pick_folder_dialog, pick_open_json_dialog, pick_save_csv_dialog,
+    pick_save_json_dialog, pick_startup_file_dialog, post_deferred_init, post_icon_ready,
+    post_snapshot_ready, query_taskbar_edge_on, read_from_clipboard_checked,
+    relaunch_elevated_with_args, release_capture, restore_and_focus_window,
+    run_elevated_helper_and_wait, run_window, set_animation_timer, set_capture, set_caret_timer,
+    set_pill_click_through, set_pill_opacity, set_pill_visible, set_window_dark_mode,
+    set_window_topmost, show_message_box, show_popup_menu, sync_floating_pill_position,
+    sync_pill_exact_rect, sync_taskbar_pill_rect, taskbar_monitor_count,
+    taskbar_window_for_monitor, toggle_main_window_visibility, toggle_maximize_window,
+    update_tray_icon_metrics,
 };
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
@@ -232,6 +234,7 @@ struct PillShared {
     cpu_spark: [f32; 16],
     pill_hwnd: Option<HWND>,
     taskbar_hwnd: Option<HWND>,
+    taskbar_topmost_guard: TaskbarTopmostGuard,
     taskbar_vertical: bool,
     taskbar_dark: bool,
     main_hwnd: Option<HWND>,
@@ -500,7 +503,7 @@ fn set_floating_style(shared: &Rc<RefCell<PillShared>>, style: u8) {
 }
 
 fn sync_floating_pill_layout(shared: &Rc<RefCell<PillShared>>) {
-    let (enabled, auto_hide, click_through, main_hwnd, ph) = {
+    let (enabled, auto_hide, click_through, main_hwnd, ph, th) = {
         let st = shared.borrow();
         (
             st.settings.floating_pill_enabled,
@@ -508,6 +511,7 @@ fn sync_floating_pill_layout(shared: &Rc<RefCell<PillShared>>) {
             st.settings.pill_click_through,
             st.main_hwnd,
             st.pill_hwnd,
+            st.taskbar_hwnd,
         )
     };
     let Some(ph) = ph else {
@@ -522,7 +526,11 @@ fn sync_floating_pill_layout(shared: &Rc<RefCell<PillShared>>) {
         return;
     }
     set_pill_click_through(ph, click_through);
-    let hidden = auto_hide && main_hwnd.is_some_and(|mh| is_foreground_fullscreen(mh, ph));
+    let hidden = auto_hide
+        && main_hwnd.is_some_and(|mh| {
+            let excluded = [mh, ph, th.unwrap_or(ph)];
+            is_foreground_fullscreen_on(ph, &excluded)
+        });
     let now = std::time::Instant::now();
     layout_floating_pill(shared, ph, now);
     set_pill_visible(ph, !hidden);
@@ -602,7 +610,14 @@ fn advance_floating_pill_frame(
     velt_win32::apply_animated_pill_region(hwnd, x, y, w, h, pixels(radius));
 }
 fn sync_taskbar_display_layout(shared: &Rc<RefCell<PillShared>>) {
-    let (enabled, auto_hide, dock_side, has_gpu, has_disk, theme, monitor, main_hwnd, th) = {
+    sync_taskbar_display_layout_with_refresh(shared, false);
+}
+
+fn sync_taskbar_display_layout_with_refresh(
+    shared: &Rc<RefCell<PillShared>>,
+    force_refresh_tray: bool,
+) {
+    let (enabled, auto_hide, dock_side, has_gpu, has_disk, theme, monitor, main_hwnd, th, ph) = {
         let st = shared.borrow();
         (
             st.settings.taskbar_display_enabled,
@@ -614,9 +629,11 @@ fn sync_taskbar_display_layout(shared: &Rc<RefCell<PillShared>>) {
             st.settings.taskbar_display_monitor,
             st.main_hwnd,
             st.taskbar_hwnd,
+            st.pill_hwnd,
         )
     };
     let Some(th) = th else {
+        shared.borrow_mut().taskbar_topmost_guard.clear();
         return;
     };
     if !enabled {
@@ -624,18 +641,29 @@ fn sync_taskbar_display_layout(shared: &Rc<RefCell<PillShared>>) {
         st.taskbar_vertical = false;
         st.taskbar_transition = None;
         st.taskbar_frame = None;
+        st.taskbar_topmost_guard.clear();
         drop(st);
         set_pill_visible(th, false);
         return;
     }
     let is_vertical = query_taskbar_edge_on(monitor).is_vertical();
-    let tb_cfg = {
+    let (tb_cfg, target_hwnd) = {
         let mut st = shared.borrow_mut();
         st.taskbar_vertical = is_vertical;
-        taskbar_cfg_from_settings(&st.settings, is_vertical, st.taskbar_dark)
+        st.taskbar_topmost_guard
+            .sync(Some(th), monitor, force_refresh_tray);
+        let tray = st.taskbar_topmost_guard.cached_tray_hwnd();
+        (
+            taskbar_cfg_from_settings(&st.settings, is_vertical, st.taskbar_dark),
+            tray.unwrap_or(th),
+        )
     };
     set_pill_click_through(th, false);
-    let hide_fs = auto_hide && main_hwnd.is_some_and(|mh| is_foreground_fullscreen(mh, th));
+    let hide_fs = auto_hide
+        && main_hwnd.is_some_and(|mh| {
+            let excluded = [mh, th, ph.unwrap_or(th)];
+            is_foreground_fullscreen_on(target_hwnd, &excluded)
+        });
     let scale = velt_win32::query_taskbar_dpi_on(monitor) as f32 / 96.0;
     // The widget asks Explorer's dock planner for room for both readout layouts.
     // Constrained slots still use the regular fit-to-slot layout.
@@ -659,12 +687,13 @@ fn sync_taskbar_rect(
     plan: Option<TaskbarDockLayout>,
     hide_fs: bool,
 ) {
-    let (th, vertical, monitor) = {
+    let (th, vertical, monitor, tray_hwnd) = {
         let st = shared.borrow();
         (
             st.taskbar_hwnd,
             st.taskbar_vertical,
             st.settings.taskbar_display_monitor,
+            st.taskbar_topmost_guard.cached_tray_hwnd(),
         )
     };
     let Some(th) = th else {
@@ -682,9 +711,10 @@ fn sync_taskbar_rect(
             } else {
                 h / 2
             };
-            sync_pill_exact_rect(th, x, y, w, h, true);
-            apply_pill_region(th, w, h, radius);
+            let tray = tray_hwnd.or_else(|| taskbar_window_for_monitor(monitor));
             set_pill_visible(th, !hide_fs);
+            sync_taskbar_pill_rect(th, (!hide_fs).then_some(tray).flatten(), x, y, w, h);
+            apply_pill_region(th, w, h, radius);
             if !hide_fs {
                 invalidate(th);
             }
@@ -1180,6 +1210,7 @@ fn drain_after_close(
 
 impl Drop for VeltApp {
     fn drop(&mut self) {
+        self.pill_shared.borrow_mut().taskbar_topmost_guard.clear();
         #[cfg(feature = "plus")]
         {
             if let Some(queue) = &self.plus_delivery_queue {

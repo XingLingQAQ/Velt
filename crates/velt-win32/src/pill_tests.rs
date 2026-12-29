@@ -1100,3 +1100,111 @@ fn animated_clip_keeps_hwnd_fixed_and_ignores_input_until_settled() {
     }
     assert_eq!(paints.get(), painted);
 }
+
+#[test]
+fn ensure_above_taskbar_inserts_just_above_reference_without_covering_higher_topmost() {
+    struct NoopHandler;
+    impl PillHandler for NoopHandler {
+        fn on_pill_paint(&mut self, _: HWND) {}
+        fn on_pill_dpi_changed(&mut self, _: HWND, _: u32) {}
+        fn on_pill_double_click(&mut self) {}
+        fn on_pill_moved(&mut self, _: i32, _: i32) {}
+        fn on_pill_right_click(&mut self, _: HWND) {}
+        fn is_pill_locked(&self) -> bool {
+            true
+        }
+    }
+    struct Guard(HWND);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            destroy_pill_window(self.0);
+        }
+    }
+
+    let make = |x| Guard(create_pill_window(60, 24, Some((x, 40)), 100, NoopHandler).unwrap());
+    let readout = make(20);
+    let tray = make(100);
+    let menu = make(180);
+
+    set_pill_visible(readout.0, true);
+    set_pill_visible(tray.0, true);
+    set_pill_visible(menu.0, true);
+
+    // Order top-to-bottom: menu -> tray -> readout.
+    // SAFETY: Positions only the three temporary topmost windows owned by this test.
+    unsafe {
+        let _ = SetWindowPos(
+            readout.0,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        let _ = SetWindowPos(
+            tray.0,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        let _ = SetWindowPos(
+            menu.0,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+
+    assert!(!is_window_above(readout.0, tray.0));
+    assert!(is_window_above(menu.0, tray.0));
+
+    assert!(ensure_above_taskbar(readout.0, tray.0));
+    assert!(is_window_above(readout.0, tray.0));
+    assert!(
+        is_window_above(menu.0, readout.0),
+        "readout must stay below higher topmost popups/menus"
+    );
+    // Already above tray: second call is a no-op.
+    assert!(!ensure_above_taskbar(readout.0, tray.0));
+
+    // Hidden readout must not be touched.
+    set_pill_visible(readout.0, false);
+    assert!(!ensure_above_taskbar(readout.0, tray.0));
+}
+
+#[test]
+fn taskbar_topmost_guard_installs_and_clears_hooks_cleanly() {
+    struct NoopHandler;
+    impl PillHandler for NoopHandler {
+        fn on_pill_paint(&mut self, _: HWND) {}
+        fn on_pill_dpi_changed(&mut self, _: HWND, _: u32) {}
+        fn on_pill_double_click(&mut self) {}
+        fn on_pill_moved(&mut self, _: i32, _: i32) {}
+        fn on_pill_right_click(&mut self, _: HWND) {}
+        fn is_pill_locked(&self) -> bool {
+            true
+        }
+    }
+    let hwnd = create_pill_window(60, 24, Some((20, 20)), 100, NoopHandler).unwrap();
+    let mut guard = TaskbarTopmostGuard::new();
+    guard.sync(Some(hwnd), 0, true);
+    assert_ne!(TASKBAR_TOPMOST_FG_HOOK.with(Cell::get), 0);
+    assert_eq!(TASKBAR_TOPMOST_HWND.with(Cell::get), hwnd.0 as isize);
+
+    guard.clear();
+    assert_eq!(TASKBAR_TOPMOST_FG_HOOK.with(Cell::get), 0);
+    assert_eq!(TASKBAR_TOPMOST_CAPTURE_HOOK.with(Cell::get), 0);
+    assert_eq!(TASKBAR_TOPMOST_HWND.with(Cell::get), 0);
+    assert_eq!(TASKBAR_TOPMOST_TRAY.with(Cell::get), 0);
+    assert_eq!(TASKBAR_TOPMOST_TRAY_PID.with(Cell::get), 0);
+    assert!(guard.cached_tray_hwnd().is_none());
+
+    destroy_pill_window(hwnd);
+}
