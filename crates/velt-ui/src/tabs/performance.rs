@@ -914,9 +914,9 @@ impl VeltUi {
             top[pos] = (idx, score);
         }
         let max_v = if count > 0 { top[0].1.max(0.001) } else { 1.0 };
-        for rank in 0..6 {
+        for (rank, slot) in top.iter().enumerate() {
             self.perf_user_bar_targets[rank] = if rank < count {
-                (top[rank].1 / max_v).clamp(0.0, 1.0) as f32
+                (slot.1 / max_v).clamp(0.0, 1.0) as f32
             } else {
                 0.0
             };
@@ -927,11 +927,10 @@ impl VeltUi {
         }
         let row_h = 34.0;
         let mut y = r.y + 26.0;
-        for rank in 0..count {
+        for (rank, &(p_idx, score)) in top.iter().enumerate().take(count) {
             if y + row_h > r.y + r.h + 4.0 {
                 break;
             }
-            let (p_idx, score) = top[rank];
             let p = &snap.processes[p_idx];
             let rr = Rect::new(r.x - 6.0, y, r.w + 12.0, row_h);
             let hov = !self.any_overlay_open()
