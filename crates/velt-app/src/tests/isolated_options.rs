@@ -2,6 +2,72 @@
 
 use super::*;
 
+#[test]
+fn process_counts_menu_changes_visible_column_and_export_together() -> windows::core::Result<()> {
+    use velt_ui::theme::ThemeId;
+    for &id in ThemeId::ALL {
+        let (mut app, window) = input_window()?;
+        let hwnd = window.0;
+        let ui = app.ui.as_mut().unwrap();
+        #[cfg(feature = "theme-switcher")]
+        ui.set_theme_id(id);
+        ui.set_active_tab(ActiveTab::Processes);
+        ui.apply_process_columns(&velt_core::VeltSettings::default());
+        ui.paint(hwnd, &app.state);
+        let menu = match id {
+            #[cfg(feature = "theme-neutral")]
+            ThemeId::Neutral => UiAction::NeutralOpenColumnsMenu,
+            _ => UiAction::ToggleColMenu,
+        };
+        for action in [menu, UiAction::ToggleProcCol(4)] {
+            let ui = app.ui.as_mut().unwrap();
+            ui.paint(hwnd, &app.state);
+            let (x, y, _) = find_action(ui, 1000, 720, |a| *a == action)
+                .unwrap_or_else(|| panic!("missing {action:?} in {id:?}"));
+            app.on_mouse_down(hwnd, x, y);
+            app.on_mouse_up(hwnd, x, y);
+        }
+        assert!(app.pill_shared.borrow().settings.proc_col_threads, "{id:?}");
+        let ui = app.ui.as_mut().unwrap();
+        assert!(ui.show_col_threads);
+        ui.close_context_menu();
+        ui.col_menu_open = false;
+        ui.paint(hwnd, &app.state);
+        let (x, y, _) = find_action(ui, 1000, 720, |a| {
+            *a == UiAction::SortBy(velt_state::SortColumn::Threads)
+        })
+        .unwrap_or_else(|| panic!("no counts header in {id:?}"));
+        app.on_mouse_down(hwnd, x, y);
+        app.on_mouse_up(hwnd, x, y);
+        assert_eq!(
+            app.state.sort,
+            velt_state::SortColumn::Threads,
+            "{id:?} header at {x},{y}"
+        );
+        for visible in [true, false] {
+            if !visible {
+                crate::actions::dispatch(&mut app, hwnd, &UiAction::ResetProcCols);
+            }
+            crate::actions::dispatch(&mut app, hwnd, &UiAction::ExportCsv(ActiveTab::Processes));
+            let csv = app.input_probe.as_mut().unwrap().csv.take().unwrap();
+            let header = csv.lines().next().unwrap();
+            assert_eq!(header.ends_with(",线程,句柄"), visible);
+            assert_eq!(app.ui.as_ref().unwrap().show_col_threads, visible);
+            if !visible {
+                assert_eq!(app.state.sort, velt_state::SortColumn::Memory);
+                let ui = app.ui.as_mut().unwrap();
+                ui.paint(hwnd, &app.state);
+                assert!(
+                    find_action(ui, 1000, 720, |a| *a
+                        == UiAction::SortBy(velt_state::SortColumn::Threads))
+                    .is_none()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(all(feature = "theme-neutral", feature = "theme-switcher"))]
 #[test]
 fn neutral_batch_selects_only_real_filtered_rows_and_requires_fresh_consent()
@@ -28,7 +94,7 @@ fn neutral_batch_selects_only_real_filtered_rows_and_requires_fresh_consent()
     assert!(
         find_action(ui, 1000, 720, |a| matches!(
             a,
-            UiAction::NeutralToggleChecked(1001 | 1002 | 1003, _)
+            UiAction::NeutralToggleChecked(1001..=1003, _)
         ))
         .is_none()
     );
@@ -366,7 +432,7 @@ fn isolated_input_paste_and_cut_preserve_selection_on_clipboard_failure()
 }
 
 #[test]
-fn missing_dock_plan_hides_both_pills_without_moving_and_recovers_when_ready()
+fn taskbar_visibility_follows_the_new_dock_without_hiding_the_floating_pill()
 -> Result<(), Box<dyn std::error::Error>> {
     use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindowVisible};
 
@@ -413,18 +479,22 @@ fn missing_dock_plan_hides_both_pills_without_moving_and_recovers_when_ready()
         let single = Some(TaskbarDockLayout::Single {
             rect: (200, 100, 180, 36),
         });
-        sync_taskbar_rect(&shared, single, false);
+        sync_taskbar_rect(&shared, single, |widget| {
+            assert_eq!(widget, sh);
+            assert_eq!(rect(widget).unwrap().left, 200);
+            false
+        });
         assert!(visible(ph) && visible(sh));
         assert_eq!(rect(sh)?.left, 200);
         let before_tb = rect(sh)?;
 
-        sync_taskbar_rect(&shared, None, false);
+        sync_taskbar_rect(&shared, None, |_| panic!("no dock to check"));
         assert!(visible(ph) && !visible(sh));
         assert_eq!(rect(sh)?, before_tb);
         assert_eq!(app.ensure_pill_created(), Some(ph));
         assert_eq!(app.ensure_taskbar_created(), Some(sh));
 
-        sync_taskbar_rect(&shared, single, true);
+        sync_taskbar_rect(&shared, single, |_| true);
         assert!(visible(ph) && !visible(sh));
         let st = shared.borrow();
         assert_eq!(st.settings.taskbar_display_side, side);
@@ -433,12 +503,21 @@ fn missing_dock_plan_hides_both_pills_without_moving_and_recovers_when_ready()
     }
     shared.borrow_mut().settings.floating_pill_enabled = false;
     sync_floating_pill_layout(&shared);
+    // Moving a minimized taskbar widget must not restore its old dock rectangle.
+    // SAFETY: sh is owned by this test and never activated.
+    unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWMINNOACTIVE, ShowWindow};
+        let _ = ShowWindow(sh, SW_SHOWMINNOACTIVE);
+    }
     sync_taskbar_rect(
         &shared,
         Some(TaskbarDockLayout::Single {
             rect: (240, 100, 180, 36),
         }),
-        false,
+        |widget| {
+            assert_eq!(rect(widget).unwrap().left, 240);
+            false
+        },
     );
     assert!(!visible(ph) && visible(sh));
     velt_win32::destroy_pill_window(ph);

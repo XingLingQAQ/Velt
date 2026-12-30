@@ -17,12 +17,13 @@ use velt_state::{AppState, ProcessFilter, ProcessListItem, ProcessRow, SortColum
 
 const CHECK_COL: f32 = 32.0;
 
-const COLS: [SortColumn; 5] = [
+const COLS: [SortColumn; 6] = [
     SortColumn::Cpu,
     SortColumn::Memory,
     SortColumn::Disk,
     SortColumn::Net,
     SortColumn::Gpu,
+    SortColumn::Threads,
 ];
 const CARDS: [SortColumn; 4] = [
     SortColumn::Cpu,
@@ -37,7 +38,8 @@ fn metric_col(state: &AppState) -> SortColumn {
         | SortColumn::Memory
         | SortColumn::Disk
         | SortColumn::Net
-        | SortColumn::Gpu => state.sort,
+        | SortColumn::Gpu
+        | SortColumn::Threads => state.sort,
         _ => SortColumn::Memory,
     }
 }
@@ -49,18 +51,20 @@ fn metric_label(col: SortColumn) -> &'static str {
         SortColumn::Memory => tr("内存", "Memory"),
         SortColumn::Disk => tr("磁盘", "Disk"),
         SortColumn::Net => tr("网络", "Network"),
+        SortColumn::Threads => velt_core::i18n::strings().ui_processes.col_threads,
         _ => "",
     }
 }
 
-fn col_bit(col: SortColumn) -> u8 {
+fn column_enabled(ui: &VeltUi, col: SortColumn) -> bool {
     match col {
-        SortColumn::Cpu => 0,
-        SortColumn::Memory => 1,
-        SortColumn::Disk => 2,
-        SortColumn::Net => 3,
-        SortColumn::Gpu => 4,
-        _ => 7,
+        SortColumn::Cpu => ui.neutral.cols_off & 1 == 0,
+        SortColumn::Memory => ui.neutral.cols_off & 2 == 0,
+        SortColumn::Disk => ui.show_col_disk,
+        SortColumn::Net => ui.show_col_net,
+        SortColumn::Gpu => ui.show_col_gpu,
+        SortColumn::Threads => ui.show_col_threads,
+        _ => false,
     }
 }
 
@@ -103,6 +107,10 @@ fn format_cell<'a>(ui: &VeltUi, row: &ProcessRow, col: SortColumn, buf: &'a mut 
         SortColumn::Memory => format_mem_unit_into(buf, row.memory_bytes, ui.byte_unit),
         SortColumn::Disk => format_rate_unit_into(buf, row.disk_bytes_per_sec, ui.byte_unit),
         SortColumn::Net => format_rate_unit_into(buf, row.net_bps, ui.byte_unit),
+        SortColumn::Threads => {
+            let _ = write!(buf, "{} / {}", row.threads, row.handles);
+            buf.as_str()
+        }
         _ => "—",
     }
 }
@@ -408,32 +416,37 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
     let kind_col = !tight;
     let kind_w = if kind_col { 84.0 } else { 0.0 };
     let col_w = 96.0_f32;
-    let cols_visible = {
-        let mut arr = [SortColumn::Cpu; 5];
-        let mut n = 0usize;
-        for &m in &COLS {
-            let off = (ui.neutral.cols_off & (1u8 << col_bit(m))) != 0;
-            let rule = if side && show_drawer {
-                true
-            } else if main_w < 540.0 {
-                false
-            } else if main_w < 780.0 || tight {
-                m == SortColumn::Cpu || m == SortColumn::Memory
-            } else {
-                true
-            };
-            if m == active || (!off && rule) {
-                arr[n] = m;
-                n += 1;
-            }
+    let mut cols = [SortColumn::Cpu; COLS.len()];
+    let mut n_cols = 0;
+    for m in COLS {
+        if m == active || column_enabled(ui, m) {
+            cols[n_cols] = m;
+            n_cols += 1;
         }
-        if side && show_drawer {
-            let fixed = 2.0 + CHECK_COL + 12.0 + 44.0 + kind_w + 80.0;
-            kit::fit_inspector_columns(&mut arr, &mut n, active, main_w - fixed, col_w);
+    }
+    let threads_w = (ui
+        .painter
+        .measure_text_width(metric_label(SortColumn::Threads), SMALL_MED)
+        + 40.0)
+        .ceil()
+        .max(130.0);
+    let width_of = |col| {
+        if col == SortColumn::Threads {
+            threads_w
+        } else {
+            col_w
         }
-        (arr, n)
     };
-    let (cols, n_cols) = cols_visible;
+    let fixed = 2.0 + CHECK_COL + 12.0 + 44.0 + kind_w;
+    let name_budget = if side && show_drawer { 300.0 } else { 154.0 };
+    let metrics_w = kit::fit_process_columns(
+        &mut cols,
+        &mut n_cols,
+        active,
+        main_w - fixed - name_budget,
+        col_w,
+        threads_w,
+    );
 
     let mut fmt_buf = std::mem::take(&mut ui.fmt_buf);
     let mut sfmt = kit::StackFmt::<160>::new();
@@ -724,12 +737,12 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
         (table_r.h - 2.0).max(1.0),
     );
     let grid_w = table_inner.w;
-    let fixed_w = CHECK_COL + 12.0 + 44.0 + kind_w + n_cols as f32 * col_w;
+    let fixed_w = CHECK_COL + 12.0 + 44.0 + kind_w + metrics_w;
     let name_w = (grid_w - fixed_w).max(60.0);
     let name_x = table_inner.x + CHECK_COL + 12.0;
     let kind_x = name_x + name_w;
     let metrics_x = kind_x + kind_w;
-    let tail_x = metrics_x + n_cols as f32 * col_w;
+    let tail_x = metrics_x + metrics_w;
 
     // Visible rows (category headers collapse/expand like the other themes).
     let rh = {
@@ -812,7 +825,7 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
             );
         }
         for (c, &m) in cols.iter().enumerate().take(n_cols) {
-            let cr = Rect::new(metrics_x + c as f32 * col_w, hr.y, col_w, hr.h);
+            let cr = Rect::new(metrics_x + c as f32 * col_w, hr.y, width_of(m), hr.h);
             let on = m == active;
             let hov = kit::hovered(ui, cr);
             let label = metric_label(m);
@@ -1162,7 +1175,7 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
 
         // Metric cells (`.nx-cell`).
         for (c, &m) in cols.iter().enumerate().take(n_cols) {
-            let cr = Rect::new(metrics_x + c as f32 * col_w, rr.y, col_w, rh);
+            let cr = Rect::new(metrics_x + c as f32 * col_w, rr.y, width_of(m), rh);
             let txt = format_cell(ui, row, m, &mut fmt_buf);
             let l = row_load(m, row).clamp(0.0, 1.0);
             let l = if let Some(metric) = crate::process_motion::metric_index(m) {
@@ -1528,7 +1541,7 @@ impl VeltUi {
         }
     }
     pub fn neutral_toggle_column(&mut self, bit: u8) {
-        if bit < 8 {
+        if bit < 2 {
             self.neutral.cols_off ^= 1u8 << bit;
         }
     }
@@ -1539,9 +1552,7 @@ impl VeltUi {
             return;
         }
         let active = self.neutral.cols_sort;
-        let off = self.neutral.cols_off;
-        let en = kit::is_en();
-        let mut items = Vec::with_capacity(11);
+        let mut items = Vec::with_capacity(12);
         let grouped = mode == velt_state::ViewMode::Normal;
         items.push(ContextMenuItem::action(
             if grouped {
@@ -1559,33 +1570,24 @@ impl VeltUi {
                 velt_state::ViewMode::Normal
             }),
         ));
-        for (idx, &m) in COLS.iter().enumerate() {
-            let checked = (off & (1u8 << idx)) == 0;
-            let label: &'static str = match (idx, checked, en) {
-                (0, true, _) => "✓ CPU",
-                (0, false, _) => "CPU",
-                (1, true, false) => "✓ 内存",
-                (1, true, true) => "✓ Memory",
-                (1, false, false) => "内存",
-                (1, false, true) => "Memory",
-                (2, true, false) => "✓ 磁盘",
-                (2, true, true) => "✓ Disk",
-                (2, false, false) => "磁盘",
-                (2, false, true) => "Disk",
-                (3, true, false) => "✓ 网络",
-                (3, true, true) => "✓ Network",
-                (3, false, false) => "网络",
-                (3, false, true) => "Network",
-                (_, true, _) => "✓ GPU",
-                (_, false, _) => "GPU",
+        for m in COLS {
+            let action = match m {
+                SortColumn::Cpu => UiAction::NeutralToggleColumn(0),
+                SortColumn::Memory => UiAction::NeutralToggleColumn(1),
+                SortColumn::Disk => UiAction::ToggleProcCol(2),
+                SortColumn::Net => UiAction::ToggleProcCol(3),
+                SortColumn::Gpu => UiAction::ToggleProcCol(1),
+                SortColumn::Threads => UiAction::ToggleProcCol(4),
+                _ => continue,
             };
+            let checked = column_enabled(self, m);
             items.push(ContextMenuItem::action(
-                label,
-                "",
-                m != active,
+                metric_label(m),
+                if checked { "✓" } else { "" },
+                !checked || m != active || !matches!(m, SortColumn::Cpu | SortColumn::Memory),
                 false,
                 false,
-                UiAction::NeutralToggleColumn(idx as u8),
+                action,
             ));
         }
         items.push(ContextMenuItem::action(

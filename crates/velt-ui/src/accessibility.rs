@@ -788,10 +788,11 @@ impl VeltUi {
                             _ => i18n.ui_settings.autostart_off,
                         }
                     }
-                    A::ToggleIfeo => {
+                    A::SetIfeo(_) => {
                         check = Some(self.ifeo_enabled);
                         i18n.onboarding.row_ifeo_title
                     }
+                    A::RefreshIfeo => self.ifeo_refresh_label(),
                     A::ToggleFloatingPill => {
                         check = Some(self.floating_pill_enabled);
                         i18n.onboarding.row_floating_pill_title
@@ -854,7 +855,18 @@ impl VeltUi {
                     ms.btn_close,
                     UIA_ButtonControlTypeId,
                     rect,
-                    true,
+                    !self.overlay.message_copy_focused,
+                    None,
+                    None,
+                );
+            }
+            if let Some(rect) = hit(&A::CopyMessageDetails) {
+                add(
+                    "message.copy",
+                    ms.recent_msg_copy_btn,
+                    UIA_ButtonControlTypeId,
+                    rect,
+                    self.overlay.message_copy_focused,
                     None,
                     None,
                 );

@@ -1126,6 +1126,12 @@ pub(crate) fn run_startup_service_update(hwnd_raw: isize) -> PlusServiceUpdateRe
         } else {
             format!("VeltService 自动更新失败（退出码 {code}）。")
         }),
+        velt_win32::ElevatedHelperResult::WaitFailed(code) => {
+            Some(elevated_result_read_failed(is_en, true, code))
+        }
+        velt_win32::ElevatedHelperResult::ExitCodeFailed(code) => {
+            Some(elevated_result_read_failed(is_en, false, code))
+        }
         velt_win32::ElevatedHelperResult::LaunchFailed(code) => Some(if is_en {
             format!("Failed to launch the elevated VeltService update helper (error {code}).")
         } else {
@@ -2641,6 +2647,8 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                             format!("VeltService 服务操作失败（退出码 {code}）。")
                         }
                     }
+                    velt_win32::ElevatedHelperResult::WaitFailed(code) => elevated_result_read_failed(is_en, true, code),
+                    velt_win32::ElevatedHelperResult::ExitCodeFailed(code) => elevated_result_read_failed(is_en, false, code),
                     velt_win32::ElevatedHelperResult::LaunchFailed(code) => {
                         if is_en {
                             format!("Failed to launch embedded VeltService helper in velt.exe (error {code}).")
@@ -2799,6 +2807,8 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                             format!("PawnIO 安装失败（退出码 {code}）。")
                         }
                     }
+                    velt_win32::ElevatedHelperResult::WaitFailed(code) => elevated_result_read_failed(is_en, true, code),
+                    velt_win32::ElevatedHelperResult::ExitCodeFailed(code) => elevated_result_read_failed(is_en, false, code),
                     velt_win32::ElevatedHelperResult::LaunchFailed(code) => {
                         if is_en {
                             format!("Failed to launch PawnIO installer (error {code}).")
@@ -2878,6 +2888,12 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                         } else {
                             format!("PawnIO 卸载失败（退出码 {code}）。")
                         }
+                    }
+                    velt_win32::ElevatedHelperResult::WaitFailed(code) => {
+                        elevated_result_read_failed(is_en, true, code)
+                    }
+                    velt_win32::ElevatedHelperResult::ExitCodeFailed(code) => {
+                        elevated_result_read_failed(is_en, false, code)
                     }
                     velt_win32::ElevatedHelperResult::LaunchFailed(code) => {
                         if is_en {
@@ -3013,8 +3029,8 @@ fn format_etw_start_error(err: &CoreError) -> String {
     }
 }
 
-fn plus_alerts_config_path() -> Option<std::path::PathBuf> {
-    velt_core::app_data_dir().map(|d| d.join("plus_alerts.conf"))
+fn plus_alerts_config_path(app: &VeltApp) -> Option<std::path::PathBuf> {
+    app.data_dir.as_ref().map(|d| d.join("plus_alerts.conf"))
 }
 
 fn webhook_preset_key(p: WebhookPreset) -> &'static str {
@@ -3230,7 +3246,7 @@ fn parse_alert_rule_line(v: &str, away_threshold_secs: u64) -> Option<AlertRule>
 }
 
 pub(crate) fn save_plus_alerts_config(app: &mut VeltApp) {
-    let Some(path) = plus_alerts_config_path() else {
+    let Some(path) = plus_alerts_config_path(app) else {
         return;
     };
     let Some(ui) = &mut app.ui else { return };
@@ -3269,7 +3285,7 @@ pub(crate) fn save_plus_alerts_config(app: &mut VeltApp) {
 }
 
 pub(crate) fn load_plus_alerts_config(app: &mut VeltApp) {
-    let Some(path) = plus_alerts_config_path() else {
+    let Some(path) = plus_alerts_config_path(app) else {
         return;
     };
     let Ok(raw) = std::fs::read_to_string(&path) else {
@@ -3329,6 +3345,30 @@ pub(crate) fn load_plus_alerts_config(app: &mut VeltApp) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alert_settings_use_only_the_instance_directory() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("velt-alerts-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let mut app = VeltApp::new_with_environment(None, None, None, Some(&dir), false);
+        let mut ui = velt_ui::VeltUi::new(96)?;
+        ui.plus.away_threshold_secs = 123;
+        app.ui = Some(ui);
+        save_plus_alerts_config(&mut app);
+        let path = dir.join("plus_alerts.conf");
+        assert!(path.is_file());
+        app.ui.as_mut().unwrap().plus.away_threshold_secs = 456;
+        app.data_dir = None;
+        load_plus_alerts_config(&mut app);
+        assert_eq!(app.ui.as_ref().unwrap().plus.away_threshold_secs, 456);
+        save_plus_alerts_config(&mut app);
+        app.data_dir = Some(dir.clone());
+        load_plus_alerts_config(&mut app);
+        assert_eq!(app.ui.as_ref().unwrap().plus.away_threshold_secs, 123);
+        std::fs::remove_file(path)?;
+        std::fs::remove_dir(dir)?;
+        Ok(())
+    }
 
     #[test]
     fn alert_rule_config_round_trips_process_exit_and_all_post_actions() {
@@ -3411,5 +3451,14 @@ mod tests {
             assert_eq!(parsed.post_action, rule.post_action);
             assert_eq!(parsed.severity, rule.severity);
         }
+    }
+}
+
+fn elevated_result_read_failed(is_en: bool, waiting: bool, code: u32) -> String {
+    match (is_en, waiting) {
+        (true, true) => format!("Could not wait for the elevated helper (Win32 {code})."),
+        (true, false) => format!("Could not read the elevated helper exit code (Win32 {code})."),
+        (false, true) => format!("等待提权助手失败（Win32 {code}）。"),
+        (false, false) => format!("无法读取提权助手退出码（Win32 {code}）。"),
     }
 }

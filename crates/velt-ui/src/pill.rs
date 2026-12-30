@@ -48,6 +48,7 @@ const TASKBAR_STACK_METRIC_W: f32 = 46.0;
 const TASKBAR_PAIR_COL_W: f32 = 68.0;
 const TASKBAR_NET_COL_W: f32 = 68.0;
 const TASKBAR_TRAY_BADGE_W: f32 = 20.0;
+pub(crate) const TASKBAR_PREVIEW_SPACE: f32 = TASKBAR_TRAY_BADGE_W + 8.0;
 const TASKBAR_SPLIT_GAP: f32 = 8.0;
 const TASKBAR_SPLIT_POD_PAD_X: f32 = 8.0;
 const TASKBAR_VERTICAL_W: f32 = 60.0;
@@ -486,7 +487,7 @@ pub fn taskbar_columns(
     metrics: MonitorMetrics,
     has_gpu_sample: bool,
     has_disk_sample: bool,
-) -> ([Option<TaskbarColumn>; 4], usize) {
+) -> ([Option<TaskbarColumn>; MAX_TASKBAR_COLUMNS], usize) {
     taskbar_columns_ordered(
         metrics,
         WidgetMetricOrder::default(),
@@ -495,66 +496,45 @@ pub fn taskbar_columns(
     )
 }
 
+// The network column can split two odd runs of scalar readings.
+const MAX_TASKBAR_COLUMNS: usize = velt_core::WIDGET_METRIC_COUNT / 2 + 2;
+
+fn taskbar_metric_visible(metric: WidgetMetric, gpu: bool, disk: bool) -> bool {
+    metric.bit() & velt_core::TASKBAR_SUPPORTED_METRICS != 0
+        && match metric {
+            WidgetMetric::Gpu => gpu,
+            WidgetMetric::Disk => disk,
+            _ => true,
+        }
+}
+
 /// Packs enabled metrics into compact dual-row columns respecting `metric_order` without heap allocation.
 pub fn taskbar_columns_ordered(
     metrics: MonitorMetrics,
     metric_order: WidgetMetricOrder,
     has_gpu_sample: bool,
     has_disk_sample: bool,
-) -> ([Option<TaskbarColumn>; 4], usize) {
-    let mut cols = [None; 4];
+) -> ([Option<TaskbarColumn>; MAX_TASKBAR_COLUMNS], usize) {
+    let mut cols = [None; MAX_TASKBAR_COLUMNS];
     let mut count = 0usize;
-    let mut pending_scalar: Option<velt_core::MetricMask> = None;
-
+    let mut pending_scalar = None;
     for &metric in metric_order.as_slice() {
-        if !metrics.has(metric.bit()) {
+        let bit = metric.bit();
+        if !metrics.has(bit) || !taskbar_metric_visible(metric, has_gpu_sample, has_disk_sample) {
             continue;
         }
-        match metric {
-            WidgetMetric::Cpu | WidgetMetric::Memory => {
-                let bit = metric.bit();
-                if let Some(first) = pending_scalar.take() {
-                    if count < cols.len() {
-                        cols[count] = Some(TaskbarColumn::Pair(first, Some(bit)));
-                        count += 1;
-                    }
-                } else {
-                    pending_scalar = Some(bit);
-                }
+        if metric == WidgetMetric::Network {
+            if let Some(first) = pending_scalar.take() {
+                cols[count] = Some(TaskbarColumn::Pair(first, None));
+                count += 1;
             }
-            WidgetMetric::Gpu if has_gpu_sample => {
-                if let Some(first) = pending_scalar.take() {
-                    if count < cols.len() {
-                        cols[count] = Some(TaskbarColumn::Pair(first, Some(METRIC_GPU)));
-                        count += 1;
-                    }
-                } else {
-                    pending_scalar = Some(METRIC_GPU);
-                }
-            }
-            WidgetMetric::Disk if has_disk_sample => {
-                if let Some(first) = pending_scalar.take() {
-                    if count < cols.len() {
-                        cols[count] = Some(TaskbarColumn::Pair(first, Some(METRIC_DISK)));
-                        count += 1;
-                    }
-                } else {
-                    pending_scalar = Some(METRIC_DISK);
-                }
-            }
-            WidgetMetric::Network => {
-                if let Some(first) = pending_scalar.take()
-                    && count < cols.len()
-                {
-                    cols[count] = Some(TaskbarColumn::Pair(first, None));
-                    count += 1;
-                }
-                if count < cols.len() {
-                    cols[count] = Some(TaskbarColumn::Net);
-                    count += 1;
-                }
-            }
-            _ => {}
+            cols[count] = Some(TaskbarColumn::Net);
+            count += 1;
+        } else if let Some(first) = pending_scalar.take() {
+            cols[count] = Some(TaskbarColumn::Pair(first, Some(bit)));
+            count += 1;
+        } else {
+            pending_scalar = Some(bit);
         }
     }
     if let Some(first) = pending_scalar
@@ -573,6 +553,8 @@ pub enum TaskbarSegmentKind {
     Net,
     Gpu,
     Disk,
+    #[cfg(feature = "plus")]
+    Sensor(WidgetMetric),
 }
 
 impl TaskbarSegmentKind {
@@ -581,6 +563,8 @@ impl TaskbarSegmentKind {
             Self::Cpu | Self::Mem => TASKBAR_BAR_METRIC_W,
             Self::Net => TASKBAR_NET_COL_W,
             Self::Gpu | Self::Disk => TASKBAR_STACK_METRIC_W,
+            #[cfg(feature = "plus")]
+            Self::Sensor(_) => TASKBAR_STACK_METRIC_W,
         }
     }
 
@@ -589,6 +573,8 @@ impl TaskbarSegmentKind {
             Self::Cpu | Self::Mem => spec.bar_w,
             Self::Net => spec.net_w,
             Self::Gpu | Self::Disk => spec.stack_w,
+            #[cfg(feature = "plus")]
+            Self::Sensor(_) => spec.stack_w,
         }
     }
 }
@@ -599,8 +585,11 @@ pub fn taskbar_compact_segments_ordered(
     metric_order: WidgetMetricOrder,
     has_gpu_sample: bool,
     has_disk_sample: bool,
-) -> ([Option<TaskbarSegmentKind>; 5], usize) {
-    let mut segs = [None; 5];
+) -> (
+    [Option<TaskbarSegmentKind>; velt_core::WIDGET_METRIC_COUNT],
+    usize,
+) {
+    let mut segs = [None; velt_core::WIDGET_METRIC_COUNT];
     let mut n = 0usize;
     for &metric in metric_order.as_slice() {
         if !metrics.has(metric.bit()) || n >= segs.len() {
@@ -612,6 +601,10 @@ pub fn taskbar_compact_segments_ordered(
             WidgetMetric::Network => Some(TaskbarSegmentKind::Net),
             WidgetMetric::Gpu if has_gpu_sample => Some(TaskbarSegmentKind::Gpu),
             WidgetMetric::Disk if has_disk_sample => Some(TaskbarSegmentKind::Disk),
+            #[cfg(feature = "plus")]
+            WidgetMetric::Temperature | WidgetMetric::Power | WidgetMetric::Fan => {
+                Some(TaskbarSegmentKind::Sensor(metric))
+            }
             _ => None,
         };
         if let Some(seg) = kind {
@@ -721,12 +714,11 @@ pub fn taskbar_dimensions(
         };
         let net_h = vspec.net_h;
         for &metric in cfg.metric_order.as_slice() {
-            let (avail, seg_h) = match metric {
-                WidgetMetric::Cpu | WidgetMetric::Memory => (true, scalar_h),
-                WidgetMetric::Network => (true, net_h),
-                WidgetMetric::Gpu => (has_gpu_sample, scalar_h),
-                WidgetMetric::Disk => (has_disk_sample, scalar_h),
-                _ => (false, 0.0),
+            let avail = taskbar_metric_visible(metric, has_gpu_sample, has_disk_sample);
+            let seg_h = if metric == WidgetMetric::Network {
+                net_h
+            } else {
+                scalar_h
             };
             if cfg.metrics.has(metric.bit()) && avail {
                 h += seg_h;
@@ -738,7 +730,12 @@ pub fn taskbar_dimensions(
         } else {
             h += (segs - 1) as f32 * vspec.gap;
         }
-        return (vspec.width, h.max(44.0));
+        let extra = if cfg.show_tray_preview {
+            TASKBAR_PREVIEW_SPACE
+        } else {
+            0.0
+        };
+        return (vspec.width, h.max(44.0) + extra);
     }
 
     match cfg.layout_mode {
@@ -842,6 +839,33 @@ pub fn taskbar_dimensions(
     }
 }
 
+/// Card and Ring reserve their main area for the first two selected readings.
+/// Network needs a two-rate row; additional readings flow into the footer.
+fn dashboard_metrics(
+    cfg: &PillDisplayConfig,
+) -> ([WidgetMetric; velt_core::WIDGET_METRIC_COUNT], usize) {
+    let mut keys = [WidgetMetric::Cpu; velt_core::WIDGET_METRIC_COUNT];
+    let mut n = 0;
+    for &metric in cfg.metric_order.as_slice() {
+        if metric != WidgetMetric::Network && cfg.metrics.has(metric.bit()) {
+            keys[n] = metric;
+            n += 1;
+        }
+    }
+    (keys, n)
+}
+
+fn dashboard_extra_height(cfg: &PillDisplayConfig) -> f32 {
+    let (_, n) = dashboard_metrics(cfg);
+    let extra = n.saturating_sub(2);
+    let rows = extra.div_ceil(2);
+    if cfg.style == PillStyle::Card && cfg.metrics.has(METRIC_NET) && extra > 1 {
+        rows as f32 * 18.0
+    } else {
+        rows.saturating_sub(1) as f32 * 18.0
+    }
+}
+
 pub fn pill_dimensions(
     cfg: &PillDisplayConfig,
     has_gpu_sample: bool,
@@ -872,7 +896,7 @@ pub fn pill_dimensions(
         }
         PillStyle::Card => {
             let cspec = card_layout_spec(cfg.density);
-            (cspec.w, cspec.h)
+            (cspec.w, cspec.h + dashboard_extra_height(cfg))
         }
         PillStyle::Micro => {
             let mut w = 26.0;
@@ -890,11 +914,14 @@ pub fn pill_dimensions(
             }
             (w.max(96.0), pill_micro_h(cfg.density))
         }
-        PillStyle::Ring => match cfg.density {
-            WidgetDensity::Compact => (180.0, 140.0),
-            WidgetDensity::Standard => (PILL_RING_W, PILL_RING_H),
-            WidgetDensity::Comfortable => (206.0, 156.0),
-        },
+        PillStyle::Ring => {
+            let (w, h) = match cfg.density {
+                WidgetDensity::Compact => (180.0, 140.0),
+                WidgetDensity::Standard => (PILL_RING_W, PILL_RING_H),
+                WidgetDensity::Comfortable => (206.0, 156.0),
+            };
+            (w, h + dashboard_extra_height(cfg))
+        }
     }
 }
 
@@ -936,19 +963,11 @@ pub fn taskbar_dimensions_for_theme(
     let _ = theme;
     #[cfg(feature = "theme-neutral")]
     if theme.style() == ThemeStyle::Neutral {
-        return crate::themes::neutral::widgets::taskbar_dimensions(
-            cfg,
-            has_gpu_sample,
-            has_disk_sample,
-        );
+        return crate::themes::shared::widgets::taskbar_dimensions(cfg, true);
     }
     #[cfg(feature = "theme-fluent")]
     if theme.style() == ThemeStyle::Fluent {
-        return crate::themes::shared::widgets::taskbar_dimensions(
-            cfg,
-            has_gpu_sample,
-            has_disk_sample,
-        );
+        return crate::themes::shared::widgets::taskbar_dimensions(cfg, false);
     }
     taskbar_dimensions(cfg, has_gpu_sample, has_disk_sample)
 }
@@ -990,7 +1009,7 @@ pub fn status_dot_color(theme: &Theme, cpu_pct: f32, mem_pct: f32) -> D2D1_COLOR
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct PillMetrics {
     pub cpu_pct: Option<f32>,
     pub mem_pct: f32,
@@ -1593,16 +1612,6 @@ fn draw_floating_pill_contents(
                 TextAlign::Left,
                 &t.text_1,
             );
-            if cfg.metrics.has(METRIC_TEMP) || metrics.temp_celsius.is_some() {
-                let txt = fmt_pill_temp(text_buf, "· ", metrics.temp_celsius, "°C");
-                painter.draw_text(
-                    txt,
-                    Rect::new(ox + 82.0, oy + 10.0, 56.0, 16.0),
-                    FontStyle::SmallMono,
-                    TextAlign::Left,
-                    &t.text_3,
-                );
-            }
             let btn_r = Rect::new(ox + w - 76.0, oy + 8.0, 66.0, 22.0);
             if let Some(slot) = clean_btn_out {
                 *slot = Some(btn_r);
@@ -1620,139 +1629,7 @@ fn draw_floating_pill_contents(
                 &if btn_hover { t.accent_inv } else { t.text_1 },
             );
 
-            let cspec = card_layout_spec(cfg.density);
-            let pod_y = oy + cspec.pod_y;
-            let pod_h = cspec.pod_h;
-            let pod_w = (w - 28.0) * 0.5;
-            let left_pod = Rect::new(ox + 10.0, pod_y, pod_w, pod_h);
-            let right_pod = Rect::new(ox + 18.0 + pod_w, pod_y, pod_w, pod_h);
-            let mem_first = cfg.metric_order.index_of(WidgetMetric::Memory)
-                < cfg.metric_order.index_of(WidgetMetric::Cpu);
-            let (cpu_pod, mem_pod) = if mem_first {
-                (right_pod, left_pod)
-            } else {
-                (left_pod, right_pod)
-            };
-            for pod in [left_pod, right_pod] {
-                painter.fill_rounded_rect(pod, 9.0, &t.subtle);
-                painter.stroke_rounded_rect(pod, 9.0, 1.0, &t.border);
-            }
-            if cfg.show_labels {
-                painter.draw_text(
-                    "CPU",
-                    Rect::new(cpu_pod.x + 10.0, cpu_pod.y + 6.0, 40.0, 15.0),
-                    FontStyle::Small,
-                    TextAlign::Left,
-                    &t.text_3,
-                );
-            }
-            let cpu_txt = fmt_pill_pct(text_buf, "", metrics.cpu_pct.map(|_| cpu), false);
-            painter.draw_text(
-                cpu_txt,
-                Rect::new(
-                    if cfg.show_labels {
-                        cpu_pod.x + cpu_pod.w - 58.0
-                    } else {
-                        cpu_pod.x + 10.0
-                    },
-                    cpu_pod.y + 4.0,
-                    48.0,
-                    22.0,
-                ),
-                FontStyle::BodyMedium,
-                if cfg.show_labels {
-                    TextAlign::Right
-                } else {
-                    TextAlign::Left
-                },
-                &t.text_1,
-            );
-            if cfg.show_bars {
-                let spark_y = cpu_pod.y + (pod_h - 24.0).max(24.0);
-                let spark_h = (pod_h - (spark_y - cpu_pod.y) - 6.0).max(14.0);
-                let spark_r = Rect::new(cpu_pod.x + 10.0, spark_y, cpu_pod.w - 20.0, spark_h);
-                painter.draw_sparkline(spark_r, &metrics.cpu_spark, 100.0, 1.6, cpu_col);
-            }
-
-            if cfg.show_labels {
-                painter.draw_text(
-                    velt_core::i18n::strings().ui_pill.mem_short,
-                    Rect::new(mem_pod.x + 10.0, mem_pod.y + 6.0, 44.0, 15.0),
-                    FontStyle::Small,
-                    TextAlign::Left,
-                    &t.text_3,
-                );
-            }
-            let mem_txt = fmt_pill_pct(text_buf, "", mem, false);
-            let mem_val_y = if cfg.show_labels {
-                mem_pod.y + 19.0
-            } else {
-                mem_pod.y + 9.0
-            };
-            painter.draw_text(
-                mem_txt,
-                Rect::new(mem_pod.x + 10.0, mem_val_y, 56.0, 20.0),
-                FontStyle::BodyMedium,
-                TextAlign::Left,
-                &t.text_1,
-            );
-            text_buf.clear();
-            crate::write_mem_unit(text_buf, metrics.mem_used_bytes, cfg.byte_unit);
-            painter.draw_text(
-                text_buf,
-                Rect::new(mem_pod.x + 10.0, mem_pod.y + pod_h - 17.0, 74.0, 14.0),
-                FontStyle::SmallMono,
-                TextAlign::Left,
-                &t.text_3,
-            );
-            painter.draw_ring_progress(
-                mem_pod.x + mem_pod.w - 22.0,
-                mem_pod.y + pod_h * 0.52,
-                (pod_h * 0.22).clamp(11.0, 13.0),
-                2.8,
-                disp_mem,
-                t.track,
-                mem_col,
-            );
-
-            let foot_y = oy + cspec.foot_y;
-            let foot_text_y = oy + cspec.foot_text_y;
-            painter.draw_line(ox + 10.0, foot_y, ox + w - 10.0, foot_y, 1.0, &t.border);
-            if cfg.metrics.has(METRIC_NET) {
-                let net = crate::format_text(
-                    text_buf,
-                    format_args!(
-                        "{net_first_arrow} {}  {net_second_arrow} {}",
-                        PillRate(net_first_bps, cfg.byte_unit),
-                        PillRate(net_second_bps, cfg.byte_unit)
-                    ),
-                );
-                painter.draw_text(
-                    net,
-                    Rect::new(ox + 10.0, foot_text_y, 178.0, cspec.foot_text_h),
-                    FontStyle::SmallMono,
-                    TextAlign::Left,
-                    &t.text_2,
-                );
-            }
-            if cfg.metrics.has(METRIC_GPU)
-                && let Some(g) = metrics.gpu_pct
-            {
-                let gpu = g.round().clamp(0.0, 100.0) as u8;
-                let lbl = fmt_pill_pct(
-                    text_buf,
-                    if cfg.show_labels { "GPU " } else { "" },
-                    gpu,
-                    false,
-                );
-                painter.draw_text(
-                    lbl,
-                    Rect::new(ox + w - 82.0, foot_text_y, 72.0, cspec.foot_text_h),
-                    FontStyle::SmallMono,
-                    TextAlign::Right,
-                    &t.text_1,
-                );
-            }
+            draw_paper_dashboard(painter, &t, rect, cfg, &metrics, cpu, mem, text_buf);
         }
         PillStyle::Micro => {
             draw_grip_dots(painter, ox + 9.0, oy + h * 0.5, &t.text_3);
@@ -1954,12 +1831,17 @@ fn draw_floating_pill_contents(
                 x += mw;
                 first = false;
             }
-            if cfg.show_bars {
+            if cfg.show_bars && cfg.metrics.has(METRIC_CPU | METRIC_MEM) {
                 let bar_w = (w - 12.0).max(4.0);
                 let cpu_w = metrics
                     .cpu_pct
+                    .filter(|_| cfg.metrics.has(METRIC_CPU))
                     .map_or(0.0, |_| (bar_w * (disp_cpu / 100.0)).max(2.0));
-                let mem_w = (bar_w * (disp_mem / 100.0)).min(bar_w - cpu_w).max(0.0);
+                let mem_w = if cfg.metrics.has(METRIC_MEM) {
+                    (bar_w * (disp_mem / 100.0)).min(bar_w - cpu_w).max(0.0)
+                } else {
+                    0.0
+                };
                 painter.fill_rounded_rect(
                     Rect::new(ox + 6.0, oy + h - 3.0, bar_w, 2.0),
                     1.0,
@@ -1988,14 +1870,6 @@ fn draw_floating_pill_contents(
                 TextAlign::Left,
                 &t.text_1,
             );
-            let t_txt = fmt_pill_temp(text_buf, "", metrics.temp_celsius, "°C");
-            painter.draw_text(
-                t_txt,
-                Rect::new(ox + w - 64.0, oy + 9.0, 34.0, 16.0),
-                FontStyle::SmallMono,
-                TextAlign::Right,
-                &t.text_3,
-            );
             let btn_r = Rect::new(ox + w - 26.0, oy + 8.0, 18.0, 18.0);
             if let Some(slot) = clean_btn_out {
                 *slot = Some(btn_r);
@@ -2010,99 +1884,237 @@ fn draw_floating_pill_contents(
                 &if btn_hover { t.accent_inv } else { t.text_2 },
             );
 
-            let mem_first = cfg.metric_order.index_of(WidgetMetric::Memory)
-                < cfg.metric_order.index_of(WidgetMetric::Cpu);
-            let (cpu_cx, mem_cx) = if mem_first {
-                (ox + w * 0.72, ox + w * 0.28)
+            draw_paper_dashboard(painter, &t, rect, cfg, &metrics, cpu, mem, text_buf);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_paper_dashboard(
+    p: &Painter,
+    t: &Theme,
+    rect: Rect,
+    cfg: &PillDisplayConfig,
+    metrics: &PillMetrics,
+    cpu: u8,
+    mem: u8,
+    buf: &mut String,
+) {
+    let (keys, count) = dashboard_metrics(cfg);
+    let ring = cfg.style == PillStyle::Ring;
+    let spec = card_layout_spec(cfg.density);
+    let left = rect.x + 10.0;
+    let width = rect.w - 20.0;
+    let net = cfg.metrics.has(METRIC_NET);
+    let primary = count.min(2);
+    let pod_w = if primary == 2 {
+        (width - 8.0) * 0.5
+    } else {
+        width
+    };
+    let footer_y = rect.y + if ring { 94.0 } else { spec.foot_y };
+    for (i, metric) in keys[..primary].iter().enumerate() {
+        let bit = metric.bit();
+        let Some((label, txt, pct)) = scalar_readout(bit, cpu, mem, metrics, buf) else {
+            continue;
+        };
+        let label = if bit == METRIC_MEM {
+            velt_core::i18n::strings().ui_pill.mem_short
+        } else {
+            label
+        };
+        let pod = Rect::new(
+            left + i as f32 * (pod_w + 8.0),
+            rect.y + spec.pod_y,
+            pod_w,
+            spec.pod_h,
+        );
+        let cx = pod.x + pod.w * 0.5;
+        let color = match metric {
+            WidgetMetric::Cpu => t.metric_color(MetricKind::Cpu),
+            WidgetMetric::Memory => t.metric_color(MetricKind::Memory),
+            WidgetMetric::Gpu => t.metric_color(MetricKind::Gpu),
+            WidgetMetric::Npu => t.metric_color(MetricKind::Npu),
+            _ => t.accent,
+        };
+        let percentage = matches!(
+            metric,
+            WidgetMetric::Cpu
+                | WidgetMetric::Memory
+                | WidgetMetric::Gpu
+                | WidgetMetric::Npu
+                | WidgetMetric::Disk
+        );
+        if ring {
+            let cy = rect.y + 62.0;
+            if percentage {
+                p.draw_arc_gauge(cx, cy, 26.0, 3.2, pct, t.track, color);
             } else {
-                (ox + w * 0.28, ox + w * 0.72)
-            };
-            let cy = oy + 66.0;
-            let val_y = if cfg.show_labels { cy - 12.0 } else { cy - 9.0 };
-            painter.draw_arc_gauge(cpu_cx, cy, 24.0, 3.2, disp_cpu, t.track, cpu_col);
-            let cpu_txt = fmt_pill_pct(text_buf, "", metrics.cpu_pct.map(|_| cpu), false);
-            painter.draw_text(
-                cpu_txt,
-                Rect::new(cpu_cx - 24.0, val_y, 48.0, 18.0),
+                p.fill_circle(cx, cy, 26.0, &t.subtle);
+            }
+            p.draw_text(
+                txt,
+                Rect::new(
+                    cx - 24.0,
+                    cy - if cfg.show_labels { 13.0 } else { 9.0 },
+                    48.0,
+                    18.0,
+                ),
                 FontStyle::BodyMedium,
                 TextAlign::Center,
                 &t.text_1,
             );
             if cfg.show_labels {
-                painter.draw_text(
-                    "CPU",
-                    Rect::new(cpu_cx - 20.0, cy + 5.0, 40.0, 14.0),
+                p.draw_text(
+                    label,
+                    Rect::new(cx - 24.0, cy + 4.0, 48.0, 14.0),
                     FontStyle::Small,
                     TextAlign::Center,
                     &t.text_3,
                 );
             }
-            if cfg.metrics.has(METRIC_GPU)
-                && let Some(g) = metrics.gpu_pct
-            {
-                let g_txt = fmt_pill_pct(
-                    text_buf,
-                    if cfg.show_labels { "GPU " } else { "" },
-                    g.round().clamp(0.0, 100.0) as u8,
-                    false,
-                );
-                painter.draw_text(
-                    g_txt,
-                    Rect::new(cpu_cx - 34.0, oy + 96.0, 68.0, 15.0),
-                    FontStyle::SmallMono,
-                    TextAlign::Center,
+        } else {
+            p.fill_rounded_rect(pod, 9.0, &t.subtle);
+            p.stroke_rounded_rect(pod, 9.0, 1.0, &t.border);
+            if cfg.show_labels {
+                p.draw_text(
+                    label,
+                    Rect::new(pod.x + 9.0, pod.y + 5.0, pod.w - 68.0, 18.0),
+                    FontStyle::Small,
+                    TextAlign::Left,
                     &t.text_3,
                 );
             }
-
-            painter.draw_arc_gauge(mem_cx, cy, 24.0, 3.2, disp_mem, t.track, mem_col);
-            let mem_txt = fmt_pill_pct(text_buf, "", mem, false);
-            painter.draw_text(
-                mem_txt,
-                Rect::new(mem_cx - 24.0, val_y, 48.0, 18.0),
+            p.draw_text(
+                txt,
+                Rect::new(pod.x + 9.0, pod.y + 4.0, pod.w - 18.0, 20.0),
                 FontStyle::BodyMedium,
-                TextAlign::Center,
+                if cfg.show_labels {
+                    TextAlign::Right
+                } else {
+                    TextAlign::Center
+                },
                 &t.text_1,
             );
-            if cfg.show_labels {
-                painter.draw_text(
-                    velt_core::i18n::strings().ui_pill.mem_short,
-                    Rect::new(mem_cx - 20.0, cy + 5.0, 40.0, 14.0),
-                    FontStyle::Small,
-                    TextAlign::Center,
-                    &t.text_3,
-                );
-            }
-            text_buf.clear();
-            crate::write_mem_unit(text_buf, metrics.mem_used_bytes, cfg.byte_unit);
-            painter.draw_text(
-                text_buf,
-                Rect::new(mem_cx - 38.0, oy + 96.0, 76.0, 15.0),
-                FontStyle::SmallMono,
-                TextAlign::Center,
-                &t.text_3,
-            );
-
-            let foot_y = oy + h - 28.0;
-            painter.draw_line(ox + 10.0, foot_y, ox + w - 10.0, foot_y, 1.0, &t.border);
-            if cfg.metrics.has(METRIC_NET) {
-                let net = crate::format_text(
-                    text_buf,
-                    format_args!(
-                        "{net_first_arrow}{} · {net_second_arrow}{}",
-                        PillRate(net_first_bps, cfg.byte_unit),
-                        PillRate(net_second_bps, cfg.byte_unit)
-                    ),
-                );
-                painter.draw_text(
-                    net,
-                    Rect::new(ox + 10.0, foot_y + 5.0, w - 20.0, 18.0),
+            if bit == METRIC_MEM {
+                buf.clear();
+                crate::write_mem_unit(buf, metrics.mem_used_bytes, cfg.byte_unit);
+                p.draw_text(
+                    buf,
+                    Rect::new(pod.x + 9.0, pod.y + pod.h - 23.0, pod.w - 40.0, 16.0),
                     FontStyle::SmallMono,
                     TextAlign::Left,
-                    &t.text_2,
+                    &t.text_3,
+                );
+                if cfg.show_bars {
+                    p.draw_ring_progress(
+                        pod.x + pod.w - 19.0,
+                        pod.y + pod.h - 16.0,
+                        9.0,
+                        2.6,
+                        pct,
+                        t.track,
+                        color,
+                    );
+                }
+            } else if cfg.show_bars && bit == METRIC_CPU && metrics.cpu_pct.is_some() {
+                p.draw_sparkline(
+                    Rect::new(pod.x + 10.0, pod.y + pod.h - 24.0, pod.w - 20.0, 17.0),
+                    &metrics.cpu_spark,
+                    100.0,
+                    1.6,
+                    color,
+                );
+            } else if cfg.show_bars && percentage {
+                crate::components::widgets::draw_progress_bar(
+                    p,
+                    t,
+                    Rect::new(pod.x + 10.0, pod.y + pod.h - 16.0, pod.w - 20.0, 4.0),
+                    pct,
+                    color,
+                    2.0,
+                    0.0,
                 );
             }
         }
+    }
+    let extra = &keys[primary..count];
+    if count > 0 && (!extra.is_empty() || net) {
+        p.draw_line(left, footer_y, left + width, footer_y, 1.0, &t.border);
+    }
+    let inline_net = !ring && net && extra.len() == 1;
+    let start_y = if ring {
+        footer_y + 3.0
+    } else {
+        rect.y + spec.foot_text_y
+    };
+    for (i, metric) in extra.iter().enumerate() {
+        let Some((label, txt, _)) = scalar_readout(metric.bit(), cpu, mem, metrics, buf) else {
+            continue;
+        };
+        let x = if inline_net {
+            left + width - 78.0
+        } else {
+            left + (i % 2) as f32 * (width + 6.0) * 0.5
+        };
+        let w = if inline_net {
+            78.0
+        } else if extra.len() == 1 {
+            width
+        } else {
+            (width - 6.0) * 0.5
+        };
+        let y = start_y + (i / 2) as f32 * 18.0;
+        if cfg.show_labels {
+            p.draw_text(
+                label,
+                Rect::new(x, y, 36.0, spec.foot_text_h),
+                FontStyle::Small,
+                TextAlign::Left,
+                &t.text_3,
+            );
+        }
+        p.draw_text(
+            txt,
+            Rect::new(x, y, w, spec.foot_text_h),
+            FontStyle::SmallMono,
+            TextAlign::Right,
+            &t.text_1,
+        );
+    }
+    if net {
+        let ((a, b), (c, d)) = net_pair_order(cfg.net_speed_order, metrics.rx_bps, metrics.tx_bps);
+        let txt = crate::format_text(
+            buf,
+            format_args!(
+                "{a}{}  {c}{}",
+                PillRate(b, cfg.byte_unit),
+                PillRate(d, cfg.byte_unit)
+            ),
+        );
+        let y = if count == 0 {
+            rect.y + rect.h * 0.5 - 4.0
+        } else if ring {
+            rect.y + rect.h - 23.0
+        } else {
+            start_y + dashboard_extra_height(cfg)
+        };
+        p.draw_text(
+            txt,
+            Rect::new(
+                left,
+                y,
+                if inline_net { width - 84.0 } else { width },
+                spec.foot_text_h,
+            ),
+            FontStyle::SmallMono,
+            if inline_net {
+                TextAlign::Left
+            } else {
+                TextAlign::Center
+            },
+            &t.text_2,
+        );
     }
 }
 
@@ -2378,19 +2390,40 @@ fn draw_taskbar_stack_metric(
         t.metric_color(metric_kind),
     );
     let pct = fmt_pill_pct(text_buf, "", val, false);
+    draw_taskbar_stack_text(
+        painter,
+        t,
+        Rect::new(x, oy, spec.stack_w, h),
+        show_labels,
+        label,
+        pct,
+        col,
+    );
+}
+
+fn draw_taskbar_stack_text(
+    painter: &Painter,
+    t: &Theme,
+    r: Rect,
+    show_labels: bool,
+    label: &str,
+    pct: &str,
+    col: D2D1_COLOR_F,
+) {
+    let Rect { x, y: oy, w, h } = r;
     if show_labels {
         let row_h = ((h - 4.0) * 0.5).max(12.0);
         let sy = oy + (h - row_h * 2.0) * 0.5;
         painter.draw_text(
             label,
-            Rect::new(x, sy, spec.stack_w, row_h),
+            Rect::new(x, sy, w, row_h),
             FontStyle::Small,
             TextAlign::Left,
             &t.text_3,
         );
         painter.draw_text(
             pct,
-            Rect::new(x, sy + row_h, spec.stack_w, row_h),
+            Rect::new(x, sy + row_h, w, row_h),
             FontStyle::Mono,
             TextAlign::Left,
             &col,
@@ -2398,7 +2431,7 @@ fn draw_taskbar_stack_metric(
     } else {
         painter.draw_text(
             pct,
-            Rect::new(x, oy, spec.stack_w, h),
+            Rect::new(x, oy, w, h),
             FontStyle::Mono,
             TextAlign::Center,
             &col,
@@ -2461,18 +2494,10 @@ fn draw_taskbar_dual_scalar(
     metrics: PillMetrics,
     text_buf: &mut String,
 ) {
-    let Some((label, val, pct)) =
-        scalar_metric_value(bit, cpu, mem, metrics.gpu_pct, metrics.disk_pct)
-    else {
+    let Some((label, txt, pct)) = scalar_readout(bit, cpu, mem, &metrics, text_buf) else {
         return;
     };
     let col = threshold_color_for_bit(t, bit, pct, t.text_1);
-    let txt = fmt_pill_pct(
-        text_buf,
-        "",
-        (bit != METRIC_CPU || metrics.cpu_pct.is_some()).then_some(val),
-        false,
-    );
     if show_labels {
         painter.draw_text(
             label,
@@ -2493,7 +2518,14 @@ fn draw_taskbar_dual_scalar(
     }
 }
 
-fn draw_taskbar_tray_badge(painter: &Painter, t: &Theme, x: f32, oy: f32, h: f32) {
+fn draw_taskbar_tray_badge(
+    painter: &Painter,
+    t: &Theme,
+    x: f32,
+    oy: f32,
+    h: f32,
+    metrics: &PillMetrics,
+) {
     let badge = Rect::new(
         x,
         oy + (h - TASKBAR_TRAY_BADGE_W) * 0.5,
@@ -2502,12 +2534,60 @@ fn draw_taskbar_tray_badge(painter: &Painter, t: &Theme, x: f32, oy: f32, h: f32
     );
     painter.fill_rounded_rect(badge, TASKBAR_TRAY_BADGE_W * 0.5, &t.subtle);
     painter.stroke_rounded_rect(badge, TASKBAR_TRAY_BADGE_W * 0.5, 1.0, &t.border);
-    draw_clean_sparkle(
-        painter,
-        badge.x + badge.w * 0.5,
-        badge.y + badge.h * 0.5,
-        &t.text_2,
+    let cx = badge.x + badge.w * 0.5;
+    let cy = badge.y + badge.h * 0.5;
+    painter.draw_arc_gauge(
+        cx,
+        cy,
+        8.0,
+        2.0,
+        metrics.mem_pct.clamp(0.0, 100.0),
+        t.track,
+        t.metric_color(MetricKind::Memory),
     );
+    if let Some(cpu) = metrics.cpu_pct {
+        let heights = [metrics.cpu_spark[12], metrics.cpu_spark[14], cpu];
+        for (i, load) in heights.into_iter().enumerate() {
+            let bar_h = 1.5 + load.clamp(0.0, 100.0) * 0.075;
+            painter.fill_rounded_rect(
+                Rect::new(cx - 4.0 + 3.0 * i as f32, cy + 4.0 - bar_h, 2.0, bar_h),
+                1.0,
+                &t.text_1,
+            );
+        }
+    } else {
+        painter.draw_line(cx - 3.0, cy, cx + 3.0, cy, 1.5, &t.text_3);
+    }
+}
+
+/// Keep the readout and its optional trailing preview in disjoint slots.
+pub(crate) fn reserve_taskbar_preview(
+    p: &Painter,
+    t: &Theme,
+    mut r: Rect,
+    cfg: &TaskbarDisplayConfig,
+    metrics: &PillMetrics,
+    motion: Option<TaskbarReadoutMotion>,
+) -> Rect {
+    if !cfg.show_tray_preview {
+        return r;
+    }
+    let _chrome = motion.and_then(|m| m.chrome(p, r));
+    if cfg.vertical && r.h >= TASKBAR_PREVIEW_SPACE + 44.0 && r.w >= 22.0 {
+        r.h -= TASKBAR_PREVIEW_SPACE;
+        draw_taskbar_tray_badge(
+            p,
+            t,
+            r.x + (r.w - TASKBAR_TRAY_BADGE_W) * 0.5,
+            r.y + r.h,
+            TASKBAR_PREVIEW_SPACE,
+            metrics,
+        );
+    } else if !cfg.vertical && r.w >= TASKBAR_PREVIEW_SPACE + 64.0 && r.h >= 22.0 {
+        r.w -= TASKBAR_PREVIEW_SPACE;
+        draw_taskbar_tray_badge(p, t, r.x + r.w + 4.0, r.y, r.h, metrics);
+    }
+    r
 }
 
 fn draw_paper_taskbar_shell(
@@ -2618,6 +2698,8 @@ fn draw_taskbar_contents(
     }
 
     if cfg.vertical {
+        let rect = reserve_taskbar_preview(painter, &t, rect, cfg, &metrics, motion);
+        let h = rect.h;
         let vspec = vertical_taskbar_spec_scaled(cfg.density, cfg.font_scale_pct);
         let mut y = oy + vspec.pad_y;
         let mut drawn = 0usize;
@@ -2628,20 +2710,11 @@ fn draw_taskbar_contents(
             if !cfg.metrics.has(bit) {
                 continue;
             }
-            if !matches!(
+            if !taskbar_metric_visible(
                 metric,
-                WidgetMetric::Cpu
-                    | WidgetMetric::Memory
-                    | WidgetMetric::Network
-                    | WidgetMetric::Gpu
-                    | WidgetMetric::Disk
+                metrics.gpu_pct.is_some(),
+                metrics.disk_pct.is_some(),
             ) {
-                continue;
-            }
-            if bit == METRIC_GPU && metrics.gpu_pct.is_none() {
-                continue;
-            }
-            if bit == METRIC_DISK && metrics.disk_pct.is_none() {
                 continue;
             }
             if drawn > 0 {
@@ -2688,16 +2761,10 @@ fn draw_taskbar_contents(
                     &t.text_3,
                 );
                 y += vspec.net_h + vspec.gap;
-            } else if let Some((label, val, pct)) =
-                scalar_metric_value(bit, cpu, mem, metrics.gpu_pct, metrics.disk_pct)
+            } else if let Some((label, txt, pct)) =
+                scalar_readout(bit, cpu, mem, &metrics, text_buf)
             {
                 let col = threshold_color_for_bit(&t, bit, pct, t.text_1);
-                let txt = fmt_pill_pct(
-                    text_buf,
-                    "",
-                    (bit != METRIC_CPU || metrics.cpu_pct.is_some()).then_some(val),
-                    false,
-                );
                 if cfg.show_labels {
                     let lbl_h = (vspec.scalar_label_h * 0.46).floor();
                     painter.draw_text(
@@ -2781,7 +2848,7 @@ fn draw_taskbar_contents(
                 if cfg.show_tray_preview {
                     let sx = ox + 68.0;
                     draw_sep(sx);
-                    draw_taskbar_tray_badge(painter, &t, sx + spec.sep_w, oy, h);
+                    draw_taskbar_tray_badge(painter, &t, sx + spec.sep_w, oy, h, &metrics);
                 }
                 return;
             }
@@ -2804,6 +2871,22 @@ fn draw_taskbar_contents(
                 let _metric = motion
                     .map(|m| m.draw(painter, idx, Rect::new(x, oy, seg.width_with_spec(spec), h)));
                 match seg {
+                    #[cfg(feature = "plus")]
+                    TaskbarSegmentKind::Sensor(metric) => {
+                        if let Some((label, txt, _)) =
+                            scalar_readout(metric.bit(), cpu, mem, &metrics, text_buf)
+                        {
+                            draw_taskbar_stack_text(
+                                painter,
+                                &t,
+                                Rect::new(x, oy, spec.stack_w, h),
+                                cfg.show_labels,
+                                label,
+                                txt,
+                                t.text_1,
+                            );
+                        }
+                    }
                     TaskbarSegmentKind::Cpu => draw_taskbar_bar_metric(
                         painter,
                         &t,
@@ -2884,7 +2967,7 @@ fn draw_taskbar_contents(
             }
             if cfg.show_tray_preview {
                 draw_sep(x);
-                draw_taskbar_tray_badge(painter, &t, x + spec.sep_w, oy, h);
+                draw_taskbar_tray_badge(painter, &t, x + spec.sep_w, oy, h, &metrics);
             }
         }
         TaskbarLayoutMode::DualRow => {
@@ -2914,7 +2997,7 @@ fn draw_taskbar_contents(
                 if cfg.show_tray_preview {
                     let sx = ox + 68.0;
                     draw_sep(sx);
-                    draw_taskbar_tray_badge(painter, &t, sx + spec.sep_w, oy, h);
+                    draw_taskbar_tray_badge(painter, &t, sx + spec.sep_w, oy, h, &metrics);
                 }
                 return;
             }
@@ -3018,7 +3101,7 @@ fn draw_taskbar_contents(
             }
             if cfg.show_tray_preview {
                 draw_sep(x);
-                draw_taskbar_tray_badge(painter, &t, x + spec.sep_w, oy, h);
+                draw_taskbar_tray_badge(painter, &t, x + spec.sep_w, oy, h, &metrics);
             }
         }
         TaskbarLayoutMode::SplitDual => {
@@ -3055,7 +3138,7 @@ fn draw_taskbar_contents(
                 if cfg.show_tray_preview {
                     let sx = ox + 68.0;
                     draw_sep(sx);
-                    draw_taskbar_tray_badge(painter, &t, sx + spec.sep_w, oy, h);
+                    draw_taskbar_tray_badge(painter, &t, sx + spec.sep_w, oy, h, &metrics);
                 }
                 return;
             }
@@ -3089,6 +3172,23 @@ fn draw_taskbar_contents(
                     };
                 let _metric = motion.map(|m| m.draw(painter, idx, Rect::new(x, oy, sw, h)));
                 match seg {
+                    #[cfg(feature = "plus")]
+                    TaskbarSegmentKind::Sensor(metric) => {
+                        if let Some((label, txt, _)) =
+                            scalar_readout(metric.bit(), cpu, mem, &metrics, text_buf)
+                        {
+                            draw_taskbar_stack_text(
+                                painter,
+                                &t,
+                                Rect::new(x, oy, spec.stack_w, h),
+                                cfg.show_labels,
+                                label,
+                                txt,
+                                t.text_1,
+                            );
+                        }
+                        x += seg.width_with_spec(spec);
+                    }
                     TaskbarSegmentKind::Cpu => {
                         draw_taskbar_bar_metric(
                             painter,
@@ -3187,7 +3287,7 @@ fn draw_taskbar_contents(
 
             if cfg.show_tray_preview {
                 x += TASKBAR_SPLIT_GAP;
-                draw_taskbar_tray_badge(painter, &t, x, oy, h);
+                draw_taskbar_tray_badge(painter, &t, x, oy, h, &metrics);
             }
         }
     }
@@ -3264,6 +3364,7 @@ fn draw_native_taskbar_face(
         let _chrome = motion.and_then(|m| m.chrome(p, rect));
         draw_paper_taskbar_shell(p, rect, &cfg, &t, hovered);
     }
+    let rect = reserve_taskbar_preview(p, &t, rect, &cfg, &metrics, motion);
     draw_constrained_readouts(
         p,
         text,
@@ -3274,7 +3375,7 @@ fn draw_native_taskbar_face(
         cfg.show_labels,
         cfg.byte_unit,
         cfg.vertical,
-        false,
+        cfg!(feature = "plus"),
         metrics,
         cpu.round().clamp(0.0, 100.0) as u8,
         mem.round().clamp(0.0, 100.0) as u8,
@@ -3589,26 +3690,46 @@ fn draw_constrained_readouts(
     }
 }
 
-fn scalar_metric_value(
+fn scalar_readout<'a>(
     bit: velt_core::MetricMask,
     cpu: u8,
     mem: u8,
-    gpu_pct: Option<f32>,
-    disk_pct: Option<f32>,
-) -> Option<(&'static str, u8, f32)> {
-    match bit {
-        METRIC_CPU => Some(("CPU", cpu, cpu as f32)),
-        METRIC_MEM => Some(("MEM", mem, mem as f32)),
-        METRIC_GPU => gpu_pct.map(|g| {
-            let clamped = g.clamp(0.0, 100.0);
-            ("GPU", clamped.round() as u8, clamped)
-        }),
-        METRIC_DISK => disk_pct.map(|d| {
-            let clamped = d.clamp(0.0, 100.0);
-            ("DSK", clamped.round() as u8, clamped)
-        }),
-        _ => None,
-    }
+    metrics: &PillMetrics,
+    buf: &'a mut String,
+) -> Option<(&'static str, &'a str, f32)> {
+    let (label, value) = match bit {
+        METRIC_CPU => ("CPU", metrics.cpu_pct.map(|_| cpu as f32)),
+        METRIC_MEM => ("MEM", Some(mem as f32)),
+        METRIC_GPU => ("GPU", metrics.gpu_pct),
+        METRIC_DISK => ("DSK", metrics.disk_pct),
+        velt_core::METRIC_NPU => ("NPU", metrics.npu_pct),
+        METRIC_TEMP => {
+            return Some((
+                "TEMP",
+                fmt_pill_temp(buf, "", metrics.temp_celsius, "°C"),
+                metrics.temp_celsius.unwrap_or_default() as f32,
+            ));
+        }
+        #[cfg(feature = "plus")]
+        velt_core::METRIC_POWER => {
+            return Some(("PWR", fmt_pill_power(buf, "", metrics.power_watts), 0.0));
+        }
+        #[cfg(feature = "plus")]
+        velt_core::METRIC_FAN => {
+            return Some((
+                "FAN",
+                fmt_pill_fan(buf, "", metrics.fan_rpm, metrics.fan_percent),
+                metrics.fan_percent.unwrap_or_default() as f32,
+            ));
+        }
+        _ => return None,
+    };
+    let pct = value.map(|v| v.clamp(0.0, 100.0));
+    Some((
+        label,
+        fmt_pill_pct(buf, "", pct.map(|v| v.round() as u8), false),
+        pct.unwrap_or_default(),
+    ))
 }
 
 struct PillRate(Option<u64>, velt_core::ByteUnit);

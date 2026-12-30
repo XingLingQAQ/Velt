@@ -241,6 +241,7 @@ fn export_rows<'a>(rows: impl Iterator<Item = &'a ProcessRow>, cols: ProcessCsvC
     }
     if cols.show_threads {
         headers.push(s.csv_col_threads);
+        headers.push(s.csv_col_handles);
     }
     push_csv_row(&mut out, &headers);
 
@@ -271,6 +272,7 @@ fn export_rows<'a>(rows: impl Iterator<Item = &'a ProcessRow>, cols: ProcessCsvC
         }
         if cols.show_threads {
             fields.push(r.threads.to_string());
+            fields.push(r.handles.to_string());
         }
         let refs: Vec<&str> = fields.iter().map(String::as_str).collect();
         push_csv_row(&mut out, &refs);

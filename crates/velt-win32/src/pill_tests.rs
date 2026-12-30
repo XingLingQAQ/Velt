@@ -5,6 +5,126 @@
 use super::*;
 
 #[test]
+fn default_widget_position_uses_the_given_work_area_and_stays_on_screen() {
+    let work = RECT {
+        left: -1600,
+        top: -120,
+        right: 0,
+        bottom: 900,
+    };
+    assert_eq!(default_position_in(work, 180, 36), (-196, 848));
+    assert_eq!(default_position_in(work, 1598, 1020), (-1600, -120));
+}
+
+#[test]
+fn widening_a_widget_near_the_right_edge_keeps_the_saved_monitor() {
+    // SAFETY: no desktop changes; only query the work area containing (0, 0).
+    let work = unsafe {
+        let monitor = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        GetMonitorInfoW(monitor, &mut info).ok().unwrap();
+        info.rcWork
+    };
+    for width in [40, 240, 360] {
+        let pos = clamp_pos_to_nearest_monitor(work.right - 40, work.top, width, 32);
+        assert_eq!(pos, ((work.right - width).max(work.left), work.top));
+    }
+}
+
+#[test]
+fn fullscreen_requires_the_monitor_client_not_a_maximized_or_oversized_frame() {
+    let screen = RECT {
+        left: -1920,
+        top: -120,
+        right: 0,
+        bottom: 960,
+    };
+    let origin = POINT {
+        x: screen.left,
+        y: screen.top,
+    };
+    let full = RECT {
+        right: 1920,
+        bottom: 1080,
+        ..Default::default()
+    };
+    let frame = WS_CAPTION.0 | WS_THICKFRAME.0;
+    assert!(fullscreen_client(origin, full, screen, false, WS_POPUP.0));
+    assert!(fullscreen_client(origin, full, screen, true, WS_POPUP.0));
+    assert!(!fullscreen_client(origin, full, screen, true, frame));
+    assert!(!fullscreen_client(
+        origin,
+        full,
+        screen,
+        true,
+        WS_POPUP.0 | frame
+    ));
+    // Maximizing next to an auto-hidden taskbar can leave just one pixel free.
+    for bottom in [1032, 1079, 1081] {
+        assert!(!fullscreen_client(
+            origin,
+            RECT { bottom, ..full },
+            screen,
+            false,
+            WS_POPUP.0
+        ));
+    }
+    assert!(!fullscreen_client(
+        POINT { x: -1919, ..origin },
+        full,
+        screen,
+        false,
+        WS_POPUP.0
+    ));
+}
+
+#[test]
+fn fullscreen_ignores_hidden_windows_and_distinguishes_identical_outer_rects()
+-> windows_core::Result<()> {
+    // SAFETY: only create transparent, non-activating test windows. Query them
+    // directly rather than taking focus away from the user's foreground app.
+    unsafe {
+        let mon = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        GetMonitorInfoW(mon, &mut mi).ok()?;
+        let r = mi.rcMonitor;
+        for (style, expected) in [
+            (WS_POPUP, Some(mon)),
+            (WS_POPUP | WS_CAPTION | WS_THICKFRAME, None),
+        ] {
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+                w!("STATIC"),
+                None,
+                style,
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                None,
+                None,
+                None,
+                None,
+            )?;
+            SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA)?;
+            let hidden = fullscreen_monitor(hwnd);
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let detected = fullscreen_monitor(hwnd);
+            DestroyWindow(hwnd)?;
+            assert_eq!(hidden, None);
+            assert_eq!(detected, expected);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn isolated_window_uia_timeout_quarantines_old_workers_and_caps_retries() {
     let mut q = UiaRequests::default();
     let now = Instant::now();
@@ -390,6 +510,24 @@ impl PillHandler for DpiHandler {
     fn is_pill_locked(&self) -> bool {
         false
     }
+}
+
+#[test]
+fn showing_an_iconic_pill_restores_it() -> windows_core::Result<()> {
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWMINNOACTIVE;
+    let hwnd = create_pill_window(160, 40, None, 100, DpiHandler(Default::default()))?;
+    // SAFETY: Only the test-owned non-activating widget is minimized and restored.
+    let (minimized, restored) = unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+        let minimized = IsIconic(hwnd).as_bool() && IsWindowVisible(hwnd).as_bool();
+        set_pill_visible(hwnd, true);
+        let restored = !IsIconic(hwnd).as_bool() && IsWindowVisible(hwnd).as_bool();
+        (minimized, restored)
+    };
+    destroy_pill_window(hwnd);
+    assert!(minimized);
+    assert!(restored);
+    Ok(())
 }
 
 #[test]

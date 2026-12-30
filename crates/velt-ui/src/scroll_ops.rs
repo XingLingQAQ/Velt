@@ -217,7 +217,7 @@ impl VeltUi {
         if self.resize_drag.is_some() {
             return true;
         }
-        if self.any_overlay_open() {
+        if self.any_overlay_open() || self.col_menu_open {
             return false;
         }
         if let Some((ex, y0, y1)) = self.drawer_edge_x
@@ -233,7 +233,7 @@ impl VeltUi {
     }
 
     pub fn start_resize_drag(&mut self, x: f32, y: f32) -> bool {
-        if self.any_overlay_open() {
+        if self.any_overlay_open() || self.col_menu_open {
             return false;
         }
         if let Some((ex, y0, y1)) = self.drawer_edge_x

@@ -33,6 +33,80 @@ fn isolated_network_pill_distinguishes_idle_and_missing_in_all_units() {
 }
 
 #[test]
+fn taskbar_preview_reserves_its_own_slot_in_every_theme() {
+    for &id in crate::theme::ThemeId::ALL {
+        let theme = Theme::for_theme(id, ThemeMode::Light, Theme::light().accent_color, None);
+        for layout_mode in [
+            TaskbarLayoutMode::CompactSingle,
+            TaskbarLayoutMode::DualRow,
+            TaskbarLayoutMode::SplitDual,
+        ] {
+            for vertical in [false, true] {
+                let base = TaskbarDisplayConfig {
+                    layout_mode,
+                    vertical,
+                    ..Default::default()
+                };
+                let size = |cfg| taskbar_dimensions_for_theme(&theme, &cfg, true, true);
+                let (w, h) = size(base);
+                let (pw, ph) = size(TaskbarDisplayConfig {
+                    show_tray_preview: true,
+                    ..base
+                });
+                assert!(
+                    if vertical {
+                        pw == w && ph >= h + TASKBAR_TRAY_BADGE_W
+                    } else {
+                        ph == h && pw >= w + TASKBAR_TRAY_BADGE_W
+                    },
+                    "{id:?} {layout_mode:?} vertical={vertical}"
+                );
+                let (cw, ch) = size(TaskbarDisplayConfig {
+                    density: WidgetDensity::Compact,
+                    ..base
+                });
+                let (lw, lh) = size(TaskbarDisplayConfig {
+                    density: WidgetDensity::Comfortable,
+                    ..base
+                });
+                assert!(if vertical {
+                    ch < lh
+                } else {
+                    cw < lw && ch < lh
+                });
+            }
+        }
+    }
+}
+
+#[cfg(any(feature = "theme-neutral", feature = "theme-fluent"))]
+#[test]
+fn widget_missing_samples_are_not_reported_as_zero() {
+    use crate::themes::shared::widgets::{Key, net_pair, widget_rate, write_value};
+    let mut text = String::new();
+    for k in [Key::Cpu, Key::Gpu, Key::Npu, Key::Disk, Key::Temp] {
+        write_value(k, &PillMetrics::default(), 43.0, 20.0, &mut text);
+        assert_eq!(text, "—");
+    }
+    let metrics = PillMetrics {
+        cpu_pct: Some(0.0),
+        rx_bps: Some(0),
+        ..Default::default()
+    };
+    write_value(Key::Cpu, &metrics, 0.0, 20.0, &mut text);
+    assert_eq!(text, "0%");
+    let rates = net_pair(NetSpeedOrder::UploadTop, &metrics);
+    assert_eq!(
+        widget_rate(&mut text, rates[0].1, velt_core::ByteUnit::Legacy),
+        "—"
+    );
+    assert_ne!(
+        widget_rate(&mut text, rates[1].1, velt_core::ByteUnit::Legacy),
+        "—"
+    );
+}
+
+#[test]
 fn pill_rates_follow_byte_unit_setting() {
     use velt_core::ByteUnit;
     assert_eq!(
@@ -94,7 +168,19 @@ fn pill_dimensions_vary_across_styles_gpu_and_disk() {
 
     cfg.style = PillStyle::Card;
     let (_, card_h) = pill_dimensions(&cfg, true, true);
-    assert_eq!(card_h, PILL_CARD_H);
+    assert!(card_h > PILL_CARD_H);
+    assert_eq!(
+        pill_dimensions(
+            &PillDisplayConfig {
+                style: PillStyle::Card,
+                ..Default::default()
+            },
+            true,
+            true
+        )
+        .1,
+        PILL_CARD_H
+    );
 
     cfg.style = PillStyle::Micro;
     let (mw_base, micro_h) = pill_dimensions(&cfg, false, false);
@@ -145,7 +231,7 @@ fn taskbar_dual_row_columns_pack_enabled_metrics_dynamically() {
         ..Default::default()
     };
     let (all_cols, all_n) = taskbar_columns(all_cfg.metrics, true, true);
-    assert_eq!(all_n, 3);
+    assert_eq!(all_n, if cfg!(feature = "plus") { 5 } else { 3 });
     assert_eq!(all_cols[1], Some(TaskbarColumn::Net));
     assert_eq!(
         all_cols[2],
@@ -227,8 +313,8 @@ fn taskbar_all_modes_pack_exact_widths_with_zero_unused_whitespace() {
         TASKBAR_LEADING_W
             + TASKBAR_BAR_METRIC_W * 2.0
             + TASKBAR_NET_COL_W
-            + TASKBAR_STACK_METRIC_W * 2.0
-            + TASKBAR_SEP_W * 4.0
+            + TASKBAR_STACK_METRIC_W * if cfg!(feature = "plus") { 5.0 } else { 2.0 }
+            + TASKBAR_SEP_W * if cfg!(feature = "plus") { 7.0 } else { 4.0 }
             + TASKBAR_SEP_W
             + TASKBAR_TRAY_BADGE_W
             + TASKBAR_PAD_RIGHT
@@ -586,6 +672,57 @@ fn net_speed_order_changes_rendered_output_across_all_pill_and_taskbar_modes()
         fan_percent: Some(42),
         cpu_spark: [20.0; 16],
     };
+
+    for &id in crate::theme::ThemeId::ALL {
+        let face = Theme::for_theme(id, ThemeMode::Dark, theme.accent_color, None);
+        for style in [PillStyle::Card, PillStyle::Ring] {
+            let cfg = PillDisplayConfig {
+                style,
+                metrics: MonitorMetrics(METRIC_NET),
+                ..Default::default()
+            };
+            let (w, h) = pill_dimensions_for_theme(&face, &cfg, true, true);
+            let pixels = |load| {
+                render_pixels(w, h, &|p, r, buf| {
+                    draw_floating_pill_widget(
+                        p, &face, r, &cfg, metrics, load, load, buf, None, None,
+                    );
+                })
+            };
+            assert!(
+                pixels(0.0)? == pixels(99.0)?,
+                "{id:?}/{style:?} network-only layout drew CPU or memory"
+            );
+        }
+        let cfg = TaskbarDisplayConfig {
+            show_tray_preview: true,
+            metrics: MonitorMetrics(METRIC_NET),
+            ..Default::default()
+        };
+        let (w, h) = taskbar_dimensions_for_theme(&face, &cfg, true, true);
+        let pixels = |load| {
+            render_pixels(w, h, &|p, r, buf| {
+                draw_taskbar_capsule_widget(
+                    p,
+                    &face,
+                    r,
+                    &cfg,
+                    PillMetrics {
+                        cpu_pct: Some(load),
+                        ..metrics
+                    },
+                    load,
+                    61.0,
+                    buf,
+                    false,
+                );
+            })
+        };
+        assert!(
+            pixels(0.0)? != pixels(100.0)?,
+            "{id:?} tray preview must respond to new samples"
+        );
+    }
 
     for style in [
         PillStyle::Compact,

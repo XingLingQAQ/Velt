@@ -231,14 +231,13 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
         }
         if m == PerfMetric::Memory
             && ui.painter.measure_text_width(total_buf.as_str(), style) > val_w
+            && let Some((used, _)) = total_buf.as_str().split_once(" / ")
         {
-            if let Some((used, _)) = total_buf.as_str().split_once(" / ") {
-                // Keep bytes in the compact tab; the chart caption carries bytes and percent.
-                fmt_buf.clear();
-                fmt_buf.push_str(used);
-                total_buf.clear();
-                let _ = write!(total_buf, "{fmt_buf}");
-            }
+            // Keep bytes in the compact tab; the chart caption carries bytes and percent.
+            fmt_buf.clear();
+            fmt_buf.push_str(used);
+            total_buf.clear();
+            let _ = write!(total_buf, "{fmt_buf}");
         }
         kit::draw_ellipsis(
             ui,

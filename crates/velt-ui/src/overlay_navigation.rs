@@ -20,6 +20,7 @@ pub(crate) struct OverlayNavigation {
     pub messages: VecDeque<String>,
     pub details: Option<usize>,
     copy_status: Option<bool>,
+    pub(super) message_copy_focused: bool,
 }
 
 fn move_by(current: Option<usize>, length: usize, backwards: bool) -> usize {
@@ -76,7 +77,7 @@ impl VeltUi {
     }
 
     pub fn visible_message(&self) -> Option<&str> {
-        if self.close_modal_open || self.onboarding_open || self.overlay.update_focused {
+        if self.close_modal_open {
             return None;
         }
         self.overlay
@@ -90,25 +91,13 @@ impl VeltUi {
     }
 
     pub fn toggle_message_details(&mut self) {
-        if self.overlay.details.take().is_none()
-            && !self.any_overlay_open()
-            && !self.overlay.messages.is_empty()
-            && !self.col_menu_open
-        {
-            if let Some(msg) = self.status_toast.as_deref()
-                && self.toast_target.is_none()
-                && let Some(index) = self.overlay.messages.iter().position(|item| item == msg)
-            {
-                self.overlay.details = Some(index);
-                self.overlay.copy_status = None;
-                self.overlay.page = 0;
-                return;
-            }
+        if self.overlay.details.take().is_none() && self.message_details_available() {
             let active = self
-                .status_toast
+                .toast_details
                 .as_deref()
+                .or(self.status_toast.as_deref())
                 .filter(|_| self.toast_target.is_none());
-            self.overlay.details = Some(match active {
+            let index = match active {
                 Some(msg) => match self.overlay.messages.iter().position(|item| item == msg) {
                     Some(index) => index,
                     None => {
@@ -119,10 +108,19 @@ impl VeltUi {
                     }
                 },
                 None => 0,
-            });
+            };
+            self.overlay.details = (!self.overlay.messages.is_empty()).then_some(index);
+            self.overlay.update_focused = false;
         }
         self.overlay.copy_status = None;
+        self.overlay.message_copy_focused = false;
         self.overlay.page = 0;
+    }
+
+    fn message_details_available(&self) -> bool {
+        !self.close_modal_open
+            && !self.col_menu_open
+            && (!self.any_overlay_open() || self.onboarding_open)
     }
 
     pub(super) fn remember_message(&mut self, message: &str) {
@@ -191,12 +189,14 @@ impl VeltUi {
                 return Some(UiAction::DismissUpdatePopup);
             }
         }
-        if let Some(layer) = self.extra_layer() {
-            return self.extra_key(layer, vk, shift);
-        }
         if let Some(index) = self.overlay.details {
             match vk {
-                13 | 27 | 32 | 0x77 => self.toggle_message_details(),
+                27 | 0x77 => self.toggle_message_details(),
+                9 => self.overlay.message_copy_focused = !self.overlay.message_copy_focused,
+                13 | 32 if self.overlay.message_copy_focused => {
+                    return Some(UiAction::CopyMessageDetails);
+                }
+                13 | 32 => self.toggle_message_details(),
                 0x25 | 0x27 => {
                     self.overlay.details = Some(move_by(
                         Some(index),
@@ -214,6 +214,13 @@ impl VeltUi {
                 _ => {}
             }
             return Some(UiAction::None);
+        }
+        if vk == 0x77 && self.message_details_available() {
+            self.toggle_message_details();
+            return Some(UiAction::None);
+        }
+        if let Some(layer) = self.extra_layer() {
+            return self.extra_key(layer, vk, shift);
         }
         if self.context_menu.open {
             return Some(self.menu_key(vk, shift));
@@ -250,10 +257,6 @@ impl VeltUi {
                     .unwrap_or(UiAction::None),
                 _ => UiAction::None,
             });
-        }
-        if vk == 0x77 && !self.any_overlay_open() && !self.col_menu_open {
-            self.toggle_message_details();
-            return Some(UiAction::None);
         }
         None
     }
@@ -356,9 +359,15 @@ impl VeltUi {
             return;
         };
         let t = self.theme;
-        let text_w = MESSAGE_MODAL_W - MESSAGE_MODAL_PAD_X * 2.0;
+        let card_w = MESSAGE_MODAL_W.min(self.width - 24.0).max(180.0);
+        let text_w = card_w - MESSAGE_MODAL_PAD_X * 2.0;
         let wrapped_lines = count_wrapped_lines(&self.painter, message, text_w);
-        let layout = MessageModalLayout::for_line_count(wrapped_lines);
+        let layout = MessageModalLayout::for_view(
+            wrapped_lines,
+            card_w,
+            self.height,
+            self.painter.font_scale(),
+        );
         self.overlay.pages = layout.total_pages;
         self.overlay.page = self.overlay.page.min(layout.total_pages.saturating_sub(1));
 
@@ -381,12 +390,13 @@ impl VeltUi {
             TextAlign::Left,
             &t.text_1,
         );
-        self.overlay.pages = draw_pages(
+        self.overlay.pages = draw_message_pages(
             &self.painter,
             message,
             Rect::new(x, card.y + layout.body_y_off, w, layout.body_h),
             self.overlay.page,
-            MESSAGE_MAX_ROWS,
+            layout.rows_per_page,
+            layout.line_h,
             &t.text_1,
         );
         let meta = format_message_meta(
@@ -398,7 +408,7 @@ impl VeltUi {
         );
         self.painter.draw_text(
             meta,
-            Rect::new(x, card.y + layout.meta_y_off, w, 20.),
+            Rect::new(x, card.y + layout.meta_y_off, w, layout.line_h),
             FontStyle::Small,
             TextAlign::Left,
             &t.text_2,
@@ -408,18 +418,49 @@ impl VeltUi {
             Some(false) => (ms.recent_msg_copy_failed, &t.danger),
             None => (ms.recent_msg_copy_hint, &t.text_2),
         };
-        self.painter.draw_text(
-            status,
-            Rect::new(x, card.y + layout.footer_y_off, w - 110., 30.),
+        let footer_y = card.y + layout.footer_y_off;
+        let close_w = (self
+            .painter
+            .measure_text_width(ms.recent_msg_close_hint, FontStyle::Small)
+            + 20.0)
+            .max(80.0)
+            .min(w * 0.45);
+        let copy_w = (self
+            .painter
+            .measure_text_width(ms.recent_msg_copy_btn, FontStyle::Small)
+            + 24.0)
+            .max(104.0)
+            .min(w * 0.5);
+        let close = Rect::new(x + w - close_w, footer_y, close_w, layout.button_h);
+        let copy = Rect::new(close.x - 8.0 - copy_w, footer_y, copy_w, layout.button_h);
+        let inline_w = copy.x - x - 10.0;
+        let status_w = self.painter.measure_text_width(status, FontStyle::Small) + 2.0;
+        if inline_w >= status_w {
+            self.painter.draw_text(
+                status,
+                Rect::new(x, footer_y, inline_w, layout.button_h),
+                FontStyle::Small,
+                TextAlign::Left,
+                status_color,
+            );
+        } else if self.overlay.copy_status.is_some() {
+            self.painter.draw_text(
+                status,
+                Rect::new(x, footer_y - layout.line_h - 12.0, w, layout.line_h),
+                FontStyle::Small,
+                TextAlign::Right,
+                status_color,
+            );
+        }
+        self.draw_outline_btn_inner(
+            copy,
+            ms.recent_msg_copy_btn,
+            false,
+            false,
+            UiAction::CopyMessageDetails,
+            true,
+            1.,
             FontStyle::Small,
-            TextAlign::Left,
-            status_color,
-        );
-        let close = Rect::new(
-            card.x + card.w - MESSAGE_MODAL_PAD_X - 94.,
-            card.y + layout.footer_y_off,
-            94.,
-            30.,
         );
         self.draw_outline_btn_inner(
             close,
@@ -431,11 +472,15 @@ impl VeltUi {
             1.,
             FontStyle::Small,
         );
-        self.focus_ring(close);
+        self.focus_ring(if self.overlay.message_copy_focused {
+            copy
+        } else {
+            close
+        });
     }
 }
 
-const MESSAGE_MODAL_W: f32 = 460.0;
+const MESSAGE_MODAL_W: f32 = 520.0;
 const MESSAGE_MODAL_PAD_X: f32 = 18.0;
 const MESSAGE_LINE_H: f32 = 20.0;
 const MESSAGE_MAX_ROWS: usize = 8;
@@ -450,20 +495,33 @@ pub(crate) struct MessageModalLayout {
     pub footer_y_off: f32,
     pub visible_rows: usize,
     pub total_pages: usize,
+    rows_per_page: usize,
+    line_h: f32,
+    button_h: f32,
 }
 
 impl MessageModalLayout {
+    #[cfg(test)]
     pub(crate) fn for_line_count(wrapped_lines: usize) -> Self {
+        Self::for_view(wrapped_lines, MESSAGE_MODAL_W, 720.0, 1.0)
+    }
+
+    fn for_view(wrapped_lines: usize, card_w: f32, view_h: f32, scale: f32) -> Self {
         let lines = wrapped_lines.max(1);
-        let visible_rows = lines.min(MESSAGE_MAX_ROWS);
-        let total_pages = lines.div_ceil(MESSAGE_MAX_ROWS);
-        let body_y_off = 50.0;
-        let body_h = visible_rows as f32 * MESSAGE_LINE_H;
+        let line_h = (MESSAGE_LINE_H * scale).ceil().max(MESSAGE_LINE_H);
+        let body_y_off = (30.0 + line_h).max(50.0);
+        let button_h = (line_h + 10.0).max(30.0);
+        let chrome = body_y_off + line_h + button_h + 44.0;
+        let rows_per_page =
+            (((view_h - chrome - 24.0) / line_h).floor() as usize).clamp(1, MESSAGE_MAX_ROWS);
+        let visible_rows = lines.min(rows_per_page);
+        let total_pages = lines.div_ceil(rows_per_page);
+        let body_h = visible_rows as f32 * line_h;
         let meta_y_off = body_y_off + body_h + 14.0;
-        let footer_y_off = meta_y_off + 20.0 + 14.0;
-        let card_h = footer_y_off + 30.0 + 16.0;
+        let footer_y_off = meta_y_off + line_h + 14.0;
+        let card_h = footer_y_off + button_h + 16.0;
         Self {
-            card_w: MESSAGE_MODAL_W,
+            card_w,
             card_h,
             body_y_off,
             body_h,
@@ -471,6 +529,9 @@ impl MessageModalLayout {
             footer_y_off,
             visible_rows,
             total_pages,
+            rows_per_page,
+            line_h,
+            button_h,
         }
     }
 }
@@ -555,15 +616,27 @@ pub(super) fn draw_pages(
     rows: usize,
     color: &D2D1_COLOR_F,
 ) -> usize {
+    draw_message_pages(painter, text, area, page, rows, MESSAGE_LINE_H, color)
+}
+
+fn draw_message_pages(
+    painter: &Painter,
+    text: &str,
+    area: Rect,
+    page: usize,
+    rows: usize,
+    line_h: f32,
+    color: &D2D1_COLOR_F,
+) -> usize {
     let line = for_each_wrapped_line(painter, text, area.w, |idx, slice| {
         if idx / rows == page {
             painter.draw_text(
                 slice,
                 Rect::new(
                     area.x,
-                    area.y + (idx % rows) as f32 * MESSAGE_LINE_H,
+                    area.y + (idx % rows) as f32 * line_h,
                     area.w,
-                    MESSAGE_LINE_H,
+                    line_h,
                 ),
                 FontStyle::Small,
                 TextAlign::Left,
@@ -599,7 +672,7 @@ impl VeltUi {
     }
 
     pub(super) fn extra_layer(&self) -> Option<Layer> {
-        if self.close_modal_open {
+        if self.close_modal_open || self.overlay.details.is_some() {
             return None;
         }
         if self.onboarding_open {
@@ -608,7 +681,7 @@ impl VeltUi {
         if self.update_card_available() && self.overlay.update_focused {
             return Some(Layer::Update);
         }
-        if self.overlay.details.is_some() || self.context_menu.open || self.palette_open {
+        if self.context_menu.open || self.palette_open {
             return None;
         }
         if self.wait_chain_modal.is_some() {

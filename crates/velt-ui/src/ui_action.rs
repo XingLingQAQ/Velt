@@ -5,6 +5,7 @@ use super::*;
 pub enum UiAction {
     None,
     ToggleMessageDetails,
+    CopyMessageDetails,
     DismissErrorToast,
     SelectTab(ActiveTab),
     SelectMetric(PerfMetric),
@@ -199,7 +200,8 @@ pub enum UiAction {
         target_visible_idx: usize,
         is_taskbar: bool,
     },
-    ToggleIfeo,
+    SetIfeo(bool),
+    RefreshIfeo,
     ToggleCpuUseUtility,
     StartWindowSpy,
     ToggleWindowTopmostPid(u32),

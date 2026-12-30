@@ -796,6 +796,7 @@ pub struct VeltUi {
     pub is_maximized: bool,
     pub height: f32,
     pub status_toast: Option<String>,
+    toast_details: Option<String>,
     overlay: overlay_navigation::OverlayNavigation,
     ax_feed: Option<Arc<accessibility::Feed>>,
     pending_alerts: VecDeque<ui_feedback::PendingNotice>,
@@ -836,6 +837,7 @@ pub struct VeltUi {
     pub(crate) session_read_state: SessionReadState,
     pub(crate) own_session_id: Option<u32>,
     pub ifeo_enabled: bool,
+    pub ifeo_state_known: bool,
     pub is_elevated: bool,
     pub close_behavior: CloseBehavior,
     pub esc_closes_window: bool,
@@ -1430,6 +1432,11 @@ impl VeltUi {
         }
         for region in self.hit_regions.iter().rev() {
             if region.rect.contains(x, y) {
+                // Mouse-down starts a resize here, not a sort. Keep hover and
+                // accessibility hit testing consistent with the actual action.
+                if matches!(region.action, UiAction::SortBy(_)) && self.is_resize_hover(x, y) {
+                    return UiAction::None;
+                }
                 return region.action.clone();
             }
         }

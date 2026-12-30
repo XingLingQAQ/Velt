@@ -90,12 +90,7 @@ impl WindowHandler for VeltApp {
                 ui.leak_ignored_processes = settings_copy.leak_ignored_processes.clone();
                 ui.hover_pause_sort = settings_copy.hover_pause_sort;
                 ui.byte_unit = settings_copy.byte_unit;
-                ui.show_col_status = settings_copy.proc_col_status;
-                ui.show_col_gpu = settings_copy.proc_col_gpu;
-                ui.show_col_disk = settings_copy.proc_col_disk;
-                ui.show_col_net = settings_copy.proc_col_net;
-                ui.show_col_threads = settings_copy.proc_col_threads;
-                ui.proc_extra_cols = settings_copy.proc_extra_cols;
+                ui.apply_process_columns(&settings_copy);
                 if let Some(collector) = &self.collector {
                     collector.set_extra_cols_mask(settings_copy.proc_extra_cols);
                 }
@@ -174,7 +169,7 @@ impl WindowHandler for VeltApp {
                 } else {
                     ActiveTab::from_nav_index(settings_copy.default_tab)
                 };
-                ui.ifeo_enabled = is_taskmgr_replaced();
+                ui.set_ifeo_registration(query_taskmgr_replacement().ok());
                 ui.is_elevated = is_elevated();
                 if self.pill_shared.borrow().should_open_onboarding() {
                     ui.open_onboarding();
@@ -276,7 +271,14 @@ impl WindowHandler for VeltApp {
                 TaskbarDockSide::Center => 1,
                 TaskbarDockSide::Right => 2,
             };
-            ui.taskbar_display_monitor = pill_settings.taskbar_display_monitor;
+            // A disconnected taskbar falls back to the primary until it returns.
+            // Keep the user's preferred monitor in settings, not the fallback.
+            ui.taskbar_display_monitor =
+                if pill_settings.taskbar_display_monitor < ui.taskbar_monitor_count {
+                    pill_settings.taskbar_display_monitor
+                } else {
+                    0
+                };
             ui.widget_net_speed_order = pill_settings.widget_net_speed_order;
             ui.widget_metric_order = pill_settings.widget_metric_order;
             ui.widget_density = pill_settings.widget_density;
@@ -351,7 +353,18 @@ impl WindowHandler for VeltApp {
         invalidate(hwnd);
     }
 
+    fn on_display_changed(&mut self, hwnd: HWND) {
+        if let Some(ui) = &mut self.ui {
+            ui.taskbar_monitor_count = taskbar_monitor_count();
+            invalidate(hwnd);
+        }
+        // A style transition may have cached an anchor on a disconnected screen.
+        self.pill_shared.borrow_mut().pill_placement = None;
+        sync_pills_layout(&self.pill_shared);
+    }
+
     fn on_tray_recreated(&mut self, hwnd: HWND) {
+        self.on_display_changed(hwnd);
         let st = self.pill_shared.borrow();
         update_tray_icon_metrics(
             hwnd,
@@ -579,6 +592,7 @@ impl WindowHandler for VeltApp {
                     | UiAction::SubmitRunModal
                     | UiAction::RequestElevation
                     | UiAction::SetDefaultRunAsAdmin(_)
+                    | UiAction::SetIfeo(_)
             )
         {
             if let Some(ui) = &self.ui {
@@ -894,18 +908,9 @@ impl WindowHandler for VeltApp {
         }
         // Keyboard routing follows paint order. Never let overlay input
         // reach lower text fields or selected process actions.
-        if ctrl
-            && vk == b'C' as u16
-            && let Some(text) = self
-                .ui
-                .as_ref()
-                .and_then(VeltUi::visible_message)
-                .map(str::to_owned)
+        if ctrl && vk == b'C' as u16 && self.ui.as_ref().and_then(VeltUi::visible_message).is_some()
         {
-            let ok = self.write_input_clipboard(hwnd, &text);
-            if let Some(ui) = &mut self.ui {
-                ui.set_message_copy_result(ok);
-            }
+            actions::dispatch(self, hwnd, &UiAction::CopyMessageDetails);
             invalidate(hwnd);
             return;
         }
@@ -2248,11 +2253,7 @@ impl WindowHandler for VeltApp {
                 st.mem_used_bytes = snap.summary.memory_used_bytes;
                 st.apply_network_sample(&snap.summary);
                 st.cpu_spark = cpu_spark;
-                st.gpu_pct = if snap.summary.telemetry_pending || snap.summary.gpu_name.is_empty() {
-                    None
-                } else {
-                    Some(snap.summary.gpu_utilization_percent)
-                };
+                st.gpu_pct = snap.summary.widget_gpu_rate();
                 st.npu_pct = snap.summary.npus.first().map(|n| n.utilization_percent);
                 let primary_gpu = snap.summary.gpus.first();
                 #[cfg(not(feature = "plus"))]
@@ -2269,12 +2270,7 @@ impl WindowHandler for VeltApp {
                     st.fan_rpm = plus_gpu_sensor.fan_rpm;
                     st.fan_percent = plus_gpu_sensor.fan_percent;
                 }
-                st.disk_pct =
-                    if snap.summary.telemetry_pending || !snap.summary.disk_active_available {
-                        None
-                    } else {
-                        Some(snap.summary.disk_active_percent)
-                    };
+                st.disk_pct = snap.summary.widget_disk_rate();
                 if let Some(ui) = &self.ui {
                     st.theme = ui.theme;
                 }
@@ -2394,6 +2390,8 @@ impl WindowHandler for VeltApp {
     }
 
     fn on_hidden_to_tray(&mut self) {
+        // Recheck both independent widgets after the foreground app changes.
+        sync_pills_layout(&self.pill_shared);
         self.caret_timer_on = false;
         let moving = {
             let st = self.pill_shared.borrow();
@@ -2420,6 +2418,7 @@ impl WindowHandler for VeltApp {
     }
 
     fn on_shown_from_tray(&mut self, hwnd: HWND) {
+        sync_pills_layout(&self.pill_shared);
         // The restore notification is deferred and can arrive after another minimize.
         // SAFETY: only queries the live main window.
         self.poll_tab_data(std::time::Instant::now(), unsafe {

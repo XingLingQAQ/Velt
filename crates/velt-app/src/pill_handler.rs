@@ -115,10 +115,10 @@ impl PillHandler for AppPillHandler {
     }
 
     fn on_pill_workarea_changed(&mut self, _hwnd: HWND) {
-        if self.role == PillRole::Taskbar && self.shared.borrow().settings.taskbar_display_enabled {
-            // The main-window theme callback owns palette changes, since it can
-            // sample the old palette before either window receives the broadcast.
-            sync_taskbar_display_layout(&self.shared);
+        // The main-window theme callback owns palette changes.
+        match self.role {
+            PillRole::Floating => sync_floating_pill_layout(&self.shared),
+            PillRole::Taskbar => sync_taskbar_display_layout(&self.shared),
         }
     }
 
@@ -146,7 +146,9 @@ impl PillHandler for AppPillHandler {
 
     fn on_pill_quick_action(&mut self, lx: f32, ly: f32) -> bool {
         if self.role == PillRole::Taskbar {
-            if let Some(main_hwnd) = self.shared.borrow().main_hwnd {
+            // Showing the main window can dispatch callbacks synchronously.
+            let main = self.shared.borrow().main_hwnd;
+            if let Some(main_hwnd) = main {
                 toggle_main_window_visibility(main_hwnd);
             }
             return true;
@@ -366,7 +368,8 @@ impl PillHandler for AppPillHandler {
                 }
             }
             20 => {
-                if let Some(mh) = self.shared.borrow().main_hwnd {
+                let main = self.shared.borrow().main_hwnd;
+                if let Some(mh) = main {
                     toggle_main_window_visibility(mh);
                 }
             }

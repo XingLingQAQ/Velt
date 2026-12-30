@@ -61,6 +61,7 @@ pub(crate) fn dispatch(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Disp
         | UiAction::OpenUserSessionMenu
         | UiAction::OpenContextSubmenu(..) => return DispatchFlow::Continue,
         UiAction::ToggleMessageDetails
+        | UiAction::CopyMessageDetails
         | UiAction::DismissErrorToast
         | UiAction::SelectTab(..)
         | UiAction::SelectMetric(..)
@@ -243,7 +244,8 @@ pub(crate) fn dispatch(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Disp
         | UiAction::SetWidgetDensity(..)
         | UiAction::ToggleWidgetShowLabels
         | UiAction::ReorderWidgetMetric { .. }
-        | UiAction::ToggleIfeo
+        | UiAction::SetIfeo(_)
+        | UiAction::RefreshIfeo
         | UiAction::ToggleCpuUseUtility
         | UiAction::ToggleLaunchAtStartup
         | UiAction::ToggleElevatedAutostart

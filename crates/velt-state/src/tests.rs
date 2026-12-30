@@ -2423,6 +2423,7 @@ fn csv_escaping_and_export_formatting_follow_rfc4180_with_utf8_bom() {
         12.5,
     )]);
     snap.processes[0].threads = 8;
+    snap.processes[0].handles = 1286;
     let mut app = AppState::new();
     app.mode = ViewMode::Pro;
     app.apply_snapshot(Arc::new(snap));
@@ -2441,7 +2442,21 @@ fn csv_escaping_and_export_formatting_follow_rfc4180_with_utf8_bom() {
     assert!(csv.starts_with(UTF8_BOM));
     let body = csv.trim_start_matches(UTF8_BOM);
     let lines: Vec<&str> = body.lines().collect();
-    assert_eq!(lines[0], "名称,PID,状态,CPU,内存,线程");
+    assert_eq!(lines[0], "名称,PID,状态,CPU,内存,线程,句柄");
+    assert!(lines[1].ends_with(",8,1286"));
+    let hidden = export_processes_csv(
+        &items,
+        ProcessCsvColumns {
+            show_pid: true,
+            show_status: false,
+            show_gpu: false,
+            show_disk: false,
+            show_net: false,
+            show_threads: false,
+        },
+    );
+    assert!(hidden.lines().next().unwrap().ends_with("PID,CPU,内存"));
+    assert!(hidden.lines().nth(1).unwrap().ends_with("42,12.5%,64.0 MB"));
     assert!(lines[1].starts_with("\"app, \"\"test\"\".exe\",42,运行中,12.5%,64.0 MB,8"));
 
     let svc = velt_core::ServiceInfo {
@@ -2838,6 +2853,7 @@ fn english_mode_status_csv_and_anomaly_labels_have_no_cjk() {
     );
     assert!(!has_cjk(&csv), "CJK leaked in process CSV: {csv}");
     assert!(csv.contains("Name,PID,Status,CPU,GPU,Memory"));
+    assert!(csv.lines().next().unwrap().ends_with(",Threads,Handles"));
 
     let svc = velt_core::ServiceInfo {
         name: "Spooler".to_owned(),

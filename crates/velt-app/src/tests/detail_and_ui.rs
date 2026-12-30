@@ -1125,9 +1125,7 @@ fn onboarding_startup_trigger_and_completion_persistence() -> windows::core::Res
     let settings_path = dir.join("settings.json");
 
     // 1. Fresh install (Missing settings.json) -> should open onboarding.
-    let mut app = VeltApp::new(None, None, None);
-    app.data_dir = Some(dir.clone());
-    app.pill_shared.borrow_mut().data_dir = Some(dir.clone());
+    let mut app = VeltApp::new_with_data_dir(None, None, None, Some(&dir));
     let missing = velt_core::load_settings_checked_from(&settings_path);
     assert!(matches!(
         missing,
@@ -1335,14 +1333,12 @@ fn fluent_settings_floating_pill_toggle_hides_window() -> windows::core::Result<
     app.pill_shared.borrow_mut().settings.floating_pill_enabled = true;
     app.ui.as_mut().unwrap().floating_pill_enabled = true;
     let ph = app.ensure_pill_created().expect("pill window");
-    unsafe {
-        assert!(windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(ph).as_bool());
-    }
+    // SAFETY: this test owns the live widget until the final cleanup.
+    let visible = || unsafe { IsWindowVisible(ph).as_bool() };
+    assert!(visible());
     actions::dispatch(&mut app, hwnd, &UiAction::ToggleFloatingPill);
     assert!(!app.pill_shared.borrow().settings.floating_pill_enabled);
-    unsafe {
-        assert!(!windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(ph).as_bool());
-    }
+    assert!(!visible());
     velt_win32::destroy_pill_window(ph);
     Ok(())
 }

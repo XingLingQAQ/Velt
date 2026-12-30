@@ -24,6 +24,8 @@ fn isolated_network_preview_uses_readiness_not_placeholders() -> windows_core::R
     use velt_core::{SampleStatus, SystemSnapshot, SystemSummary};
     let ui = VeltUi::new(96)?;
     let mut state = AppState::new();
+    let empty = ui.live_preview_pill_metrics(&state);
+    assert!(empty.cpu_pct.is_none() && empty.gpu_pct.is_none() && empty.rx_bps.is_none());
     for (i, status) in [
         SampleStatus::NotRequested,
         SampleStatus::Unavailable,
@@ -37,6 +39,13 @@ fn isolated_network_preview_uses_readiness_not_placeholders() -> windows_core::R
             summary: SystemSummary {
                 network_status: status,
                 cpu_pending: i < 2,
+                gpu_pending: i < 2,
+                gpu_name: "GPU 1".to_owned(),
+                gpu_utilization_percent: 73.0,
+                disk_active_available: i == 2,
+                disk_active_percent: 42.0,
+                memory_used_bytes: 700,
+                memory_total_bytes: 1000,
                 net_tx_bytes_per_sec: 4096,
                 ..Default::default()
             },
@@ -45,6 +54,9 @@ fn isolated_network_preview_uses_readiness_not_placeholders() -> windows_core::R
         }));
         let metrics = ui.live_preview_pill_metrics(&state);
         assert_eq!(metrics.cpu_pct, (i == 2).then_some(0.0));
+        assert_eq!(metrics.mem_pct, 70.0);
+        assert_eq!(metrics.gpu_pct, (i == 2).then_some(73.0));
+        assert_eq!(metrics.disk_pct, (i == 2).then_some(42.0));
         assert_eq!(metrics.rx_bps, (status == SampleStatus::Ready).then_some(0));
         assert_eq!(
             metrics.tx_bps,
@@ -1486,12 +1498,18 @@ impl VeltUi {
             metrics.gpu_pct.is_some(),
             metrics.disk_pct.is_some(),
         );
-        let pill_rect = Rect::new(
-            (stage.x + (stage.w - pw) * 0.5).floor(),
-            (stage.y + (stage.h - ph) * 0.5).floor(),
-            pw.min(stage.w - 16.0),
-            ph.min(stage.h - 16.0),
+        let clip_stage = self.painter.push_clip(stage);
+        let preview = self.painter.fit_preview(
+            Rect::new(
+                stage.x + 8.0,
+                stage.y + 8.0,
+                (stage.w - 16.0).max(1.0),
+                stage.h - 16.0,
+            ),
+            pw,
+            ph,
         );
+        let pill_rect = Rect::new(0.0, 0.0, pw, ph);
         let preview_mode = if self.pill_preview_dark {
             ThemeMode::Dark
         } else {
@@ -1523,7 +1541,6 @@ impl VeltUi {
         );
 
         let mut text_buf = std::mem::take(&mut self.label_buf);
-        let clip_stage = self.painter.push_clip(stage);
         draw_floating_pill_widget(
             &self.painter,
             &preview_theme,
@@ -1536,73 +1553,52 @@ impl VeltUi {
             None,
             None,
         );
+        drop(preview);
         drop(clip_stage);
         self.label_buf = text_buf;
 
         page.y += card_h + GROUP_GAP;
     }
 
-    fn live_preview_pill_metrics(&self, state: &AppState) -> PillMetrics {
-        if let Some(snap) = &state.latest {
-            let mut spark = [0.0f32; 16];
-            let mut full = [0.0f32; 60];
-            let slice = state.cpu_history.copy_values(&mut full);
-            let start = slice.len().saturating_sub(16);
-            for (dst, src) in spark.iter_mut().zip(slice[start..].iter()) {
-                *dst = *src;
-            }
-            let mem_pct = if snap.summary.memory_total_bytes > 0 {
-                (snap.summary.memory_used_bytes as f64 / snap.summary.memory_total_bytes as f64
-                    * 100.0) as f32
-            } else {
+    pub(crate) fn live_preview_pill_metrics(&self, state: &AppState) -> PillMetrics {
+        let Some(snap) = &state.latest else {
+            return PillMetrics::default();
+        };
+        let s = &snap.summary;
+        let mut cpu_spark = [0.0; 16];
+        let mut full = [0.0; 60];
+        let history = state.cpu_history.copy_values(&mut full);
+        let tail = &history[history.len().saturating_sub(16)..];
+        cpu_spark[16 - tail.len()..].copy_from_slice(tail);
+        let network = s.network_rates();
+        PillMetrics {
+            cpu_pct: s.cpu_rate(),
+            mem_pct: if s.memory_total_bytes == 0 {
                 0.0
-            };
-            let gpu_pct = if snap.summary.telemetry_pending || snap.summary.gpu_name.is_empty() {
-                None
             } else {
-                snap.summary.gpus.first().map(|g| g.utilization_percent)
-            };
-            let network = snap.summary.network_rates();
-            PillMetrics {
-                cpu_pct: snap.summary.cpu_rate(),
-                mem_pct,
-                mem_used_bytes: snap.summary.memory_used_bytes,
-                rx_bps: network.map(|(rx, _)| rx),
-                tx_bps: network.map(|(_, tx)| tx),
-                gpu_pct,
-                npu_pct: snap.summary.npus.first().map(|n| n.utilization_percent),
-                disk_pct: Some(snap.summary.disk_active_percent),
-                temp_celsius: snap.summary.gpus.first().and_then(|g| g.temp_celsius),
-                #[cfg(feature = "plus")]
-                power_watts: None,
-                #[cfg(feature = "plus")]
-                fan_rpm: None,
-                #[cfg(feature = "plus")]
-                fan_percent: None,
-                cpu_spark: spark,
-            }
-        } else {
-            PillMetrics {
-                cpu_pct: Some(23.0),
-                mem_pct: 52.0,
-                mem_used_bytes: 16_600_000_000,
-                rx_bps: Some(4_400_000),
-                tx_bps: Some(310_000),
-                gpu_pct: Some(18.0),
-                npu_pct: Some(4.0),
-                disk_pct: Some(9.0),
-                temp_celsius: Some(54),
-                #[cfg(feature = "plus")]
-                power_watts: Some(38.0),
-                #[cfg(feature = "plus")]
-                fan_rpm: Some(1250),
-                #[cfg(feature = "plus")]
-                fan_percent: None,
-                cpu_spark: [
-                    18.0, 22.0, 19.0, 26.0, 31.0, 25.0, 28.0, 21.0, 24.0, 29.0, 33.0, 27.0, 24.0,
-                    22.0, 25.0, 23.0,
-                ],
-            }
+                (s.memory_used_bytes as f64 / s.memory_total_bytes as f64 * 100.0) as f32
+            },
+            mem_used_bytes: s.memory_used_bytes,
+            rx_bps: network.map(|(rx, _)| rx),
+            tx_bps: network.map(|(_, tx)| tx),
+            gpu_pct: s.widget_gpu_rate(),
+            npu_pct: s.npus.first().map(|n| n.utilization_percent),
+            disk_pct: s.widget_disk_rate(),
+            #[cfg(not(feature = "plus"))]
+            temp_celsius: s.gpus.first().and_then(|g| g.temp_celsius),
+            #[cfg(feature = "plus")]
+            temp_celsius: self
+                .plus
+                .gpu_sensor
+                .temperature_celsius
+                .and_then(|v| v.try_into().ok()),
+            #[cfg(feature = "plus")]
+            power_watts: self.plus.gpu_sensor.power_watts,
+            #[cfg(feature = "plus")]
+            fan_rpm: self.plus.gpu_sensor.fan_rpm,
+            #[cfg(feature = "plus")]
+            fan_percent: self.plus.gpu_sensor.fan_percent,
+            cpu_spark,
         }
     }
 
@@ -3889,6 +3885,14 @@ impl VeltUi {
         );
         ry += h1;
 
+        let (ifeo_desc, ifeo_control) = if self.ifeo_state_known {
+            (ss.row_ifeo_desc, (32.0, 18.0))
+        } else {
+            (
+                velt_core::i18n::strings().app.settings_taskmgr_read_failed,
+                (104.0, 30.0),
+            )
+        };
         let c2 = self.draw_grouped_row(
             card1.x,
             ry,
@@ -3896,10 +3900,20 @@ impl VeltUi {
             h2,
             true,
             ss.row_ifeo_title,
-            ss.row_ifeo_desc,
-            (32.0, 18.0),
+            ifeo_desc,
+            ifeo_control,
         );
-        self.draw_pill_switch(c2, self.ifeo_enabled, UiAction::ToggleIfeo);
+        if self.ifeo_state_known {
+            self.draw_pill_switch(c2, self.ifeo_enabled, UiAction::SetIfeo(!self.ifeo_enabled));
+        } else {
+            self.draw_outline_btn(
+                c2,
+                self.ifeo_refresh_label(),
+                false,
+                false,
+                UiAction::RefreshIfeo,
+            );
+        }
         ry += h2;
 
         let c3 = self.draw_grouped_row(

@@ -25,7 +25,7 @@ pub(crate) struct NeutralState {
     pub last_perf_metric: u8,
     /// 0..1 entrance progress of the batch action toolbar.
     pub batch_anim: f32,
-    /// Columns hidden by the user in the Processes table (`cpu/mem/disk/net/gpu` bits).
+    /// Local CPU / memory visibility. Optional columns use shared settings.
     pub cols_off: u8,
     /// Rect of the "Columns" button (used to anchor the column visibility menu).
     pub cols_anchor: crate::painter::Rect,

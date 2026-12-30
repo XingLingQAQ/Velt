@@ -298,15 +298,15 @@ impl VeltUi {
         if self.menu_progress > 0.01 && self.context_menu.open {
             self.draw_context_menu();
         }
-        crate::toast::draw(self);
-        if self.overlay.details.is_some() {
-            self.draw_message_details();
-        }
-        if self.update_popup_visible {
+        if self.update_popup_visible && !self.onboarding_open {
             self.draw_update_popup();
         }
         if self.onboarding_open {
             self.draw_onboarding_modal();
+        }
+        crate::toast::draw(self);
+        if self.overlay.details.is_some() {
+            self.draw_message_details();
         }
         if self.close_modal_open {
             self.draw_close_modal();

@@ -14,8 +14,15 @@ type ToastTarget = (velt_core::ProcessKey, velt_state::AnomalyKind);
 
 pub(crate) struct PendingNotice {
     message: String,
+    details: Option<String>,
     target: Option<ToastTarget>,
     tone: ToastTone,
+}
+
+impl PendingNotice {
+    fn history_text(&self) -> &str {
+        self.details.as_deref().unwrap_or(&self.message)
+    }
 }
 
 impl VeltUi {
@@ -24,32 +31,50 @@ impl VeltUi {
     }
 
     pub fn show_toast_with_tone(&mut self, tone: ToastTone, msg: impl Into<String>) {
-        let message = msg.into();
+        self.show_notice(PendingNotice {
+            message: msg.into(),
+            details: None,
+            target: None,
+            tone,
+        });
+    }
+
+    /// Keeps a short error visible while retaining the complete diagnostic for details and copy.
+    pub fn show_error_details(&mut self, summary: &str, diagnostics: impl std::fmt::Display) {
+        self.show_notice(PendingNotice {
+            message: summary.into(),
+            details: Some(format!("{summary}\n\n{diagnostics}")),
+            target: None,
+            tone: ToastTone::Error,
+        });
+    }
+
+    /// Updates the control without interpreting an unreadable registry as a missing entry.
+    pub fn set_ifeo_registration(&mut self, registration: Option<velt_core::IfeoRegistration>) {
+        self.ifeo_state_known = registration.is_some();
+        self.ifeo_enabled = registration == Some(velt_core::IfeoRegistration::CurrentVelt);
+    }
+
+    pub(crate) fn ifeo_refresh_label(&self) -> &'static str {
+        if velt_core::i18n::is_en() {
+            "Check status"
+        } else {
+            "查询状态"
+        }
+    }
+
+    fn show_notice(&mut self, notice: PendingNotice) {
         if self.has_error_toast() {
-            if tone == ToastTone::Error {
+            if notice.tone == ToastTone::Error {
                 let index = self
                     .pending_alerts
                     .iter()
                     .position(|notice| notice.tone != ToastTone::Error)
                     .unwrap_or(self.pending_alerts.len());
-                self.enqueue_notice(
-                    index,
-                    PendingNotice {
-                        message,
-                        target: None,
-                        tone,
-                    },
-                );
+                self.enqueue_notice(index, notice);
             } else {
-                self.remember_message(&message);
-                self.enqueue_notice(
-                    self.pending_alerts.len(),
-                    PendingNotice {
-                        message,
-                        target: None,
-                        tone,
-                    },
-                );
+                self.remember_message(notice.history_text());
+                self.enqueue_notice(self.pending_alerts.len(), notice);
             }
             return;
         }
@@ -57,24 +82,18 @@ impl VeltUi {
             && let Some(alert) = self.status_toast.take()
         {
             let target = self.toast_target.take();
+            let details = self.toast_details.take();
             self.enqueue_notice(
                 0,
                 PendingNotice {
                     message: alert,
+                    details,
                     target,
                     tone: self.toast_tone,
                 },
             );
         }
-        self.display_toast(
-            PendingNotice {
-                message,
-                target: None,
-                tone,
-            },
-            false,
-            Instant::now(),
-        );
+        self.display_toast(notice, false, Instant::now());
     }
 
     pub fn has_error_toast(&self) -> bool {
@@ -82,11 +101,12 @@ impl VeltUi {
     }
 
     fn display_toast(&mut self, notice: PendingNotice, queued: bool, now: Instant) {
-        self.remember_message(&notice.message);
+        self.remember_message(notice.history_text());
         self.toast_tone = notice.tone;
         self.toast_is_alert = queued && notice.tone != ToastTone::Error;
         self.toast_target = notice.target;
         self.status_toast = Some(notice.message);
+        self.toast_details = notice.details;
         self.toast_alpha = 1.0;
         self.toast_clock = Default::default();
         if notice.tone != ToastTone::Error {
@@ -106,7 +126,7 @@ impl VeltUi {
                 index -= usize::from(old < index);
             } else {
                 // Keep each pending failure in order and retain the overflow in history.
-                self.remember_message(&notice.message);
+                self.remember_message(notice.history_text());
                 return;
             }
         }
@@ -137,6 +157,7 @@ impl VeltUi {
             self.pending_alerts.len(),
             PendingNotice {
                 message,
+                details: None,
                 target: None,
                 tone: ToastTone::Error,
             },
@@ -162,6 +183,7 @@ impl VeltUi {
     ) {
         let notice = PendingNotice {
             message,
+            details: None,
             target,
             tone: ToastTone::Warning,
         };
@@ -202,6 +224,7 @@ impl VeltUi {
         self.toast_is_alert = false;
         self.toast_tone = ToastTone::Info;
         self.status_toast = None;
+        self.toast_details = None;
         self.toast_alpha = 0.0;
         self.toast_clock = Default::default();
         self.toast_rect = None;

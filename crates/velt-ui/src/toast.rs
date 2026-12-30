@@ -10,7 +10,12 @@ pub(crate) fn draw(ui: &mut VeltUi) {
         return;
     };
     let alpha = ui.toast_alpha.clamp(0.0, 1.0);
-    if alpha <= 0.02 || ui.any_overlay_open() || ui.update_popup_visible {
+    let onboarding_error =
+        ui.onboarding_open && ui.has_error_toast() && ui.overlay.details.is_none();
+    if alpha <= 0.02
+        || ui.close_modal_open
+        || (!onboarding_error && (ui.any_overlay_open() || ui.update_popup_visible))
+    {
         return;
     }
 
@@ -36,12 +41,13 @@ pub(crate) fn draw(ui: &mut VeltUi) {
     let width = (ui.painter.measure_text_width(message, font).ceil() + padding)
         .clamp(240.0, (ui.width - 32.0).clamp(240.0, 540.0));
     let height = (38.0 * ui.painter.font_scale()).max(42.0).ceil();
-    let r = Rect::new(
-        ui.width - width - 16.0,
-        ui.height - height - 16.0,
-        width,
-        height,
-    );
+    // Keep the setup navigation usable even when an error stays on screen.
+    let (x, y) = if onboarding_error {
+        ((ui.width - width) * 0.5, 12.0)
+    } else {
+        (ui.width - width - 16.0, ui.height - height - 16.0)
+    };
+    let r = Rect::new(x, y, width, height);
     ui.toast_rect = Some(r);
 
     ui.painter.draw_shadow_rounded_rect(r, radius, 0.6 * alpha);
