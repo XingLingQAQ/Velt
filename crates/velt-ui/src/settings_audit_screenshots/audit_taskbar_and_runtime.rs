@@ -178,7 +178,7 @@ fn render_styled_widgets_audit() -> Result<(), Box<dyn std::error::Error>> {
     };
     use crate::themes::{Theme, ThemeId, ThemeMode};
     use velt_core::i18n::{ResolvedLang, current_lang, set_current_lang};
-    use velt_core::{METRIC_ALL_MASK, MonitorMetrics, TaskbarLayoutMode};
+    use velt_core::{MonitorMetrics, TaskbarLayoutMode};
 
     // SAFETY: COM initialization is balanced by ComGuard on this thread.
     let _com = ComGuard(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok());
@@ -221,6 +221,8 @@ fn render_styled_widgets_audit() -> Result<(), Box<dyn std::error::Error>> {
     let accent =
         crate::theme::AccentColor::from_u8(velt_core::VeltSettings::default().accent_color);
     for (name, id) in [
+        #[cfg(feature = "theme-paper")]
+        ("paper", ThemeId::VeltPaper),
         #[cfg(feature = "theme-fluent")]
         ("fluent", ThemeId::Fluent),
         #[cfg(feature = "theme-neutral")]
@@ -228,16 +230,24 @@ fn render_styled_widgets_audit() -> Result<(), Box<dyn std::error::Error>> {
     ] {
         for (suffix, mode) in [("light", ThemeMode::Light), ("dark", ThemeMode::Dark)] {
             let theme = Theme::for_theme(id, mode, accent, None);
-            let cfgs = [
+            let mut cfgs = [
                 PillStyle::Compact,
                 PillStyle::Card,
                 PillStyle::Micro,
+                PillStyle::Ring,
+                PillStyle::Card,
+                PillStyle::Ring,
                 PillStyle::Ring,
             ]
             .map(|style| PillDisplayConfig {
                 style,
                 ..Default::default()
             });
+            cfgs[4].metrics = MonitorMetrics::from_bits(
+                velt_core::FLOATING_SUPPORTED_METRICS & !velt_core::METRIC_CPU,
+            );
+            cfgs[5].metrics = MonitorMetrics::from_bits(velt_core::FLOATING_SUPPORTED_METRICS);
+            cfgs[6].metrics = MonitorMetrics::from_bits(velt_core::METRIC_NET);
             let sizes = cfgs.map(|c| pill_dimensions_for_theme(&theme, &c, true, true));
             let max_w = sizes.iter().fold(0.0_f32, |w, s| w.max(s.0));
             let h = sizes.iter().map(|s| s.1 + 18.0).sum::<f32>();
@@ -305,7 +315,8 @@ fn render_styled_widgets_audit() -> Result<(), Box<dyn std::error::Error>> {
             )?;
 
             let taskbar = TaskbarDisplayConfig {
-                metrics: MonitorMetrics::from_bits(METRIC_ALL_MASK),
+                metrics: MonitorMetrics::from_bits(velt_core::TASKBAR_SUPPORTED_METRICS),
+                show_tray_preview: true,
                 dark_taskbar: mode == ThemeMode::Dark,
                 font_scale_pct: 110,
                 ..Default::default()
@@ -1086,4 +1097,57 @@ fn render_synthetic_showcase() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(ui.visible_message(), Some(reason.as_str()));
     assert!(ui.overlay.pages > 1);
     Ok(())
+}
+
+#[test]
+#[ignore = "Manual error-details preview; requires a new VELT_DIAGNOSTICS_OUT_DIR"]
+fn render_error_details_previews() -> Result<(), Box<dyn std::error::Error>> {
+    use velt_core::i18n::{ResolvedLang, current_lang, set_current_lang};
+    let dir = PathBuf::from(
+        std::env::var_os("VELT_DIAGNOSTICS_OUT_DIR").ok_or("Set VELT_DIAGNOSTICS_OUT_DIR")?,
+    );
+    std::fs::create_dir(&dir)?;
+    // SAFETY: COM is initialized for this thread and balanced by the guard.
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
+    let _com = ComGuard(true);
+    // SAFETY: The test thread has a live COM apartment and requests the WIC factory.
+    let wic: IWICImagingFactory =
+        unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? };
+    let previous_lang = current_lang();
+    let result = (|| {
+        for (lang, name, scale) in [
+            (ResolvedLang::ZhCn, "zh", 100),
+            (ResolvedLang::EnUs, "en", 110),
+        ] {
+            set_current_lang(lang);
+            let state = AppState::default();
+            let mut ui = VeltUi::new_with_font_scale(96, scale)?;
+            ui.open_onboarding();
+            ui.onboarding_step = 1;
+            ui.set_ifeo_registration(None);
+            let summary = velt_core::i18n::strings().app.settings_taskmgr_denied;
+            ui.show_error_details(summary, "IFEO / Task Manager: enable\nRegistry write: Win32 5\nVelt elevated: yes\nRegistry state: unknown (Win32 5)\nVelt 0.4.0 Standard (x86_64)");
+            render_frame_to_png_sized(
+                &wic,
+                &mut ui,
+                &state,
+                720,
+                480,
+                &dir.join(format!("{name}-toast.png")),
+            )?;
+            ui.toggle_message_details();
+            render_frame_to_png_sized(
+                &wic,
+                &mut ui,
+                &state,
+                720,
+                480,
+                &dir.join(format!("{name}-details.png")),
+            )?;
+            assert!(ui.visible_message().unwrap().contains("Win32 5"));
+        }
+        Ok(())
+    })();
+    set_current_lang(previous_lang);
+    result
 }

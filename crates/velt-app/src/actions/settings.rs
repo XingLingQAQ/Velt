@@ -1,11 +1,11 @@
 //! Application action handlers for settings persistence, appearance, and monitor/widget configuration.
 use velt_core::autostart_task::{RemoveOutcome, TaskStatus};
 use velt_core::{
-    CloseBehavior, CoreError, FLOATING_SUPPORTED_METRICS, IFEO_VERIFY_FAILED_WIN32,
+    CloseBehavior, CoreError, FLOATING_SUPPORTED_METRICS, IfeoChangeError, IfeoRegistration,
     IfeoRemoveOutcome, TASKBAR_SUPPORTED_METRICS, TaskbarDockSide, VeltSettings, WatchdogRule,
-    is_elevated, is_run_at_startup, is_taskmgr_replaced, parse_settings_json,
-    remove_taskmgr_replacement, serialize_settings_json, set_run_at_startup,
-    set_taskmgr_replacement,
+    is_elevated, is_run_at_startup, parse_settings_json, query_elevation,
+    query_taskmgr_replacement, remove_taskmgr_replacement, serialize_settings_json,
+    set_run_at_startup, set_taskmgr_replacement,
 };
 use velt_ui::theme::AccentColor;
 use velt_ui::{AutostartState, UiAction, UpdateStatus, VeltUi};
@@ -16,11 +16,11 @@ use windows::Win32::UI::WindowsAndMessaging::{SW_MINIMIZE, ShowWindow};
 use super::DispatchFlow;
 use crate::{
     IFEO_HELPER_EXIT_ACCESS_DENIED, IFEO_HELPER_EXIT_FOREIGN, IFEO_HELPER_EXIT_OK,
-    IFEO_HELPER_EXIT_VERIFY_FAILED, Maintenance, VeltApp, close_window, force_close_window,
-    hide_to_tray, invalidate, pick_open_json_dialog, pick_save_json_dialog,
-    run_elevated_helper_and_wait, set_floating_style, set_pill_opacity, set_window_topmost,
-    sync_floating_pill_layout, sync_taskbar_display_layout, to_win32_tray_style,
-    toggle_maximize_window, update_tray_icon_metrics,
+    IFEO_HELPER_EXIT_VERIFY_FAILED, IFEO_HELPER_VERIFY_WIN32_PREFIX, IFEO_HELPER_WIN32_PREFIX,
+    Maintenance, VeltApp, close_window, force_close_window, hide_to_tray, invalidate,
+    pick_open_json_dialog, pick_save_json_dialog, run_elevated_helper_and_wait, set_floating_style,
+    set_pill_opacity, set_window_topmost, sync_floating_pill_layout, sync_taskbar_display_layout,
+    to_win32_tray_style, toggle_maximize_window, update_tray_icon_metrics,
 };
 
 fn complete_onboarding(app: &mut VeltApp) {
@@ -31,18 +31,25 @@ fn complete_onboarding(app: &mut VeltApp) {
     }
 }
 
-fn apply_autostart_toggle<E>(
+fn apply_autostart_toggle(
     enable: bool,
     other_enabled: bool,
-    mut set_target: impl FnMut(bool) -> Result<(), E>,
-    mut set_other: impl FnMut(bool) -> Result<(), E>,
-) -> Result<(), E> {
+    mut set_target: impl FnMut(bool) -> Result<(), String>,
+    mut set_other: impl FnMut(bool) -> Result<(), String>,
+) -> Result<(), String> {
     if enable && other_enabled {
         set_other(false)?;
     }
     if let Err(error) = set_target(enable) {
-        if enable && other_enabled {
-            set_other(true)?;
+        if enable
+            && other_enabled
+            && let Err(rollback) = set_other(true)
+        {
+            return Err(if velt_core::i18n::is_en() {
+                format!("{error}\nCould not restore the previous startup mode: {rollback}")
+            } else {
+                format!("{error}\n恢复原启动方式也失败：{rollback}")
+            });
         }
         return Err(error);
     }
@@ -214,7 +221,17 @@ fn change_autostart(app: &mut VeltApp, elevated: bool) {
     })();
     app.refresh_autostart_settings();
     if let Some(ui) = &mut app.ui {
-        ui.show_toast(message.unwrap_or_else(|message| message));
+        match message {
+            Ok(summary) => ui.show_toast_with_tone(velt_ui::ToastTone::Success, summary),
+            Err(details) => {
+                let summary = if velt_core::i18n::is_en() {
+                    "Could not change startup settings"
+                } else {
+                    "未能更改开机自启设置"
+                };
+                ui.show_error_details(summary, details);
+            }
+        }
     }
 }
 
@@ -258,7 +275,10 @@ fn confirm_import_permission(hwnd: HWND) -> bool {
 fn apply_full_settings(app: &mut VeltApp, hwnd: HWND, next: VeltSettings, toast_msg: &'static str) {
     let resolved_lang = velt_core::i18n::apply_language_setting(next.language);
     let prev_auto_clean_interval = app.pill_shared.borrow().settings.auto_clean_interval_mins;
-    app.pill_shared.borrow_mut().settings = next.clone();
+    app.pill_shared.borrow_mut().replace_settings(next.clone());
+    super::navigation::sync_process_columns(app);
+    // Position the widget before a simultaneous theme change captures its anchor.
+    sync_floating_pill_layout(&app.pill_shared);
     if next.auto_clean_interval_mins.is_none_or(|mins| mins == 0) {
         app.last_interval_clean = None;
     } else if prev_auto_clean_interval != next.auto_clean_interval_mins
@@ -293,8 +313,6 @@ fn apply_full_settings(app: &mut VeltApp, hwnd: HWND, next: VeltSettings, toast_
     app.pill_shared.borrow_mut().save_settings();
     app.set_floating_pill_enabled(next.floating_pill_enabled);
     app.set_taskbar_display_enabled(next.taskbar_display_enabled);
-    sync_floating_pill_layout(&app.pill_shared);
-    sync_taskbar_display_layout(&app.pill_shared);
     if let Some(p) = app.pill_shared.borrow().pill_hwnd {
         set_pill_opacity(p, next.floating_pill_opacity);
     }
@@ -311,7 +329,6 @@ fn apply_full_settings(app: &mut VeltApp, hwnd: HWND, next: VeltSettings, toast_
         ui.cpu_use_utility = next.cpu_use_utility;
         ui.leak_detection_enabled = next.leak_detection_enabled;
         ui.leak_ignored_processes = next.leak_ignored_processes.clone();
-        ui.proc_extra_cols = next.proc_extra_cols;
         ui.mem_targets = next.mem_clean_targets;
         ui.auto_clean_mem_threshold = next.auto_clean_mem_threshold;
         ui.auto_clean_interval_mins = next.auto_clean_interval_mins;
@@ -605,7 +622,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         }
         UiAction::OpenOnboarding => {
             if let Some(ui) = &mut app.ui {
-                ui.ifeo_enabled = is_taskmgr_replaced();
+                ui.set_ifeo_registration(query_taskmgr_replacement().ok());
                 ui.is_elevated = is_elevated();
                 ui.open_onboarding();
             }
@@ -1410,16 +1427,25 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 });
             }
         }
-        UiAction::ToggleIfeo => {
-            let target = app.ui.as_ref().is_some_and(|u| !u.ifeo_enabled);
-            let direct = if target {
-                set_taskmgr_replacement(true).map(|()| IfeoRemoveOutcome::Removed)
-            } else {
-                remove_taskmgr_replacement()
+        UiAction::SetIfeo(_) | UiAction::RefreshIfeo => {
+            if app.ui.is_none() {
+                return Some(DispatchFlow::Continue);
+            }
+            let target = match action {
+                UiAction::SetIfeo(target) => Some(*target),
+                _ => None,
             };
-            let (actual, msg) = reconcile_ifeo_toggle(
+            let report = change_ifeo_from_settings(
                 target,
-                direct,
+                query_elevation(),
+                query_taskmgr_replacement,
+                |target| {
+                    if target {
+                        set_taskmgr_replacement(true).map(|()| IfeoRemoveOutcome::Removed)
+                    } else {
+                        remove_taskmgr_replacement()
+                    }
+                },
                 |enable| {
                     let args = if enable {
                         "--set-ifeo on"
@@ -1428,11 +1454,9 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                     };
                     run_elevated_helper_and_wait(Some(hwnd), args, 15_000)
                 },
-                is_taskmgr_replaced,
             );
             if let Some(ui) = &mut app.ui {
-                ui.ifeo_enabled = actual;
-                ui.show_toast(msg);
+                report.present(ui);
             }
         }
         UiAction::SetDefaultRunAsAdmin(admin) => {
@@ -1624,14 +1648,8 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             if let Some(collector) = &app.collector {
                 collector.set_extra_cols_mask(0);
             }
+            super::navigation::sync_process_columns(app);
             if let Some(ui) = &mut app.ui {
-                let defaults = velt_core::VeltSettings::default();
-                ui.show_col_status = defaults.proc_col_status;
-                ui.show_col_gpu = defaults.proc_col_gpu;
-                ui.show_col_disk = defaults.proc_col_disk;
-                ui.show_col_net = defaults.proc_col_net;
-                ui.show_col_threads = defaults.proc_col_threads;
-                ui.proc_extra_cols = defaults.proc_extra_cols;
                 ui.show_toast(velt_core::i18n::strings().app.settings_proc_cols_reset);
             }
         }
@@ -1752,80 +1770,241 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
     Some(DispatchFlow::Continue)
 }
 
+struct IfeoReport {
+    actual: Option<IfeoRegistration>,
+    summary: &'static str,
+    details: Option<String>,
+}
+
+impl IfeoReport {
+    fn present(self, ui: &mut VeltUi) {
+        ui.set_ifeo_registration(self.actual);
+        if let Some(details) = self.details {
+            ui.show_error_details(self.summary, details);
+        } else {
+            ui.show_toast_with_tone(velt_ui::ToastTone::Success, self.summary);
+        }
+    }
+}
+
+fn change_ifeo_from_settings(
+    target: Option<bool>,
+    elevated: Option<bool>,
+    mut read: impl FnMut() -> Result<IfeoRegistration, CoreError>,
+    write: impl FnOnce(bool) -> Result<IfeoRemoveOutcome, IfeoChangeError>,
+    run_elevated: impl FnOnce(bool) -> ElevatedHelperResult,
+) -> IfeoReport {
+    let initial = match read() {
+        Ok(state) => state,
+        Err(error) => {
+            return ifeo_report(
+                None,
+                elevated,
+                Err(error),
+                Some((
+                    velt_core::i18n::strings().app.settings_taskmgr_read_failed,
+                    "Initial registry read failed".into(),
+                )),
+            );
+        }
+    };
+    let Some(target) = target else {
+        return IfeoReport {
+            actual: Some(initial),
+            summary: velt_core::i18n::strings().app.settings_taskmgr_refreshed,
+            details: None,
+        };
+    };
+    if target == (initial == IfeoRegistration::CurrentVelt) {
+        return ifeo_report(Some(target), elevated, Ok(initial), None);
+    }
+    reconcile_ifeo_toggle(target, elevated, write(target), run_elevated, read)
+}
+
 fn reconcile_ifeo_toggle(
     target: bool,
-    direct: Result<IfeoRemoveOutcome, CoreError>,
+    elevated: Option<bool>,
+    direct: Result<IfeoRemoveOutcome, IfeoChangeError>,
     run_elevated: impl FnOnce(bool) -> ElevatedHelperResult,
-    verify_replaced: impl FnOnce() -> bool,
-) -> (bool, String) {
-    let s = velt_core::i18n::strings();
-    match direct {
-        Ok(outcome) => {
-            let actual = verify_replaced();
-            let msg = if target {
-                if actual {
-                    s.app.settings_taskmgr_replaced.to_string()
-                } else {
-                    s.app.settings_taskmgr_verify_failed.to_string()
-                }
-            } else if outcome == IfeoRemoveOutcome::Foreign {
-                s.app.settings_taskmgr_foreign_unchanged.to_string()
-            } else if !actual {
-                s.app.settings_taskmgr_restored.to_string()
-            } else {
-                s.app.settings_taskmgr_verify_failed.to_string()
-            };
-            (actual, msg)
-        }
-        Err(CoreError::AccessDenied) => {
+    verify_replaced: impl FnOnce() -> Result<IfeoRegistration, CoreError>,
+) -> IfeoReport {
+    use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_CANCELLED, WAIT_TIMEOUT};
+    let s = &velt_core::i18n::strings().app;
+    let mut helper_attempt = None;
+    let failure = match direct {
+        Ok(IfeoRemoveOutcome::Foreign) => Some((
+            s.settings_taskmgr_foreign_unchanged,
+            "Registry write: foreign registration".into(),
+        )),
+        Ok(_) => None,
+        Err(IfeoChangeError::Write(CoreError::AccessDenied)) if elevated == Some(false) => {
+            use ElevatedHelperResult as H;
             let helper = run_elevated(target);
-            let actual = verify_replaced();
-            let msg = match helper {
-                ElevatedHelperResult::Exited(IFEO_HELPER_EXIT_OK) => {
-                    if actual == target {
-                        if target {
-                            s.app.settings_taskmgr_replaced.to_string()
-                        } else {
-                            s.app.settings_taskmgr_restored.to_string()
-                        }
-                    } else {
-                        s.app.settings_taskmgr_verify_failed.to_string()
-                    }
-                }
-                ElevatedHelperResult::Exited(IFEO_HELPER_EXIT_FOREIGN) => {
+            helper_attempt = Some(helper);
+            let (summary, stage) = match helper {
+                H::Exited(IFEO_HELPER_EXIT_OK) => (
+                    s.settings_taskmgr_verify_failed,
+                    "Verification after helper exit 0".into(),
+                ),
+                H::Exited(IFEO_HELPER_EXIT_FOREIGN) => (
                     if target {
-                        s.app.settings_taskmgr_foreign_close_first.to_string()
+                        s.settings_taskmgr_foreign_close_first
                     } else {
-                        s.app.settings_taskmgr_foreign_unchanged.to_string()
-                    }
-                }
-                ElevatedHelperResult::Exited(IFEO_HELPER_EXIT_VERIFY_FAILED) => {
-                    s.app.settings_taskmgr_verify_failed.to_string()
-                }
-                ElevatedHelperResult::Cancelled => s.app.settings_taskmgr_uac_cancelled.to_string(),
-                ElevatedHelperResult::TimedOut => s.app.settings_taskmgr_timed_out.to_string(),
-                ElevatedHelperResult::Exited(IFEO_HELPER_EXIT_ACCESS_DENIED)
-                | ElevatedHelperResult::LaunchFailed(_)
-                | ElevatedHelperResult::Exited(_) => s.app.settings_taskmgr_need_admin.to_string(),
+                        s.settings_taskmgr_foreign_unchanged
+                    },
+                    format!("Helper write: foreign registration (exit {IFEO_HELPER_EXIT_FOREIGN})"),
+                ),
+                H::Exited(IFEO_HELPER_EXIT_VERIFY_FAILED) => (
+                    s.settings_taskmgr_verify_failed,
+                    format!("Helper verification: exit {IFEO_HELPER_EXIT_VERIFY_FAILED}"),
+                ),
+                H::Exited(IFEO_HELPER_EXIT_ACCESS_DENIED) => (
+                    s.settings_taskmgr_denied,
+                    format!("Helper write: Win32 5 (exit {IFEO_HELPER_EXIT_ACCESS_DENIED})"),
+                ),
+                H::Exited(code) if code & 0xffff_0000 == IFEO_HELPER_VERIFY_WIN32_PREFIX => (
+                    s.settings_taskmgr_verify_failed,
+                    format!(
+                        "Helper verification: Win32 {} (exit 0x{code:08X})",
+                        code & 0xffff
+                    ),
+                ),
+                H::Exited(code) if code & 0xffff_0000 == IFEO_HELPER_WIN32_PREFIX => (
+                    velt_core::i18n::strings().errors.change_taskmgr_failed,
+                    format!("Helper write: Win32 {} (exit 0x{code:08X})", code & 0xffff),
+                ),
+                H::Exited(code) => (
+                    s.settings_taskmgr_helper_exit,
+                    format!("Helper exit: {code} (0x{code:08X})"),
+                ),
+                H::Cancelled => (
+                    s.settings_taskmgr_uac_cancelled,
+                    format!("Helper launch: UAC cancelled (Win32 {})", ERROR_CANCELLED.0),
+                ),
+                H::TimedOut => (
+                    s.settings_taskmgr_timed_out,
+                    format!("Helper wait: timed out (WAIT_TIMEOUT {})", WAIT_TIMEOUT.0),
+                ),
+                H::LaunchFailed(code) => (
+                    s.settings_taskmgr_helper_failed,
+                    ifeo_helper_failure("launch", code),
+                ),
+                H::WaitFailed(code) => (
+                    s.settings_taskmgr_helper_failed,
+                    ifeo_helper_failure("wait", code),
+                ),
+                H::ExitCodeFailed(code) => (
+                    s.settings_taskmgr_helper_failed,
+                    ifeo_helper_failure("exit-code query", code),
+                ),
             };
-            (actual, msg)
+            Some((summary, format!("{stage}\nDirect write: Win32 5")))
         }
-        Err(CoreError::Win32(code))
-            if code == windows::Win32::Foundation::ERROR_ALREADY_EXISTS.0 =>
+        Err(IfeoChangeError::Write(CoreError::AccessDenied)) => {
+            Some((s.settings_taskmgr_denied, "Registry write: Win32 5".into()))
+        }
+        Err(IfeoChangeError::Write(CoreError::Win32(code))) if code == ERROR_ALREADY_EXISTS.0 => {
+            Some((
+                s.settings_taskmgr_foreign_close_first,
+                format!("Registry write: foreign registration (Win32 {code})"),
+            ))
+        }
+        Err(IfeoChangeError::Write(error)) => Some((
+            velt_core::i18n::strings().errors.change_taskmgr_failed,
+            format!("Registry write: {}", ifeo_error_code(&error)),
+        )),
+        Err(IfeoChangeError::Verify(error)) => Some((
+            s.settings_taskmgr_verify_failed,
+            error.as_ref().map_or_else(
+                || "Registry verification: value did not match".into(),
+                |e| format!("Registry verification: {}", ifeo_error_code(e)),
+            ),
+        )),
+    };
+    let actual = verify_replaced();
+    let matches =
+        matches!(&actual, Ok(state) if (*state == IfeoRegistration::CurrentVelt) == target);
+    let failure = match failure {
+        Some(_)
+            if helper_attempt == Some(ElevatedHelperResult::Exited(IFEO_HELPER_EXIT_OK))
+                && matches =>
         {
-            (
-                verify_replaced(),
-                s.app.settings_taskmgr_foreign_close_first.to_string(),
-            )
+            None
         }
-        Err(CoreError::Win32(code)) if code == IFEO_VERIFY_FAILED_WIN32 => (
-            verify_replaced(),
-            s.app.settings_taskmgr_verify_failed.to_string(),
-        ),
-        Err(e) => (
-            verify_replaced(),
-            super::fmt_err(s.errors.change_taskmgr_failed, &e),
-        ),
+        None if !matches => Some((
+            s.settings_taskmgr_verify_failed,
+            "Registry verification after direct write".into(),
+        )),
+        result => result,
+    };
+    ifeo_report(Some(target), elevated, actual, failure)
+}
+
+fn ifeo_error_code(error: &CoreError) -> String {
+    match error {
+        CoreError::AccessDenied => "Win32 5".into(),
+        CoreError::Win32(code) => format!("Win32 {code}"),
+        CoreError::NtStatus(code) => format!("NTSTATUS 0x{:08X}", *code as u32),
+        CoreError::NotFound => "Not found".into(),
+    }
+}
+
+fn ifeo_helper_failure(stage: &str, code: u32) -> String {
+    if code == 0 {
+        format!("Helper {stage}: no Windows error code")
+    } else {
+        format!("Helper {stage}: Win32 {code}")
+    }
+}
+
+fn ifeo_report(
+    target: Option<bool>,
+    elevated: Option<bool>,
+    actual: Result<IfeoRegistration, CoreError>,
+    failure: Option<(&'static str, String)>,
+) -> IfeoReport {
+    let s = &velt_core::i18n::strings().app;
+    let Some((summary, cause)) = failure else {
+        return IfeoReport {
+            actual: actual.ok(),
+            summary: if target == Some(true) {
+                s.settings_taskmgr_replaced
+            } else {
+                s.settings_taskmgr_restored
+            },
+            details: None,
+        };
+    };
+    let operation = match target {
+        Some(true) => "enable",
+        Some(false) => "disable",
+        None => "check (no write attempted)",
+    };
+    let elevation = match elevated {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "unknown",
+    };
+    let readback = match &actual {
+        Ok(IfeoRegistration::CurrentVelt) => "enabled for this Velt".to_owned(),
+        Ok(IfeoRegistration::Missing) => "off (no registration)".to_owned(),
+        Ok(IfeoRegistration::Other) => "another registration is present".to_owned(),
+        Err(error) => format!("unknown ({})", ifeo_error_code(error)),
+    };
+    let edition = if cfg!(feature = "plus") {
+        "Plus"
+    } else {
+        "Standard"
+    };
+    let details = format!(
+        "IFEO / Task Manager: {operation}\n{cause}\nVelt elevated: {elevation}\nRegistry state: {readback}\nVelt {} {edition} ({})",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::ARCH,
+    );
+    IfeoReport {
+        actual: actual.ok(),
+        summary,
+        details: Some(details),
     }
 }
 

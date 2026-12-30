@@ -25,8 +25,8 @@ use velt_core::Fixed;
 use worker::QueryWorker;
 
 use velt_core::{
-    CloseBehavior, CoreError, DiskSmartHealth, HistoryPoint, HistoryStore,
-    IFEO_VERIFY_FAILED_WIN32, IconPixels, IfeoRemoveOutcome, MAX_CLEAN_LOG_ENTRIES,
+    CloseBehavior, CoreError, DiskSmartHealth, HistoryPoint, HistoryStore, IconPixels,
+    IfeoChangeError, IfeoRegistration, IfeoRemoveOutcome, MAX_CLEAN_LOG_ENTRIES,
     MemoryCleanLogEntry, MemoryCleanMode, MemoryCleanReport, MemoryCleanTargets, PaletteCommand,
     ReleaseInfo, RuleEvaluator, ServiceInfo, ServiceOp, TaskbarDockSide, TrustReport, UpdatePolicy,
     VeltSettings, WaitChainReport, WatchdogRule, analyze_process_wait_chain, check_latest_release,
@@ -37,11 +37,12 @@ use velt_core::{
     list_services, list_startup_items, list_user_sessions, load_clean_history, load_rules,
     normalize_lock_path, now_unix_secs, parse_lock_paths, parse_palette_command,
     parse_physical_drive_index, query_memory_overview, query_system_dark_mode,
-    query_system_taskbar_dark_mode, remove_taskmgr_replacement, restart_service,
-    resume_process_for_instance, save_clean_history, save_rules, set_taskmgr_replacement,
-    start_service, stop_service, suspend_process_for_instance, sync_run_at_startup_if_needed,
-    sync_taskmgr_replacement_if_needed, terminate_process_for_instance, top5_from_processes,
-    trim_current_working_set, verify_process_trust,
+    query_system_taskbar_dark_mode, query_taskmgr_replacement, remove_taskmgr_replacement,
+    restart_service, resume_process_for_instance, save_clean_history, save_rules,
+    set_taskmgr_replacement, start_service, stop_service, suspend_process_for_instance,
+    sync_run_at_startup_if_needed, sync_taskmgr_replacement_if_needed,
+    terminate_process_for_instance, top5_from_processes, trim_current_working_set,
+    verify_process_trust,
 };
 use velt_state::{AppState, CollectorLoop, DrawerTab, SharedSnapshot, ViewMode};
 use velt_ui::menu::{POPUP_MENU_WIDTH, PopupMenuEntry, PopupMenuView};
@@ -62,19 +63,18 @@ use velt_win32::{
     TrayMenuState, WindowBounds, WindowConfig, WindowHandler, acquire_single_instance_checked,
     activate_existing_instance, apply_pill_region, begin_window_spy, close_and_wait_takeover,
     close_window, compute_taskbar_dock_plan_on, copy_to_clipboard_if_current, create_pill_window,
-    end_window_spy_instance_at_cursor, force_close_window, get_window_bounds, hide_to_tray,
-    init_dpi_awareness, invalidate, is_foreground_fullscreen_any, is_foreground_fullscreen_on,
-    is_shift_down, is_window_maximized, launch_native_taskmgr, open_file_location,
-    pick_files_dialog, pick_folder_dialog, pick_open_json_dialog, pick_save_csv_dialog,
-    pick_save_json_dialog, pick_startup_file_dialog, post_deferred_init, post_icon_ready,
-    post_snapshot_ready, query_taskbar_edge_on, read_from_clipboard_checked,
-    relaunch_elevated_with_args, release_capture, restore_and_focus_window,
-    run_elevated_helper_and_wait, run_window, set_animation_timer, set_capture, set_caret_timer,
-    set_pill_click_through, set_pill_opacity, set_pill_visible, set_window_dark_mode,
-    set_window_topmost, show_message_box, show_popup_menu, sync_floating_pill_position,
-    sync_pill_exact_rect, sync_taskbar_pill_rect, taskbar_monitor_count,
-    taskbar_window_for_monitor, toggle_main_window_visibility, toggle_maximize_window,
-    update_tray_icon_metrics,
+    end_window_spy_instance_at_cursor, ensure_above_taskbar, force_close_window, get_window_bounds,
+    hide_to_tray, init_dpi_awareness, invalidate, is_foreground_fullscreen_any, is_shift_down,
+    is_window_maximized, launch_native_taskmgr, open_file_location, pick_files_dialog,
+    pick_folder_dialog, pick_open_json_dialog, pick_save_csv_dialog, pick_save_json_dialog,
+    pick_startup_file_dialog, post_deferred_init, post_icon_ready, post_snapshot_ready,
+    query_taskbar_edge_on, read_from_clipboard_checked, relaunch_elevated_with_args,
+    release_capture, restore_and_focus_window, run_elevated_helper_and_wait, run_window,
+    set_animation_timer, set_capture, set_caret_timer, set_pill_click_through, set_pill_opacity,
+    set_pill_visible, set_window_dark_mode, set_window_topmost, show_message_box, show_popup_menu,
+    sync_floating_pill_position, sync_pill_exact_rect, sync_taskbar_pill_rect,
+    taskbar_monitor_count, taskbar_window_for_monitor, toggle_main_window_visibility,
+    toggle_maximize_window, update_tray_icon_metrics,
 };
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
@@ -258,17 +258,21 @@ impl PillShared {
 
     fn apply_loaded_settings(&mut self, outcome: velt_core::SettingsLoadOutcome) {
         self.settings_load_failed = outcome.is_error();
-        self.settings = outcome.into_settings();
-        self.pill_transition = None;
-        self.taskbar_transition = None;
-        self.taskbar_frame = None;
-        self.pill_placement = None;
-        self.pill_frame_at = None;
+        self.replace_settings(outcome.into_settings());
         velt_core::i18n::apply_language_setting(self.settings.language);
         self.settings_revision = self.settings_revision.wrapping_add(1);
         self.settings_dirty = false;
         self.settings_unwritten = false;
         self.settings_save_failed = false;
+    }
+
+    fn replace_settings(&mut self, settings: VeltSettings) {
+        self.settings = settings;
+        self.pill_transition = None;
+        self.taskbar_transition = None;
+        self.taskbar_frame = None;
+        self.pill_placement = None;
+        self.pill_frame_at = None;
     }
 
     fn should_open_onboarding(&self) -> bool {
@@ -502,8 +506,29 @@ fn set_floating_style(shared: &Rc<RefCell<PillShared>>, style: u8) {
     sync_floating_pill_layout(shared);
 }
 
+/// Only called for enabled widgets with a valid layout. Windows discards moves
+/// made while minimized when it restores the previous normal rectangle.
+fn sync_widget_window(
+    hwnd: HWND,
+    layout: impl FnOnce(),
+    fullscreen_covers: impl FnOnce(HWND) -> bool,
+) -> bool {
+    // SAFETY: the widget is owned by this UI thread. Leave ordinary hidden
+    // windows hidden until the destination monitor has been checked.
+    if unsafe { IsIconic(hwnd).as_bool() } {
+        set_pill_visible(hwnd, true);
+    }
+    layout();
+    let visible = !fullscreen_covers(hwnd);
+    set_pill_visible(hwnd, visible);
+    if visible {
+        invalidate(hwnd);
+    }
+    visible
+}
+
 fn sync_floating_pill_layout(shared: &Rc<RefCell<PillShared>>) {
-    let (enabled, auto_hide, click_through, main_hwnd, ph, th) = {
+    let (enabled, auto_hide, click_through, main_hwnd, ph) = {
         let st = shared.borrow();
         (
             st.settings.floating_pill_enabled,
@@ -511,7 +536,6 @@ fn sync_floating_pill_layout(shared: &Rc<RefCell<PillShared>>) {
             st.settings.pill_click_through,
             st.main_hwnd,
             st.pill_hwnd,
-            st.taskbar_hwnd,
         )
     };
     let Some(ph) = ph else {
@@ -526,17 +550,13 @@ fn sync_floating_pill_layout(shared: &Rc<RefCell<PillShared>>) {
         return;
     }
     set_pill_click_through(ph, click_through);
-    let hidden = auto_hide
-        && main_hwnd.is_some_and(|mh| {
-            let excluded = [mh, ph, th.unwrap_or(ph)];
-            is_foreground_fullscreen_on(ph, &excluded)
-        });
-    let now = std::time::Instant::now();
-    layout_floating_pill(shared, ph, now);
-    set_pill_visible(ph, !hidden);
-    if !hidden {
-        invalidate(ph);
-    }
+    sync_widget_window(
+        ph,
+        || layout_floating_pill(shared, ph, std::time::Instant::now()),
+        |widget| {
+            auto_hide && main_hwnd.is_some_and(|mh| velt_win32::fullscreen_covers_pill(mh, widget))
+        },
+    );
 }
 
 /// Resize only on layout changes. WM_PAINT never moves a window under the pointer.
@@ -557,7 +577,7 @@ fn layout_floating_pill(shared: &Rc<RefCell<PillShared>>, hwnd: HWND, now: std::
     let pixels = |v: f32| (v * scale).round() as i32;
     let canvas = transition.map_or(face.size, |t| t.canvas_size());
     let (w, h) = (pixels(canvas.0), pixels(canvas.1));
-    if let Some(place) = placement {
+    if let Some(place) = placement.filter(|_| saved.is_some() || transition.is_some()) {
         let (mut x, mut y) = place.window_origin(w, h);
         if let Some(work) = velt_win32::pill_work_area(hwnd) {
             x = x.clamp(work.left, (work.right - w).max(work.left));
@@ -570,7 +590,15 @@ fn layout_floating_pill(shared: &Rc<RefCell<PillShared>>, hwnd: HWND, now: std::
     if transition.is_some() {
         advance_floating_pill_frame(shared, hwnd, now);
     } else {
-        shared.borrow_mut().pill_frame_at = None;
+        {
+            let mut st = shared.borrow_mut();
+            st.pill_frame_at = None;
+            if saved.is_none() {
+                // The default edge is relative to the current work area, not a
+                // permanent screen coordinate captured by the last animation.
+                st.pill_placement = None;
+            }
+        }
         apply_pill_region(
             hwnd,
             w,
@@ -617,7 +645,7 @@ fn sync_taskbar_display_layout_with_refresh(
     shared: &Rc<RefCell<PillShared>>,
     force_refresh_tray: bool,
 ) {
-    let (enabled, auto_hide, dock_side, has_gpu, has_disk, theme, monitor, main_hwnd, th, ph) = {
+    let (enabled, auto_hide, dock_side, has_gpu, has_disk, theme, monitor, main_hwnd, th) = {
         let st = shared.borrow();
         (
             st.settings.taskbar_display_enabled,
@@ -629,7 +657,6 @@ fn sync_taskbar_display_layout_with_refresh(
             st.settings.taskbar_display_monitor,
             st.main_hwnd,
             st.taskbar_hwnd,
-            st.pill_hwnd,
         )
     };
     let Some(th) = th else {
@@ -647,23 +674,14 @@ fn sync_taskbar_display_layout_with_refresh(
         return;
     }
     let is_vertical = query_taskbar_edge_on(monitor).is_vertical();
-    let (tb_cfg, target_hwnd) = {
+    let tb_cfg = {
         let mut st = shared.borrow_mut();
         st.taskbar_vertical = is_vertical;
         st.taskbar_topmost_guard
             .sync(Some(th), monitor, force_refresh_tray);
-        let tray = st.taskbar_topmost_guard.cached_tray_hwnd();
-        (
-            taskbar_cfg_from_settings(&st.settings, is_vertical, st.taskbar_dark),
-            tray.unwrap_or(th),
-        )
+        taskbar_cfg_from_settings(&st.settings, is_vertical, st.taskbar_dark)
     };
     set_pill_click_through(th, false);
-    let hide_fs = auto_hide
-        && main_hwnd.is_some_and(|mh| {
-            let excluded = [mh, th, ph.unwrap_or(th)];
-            is_foreground_fullscreen_on(target_hwnd, &excluded)
-        });
     let scale = velt_win32::query_taskbar_dpi_on(monitor) as f32 / 96.0;
     // The widget asks Explorer's dock planner for room for both readout layouts.
     // Constrained slots still use the regular fit-to-slot layout.
@@ -679,13 +697,15 @@ fn sync_taskbar_display_layout_with_refresh(
         TaskbarDockSide::Right => Win32DockSide::Right,
     };
     let plan = compute_taskbar_dock_plan_on(monitor, tw, th_px, None, win32_side);
-    sync_taskbar_rect(shared, plan, hide_fs);
+    sync_taskbar_rect(shared, plan, |widget| {
+        auto_hide && main_hwnd.is_some_and(|mh| velt_win32::fullscreen_covers_pill(mh, widget))
+    });
 }
 
 fn sync_taskbar_rect(
     shared: &Rc<RefCell<PillShared>>,
     plan: Option<TaskbarDockLayout>,
-    hide_fs: bool,
+    fullscreen_covers: impl FnOnce(HWND) -> bool,
 ) {
     let (th, vertical, monitor, tray_hwnd) = {
         let st = shared.borrow();
@@ -712,11 +732,16 @@ fn sync_taskbar_rect(
                 h / 2
             };
             let tray = tray_hwnd.or_else(|| taskbar_window_for_monitor(monitor));
-            set_pill_visible(th, !hide_fs);
-            sync_taskbar_pill_rect(th, (!hide_fs).then_some(tray).flatten(), x, y, w, h);
-            apply_pill_region(th, w, h, radius);
-            if !hide_fs {
-                invalidate(th);
+            let visible = sync_widget_window(
+                th,
+                || {
+                    sync_taskbar_pill_rect(th, None, x, y, w, h);
+                    apply_pill_region(th, w, h, radius);
+                },
+                fullscreen_covers,
+            );
+            if visible && let Some(tray) = tray {
+                let _ = ensure_above_taskbar(th, tray);
             }
         }
         None => {
@@ -1891,6 +1916,9 @@ pub(crate) const IFEO_HELPER_EXIT_ERROR: u32 = 1;
 pub(crate) const IFEO_HELPER_EXIT_FOREIGN: u32 = 3;
 pub(crate) const IFEO_HELPER_EXIT_ACCESS_DENIED: u32 = 4;
 pub(crate) const IFEO_HELPER_EXIT_VERIFY_FAILED: u32 = 5;
+// Preserve native Win32 errors without aliasing the helper's small protocol values.
+pub(crate) const IFEO_HELPER_WIN32_PREFIX: u32 = 0x8007_0000;
+pub(crate) const IFEO_HELPER_VERIFY_WIN32_PREFIX: u32 = 0x8007_0000 | 0x2000_0000;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct LaunchArgs {
@@ -2136,38 +2164,48 @@ fn format_takeover_args(
 }
 
 fn run_set_ifeo_helper(enable: bool) -> u32 {
-    if enable {
-        match set_taskmgr_replacement(true) {
-            Ok(()) if is_taskmgr_replaced() => IFEO_HELPER_EXIT_OK,
-            Ok(()) => IFEO_HELPER_EXIT_VERIFY_FAILED,
-            Err(CoreError::AccessDenied) => IFEO_HELPER_EXIT_ACCESS_DENIED,
-            Err(CoreError::Win32(code))
-                if code == windows::Win32::Foundation::ERROR_ALREADY_EXISTS.0 =>
-            {
-                IFEO_HELPER_EXIT_FOREIGN
-            }
-            Err(CoreError::Win32(code)) if code == IFEO_VERIFY_FAILED_WIN32 => {
-                IFEO_HELPER_EXIT_VERIFY_FAILED
-            }
-            Err(_) => IFEO_HELPER_EXIT_ERROR,
-        }
+    let result = if enable {
+        set_taskmgr_replacement(true).map(|()| IfeoRemoveOutcome::Removed)
     } else {
-        match remove_taskmgr_replacement() {
-            Ok(IfeoRemoveOutcome::Foreign) => IFEO_HELPER_EXIT_FOREIGN,
-            Ok(IfeoRemoveOutcome::Removed | IfeoRemoveOutcome::Missing)
-                if !is_taskmgr_replaced() =>
-            {
-                IFEO_HELPER_EXIT_OK
-            }
-            Ok(IfeoRemoveOutcome::Removed | IfeoRemoveOutcome::Missing) => {
-                IFEO_HELPER_EXIT_VERIFY_FAILED
-            }
-            Err(CoreError::AccessDenied) => IFEO_HELPER_EXIT_ACCESS_DENIED,
-            Err(CoreError::Win32(code)) if code == IFEO_VERIFY_FAILED_WIN32 => {
-                IFEO_HELPER_EXIT_VERIFY_FAILED
-            }
-            Err(_) => IFEO_HELPER_EXIT_ERROR,
+        remove_taskmgr_replacement()
+    };
+    ifeo_helper_exit(enable, result, query_taskmgr_replacement)
+}
+
+fn ifeo_helper_exit(
+    enable: bool,
+    result: Result<IfeoRemoveOutcome, IfeoChangeError>,
+    verify: impl FnOnce() -> Result<IfeoRegistration, CoreError>,
+) -> u32 {
+    let native_code = |error| match error {
+        CoreError::AccessDenied => Some(windows::Win32::Foundation::ERROR_ACCESS_DENIED.0),
+        CoreError::Win32(code) if (1..=0xffff).contains(&code) => Some(code),
+        _ => None,
+    };
+    let verify_error = |error| {
+        native_code(error).map_or(IFEO_HELPER_EXIT_VERIFY_FAILED, |code| {
+            IFEO_HELPER_VERIFY_WIN32_PREFIX | code
+        })
+    };
+    match result {
+        Ok(IfeoRemoveOutcome::Foreign) => IFEO_HELPER_EXIT_FOREIGN,
+        Ok(_) => match verify() {
+            Ok(state) if (state == IfeoRegistration::CurrentVelt) == enable => IFEO_HELPER_EXIT_OK,
+            Ok(_) => IFEO_HELPER_EXIT_VERIFY_FAILED,
+            Err(error) => verify_error(error),
+        },
+        Err(IfeoChangeError::Write(CoreError::AccessDenied)) => IFEO_HELPER_EXIT_ACCESS_DENIED,
+        Err(IfeoChangeError::Write(CoreError::Win32(code)))
+            if code == windows::Win32::Foundation::ERROR_ALREADY_EXISTS.0 =>
+        {
+            IFEO_HELPER_EXIT_FOREIGN
         }
+        Err(IfeoChangeError::Verify(Some(error))) => verify_error(error),
+        Err(IfeoChangeError::Verify(None)) => IFEO_HELPER_EXIT_VERIFY_FAILED,
+        Err(IfeoChangeError::Write(error)) => native_code(error)
+            .map_or(IFEO_HELPER_EXIT_ERROR, |code| {
+                IFEO_HELPER_WIN32_PREFIX | code
+            }),
     }
 }
 
@@ -2248,7 +2286,8 @@ fn main() -> std::process::ExitCode {
     }
     if let Some(enable) = launch.set_ifeo {
         let code = run_set_ifeo_helper(enable);
-        return ExitCode::from(code as u8);
+        // This helper owns no live app state; retain all 32 bits for the parent.
+        std::process::exit(code as i32);
     }
 
     let start_minimized = launch.start_minimized && !launch.ifeo_taskmgr;

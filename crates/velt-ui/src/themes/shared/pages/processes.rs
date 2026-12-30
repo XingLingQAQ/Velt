@@ -48,7 +48,7 @@ fn format_cell_unit<'a>(
         SortColumn::Net => format_rate_unit_into(buf, row.net_bps, ui.byte_unit),
         SortColumn::Threads => {
             buf.clear();
-            let _ = write!(buf, "{}", row.threads);
+            let _ = write!(buf, "{} / {}", row.threads, row.handles);
             buf.as_str()
         }
         _ => "—",
@@ -84,7 +84,7 @@ fn sort_label(col: SortColumn) -> &'static str {
         SortColumn::Memory => tr("内存", "Memory"),
         SortColumn::Disk => tr("磁盘", "Disk"),
         SortColumn::Net => tr("网络", "Network"),
-        SortColumn::Threads => tr("线程", "Threads"),
+        SortColumn::Threads => velt_core::i18n::strings().ui_processes.col_threads,
         _ => "",
     }
 }
@@ -433,51 +433,52 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
     let split = show_drawer && side;
     let tight = split && list_w < 900.0;
     let col_w = if tight { 100.0 } else { 112.0 };
-    let extra_w = if pro && list_w >= 980.0 && !tight {
-        72.0 + 104.0
-    } else if !pro && ui.show_col_status && list_w >= 900.0 && !tight {
-        84.0
+    let identity_w = if pro && list_w >= 980.0 { 176.0 } else { 0.0 };
+    let status_w = if ui.show_col_status && list_w >= 900.0 {
+        100.0
     } else {
         0.0
     };
+    let extra_w = identity_w + status_w;
     let mut cols: [SortColumn; 6] = [SortColumn::Cpu; 6];
-    let n_cols: usize = if !split && list_w < 560.0 {
-        cols[0] = active_metric;
-        1
-    } else {
-        cols[0] = SortColumn::Cpu;
-        cols[1] = SortColumn::Memory;
-        let mut n = 2usize;
-        if (if split { inner.w } else { list_w }) >= 820.0 {
-            for (col, show) in [
-                (SortColumn::Disk, ui.show_col_disk),
-                (SortColumn::Gpu, ui.show_col_gpu),
-                (SortColumn::Net, ui.show_col_net),
-                (SortColumn::Threads, ui.show_col_threads),
-            ] {
-                if show && !cols[..n].contains(&col) && n < cols.len() {
-                    cols[n] = col;
-                    n += 1;
-                }
-            }
+    let mut n_cols = 0;
+    for (col, enabled) in [
+        (SortColumn::Cpu, true),
+        (SortColumn::Memory, true),
+        (SortColumn::Disk, ui.show_col_disk),
+        (SortColumn::Gpu, ui.show_col_gpu),
+        (SortColumn::Net, ui.show_col_net),
+        (SortColumn::Threads, ui.show_col_threads),
+    ] {
+        if enabled || col == active_metric {
+            cols[n_cols] = col;
+            n_cols += 1;
         }
-        if !cols[..n].contains(&active_metric) && n < cols.len() {
-            cols[n] = active_metric;
-            n += 1;
+    }
+    let threads_w = (ui
+        .painter
+        .measure_text_width(sort_label(SortColumn::Threads), SMALL)
+        + 44.0)
+        .ceil()
+        .max(134.0);
+    let width_of = |col| {
+        if col == SortColumn::Threads {
+            threads_w
+        } else {
+            col_w
         }
-        if split {
-            kit::fit_inspector_columns(
-                &mut cols,
-                &mut n,
-                active_metric,
-                list_w - extra_w - 12.0,
-                col_w,
-            );
-        }
-        n
     };
+    let min_name = if split { 220.0 } else { 154.0 };
+    let metrics_w = kit::fit_process_columns(
+        &mut cols,
+        &mut n_cols,
+        active_metric,
+        list_w - extra_w - 12.0 - min_name,
+        col_w,
+        threads_w,
+    );
     let metrics_right = card_r.x + card_r.w;
-    let metrics_x = metrics_right - n_cols as f32 * col_w;
+    let metrics_x = metrics_right - metrics_w;
     let extra_x = metrics_x - extra_w;
     let name_x = card_r.x + 8.0;
     let name_w = (extra_x - name_x - 4.0).max(90.0);
@@ -510,7 +511,7 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
     let mut fmt_buf = std::mem::take(&mut ui.fmt_buf);
     for (c, &col) in cols.iter().enumerate().take(n_cols) {
         let cx = metrics_x + c as f32 * col_w;
-        let cr = Rect::new(cx, head_r.y, col_w, HEADER_H);
+        let cr = Rect::new(cx, head_r.y, width_of(col), HEADER_H);
         let on = col == state.sort;
         let hov = kit::hovered(ui, cr);
         if on || hov {
@@ -521,6 +522,14 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
         // Big total value.
         fmt_buf.clear();
         let total_s: &str = match col {
+            SortColumn::Threads => {
+                if let Some(s) = latest {
+                    let _ = write!(fmt_buf, "{} / {}", s.thread_count, s.handle_count);
+                    fmt_buf.as_str()
+                } else {
+                    "—"
+                }
+            }
             SortColumn::Cpu => {
                 if let Some(v) = latest.and_then(|s| s.cpu_rate()) {
                     let _ = write!(fmt_buf, "{v:.1}%");
@@ -585,42 +594,40 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
         );
         ui.push_hit(cr, UiAction::SortBy(col));
     }
-    if extra_w > 0.0 {
-        if pro {
-            let pid_r = Rect::new(extra_x, head_r.y, 72.0, HEADER_H);
-            let user_r = Rect::new(extra_x + 72.0, head_r.y, 104.0, HEADER_H);
-            draw_sort_label(
-                ui,
-                pid_r,
-                "PID",
-                TextAlign::Right,
-                34.0,
-                (state.sort == SortColumn::Pid).then_some(angle),
-            );
-            draw_sort_label(
-                ui,
-                user_r,
-                tr("用户", "User"),
-                TextAlign::Left,
-                34.0,
-                (state.sort == SortColumn::User).then_some(angle),
-            );
-            ui.push_hit(pid_r, UiAction::SortBy(SortColumn::Pid));
-            ui.push_hit(user_r, UiAction::SortBy(SortColumn::User));
-        } else {
-            draw_sort_label(
-                ui,
-                Rect::new(extra_x, head_r.y, extra_w, HEADER_H),
-                tr("状态", "Status"),
-                TextAlign::Left,
-                34.0,
-                (state.sort == SortColumn::Status).then_some(angle),
-            );
-            ui.push_hit(
-                Rect::new(extra_x, head_r.y, extra_w, HEADER_H),
-                UiAction::SortBy(SortColumn::Status),
-            );
-        }
+    if identity_w > 0.0 {
+        let pid_r = Rect::new(extra_x, head_r.y, 72.0, HEADER_H);
+        let user_r = Rect::new(extra_x + 72.0, head_r.y, 104.0, HEADER_H);
+        draw_sort_label(
+            ui,
+            pid_r,
+            "PID",
+            TextAlign::Right,
+            34.0,
+            (state.sort == SortColumn::Pid).then_some(angle),
+        );
+        draw_sort_label(
+            ui,
+            user_r,
+            tr("用户", "User"),
+            TextAlign::Left,
+            34.0,
+            (state.sort == SortColumn::User).then_some(angle),
+        );
+        ui.push_hit(pid_r, UiAction::SortBy(SortColumn::Pid));
+        ui.push_hit(user_r, UiAction::SortBy(SortColumn::User));
+    }
+    let status_x = extra_x + identity_w;
+    if status_w > 0.0 {
+        let status_r = Rect::new(status_x, head_r.y, status_w, HEADER_H);
+        draw_sort_label(
+            ui,
+            status_r,
+            tr("状态", "Status"),
+            TextAlign::Left,
+            34.0,
+            (state.sort == SortColumn::Status).then_some(angle),
+        );
+        ui.push_hit(status_r, UiAction::SortBy(SortColumn::Status));
     }
     // Header context menu (columns & view actions), matching the Paper theme.
     {
@@ -850,51 +857,49 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
                 );
             }
         }
-        // Extra columns (status or PID + user).
-        if extra_w > 0.0 {
-            if pro {
-                let mut pb = kit::StackFmt::<16>::new();
-                let _ = write!(pb, "{}", row.pid);
-                ui.painter.draw_text(
-                    pb.as_str(),
-                    Rect::new(extra_x, rr.y, 64.0, row_h),
-                    SMALL,
-                    TextAlign::Right,
-                    &t.text_2,
-                );
-                kit::draw_ellipsis(
-                    ui,
-                    &row.user,
-                    Rect::new(extra_x + 80.0, rr.y, 96.0, row_h),
-                    SMALL,
-                    TextAlign::Left,
-                    &t.text_2,
-                );
+        if identity_w > 0.0 {
+            let mut pb = kit::StackFmt::<16>::new();
+            let _ = write!(pb, "{}", row.pid);
+            ui.painter.draw_text(
+                pb.as_str(),
+                Rect::new(extra_x, rr.y, 64.0, row_h),
+                SMALL,
+                TextAlign::Right,
+                &t.text_2,
+            );
+            kit::draw_ellipsis(
+                ui,
+                &row.user,
+                Rect::new(extra_x + 80.0, rr.y, 96.0, row_h),
+                SMALL,
+                TextAlign::Left,
+                &t.text_2,
+            );
+        }
+        if status_w > 0.0 {
+            let status = row
+                .status_label()
+                .unwrap_or(velt_core::i18n::strings().common.running);
+            let ink = if row.is_hung {
+                t.danger
+            } else if row.is_efficiency_mode && !row.is_suspended {
+                t.ok
             } else {
-                let sx = extra_x + 4.0;
-                let sy = rr.y + row_h * 0.5;
-                if row.is_efficiency_mode && !it.is_group_child {
-                    kit::draw_icon(
-                        ui,
-                        Icon::Glyph(UiGlyph::Leaf),
-                        Rect::new(sx, sy - 7.0, 14.0, 14.0),
-                        t.ok,
-                    );
-                }
-                if row.is_suspended && !it.is_group_child {
-                    kit::draw_icon(
-                        ui,
-                        Icon::Glyph(UiGlyph::Pause),
-                        Rect::new(sx + 18.0, sy - 7.0, 14.0, 14.0),
-                        t.text_2,
-                    );
-                }
-            }
+                t.text_2
+            };
+            kit::draw_ellipsis(
+                ui,
+                status,
+                Rect::new(status_x + 12.0, rr.y, status_w - 16.0, row_h),
+                SMALL,
+                TextAlign::Left,
+                &ink,
+            );
         }
         // Heat metric cells.
         for (c, &col) in cols.iter().enumerate().take(n_cols) {
             let cx = metrics_x + c as f32 * col_w;
-            let cr = Rect::new(cx, rr.y, col_w, row_h);
+            let cr = Rect::new(cx, rr.y, width_of(col), row_h);
             let v = metric_value(row, col);
             let load = heat_load(col, v, total_mem);
             let load = if let Some(metric) = crate::process_motion::metric_index(col) {

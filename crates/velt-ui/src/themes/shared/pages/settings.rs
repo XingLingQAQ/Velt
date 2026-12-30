@@ -1188,7 +1188,7 @@ fn draw_metric_order_card(
         ui.floating_pill_metrics
     };
     let enabled_count = active_metrics.count_within(mask);
-    let preview_metrics = is_taskbar.then(|| pill_metrics_preview(state));
+    let preview_metrics = is_taskbar.then(|| ui.live_preview_pill_metrics(state));
     let active_drag = ui
         .metric_order_drag
         .filter(|d| d.active && d.is_taskbar == is_taskbar);
@@ -2023,7 +2023,6 @@ fn draw_cat_widget(ui: &mut VeltUi, state: &AppState, ctx: &DetailCtx, y: &mut f
 }
 
 fn draw_widget_stage(ui: &mut VeltUi, state: &AppState, r: Rect) {
-    let _ = state;
     // Wallpaper stage: layered horizon/mica reflecting the current theme.
     let t = ui.theme;
     let clip = ui.painter.push_clip(r);
@@ -2066,7 +2065,7 @@ fn draw_widget_stage(ui: &mut VeltUi, state: &AppState, r: Rect) {
         opacity_pct: ui.floating_pill_opacity,
         show_labels: ui.widget_show_labels,
     };
-    let metrics = pill_metrics_preview(state);
+    let metrics = ui.live_preview_pill_metrics(state);
     let theme_for_pill = if ui.pill_preview_dark {
         TkTheme::for_theme(
             ui.theme.id,
@@ -2088,14 +2087,9 @@ fn draw_widget_stage(ui: &mut VeltUi, state: &AppState, r: Rect) {
         metrics.gpu_pct.is_some(),
         metrics.disk_pct.is_some(),
     );
-    let draw_w = pw.min((r.w - 8.0).max(40.0));
-    let draw_h = ph.min((r.h - 8.0).max(24.0));
-    let pill_r = Rect::new(
-        (r.x + (r.w - draw_w) * 0.5).round(),
-        (r.y + (r.h - draw_h) * 0.5).round(),
-        draw_w,
-        draw_h,
-    );
+    let stage = Rect::new(r.x + 10.0, r.y + 52.0, (r.w - 20.0).max(1.0), r.h - 64.0);
+    let preview = ui.painter.fit_preview(stage, pw, ph);
+    let pill_r = Rect::new(0.0, 0.0, pw, ph);
     let mut text_buf = std::mem::take(&mut ui.label_buf);
     text_buf.clear();
     let mut clean_btn: Option<Rect> = None;
@@ -2105,17 +2099,19 @@ fn draw_widget_stage(ui: &mut VeltUi, state: &AppState, r: Rect) {
         pill_r,
         &cfg,
         metrics,
-        12.5,
-        48.0,
+        metrics.cpu_pct.unwrap_or_default(),
+        metrics.mem_pct,
         &mut text_buf,
         None,
         Some(&mut clean_btn),
     );
     ui.label_buf = text_buf;
+    drop(preview);
     ui.painter.stroke_rounded_rect(r, RADIUS_XL, 1.0, &t.border);
     // Light / dark stage toggle.
-    let lr = Rect::new(r.x + r.w - 116.0, r.y + 12.0, 100.0, 30.0);
     let opts = [tr("浅色", "Light"), tr("深色", "Dark")];
+    let mode_w = kit::segmented_width(ui, &opts);
+    let lr = Rect::new(r.x + r.w - mode_w - 12.0, r.y + 12.0, mode_w, 30.0);
     let sel = if ui.pill_preview_dark { 1 } else { 0 };
     kit::segmented(ui, lr.x, lr.y, &opts, sel, |k| {
         UiAction::SetPillPreviewDark(k == 1)
@@ -2147,70 +2143,6 @@ fn draw_widget_stage(ui: &mut VeltUi, state: &AppState, r: Rect) {
     );
     drop(clip);
     let _ = SECTION;
-}
-
-fn pill_metrics_preview(state: &AppState) -> crate::pill::PillMetrics {
-    if let Some(snap) = &state.latest {
-        let mut spark = [0.0_f32; 16];
-        let mut full = [0.0_f32; 60];
-        let slice = state.cpu_history.copy_values(&mut full);
-        let start = slice.len().saturating_sub(16);
-        for (dst, src) in spark.iter_mut().zip(slice[start..].iter()) {
-            *dst = *src;
-        }
-        let mem_pct = if snap.summary.memory_total_bytes > 0 {
-            (snap.summary.memory_used_bytes as f64 / snap.summary.memory_total_bytes as f64 * 100.0)
-                as f32
-        } else {
-            0.0
-        };
-        let gpu_pct = if snap.summary.telemetry_pending || snap.summary.gpu_name.is_empty() {
-            None
-        } else {
-            snap.summary.gpus.first().map(|g| g.utilization_percent)
-        };
-        let network = snap.summary.network_rates();
-        crate::pill::PillMetrics {
-            cpu_pct: snap.summary.cpu_rate(),
-            mem_pct,
-            mem_used_bytes: snap.summary.memory_used_bytes,
-            rx_bps: network.map(|(rx, _)| rx),
-            tx_bps: network.map(|(_, tx)| tx),
-            gpu_pct,
-            npu_pct: snap.summary.npus.first().map(|n| n.utilization_percent),
-            disk_pct: Some(snap.summary.disk_active_percent),
-            temp_celsius: snap.summary.gpus.first().and_then(|g| g.temp_celsius),
-            #[cfg(feature = "plus")]
-            power_watts: None,
-            #[cfg(feature = "plus")]
-            fan_rpm: None,
-            #[cfg(feature = "plus")]
-            fan_percent: None,
-            cpu_spark: spark,
-        }
-    } else {
-        crate::pill::PillMetrics {
-            cpu_pct: Some(23.0),
-            mem_pct: 52.0,
-            mem_used_bytes: 16_600_000_000,
-            rx_bps: Some(4_400_000),
-            tx_bps: Some(310_000),
-            gpu_pct: Some(18.0),
-            npu_pct: Some(4.0),
-            disk_pct: Some(9.0),
-            temp_celsius: Some(54),
-            #[cfg(feature = "plus")]
-            power_watts: Some(38.0),
-            #[cfg(feature = "plus")]
-            fan_rpm: Some(1250),
-            #[cfg(feature = "plus")]
-            fan_percent: None,
-            cpu_spark: [
-                18.0, 22.0, 19.0, 26.0, 31.0, 25.0, 28.0, 21.0, 24.0, 29.0, 33.0, 27.0, 24.0, 22.0,
-                25.0, 23.0,
-            ],
-        }
-    }
 }
 
 // ── Category 2: Taskbar ─────────────────────────────────────────────────────
@@ -2251,11 +2183,12 @@ fn taskbar_rows() -> [(&'static str, &'static str); 8] {
             ),
         ),
         (
-            tr("托盘预览", "Tray preview"),
-            tr(
-                "悬停托盘图标时显示迷你读数",
-                "Show a mini readout on tray hover",
-            ),
+            velt_core::i18n::strings()
+                .ui_settings
+                .row_taskbar_tray_preview_title,
+            velt_core::i18n::strings()
+                .ui_settings
+                .row_taskbar_tray_preview_desc,
         ),
         (
             tr("全屏时自动隐藏", "Auto-hide in fullscreen"),
@@ -3415,10 +3348,27 @@ fn draw_cat_system(ui: &mut VeltUi, _state: &AppState, ctx: &DetailCtx, y: &mut 
                         });
                     });
                 }
-                2 => {
+                2 if ui.ifeo_state_known => {
                     let on = ui.ifeo_enabled;
                     setting_row(ui, ctx, ry, title, desc, 40.0, |ui, r| {
-                        switch_at(ui, r, on, UiAction::ToggleIfeo);
+                        switch_at(ui, r, on, UiAction::SetIfeo(!on));
+                    });
+                }
+                2 => {
+                    let label = ui.ifeo_refresh_label();
+                    let w = kit::button_width(ui, label, None, false);
+                    let desc = velt_core::i18n::strings().app.settings_taskmgr_read_failed;
+                    setting_row(ui, ctx, ry, title, desc, w, |ui, r| {
+                        kit::button(
+                            ui,
+                            ctrl_r(r, w),
+                            label,
+                            None,
+                            kit::ButtonTone::Standard,
+                            false,
+                            true,
+                            UiAction::RefreshIfeo,
+                        );
                     });
                 }
                 3 => {

@@ -64,8 +64,9 @@ pub use i18n::{
 };
 pub use icon::{IconCache, IconPixels, extract_exe_icon};
 pub use ifeo::{
-    IFEO_VERIFY_FAILED_WIN32, IfeoRemoveOutcome, is_elevated, is_taskmgr_replaced,
-    remove_taskmgr_replacement, set_taskmgr_replacement, sync_taskmgr_replacement_if_needed,
+    IfeoChangeError, IfeoRegistration, IfeoRemoveOutcome, is_elevated, is_taskmgr_replaced,
+    query_elevation, query_taskmgr_replacement, remove_taskmgr_replacement,
+    set_taskmgr_replacement, sync_taskmgr_replacement_if_needed,
 };
 pub use lock::{
     FileLockerInfo, find_file_lockers, find_file_lockers_with_processes, find_lockers_for_paths,
@@ -546,6 +547,21 @@ pub struct SystemSummary {
 }
 
 impl SystemSummary {
+    pub fn widget_gpu_rate(&self) -> Option<f32> {
+        (!self.telemetry_pending
+            && !self.gpu_pending
+            && !self.gpu_name.is_empty()
+            && self.gpu_utilization_percent.is_finite())
+        .then_some(self.gpu_utilization_percent)
+    }
+
+    pub fn widget_disk_rate(&self) -> Option<f32> {
+        (!self.telemetry_pending
+            && self.disk_active_available
+            && self.disk_active_percent.is_finite())
+        .then_some(self.disk_active_percent)
+    }
+
     pub fn cpu_rate(&self) -> Option<f32> {
         (!self.telemetry_pending && !self.cpu_pending && self.total_cpu_percent.is_finite())
             .then_some(self.total_cpu_percent)

@@ -174,6 +174,27 @@ pub(crate) fn submit_run_modal(app: &mut VeltApp) {
     }
 }
 
+pub(super) fn sync_process_columns(app: &mut VeltApp) {
+    let st = app.pill_shared.borrow();
+    let settings = &st.settings;
+    if let Some(ui) = &mut app.ui {
+        ui.apply_process_columns(settings);
+    }
+    // A hidden sort key would either silently keep ordering the list (Paper)
+    // or force the column back into view (Fluent and Neutral).
+    let visible = match app.state.sort {
+        SortColumn::Status => settings.proc_col_status,
+        SortColumn::Gpu => settings.proc_col_gpu,
+        SortColumn::Disk => settings.proc_col_disk,
+        SortColumn::Net => settings.proc_col_net,
+        SortColumn::Threads => settings.proc_col_threads,
+        _ => true,
+    };
+    if !visible {
+        app.state.toggle_sort(SortColumn::Memory);
+    }
+}
+
 pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option<DispatchFlow> {
     match action {
         UiAction::SelectTab(tab) => app.select_tab(*tab),
@@ -442,44 +463,20 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             }
         }
         UiAction::ToggleProcCol(idx) => {
-            let next = {
+            {
                 let mut st = app.pill_shared.borrow_mut();
-                let next = match *idx {
-                    0 => {
-                        st.settings.proc_col_status = !st.settings.proc_col_status;
-                        st.settings.proc_col_status
-                    }
-                    1 => {
-                        st.settings.proc_col_gpu = !st.settings.proc_col_gpu;
-                        st.settings.proc_col_gpu
-                    }
-                    2 => {
-                        st.settings.proc_col_disk = !st.settings.proc_col_disk;
-                        st.settings.proc_col_disk
-                    }
-                    3 => {
-                        st.settings.proc_col_net = !st.settings.proc_col_net;
-                        st.settings.proc_col_net
-                    }
-                    4 => {
-                        st.settings.proc_col_threads = !st.settings.proc_col_threads;
-                        st.settings.proc_col_threads
-                    }
+                let col = match *idx {
+                    0 => &mut st.settings.proc_col_status,
+                    1 => &mut st.settings.proc_col_gpu,
+                    2 => &mut st.settings.proc_col_disk,
+                    3 => &mut st.settings.proc_col_net,
+                    4 => &mut st.settings.proc_col_threads,
                     _ => return Some(DispatchFlow::Continue),
                 };
+                *col = !*col;
                 st.save_settings();
-                next
-            };
-            if let Some(ui) = &mut app.ui {
-                match *idx {
-                    0 => ui.show_col_status = next,
-                    1 => ui.show_col_gpu = next,
-                    2 => ui.show_col_disk = next,
-                    3 => ui.show_col_net = next,
-                    4 => ui.show_col_threads = next,
-                    _ => {}
-                }
             }
+            sync_process_columns(app);
         }
         UiAction::OpenRunModal => {
             if let Some(ui) = &mut app.ui {
@@ -664,6 +661,19 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         UiAction::ToggleMessageDetails => {
             if let Some(ui) = &mut app.ui {
                 ui.toggle_message_details();
+            }
+        }
+        UiAction::CopyMessageDetails => {
+            if let Some(text) = app
+                .ui
+                .as_ref()
+                .and_then(|ui| ui.visible_message())
+                .map(str::to_owned)
+            {
+                let copied = app.write_input_clipboard(hwnd, &text);
+                if let Some(ui) = &mut app.ui {
+                    ui.set_message_copy_result(copied);
+                }
             }
         }
         UiAction::DismissErrorToast => {

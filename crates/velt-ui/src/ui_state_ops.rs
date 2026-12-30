@@ -3,6 +3,16 @@
 use super::*;
 
 impl VeltUi {
+    /// Startup, settings import and column reset share a single visibility model.
+    pub fn apply_process_columns(&mut self, settings: &velt_core::VeltSettings) {
+        self.show_col_status = settings.proc_col_status;
+        self.show_col_gpu = settings.proc_col_gpu;
+        self.show_col_disk = settings.proc_col_disk;
+        self.show_col_net = settings.proc_col_net;
+        self.show_col_threads = settings.proc_col_threads;
+        self.proc_extra_cols = settings.proc_extra_cols;
+    }
+
     #[cfg(feature = "plus")]
     pub fn escape_kernel_page(&mut self) -> bool {
         if self.active_tab != ActiveTab::Kernel

@@ -454,3 +454,61 @@ fn isolated_input_overlay_navigation_and_message_copy_are_scoped() -> windows::c
     assert_eq!(app.input_probe.as_ref().unwrap().tasks, 0);
     Ok(())
 }
+
+#[test]
+fn isolated_input_copies_the_active_error_details_above_onboarding() -> windows::core::Result<()> {
+    let (mut app, window) = input_window()?;
+    let hwnd = window.0;
+    let ui = app.ui.as_mut().unwrap();
+    ui.open_onboarding();
+    ui.show_error_details("Task Manager change denied", "Registry write: Win32 5");
+    ui.show_error_details("Task Manager change denied", "Helper wait: Win32 6");
+    ui.paint(hwnd, &app.state);
+    fn coordinates(ui: &VeltUi, action: &UiAction) -> (f32, f32) {
+        for y in (8..720).step_by(8) {
+            for x in (8..1000).step_by(8) {
+                if ui.hit_test(x as f32, y as f32) == *action {
+                    return (x as f32, y as f32);
+                }
+            }
+        }
+        panic!("Missing input target {action:?}");
+    }
+    let (x, y) = coordinates(ui, &UiAction::ToggleMessageDetails);
+    app.on_mouse_down(hwnd, x, y);
+    app.on_mouse_up(hwnd, x, y);
+    let expected = "Task Manager change denied\n\nRegistry write: Win32 5";
+    let ui = app.ui.as_mut().unwrap();
+    assert_eq!(ui.visible_message(), Some(expected));
+    ui.paint(hwnd, &app.state);
+    let (x, y) = coordinates(ui, &UiAction::CopyMessageDetails);
+    app.input_probe.as_mut().unwrap().clipboard_writable = true;
+    app.on_mouse_down(hwnd, x, y);
+    app.on_mouse_up(hwnd, x, y);
+    assert_eq!(
+        app.input_probe.as_ref().unwrap().clipboard.as_deref(),
+        Some(expected)
+    );
+    app.input_probe.as_mut().unwrap().clipboard = None;
+    key(&mut app, hwnd, 9, false);
+    key(&mut app, hwnd, 13, false);
+    assert_eq!(
+        app.input_probe.as_ref().unwrap().clipboard.as_deref(),
+        Some(expected)
+    );
+    key(&mut app, hwnd, 27, false);
+    let ui = app.ui.as_mut().unwrap();
+    assert!(ui.onboarding_open);
+    assert!(ui.visible_message().is_none());
+    ui.dismiss_error_toast();
+    key(&mut app, hwnd, 0x77, false);
+    assert!(
+        app.ui
+            .as_ref()
+            .unwrap()
+            .visible_message()
+            .unwrap()
+            .contains("Helper wait: Win32 6")
+    );
+    Ok(())
+}

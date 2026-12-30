@@ -9,6 +9,68 @@ use velt_core::{ListeningPort, PortProtocol, SampleStatus};
 use velt_state::{SortColumn, ViewMode};
 
 #[test]
+#[ignore = "Direct2D/WIC review of the combined thread and handle column"]
+fn render_process_counts_audit() -> Result<(), Box<dyn std::error::Error>> {
+    let out = PathBuf::from(
+        std::env::var_os("VELT_AUDIT_OUT_DIR").unwrap_or_else(|| "target/settings_audit".into()),
+    );
+    std::fs::create_dir_all(&out)?;
+    // SAFETY: This test creates and uses all WIC objects on this STA thread.
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
+    let _com = ComGuard(true);
+    // SAFETY: COM is initialized above for the lifetime of this factory.
+    let wic: IWICImagingFactory =
+        unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? };
+    let (mut state, _) = super::audit_users::fixture();
+    state.mode = ViewMode::Pro;
+    state.selected_process = None;
+    state.sort = SortColumn::Threads;
+    state.sort_asc = false;
+    let mut snap = state.latest.as_deref().unwrap().clone();
+    snap.timestamp_ms += 3000;
+    snap.processes[0].threads = 1234;
+    snap.processes[0].handles = 1234567;
+    snap.summary.thread_count = 6504;
+    snap.summary.handle_count = 1953927;
+    state.apply_snapshot(Arc::new(snap));
+    for &id in ThemeId::ALL {
+        for (lang, resolved, width) in [
+            (Language::ZhCn, ResolvedLang::ZhCn, 1280),
+            (Language::EnUs, ResolvedLang::EnUs, 960),
+        ] {
+            set_current_lang(resolved);
+            let mut ui = VeltUi::new(96)?;
+            ui.set_language(lang, resolved);
+            ui.set_motion_enabled(false);
+            ui.theme = Theme::for_theme(id, ThemeMode::Light, ui.accent_color, None);
+            ui.set_active_tab(ActiveTab::Processes);
+            ui.apply_process_columns(&velt_core::VeltSettings {
+                proc_col_threads: true,
+                ..Default::default()
+            });
+            render_frame_to_png_sized(
+                &wic,
+                &mut ui,
+                &state,
+                width,
+                780,
+                &out.join(format!("{}-{width}.png", id.id())),
+            )?;
+            let action = UiAction::SortBy(SortColumn::Threads);
+            let r = ui
+                .hit_regions
+                .iter()
+                .find(|h| h.action == action)
+                .unwrap_or_else(|| panic!("{} {width}", id.id()))
+                .rect;
+            assert_eq!(ui.hit_test(r.x + r.w * 0.5, r.y + r.h * 0.5), action);
+        }
+    }
+    set_current_lang(ResolvedLang::ZhCn);
+    Ok(())
+}
+
+#[test]
 #[ignore = "Direct2D/WIC review of process reorder and table disclosure"]
 fn render_table_motion_audit() -> Result<(), Box<dyn std::error::Error>> {
     let base = PathBuf::from(

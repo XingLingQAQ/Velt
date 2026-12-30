@@ -203,7 +203,8 @@ fn settings_trailing_controls_align_in_wide_and_stacked_rows()
                         | UiAction::CycleDefaultTab
                         | UiAction::ToggleAlwaysOnTop
                         | UiAction::ToggleHoverPauseSort
-                        | UiAction::ToggleIfeo
+                        | UiAction::SetIfeo(_)
+                        | UiAction::RefreshIfeo
                         | UiAction::ToggleHardwareAcceleration
                         | UiAction::ImportSettingsJson
                         | UiAction::ResetSettingsDefault

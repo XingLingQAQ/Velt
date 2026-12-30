@@ -371,6 +371,145 @@ fn meter_fix_history_slot_and_menu_distinguish_unknown_from_idle() {
 }
 
 #[test]
+fn floating_pill_recovers_on_tray_changes_without_waiting_for_a_sample() -> windows::core::Result<()>
+{
+    let (mut app, window) = input_window()?;
+    let shared = app.pill_shared.clone();
+    {
+        let mut st = shared.borrow_mut();
+        st.main_hwnd = Some(window.0);
+        st.settings.trim_on_tray_hide = false;
+        st.settings.floating_pill_enabled = true;
+        // The test runner's foreground application must not affect this test.
+        st.settings.floating_pill_auto_hide_fullscreen = false;
+    }
+    let pill = app.ensure_pill_created().expect("floating window");
+    // SAFETY: the test owns the pill until the cleanup below.
+    let visible = || unsafe { IsWindowVisible(pill).as_bool() };
+    assert!(visible());
+    // Simulate a previous fullscreen hide. The main window stays hidden and
+    // no collector or main-window paint runs between these notifications.
+    set_pill_visible(pill, false);
+    app.on_hidden_to_tray();
+    assert!(visible());
+    set_pill_visible(pill, false);
+    app.on_shown_from_tray(window.0);
+    assert!(visible());
+    shared.borrow_mut().settings.floating_pill_enabled = false;
+    app.on_hidden_to_tray();
+    assert!(!visible());
+    app.on_shown_from_tray(window.0);
+    assert!(!visible());
+    velt_win32::destroy_pill_window(pill);
+    Ok(())
+}
+
+#[test]
+fn floating_pill_refreshes_while_main_window_stays_hidden() -> windows::core::Result<()> {
+    let (mut app, window) = input_window()?;
+    {
+        let mut st = app.pill_shared.borrow_mut();
+        st.main_hwnd = Some(window.0);
+        st.settings.floating_pill_enabled = true;
+        st.settings.floating_pill_auto_hide_fullscreen = false;
+    }
+    let pill = app.ensure_pill_created().expect("floating window");
+    // Model a pill left hidden by the previous visibility decision. Refresh
+    // through the collector callback, without showing or repainting the main HWND.
+    set_pill_visible(pill, false);
+    app.shared.publish(velt_core::SystemSnapshot {
+        timestamp_ms: 2000,
+        summary: Default::default(),
+        processes: Vec::new(),
+        ports: Vec::new(),
+    });
+    app.on_snapshot_ready(window.0);
+    // SAFETY: both window handles are still owned by the test.
+    let visibility = unsafe {
+        (
+            IsWindowVisible(window.0).as_bool(),
+            IsWindowVisible(pill).as_bool(),
+        )
+    };
+    velt_win32::destroy_pill_window(pill);
+    assert_eq!(visibility, (false, true));
+    Ok(())
+}
+
+#[test]
+fn minimized_widget_restores_the_configured_position_and_clip_in_one_pass()
+-> windows::core::Result<()> {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::GetWindowRgnBox;
+    use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWMINNOACTIVE, ShowWindow};
+    let (mut app, _window) = input_window()?;
+    let shared = app.pill_shared.clone();
+    shared.borrow_mut().settings.floating_pill_enabled = true;
+    let pill = app.ensure_pill_created().unwrap();
+    let work = velt_win32::pill_work_area(pill).unwrap();
+    let target = (work.left + 24, work.top + 24);
+    // Simulate importing a different position during a style transition.
+    set_floating_style(&shared, 1);
+    assert!(shared.borrow().pill_placement.is_some());
+    // SAFETY: Only the non-activating test widget is minimized.
+    unsafe {
+        let _ = ShowWindow(pill, SW_SHOWMINNOACTIVE);
+    }
+    let mut imported = shared.borrow().settings.clone();
+    imported.floating_pill_pos = Some(target);
+    shared.borrow_mut().replace_settings(imported);
+    assert!(shared.borrow().pill_transition.is_none());
+    assert!(shared.borrow().pill_placement.is_none());
+    sync_floating_pill_layout(&shared);
+    let actual = get_window_bounds(pill).unwrap();
+    let mut clip = RECT::default();
+    // SAFETY: the widget and clip are live until the end of this query.
+    unsafe {
+        assert_ne!(GetWindowRgnBox(pill, &mut clip).0, 0);
+    }
+    velt_win32::destroy_pill_window(pill);
+    assert_eq!((actual.x, actual.y), target);
+    assert_eq!((clip.right, clip.bottom), (actual.w, actual.h));
+    Ok(())
+}
+
+#[test]
+fn display_change_discards_stale_widget_anchors_and_keeps_monitor_preference()
+-> windows::core::Result<()> {
+    let (mut app, window) = input_window()?;
+    let shared = app.pill_shared.clone();
+    {
+        let mut st = shared.borrow_mut();
+        st.settings.floating_pill_enabled = true;
+        st.settings.floating_pill_pos = Some((100, 100));
+        st.settings.taskbar_display_monitor = 2;
+    }
+    let pill = app.ensure_pill_created().expect("floating window");
+    let initial = get_window_bounds(pill).unwrap();
+    shared.borrow_mut().pill_placement = Some(FloatingPlacement {
+        anchor: PillAnchor::default(),
+        origin: (initial.x + 50, initial.y + 50),
+    });
+    set_pill_visible(pill, false);
+    app.on_display_changed(window.0);
+    let actual = get_window_bounds(pill).unwrap();
+    // SAFETY: the test still owns this live widget.
+    let visible = unsafe { IsWindowVisible(pill).as_bool() };
+    assert!(visible);
+    assert_eq!((actual.x, actual.y), (initial.x, initial.y));
+    assert!(shared.borrow().pill_placement.is_none());
+    // Simulate the selected third taskbar disappearing and returning.
+    for (count, expected) in [(2, 0), (3, 2)] {
+        app.ui.as_mut().unwrap().taskbar_monitor_count = count;
+        app.on_paint(window.0);
+        assert_eq!(app.ui.as_ref().unwrap().taskbar_display_monitor, expected);
+        assert_eq!(shared.borrow().settings.taskbar_display_monitor, 2);
+    }
+    velt_win32::destroy_pill_window(pill);
+    Ok(())
+}
+
+#[test]
 fn isolated_network_pill_drops_stale_values_then_accepts_real_zero() -> windows::core::Result<()> {
     use velt_core::{SampleStatus, SystemSummary};
     let (app, _window) = input_window()?;

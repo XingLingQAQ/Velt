@@ -2026,7 +2026,21 @@ impl Painter {
     }
 
     pub(crate) fn translate(&self, dx: f32, dy: f32) -> Option<TranslationGuard> {
-        if dx == 0.0 && dy == 0.0 {
+        self.scale_and_translate(1.0, dx, dy)
+    }
+
+    /// Keep the native widget layout intact even when its preview is smaller.
+    pub(crate) fn fit_preview(&self, stage: Rect, w: f32, h: f32) -> Option<TranslationGuard> {
+        let scale = (stage.w / w).min(stage.h / h).min(1.0);
+        self.scale_and_translate(
+            scale,
+            (stage.x + (stage.w - w * scale) * 0.5).round(),
+            (stage.y + (stage.h - h * scale) * 0.5).round(),
+        )
+    }
+
+    fn scale_and_translate(&self, scale: f32, dx: f32, dy: f32) -> Option<TranslationGuard> {
+        if scale == 1.0 && dx == 0.0 && dy == 0.0 {
             return None;
         }
         let target = self.active_target()?;
@@ -2035,9 +2049,12 @@ impl Painter {
         unsafe {
             target.GetTransform(&mut original);
             target.SetTransform(&Matrix3x2 {
+                M11: original.M11 * scale,
+                M12: original.M12 * scale,
+                M21: original.M21 * scale,
+                M22: original.M22 * scale,
                 M31: original.M31 + dx,
                 M32: original.M32 + dy,
-                ..original
             });
         }
         Some(TranslationGuard {

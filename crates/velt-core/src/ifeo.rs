@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::AsRawHandle;
 
-use windows::Win32::Foundation::{ERROR_CANTWRITE, HANDLE};
+use windows::Win32::Foundation::{ERROR_INVALID_NAME, HANDLE};
 use windows::Win32::Security::{TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::Registry::{
     HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, KEY_WOW64_64KEY, REG_EXPAND_SZ,
@@ -26,8 +26,6 @@ const IFEO_READ_ACCESS: REG_SAM_FLAGS = REG_SAM_FLAGS(KEY_QUERY_VALUE.0 | KEY_WO
 const IFEO_WRITE_ACCESS: REG_SAM_FLAGS =
     REG_SAM_FLAGS(KEY_QUERY_VALUE.0 | KEY_SET_VALUE.0 | KEY_WOW64_64KEY.0);
 
-pub const IFEO_VERIFY_FAILED_WIN32: u32 = ERROR_CANTWRITE.0;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IfeoRemoveOutcome {
     Removed,
@@ -35,41 +33,95 @@ pub enum IfeoRemoveOutcome {
     Foreign,
 }
 
+/// What a successful read of the 64-bit Task Manager registration found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IfeoRegistration {
+    Missing,
+    CurrentVelt,
+    Other,
+}
+
+/// Registry changes distinguish a failed write from a failed read-back.
+#[derive(Debug)]
+pub enum IfeoChangeError {
+    Write(CoreError),
+    Verify(Option<CoreError>),
+}
+
+impl From<CoreError> for IfeoChangeError {
+    fn from(error: CoreError) -> Self {
+        Self::Write(error)
+    }
+}
+
+impl std::fmt::Display for IfeoChangeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Write(error) => write!(f, "IFEO write: {error}"),
+            Self::Verify(Some(error)) => write!(f, "IFEO read-back: {error}"),
+            Self::Verify(None) => f.write_str("IFEO read-back did not match the requested value"),
+        }
+    }
+}
+
+impl std::error::Error for IfeoChangeError {}
+
 pub fn is_elevated() -> bool {
+    query_elevation().unwrap_or(false)
+}
+
+/// Returns no status if the current process token cannot be inspected.
+pub fn query_elevation() -> Option<bool> {
     // SAFETY: the current-process pseudo-handle is always valid.
-    let Ok(token) = open_process_token(unsafe { GetCurrentProcess() }, TOKEN_QUERY) else {
-        return false;
-    };
-    let Ok(data) = query_token_buffer(HANDLE(token.as_raw_handle()), TokenElevation) else {
-        return false;
-    };
+    let token = open_process_token(unsafe { GetCurrentProcess() }, TOKEN_QUERY).ok()?;
+    let data = query_token_buffer(HANDLE(token.as_raw_handle()), TokenElevation).ok()?;
     if std::mem::size_of_val(data.as_slice()) < size_of::<TOKEN_ELEVATION>() {
-        return false;
+        return None;
     }
     // SAFETY: query_token_buffer returned an aligned buffer at least TOKEN_ELEVATION in size.
     let elevation = unsafe { &*data.as_ptr().cast::<TOKEN_ELEVATION>() };
-    elevation.TokenIsElevated != 0
+    Some(elevation.TokenIsElevated != 0)
 }
 
-fn query_ifeo_debugger() -> Option<String> {
-    let key = RegistryKey::open(HKEY_LOCAL_MACHINE, TASKMGR_IFEO, IFEO_READ_ACCESS)
-        .ok()
-        .flatten()?;
-    let (reg_type, data) = key.value("Debugger").ok().flatten()?;
-    if reg_type != REG_SZ && reg_type != REG_EXPAND_SZ {
-        return None;
+fn query_ifeo_debugger() -> Result<Option<(u32, String)>, CoreError> {
+    let Some(key) = RegistryKey::open(HKEY_LOCAL_MACHINE, TASKMGR_IFEO, IFEO_READ_ACCESS)? else {
+        return Ok(None);
+    };
+    Ok(key
+        .value("Debugger")?
+        .map(|(kind, data)| (kind.0, decode_string(&data))))
+}
+
+/// Distinguishes an unreadable registry from a confirmed missing or foreign registration.
+pub fn query_taskmgr_replacement() -> Result<IfeoRegistration, CoreError> {
+    let Some((kind, debugger)) = query_ifeo_debugger()? else {
+        return Ok(IfeoRegistration::Missing);
+    };
+    let exe = std::env::current_exe().map_err(io_error)?;
+    Ok(classify_registration(
+        kind,
+        &debugger,
+        &exe.to_string_lossy(),
+    ))
+}
+
+fn classify_registration(kind: u32, debugger: &str, exe: &str) -> IfeoRegistration {
+    if is_debugger_string(kind) && debugger_matches(debugger, exe) {
+        IfeoRegistration::CurrentVelt
+    } else {
+        IfeoRegistration::Other
     }
-    Some(decode_string(&data))
+}
+
+fn is_debugger_string(kind: u32) -> bool {
+    kind == REG_SZ.0 || kind == REG_EXPAND_SZ.0
 }
 
 pub fn is_taskmgr_replaced() -> bool {
-    let Some(debugger) = query_ifeo_debugger() else {
-        return false;
-    };
-    let Ok(exe) = std::env::current_exe() else {
-        return false;
-    };
-    debugger_matches(&debugger, &exe.to_string_lossy())
+    matches!(
+        query_taskmgr_replacement(),
+        Ok(IfeoRegistration::CurrentVelt)
+    )
 }
 
 fn can_safely_strip_verbatim(stripped: &str) -> bool {
@@ -209,9 +261,12 @@ pub fn sync_taskmgr_replacement_if_needed() {
     if !is_elevated() {
         return;
     }
-    let Some(debugger) = query_ifeo_debugger() else {
+    let Ok(Some((kind, debugger))) = query_ifeo_debugger() else {
         return;
     };
+    if !is_debugger_string(kind) {
+        return;
+    }
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
@@ -224,16 +279,14 @@ fn classify_remove_existing(existing: Option<(u32, &str)>, current_exe: &str) ->
     let Some((kind, value)) = existing else {
         return IfeoRemoveOutcome::Missing;
     };
-    if (kind != REG_SZ.0 && kind != REG_EXPAND_SZ.0)
-        || !debugger_owned_or_portable_sibling(value, current_exe)
-    {
+    if !is_debugger_string(kind) || !debugger_owned_or_portable_sibling(value, current_exe) {
         IfeoRemoveOutcome::Foreign
     } else {
         IfeoRemoveOutcome::Removed
     }
 }
 
-pub fn remove_taskmgr_replacement() -> Result<IfeoRemoveOutcome, CoreError> {
+pub fn remove_taskmgr_replacement() -> Result<IfeoRemoveOutcome, IfeoChangeError> {
     let exe = std::env::current_exe().map_err(io_error)?;
     let exe_str = exe.to_string_lossy();
     let Some(key) = RegistryKey::open(HKEY_LOCAL_MACHINE, TASKMGR_IFEO, IFEO_WRITE_ACCESS)? else {
@@ -254,14 +307,17 @@ pub fn remove_taskmgr_replacement() -> Result<IfeoRemoveOutcome, CoreError> {
     status.ok().map_err(|_| registry::error(status))?;
     drop(key);
     if query_ifeo_debugger()
-        .is_some_and(|remaining| debugger_owned_or_portable_sibling(&remaining, &exe_str))
+        .map_err(|e| IfeoChangeError::Verify(Some(e)))?
+        .is_some_and(|(kind, remaining)| {
+            is_debugger_string(kind) && debugger_owned_or_portable_sibling(&remaining, &exe_str)
+        })
     {
-        return Err(CoreError::Win32(IFEO_VERIFY_FAILED_WIN32));
+        return Err(IfeoChangeError::Verify(None));
     }
     Ok(IfeoRemoveOutcome::Removed)
 }
 
-pub fn set_taskmgr_replacement(enable: bool) -> Result<(), CoreError> {
+pub fn set_taskmgr_replacement(enable: bool) -> Result<(), IfeoChangeError> {
     if !enable {
         let _ = remove_taskmgr_replacement()?;
         return Ok(());
@@ -269,7 +325,7 @@ pub fn set_taskmgr_replacement(enable: bool) -> Result<(), CoreError> {
     let exe = std::env::current_exe().map_err(io_error)?;
     let exe_str = exe.to_string_lossy();
     if exe_str.is_empty() || exe_str.contains(['"', '\0', '\r', '\n']) {
-        return Err(CoreError::Win32(IFEO_VERIFY_FAILED_WIN32));
+        return Err(CoreError::Win32(ERROR_INVALID_NAME.0).into());
     }
     let clean_exe = normalize_ifeo_path(&exe_str);
     // IFEO's Debugger is a command line; quote paths containing spaces and pass --ifeo-taskmgr.
@@ -284,14 +340,17 @@ pub fn set_taskmgr_replacement(enable: bool) -> Result<(), CoreError> {
         && (kind != REG_SZ && kind != REG_EXPAND_SZ
             || !debugger_owned_or_portable_sibling(&decode_string(&existing_data), &exe_str))
     {
-        return Err(CoreError::Win32(
-            windows::Win32::Foundation::ERROR_ALREADY_EXISTS.0,
-        ));
+        return Err(CoreError::Win32(windows::Win32::Foundation::ERROR_ALREADY_EXISTS.0).into());
     }
     key.set_value("Debugger", REG_SZ, &data)?;
     drop(key);
-    if !query_ifeo_debugger().is_some_and(|readback| debugger_matches(&readback, &exe_str)) {
-        return Err(CoreError::Win32(IFEO_VERIFY_FAILED_WIN32));
+    if !query_ifeo_debugger()
+        .map_err(|e| IfeoChangeError::Verify(Some(e)))?
+        .is_some_and(|(kind, readback)| {
+            classify_registration(kind, &readback, &exe_str) == IfeoRegistration::CurrentVelt
+        })
+    {
+        return Err(IfeoChangeError::Verify(None));
     }
     Ok(())
 }

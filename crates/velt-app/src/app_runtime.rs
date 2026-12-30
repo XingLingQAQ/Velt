@@ -127,8 +127,9 @@ impl VeltApp {
         if entering_settings {
             self.refresh_autostart_settings();
             if let Some(ui) = &mut self.ui {
-                ui.ifeo_enabled = is_taskmgr_replaced();
+                ui.set_ifeo_registration(query_taskmgr_replacement().ok());
                 ui.is_elevated = is_elevated();
+                ui.taskbar_monitor_count = taskbar_monitor_count();
             }
         }
         #[cfg(feature = "plus")]

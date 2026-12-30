@@ -106,6 +106,7 @@ pub(crate) struct Reading {
 }
 
 pub(crate) fn reading(k: Key, m: &PillMetrics, disp_cpu: f32, disp_mem: f32) -> Reading {
+    let disp_cpu = if m.cpu_pct.is_some() { disp_cpu } else { 0.0 };
     let (ratio, warn, hot) = match k {
         Key::Cpu => (
             disp_cpu / 100.0,
@@ -192,6 +193,13 @@ fn value_color(t: &Theme, rd: &Reading) -> D2D1_COLOR_F {
 pub(crate) fn write_value(k: Key, m: &PillMetrics, disp_cpu: f32, disp_mem: f32, buf: &mut String) {
     buf.clear();
     match k {
+        Key::Cpu if m.cpu_pct.is_none() => buf.push('—'),
+        Key::Gpu if m.gpu_pct.is_none() => buf.push('—'),
+        Key::Disk if m.disk_pct.is_none() => buf.push('—'),
+        Key::Npu if m.npu_pct.is_none() => buf.push('—'),
+        Key::Temp if m.temp_celsius.is_none() => buf.push('—'),
+        #[cfg(feature = "plus")]
+        Key::Power if m.power_watts.is_none() => buf.push('—'),
         Key::Cpu => {
             let _ = write!(buf, "{:.0}%", disp_cpu.clamp(0.0, 100.0));
         }
@@ -528,12 +536,19 @@ fn draw_fluent_bar(p: &Painter, t: &Theme, r: Rect, ratio: f32, color: D2D1_COLO
     }
 }
 
-pub(crate) fn net_pair(cfg_order: NetSpeedOrder, m: &PillMetrics) -> [(bool, u64); 2] {
-    let up = (true, m.tx_bps.unwrap_or(0));
-    let down = (false, m.rx_bps.unwrap_or(0));
+pub(crate) fn net_pair(cfg_order: NetSpeedOrder, m: &PillMetrics) -> [(bool, Option<u64>); 2] {
+    let up = (true, m.tx_bps);
+    let down = (false, m.rx_bps);
     match cfg_order {
         NetSpeedOrder::UploadTop => [up, down],
         NetSpeedOrder::DownloadTop => [down, up],
+    }
+}
+
+pub(crate) fn widget_rate(buf: &mut String, rate: Option<u64>, unit: velt_core::ByteUnit) -> &str {
+    match rate {
+        Some(rate) => format_rate_unit_into(buf, rate, unit),
+        None => "—",
     }
 }
 
@@ -567,7 +582,7 @@ pub(crate) fn draw_net_stack(
             }
             x += s * 0.92;
             buf.clear();
-            let txt = format_rate_unit_into(buf, bps, byte_unit);
+            let txt = widget_rate(buf, bps, byte_unit);
             p.draw_text(
                 txt,
                 Rect::new(x, r.y, (r.w - (x - r.x)).max(12.0), r.h),
@@ -589,7 +604,7 @@ pub(crate) fn draw_net_stack(
                 draw_down_arrow(p, r.x, y + row_h * 0.5, s * 0.64, acol);
             }
             buf.clear();
-            let txt = format_rate_unit_into(buf, *bps, byte_unit);
+            let txt = widget_rate(buf, *bps, byte_unit);
             p.draw_text(
                 txt,
                 Rect::new(r.x + s * 0.92, y, (r.w - s * 0.92).max(12.0), row_h),
@@ -921,7 +936,7 @@ pub(crate) fn draw_floating_pill(
                     let mut w_need = 0.0_f32;
                     for (_is_up, bps) in pairs {
                         text_buf.clear();
-                        let txt = format_rate_unit_into(text_buf, bps, cfg.byte_unit);
+                        let txt = widget_rate(text_buf, bps, cfg.byte_unit);
                         w_need += em * 0.92 + painter.measure_text_width(txt, SMALL) + em * 0.8;
                     }
                     let w = (w_need - em * 0.8).min(end_x - cx);
@@ -985,46 +1000,54 @@ pub(crate) fn draw_floating_pill(
             }
         }
         PillStyle::Ring => {
-            // Radial face: up to 3 WinUI 3 ProgressRings with soft inner halo + tinted Net footer pill.
-            let mut picks = [Key::Cpu; 3];
+            // Lay out three gauges per row, reserving a separate network footer.
+            let mut picks = [Key::Cpu; velt_core::WIDGET_METRIC_COUNT];
             let mut pn = 0usize;
-            let mut net_on = false;
+            let net_on = keys[..n].contains(&Key::Net);
             for &k in &keys[..n] {
-                if k == Key::Net {
-                    net_on = true;
-                    continue;
-                }
-                if k == Key::Disk {
-                    continue;
-                }
-                if pn < 3 {
+                if k != Key::Net {
                     picks[pn] = k;
                     pn += 1;
                 }
             }
-            if pn == 0 {
-                picks[0] = Key::Cpu;
-                pn = 1;
-            }
             let pad = (rect.w * 0.065).clamp(9.0, 16.0);
-            let net_h = if net_on {
-                34.0_f32.min(rect.h * 0.25)
-            } else {
-                0.0
-            };
+            if pn == 0 {
+                if let Some(out) = clean_btn_out {
+                    *out = None;
+                }
+                draw_net_stack(
+                    painter,
+                    &t,
+                    Rect::new(
+                        rect.x + pad,
+                        rect.y + (rect.h - 34.0) * 0.5,
+                        rect.w - 2.0 * pad,
+                        34.0,
+                    ),
+                    cfg.net_speed_order,
+                    &metrics,
+                    cfg.byte_unit,
+                    text_buf,
+                    false,
+                    SMALL,
+                );
+                return;
+            }
+            let net_h = if net_on { 36.0 } else { 0.0 };
             let label_h = if cfg.show_labels { 16.0 } else { 0.0 };
-            let top_h =
-                (rect.h - pad * 2.0 - net_h - label_h - if net_on { 4.0 } else { 0.0 }).max(24.0);
-            let gap = (rect.w / (pn as f32 * 7.5)).clamp(8.0, 18.0);
-            let max_d = ((rect.w - pad * 2.0 - gap * (pn as f32 - 1.0)) / pn as f32).max(16.0);
-            let d = max_d.min(top_h).min(rect.h * 0.52);
-            let total_w = d * pn as f32 + gap * (pn as f32 - 1.0);
-            let mut x = rect.x + (rect.w - total_w) * 0.5;
-            let content_top_h = d + if cfg.show_labels { label_h + 4.0 } else { 0.0 };
-            let avail_top = rect.h - pad * 2.0 - net_h;
-            let y = rect.y + pad + (avail_top - content_top_h).max(0.0) * 0.45;
-
-            for &k in &picks[..pn] {
+            let rows = pn.div_ceil(3);
+            let cols = pn.min(3) as f32;
+            let row_h = ((rect.h - pad * 2.0 - net_h) / rows as f32).max(24.0);
+            let gap = (rect.w / (cols * 7.5)).clamp(8.0, 18.0);
+            let max_d = ((rect.w - pad * 2.0 - gap * (cols - 1.0)) / cols).max(16.0);
+            let d = max_d.min((row_h - label_h - 4.0).max(16.0));
+            for (idx, &k) in picks[..pn].iter().enumerate() {
+                let row = idx / 3;
+                let num = (pn - row * 3).min(3) as f32;
+                let total_w = d * num + gap * (num - 1.0);
+                let x = rect.x + (rect.w - total_w) * 0.5 + (idx % 3) as f32 * (d + gap);
+                let y =
+                    rect.y + pad + row as f32 * row_h + (row_h - d - label_h - 4.0).max(0.0) * 0.5;
                 let rd = reading(k, &metrics, disp_cpu, disp_mem);
                 let col = metric_paint_color(&t, &rd);
                 let c = (x + d * 0.5, y + d * 0.5);
@@ -1055,7 +1078,6 @@ pub(crate) fn draw_floating_pill(
                         &t.text_2,
                     );
                 }
-                x += d + gap;
             }
             if net_on {
                 let footer_r = Rect::new(
@@ -1080,7 +1102,7 @@ pub(crate) fn draw_floating_pill(
                     &metrics,
                     cfg.byte_unit,
                     text_buf,
-                    pn > 1,
+                    inner.w >= 174.0,
                     SMALL,
                 );
             }
@@ -1252,84 +1274,80 @@ pub(crate) fn pill_dimensions(
             ((w + 12.0).max(128.0), 2.35 * em)
         }
         PillStyle::Ring => {
-            let mut pn = 0usize;
-            let mut net = false;
-            for &k in &keys[..n] {
-                if k == Key::Net {
-                    net = true;
-                } else if k != Key::Disk && pn < 3 {
-                    pn += 1;
-                }
-            }
+            let net = keys[..n].contains(&Key::Net);
+            let pn = n - usize::from(net);
             if pn == 0 {
-                pn = 1;
+                return (10.0 * te, 4.2 * em);
             }
-            let base = (2.0 + pn as f32 * 4.3 + (pn - 1) as f32 * 1.0) * em;
-            let w = base.max(if net { 9.8 * em } else { 8.0 * em });
-            let label_h = if cfg.show_labels { 16.0 } else { 0.0 };
-            let net_h = if net { 2.6 * em } else { 0.0 };
-            (w, 2.0 * em + 4.3 * em + label_h + net_h)
+            let cols = pn.min(3) as f32;
+            let w =
+                ((2.0 + cols * 4.5 + cols - 1.0) * te).max(if net { 10.0 * te } else { 8.0 * te });
+            let row_h = 4.5 * te + if cfg.show_labels { 20.0 } else { 4.0 };
+            (
+                w,
+                2.0 * em + pn.div_ceil(3) as f32 * row_h + if net { 36.0 } else { 0.0 },
+            )
         }
     }
 }
 
-pub(crate) fn taskbar_dimensions(
-    cfg: &TaskbarDisplayConfig,
-    _has_gpu_sample: bool,
-    _has_disk_sample: bool,
-) -> (f32, f32) {
+pub(crate) fn taskbar_spacing(cfg: &TaskbarDisplayConfig) -> f32 {
+    match cfg.density {
+        velt_core::WidgetDensity::Compact => -4.0,
+        velt_core::WidgetDensity::Standard => 0.0,
+        velt_core::WidgetDensity::Comfortable => 4.0,
+    }
+}
+
+pub(crate) fn taskbar_dimensions(cfg: &TaskbarDisplayConfig, neutral: bool) -> (f32, f32) {
     let (keys, n) = shown(cfg.metrics, cfg.metric_order);
     let fs = (cfg.font_scale_pct.clamp(85, 160) as f32) / 100.0;
-    let band_h = if fs > 1.0 {
-        (36.0 * (1.0 + (fs - 1.0) * 0.45)).round().min(44.0)
+    let delta = taskbar_spacing(cfg);
+    let has_net = keys[..n].contains(&Key::Net);
+    let scalars = n - usize::from(has_net);
+    let badge = if cfg.show_tray_preview {
+        crate::pill::TASKBAR_PREVIEW_SPACE
     } else {
-        36.0
+        0.0
     };
     if cfg.vertical {
-        let row_h = (42.0 * fs).clamp(20.0, 48.0);
-        let h = 6.0 + n.max(1) as f32 * row_h;
-        let has_net = keys[..n].contains(&Key::Net);
+        let row_h = if cfg.show_labels || has_net {
+            42.0
+        } else {
+            30.0
+        };
+        let h = 6.0 + n.max(1) as f32 * ((row_h + delta) * fs).clamp(20.0, 48.0);
         let vw = if has_net { 92.0 * fs } else { 64.0 * fs };
-        return (vw.max(48.0), h);
+        return (vw.max(48.0), h + badge);
     }
-    match cfg.layout_mode {
-        TaskbarLayoutMode::CompactSingle => {
-            let mut w = 14.0 * fs;
-            for (i, &k) in keys[..n].iter().enumerate() {
-                if i > 0 {
-                    w += 12.0 * fs;
-                }
-                w += if k == Key::Net { 94.0 * fs } else { 88.0 * fs };
-            }
-            (w.max(96.0), band_h)
-        }
-        TaskbarLayoutMode::DualRow => {
-            let mut w = 14.0 * fs;
-            for (i, &k) in keys[..n].iter().enumerate() {
-                if i > 0 {
-                    w += 12.0 * fs;
-                }
-                w += if k == Key::Net { 94.0 * fs } else { 58.0 * fs };
-            }
-            (w.max(96.0), band_h)
+    let band_h = ((36.0 + delta) * (1.0 + (fs - 1.0).max(0.0) * 0.45))
+        .round()
+        .min(44.0);
+    let gap = if neutral { 14.0 } else { 12.0 } + delta;
+    let w = match cfg.layout_mode {
+        TaskbarLayoutMode::CompactSingle | TaskbarLayoutMode::DualRow => {
+            let scalar_w = if cfg.layout_mode == TaskbarLayoutMode::CompactSingle {
+                (if neutral { 76.0 } else { 94.0 }) - if cfg.show_labels { 0.0 } else { 32.0 }
+            } else if neutral {
+                59.0
+            } else {
+                58.0
+            };
+            (16.0
+                + scalars as f32 * scalar_w
+                + if has_net { 94.0 } else { 0.0 }
+                + n.saturating_sub(1) as f32 * gap)
+                * fs
         }
         TaskbarLayoutMode::SplitDual => {
-            let non_net = keys[..n].iter().filter(|&&k| k != Key::Net).count();
-            let net = keys[..n].contains(&Key::Net);
-            let pairs = non_net.div_ceil(2);
-            let mut w = 8.0 * fs;
-            if pairs > 0 {
-                w += pairs as f32 * 120.0 * fs + (pairs.saturating_sub(1)) as f32 * 5.0;
-            }
-            if net {
-                if pairs > 0 {
-                    w += 5.0;
-                }
-                w += 108.0 * fs;
-            }
-            (w.max(96.0), band_h)
+            let pairs = scalars.div_ceil(2);
+            let pair_w = (if cfg.show_labels { 114.0 } else { 84.0 }) + delta;
+            let gaps = (pairs + usize::from(has_net)).saturating_sub(1);
+            8.0 + (pairs as f32 * pair_w + if has_net { 108.0 } else { 0.0 }) * fs
+                + if neutral { 0.0 } else { gaps as f32 * 5.0 }
         }
-    }
+    };
+    (w.max(64.0) + badge, band_h)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1365,6 +1383,7 @@ pub(crate) fn draw_taskbar_widget(
         )
     };
     let (keys, n) = shown(cfg.metrics, cfg.metric_order);
+    let rect = crate::pill::reserve_taskbar_preview(painter, &t, rect, cfg, &metrics, motion);
     let scale = (cfg.font_scale_pct as f32 / 100.0).clamp(0.85, 1.6);
     if cfg.vertical {
         draw_taskbar_vertical(
@@ -1390,7 +1409,7 @@ pub(crate) fn draw_taskbar_widget(
                 draw_taskbar_hover_plate(painter, &t, rect);
             }
             let mut cx = rect.x + 8.0 * scale;
-            let gap = 12.0 * scale;
+            let gap = (12.0 + taskbar_spacing(cfg)) * scale;
             let div_h = (rect.h * 0.44).clamp(10.0, 16.0);
             for (idx, &k) in keys[..n].iter().enumerate() {
                 if idx > 0 {
@@ -1481,7 +1500,7 @@ pub(crate) fn draw_taskbar_widget(
                 draw_taskbar_hover_plate(painter, &t, rect);
             }
             let mut cx = rect.x + 8.0 * scale;
-            let gap = 12.0 * scale;
+            let gap = (12.0 + taskbar_spacing(cfg)) * scale;
             for (idx, &k) in keys[..n].iter().enumerate() {
                 let width = if k == Key::Net {
                     92.0 * scale
@@ -1540,18 +1559,29 @@ pub(crate) fn draw_taskbar_widget(
                 let stack_top = rect.y + (rect.h - stack_h) * 0.5;
                 painter.draw_text(
                     text_buf.as_str(),
-                    Rect::new(cx, stack_top, col_w, stack_h * 0.54),
+                    Rect::new(
+                        cx,
+                        stack_top,
+                        col_w,
+                        if cfg.show_labels {
+                            stack_h * 0.54
+                        } else {
+                            stack_h
+                        },
+                    ),
                     SMALL_MED,
                     TextAlign::Left,
                     &vcol,
                 );
-                painter.draw_text(
-                    metric_label(k),
-                    Rect::new(cx, stack_top + stack_h * 0.48, col_w, stack_h * 0.50),
-                    FontStyle::FluentSmall,
-                    TextAlign::Left,
-                    &t.text_2,
-                );
+                if cfg.show_labels {
+                    painter.draw_text(
+                        metric_label(k),
+                        Rect::new(cx, stack_top + stack_h * 0.48, col_w, stack_h * 0.50),
+                        FontStyle::FluentSmall,
+                        TextAlign::Left,
+                        &t.text_2,
+                    );
+                }
                 cx += col_w + gap;
                 if cx > rect.x + rect.w - 12.0 {
                     break;
@@ -1574,7 +1604,8 @@ pub(crate) fn draw_taskbar_widget(
             let gap = 5.0_f32;
             let plate_h = (34.0 * scale).min(rect.h - 2.0).max(rect.h.min(22.0));
             let py = rect.y + (rect.h - plate_h) * 0.5;
-            let pair_w = 108.0 * scale;
+            let pair_w =
+                ((if cfg.show_labels { 114.0 } else { 84.0 }) + taskbar_spacing(cfg)) * scale;
             let pad = (8.0 * scale).max(5.0);
             let bar_w = 30.0 * scale;
             let inner_gap = 5.5 * scale;

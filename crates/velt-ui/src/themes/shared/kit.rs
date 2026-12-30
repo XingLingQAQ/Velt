@@ -928,18 +928,23 @@ pub fn selector_tabs(
     Rect::new(x, y, cx - x, h)
 }
 
-/// Make room for a side inspector without hiding the active sort metric.
-pub(crate) fn fit_inspector_columns(
+/// Fit the table without hiding its active sort. The optional final column
+/// carries two counts and needs more space than a single resource reading.
+pub(crate) fn fit_process_columns(
     cols: &mut [velt_state::SortColumn],
     len: &mut usize,
     active: velt_state::SortColumn,
     available: f32,
     col_width: f32,
-) {
+    threads_width: f32,
+) -> f32 {
     use velt_state::SortColumn::*;
-    let capacity = ((available - 220.0) / col_width).floor().max(1.0) as usize;
+    let mut width = *len as f32 * col_width;
+    if cols[..*len].contains(&Threads) {
+        width += threads_width - col_width;
+    }
     for metric in [Net, Gpu, Disk, Threads, Cpu, Memory] {
-        if *len <= capacity {
+        if width <= available || *len <= 1 {
             break;
         }
         if metric != active
@@ -947,8 +952,14 @@ pub(crate) fn fit_inspector_columns(
         {
             cols.copy_within(i + 1..*len, i);
             *len -= 1;
+            width -= if metric == Threads {
+                threads_width
+            } else {
+                col_width
+            };
         }
     }
+    width
 }
 
 #[inline]

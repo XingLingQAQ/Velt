@@ -9,7 +9,6 @@
 
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 
-use crate::format_rate_unit_into;
 use crate::painter::{Painter, Rect, TextAlign};
 use crate::pill::{
     PillDisplayConfig, PillMetrics, PillStyle, TaskbarDisplayConfig, TaskbarReadoutMotion,
@@ -17,7 +16,7 @@ use crate::pill::{
 use crate::themes::shared::kit::{NSM_MED, NTITLE, SMALL, alpha};
 use crate::themes::shared::widgets::{
     Key, Reading, draw_down_arrow, draw_up_arrow, metric_label, net_pair, reading, shown,
-    write_value,
+    taskbar_spacing, widget_rate, write_value,
 };
 use crate::themes::{Theme, ThemeMode, rgb};
 use velt_core::{NetSpeedOrder, PillSurface, TaskbarLayoutMode};
@@ -330,7 +329,7 @@ fn draw_net_column(
             draw_down_arrow(p, r.x, y + row_h * 0.5, 8.0, acol);
         }
         buf.clear();
-        let txt = format_rate_unit_into(buf, *bps, byte_unit);
+        let txt = widget_rate(buf, *bps, byte_unit);
         p.draw_text(
             txt,
             Rect::new(r.x + 11.0, y, (r.w - 11.0).max(10.0), row_h),
@@ -414,7 +413,11 @@ pub(crate) fn pill_dimensions(
             let rn = n.saturating_sub(1);
             let rows = rn.div_ceil(2) as f32;
             let labels = if cfg.show_labels { 0.9 * em + 2.0 } else { 0.0 };
-            let spark = if cfg.show_bars { 3.8 * em } else { 0.0 };
+            let spark = if cfg.show_bars && keys.first() == Some(&Key::Cpu) {
+                3.8 * em
+            } else {
+                0.0
+            };
             let h = 0.7 * em + labels + 1.9 * em + 26.0 + spark + rows * 2.9 * em + 4.0;
             ((19.0 * em).max(19.0 * te).max(240.0), h.max(90.0))
         }
@@ -441,81 +444,15 @@ pub(crate) fn pill_dimensions(
             (w.max(120.0), 2.4 * em)
         }
         PillStyle::Ring => {
-            let mut picks = 0usize;
-            for &k in &keys[..n] {
-                if k == Key::Net || k == Key::Disk {
-                    continue;
-                }
-                if picks < 3 {
-                    picks += 1;
-                }
-            }
-            if picks == 0 {
-                picks = 1;
-            }
             let net = keys[..n].contains(&Key::Net);
+            let picks = n - usize::from(net);
+            if picks == 0 {
+                return (10.0 * te, 4.2 * em);
+            }
             let rows_h = (1.1 + picks as f32 * 1.75 + if net { 2.55 } else { 0.0 }) * em;
             let h = (6.4 * em + 2.2 * em).max(rows_h).max(90.0);
             let w = (1.1 + 6.4 + 1.2 + 6.4 + 1.4) * em;
             (w, h)
-        }
-    }
-}
-
-pub(crate) fn taskbar_dimensions(
-    cfg: &TaskbarDisplayConfig,
-    _has_gpu_sample: bool,
-    _has_disk_sample: bool,
-) -> (f32, f32) {
-    let (keys, n) = shown(cfg.metrics, cfg.metric_order);
-    let fs = (cfg.font_scale_pct.clamp(85, 160) as f32) / 100.0;
-    let band_h = if fs > 1.0 {
-        (36.0 * (1.0 + (fs - 1.0) * 0.45)).round().min(44.0)
-    } else {
-        36.0
-    };
-    if cfg.vertical {
-        let row_h = (42.0 * fs).clamp(20.0, 48.0);
-        let h = 6.0 + n.max(1) as f32 * row_h;
-        let has_net = keys[..n].contains(&Key::Net);
-        let vw = if has_net { 92.0 * fs } else { 64.0 * fs };
-        return (vw.max(48.0), h);
-    }
-    match cfg.layout_mode {
-        TaskbarLayoutMode::CompactSingle => {
-            let mut w = 14.0 * fs;
-            for (i, &k) in keys[..n].iter().enumerate() {
-                if i > 0 {
-                    w += 14.0 * fs;
-                }
-                w += if k == Key::Net { 94.0 * fs } else { 72.0 * fs };
-            }
-            (w.max(96.0), band_h)
-        }
-        TaskbarLayoutMode::DualRow => {
-            let mut w = 12.0 * fs;
-            for (i, &k) in keys[..n].iter().enumerate() {
-                if i > 0 {
-                    w += 14.0 * fs;
-                }
-                w += if k == Key::Net { 94.0 * fs } else { 59.0 * fs };
-            }
-            (w.max(96.0), band_h)
-        }
-        TaskbarLayoutMode::SplitDual => {
-            let non_net = keys[..n].iter().filter(|&&k| k != Key::Net).count();
-            let net = keys[..n].contains(&Key::Net);
-            let pairs = non_net.div_ceil(2);
-            let mut w = 4.0 * fs;
-            if pairs > 0 {
-                w += pairs as f32 * 114.0 * fs;
-            }
-            if net {
-                w += 108.0 * fs;
-            } else {
-                w += 4.0;
-            }
-            (w.max(96.0), band_h)
         }
     }
 }
@@ -646,7 +583,8 @@ pub(crate) fn draw_floating_pill(
             let value_h = 1.9 * em + 24.0;
             let mut y = value_y + value_h;
 
-            let cpu_rd = reading(Key::Cpu, &metrics, disp_cpu, disp_mem);
+            let hero = keys[0];
+            let cpu_rd = reading(hero, &metrics, disp_cpu, disp_mem);
             if label_on {
                 let status_col = if cpu_rd.hot {
                     t.danger
@@ -657,7 +595,11 @@ pub(crate) fn draw_floating_pill(
                 };
                 painter.fill_circle(rect.x + pad_x + 3.0, header_y + 7.5, 3.0, &status_col);
                 painter.draw_text(
-                    crate::themes::shared::kit::tr("CPU 占用", "CPU usage"),
+                    if hero == Key::Cpu {
+                        crate::themes::shared::kit::tr("CPU 占用", "CPU usage")
+                    } else {
+                        metric_label(hero)
+                    },
                     Rect::new(
                         rect.x + pad_x + 11.0,
                         header_y,
@@ -669,20 +611,32 @@ pub(crate) fn draw_floating_pill(
                     &t.text_3,
                 );
             }
-            write_value(Key::Cpu, &metrics, disp_cpu, disp_mem, text_buf);
-            let col = neutral_value_color(&t, &cpu_rd);
-            painter.draw_text(
-                text_buf.as_str(),
-                Rect::new(
-                    rect.x + pad_x,
-                    value_y,
-                    (rect.w - pad_x - 3.0 * em).max(20.0),
-                    30.0,
-                ),
-                NTITLE,
-                TextAlign::Left,
-                &col,
-            );
+            if hero == Key::Net {
+                draw_net_column(
+                    painter,
+                    &t,
+                    Rect::new(rect.x + pad_x, value_y, rect.w - 5.0 * em, 34.0),
+                    cfg.net_speed_order,
+                    &metrics,
+                    cfg.byte_unit,
+                    text_buf,
+                );
+            } else {
+                write_value(hero, &metrics, disp_cpu, disp_mem, text_buf);
+                let col = neutral_value_color(&t, &cpu_rd);
+                painter.draw_text(
+                    text_buf.as_str(),
+                    Rect::new(
+                        rect.x + pad_x,
+                        value_y,
+                        (rect.w - pad_x - 3.0 * em).max(20.0),
+                        30.0,
+                    ),
+                    NTITLE,
+                    TextAlign::Left,
+                    &col,
+                );
+            }
             let (_clean_r, _) = draw_clean_button(
                 painter,
                 &t,
@@ -697,18 +651,11 @@ pub(crate) fn draw_floating_pill(
                 clean_btn_out,
             );
 
-            let mut rest = [Key::Cpu; velt_core::WIDGET_METRIC_COUNT];
-            let mut rn = 0usize;
-            for &k in &keys[..n] {
-                if k == Key::Cpu {
-                    continue;
-                }
-                rest[rn] = k;
-                rn += 1;
-            }
+            let rest = &keys[1.min(n)..n];
+            let rn = rest.len();
             let rows = rn.div_ceil(2);
             let remaining = (rect.y + rect.h - y - 2.0).max(0.0);
-            if cfg.show_bars && remaining > 10.0 {
+            if cfg.show_bars && hero == Key::Cpu && remaining > 10.0 {
                 let min_grid = if rn > 0 {
                     (rows as f32 * 20.0).min(remaining)
                 } else {
@@ -876,7 +823,7 @@ pub(crate) fn draw_floating_pill(
                         }
                         x += 0.92 * em;
                         text_buf.clear();
-                        let txt = format_rate_unit_into(text_buf, bps, cfg.byte_unit);
+                        let txt = widget_rate(text_buf, bps, cfg.byte_unit);
                         painter.draw_text(
                             txt,
                             Rect::new(x, strip.y, (end_x - x).max(12.0), strip.h),
@@ -925,20 +872,31 @@ pub(crate) fn draw_floating_pill(
         }
         PillStyle::Ring => {
             // Radial: concentric monochrome rings (up to 3) + subtle center dot + vertically centered legend.
-            let mut picks = [Key::Cpu; 3];
+            let mut picks = [Key::Cpu; velt_core::WIDGET_METRIC_COUNT];
             let mut pn = 0usize;
             for &k in &keys[..n] {
-                if k == Key::Net || k == Key::Disk {
+                if k == Key::Net {
                     continue;
                 }
-                if pn < 3 {
-                    picks[pn] = k;
-                    pn += 1;
-                }
+                picks[pn] = k;
+                pn += 1;
             }
             if pn == 0 {
-                picks[0] = Key::Cpu;
-                pn = 1;
+                draw_net_column(
+                    painter,
+                    &t,
+                    Rect::new(
+                        rect.x + em,
+                        rect.y + (rect.h - 34.0) * 0.5,
+                        rect.w - 2.0 * em,
+                        34.0,
+                    ),
+                    cfg.net_speed_order,
+                    &metrics,
+                    cfg.byte_unit,
+                    text_buf,
+                );
+                return;
             }
             let shade = [0.92_f32, 0.56, 0.28];
             let diam = 6.4 * em;
@@ -950,7 +908,7 @@ pub(crate) fn draw_floating_pill(
             } else {
                 0.08
             };
-            for (i, &k) in picks[..pn].iter().enumerate() {
+            for (i, &k) in picks[..pn.min(3)].iter().enumerate() {
                 let rv = 45.0 - i as f32 * 13.0;
                 let rpx = rv / 100.0 * diam;
                 let stroke = 9.5 / 100.0 * diam;
@@ -974,7 +932,7 @@ pub(crate) fn draw_floating_pill(
 
             for (i, &k) in picks[..pn].iter().enumerate() {
                 let rd = reading(k, &metrics, disp_cpu, disp_mem);
-                let dot_col = neutral_load_color(&t, &rd, shade[i]);
+                let dot_col = neutral_load_color(&t, &rd, shade[i.min(2)]);
                 painter.fill_circle(legend_x + 3.5, ly + row_h * 0.5, 3.5, &dot_col);
                 let mut lx = legend_x + 12.0;
                 if cfg.show_labels {
@@ -1143,6 +1101,7 @@ pub(crate) fn draw_taskbar_widget(
         )
     };
     let (keys, n) = shown(cfg.metrics, cfg.metric_order);
+    let rect = crate::pill::reserve_taskbar_preview(painter, &t, rect, cfg, &metrics, motion);
     let scale = (cfg.font_scale_pct as f32 / 100.0).clamp(0.85, 1.6);
     let cy = rect.y + rect.h * 0.5;
     if cfg.vertical {
@@ -1183,7 +1142,7 @@ pub(crate) fn draw_taskbar_widget(
                         1.0,
                         &alpha(t.ink, 0.14),
                     );
-                    cx += 10.0 * scale;
+                    cx += (10.0 + taskbar_spacing(cfg)) * scale;
                 } else {
                     cx += 2.0 * scale;
                 }
@@ -1253,7 +1212,7 @@ pub(crate) fn draw_taskbar_widget(
             }
             let mut cx = rect.x + 6.0 * scale;
             let col_w = 59.0 * scale;
-            let gap = 14.0 * scale;
+            let gap = (14.0 + taskbar_spacing(cfg)) * scale;
             for (idx, &k) in keys[..n].iter().enumerate() {
                 let width = if k == Key::Net { 94.0 * scale } else { col_w };
                 if cx + width > rect.x + rect.w + 0.5 {

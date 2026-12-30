@@ -18,8 +18,8 @@ pub use pill::{
     PillHandler, TaskbarDockLayout, TaskbarDockSide, TaskbarEdge, TaskbarTopmostGuard,
     apply_animated_pill_region, apply_pill_region, compute_taskbar_dock_layout,
     compute_taskbar_dock_plan, compute_taskbar_dock_plan_on, compute_taskbar_dock_rect,
-    create_pill_window, destroy_pill_window, ensure_above_taskbar, is_foreground_fullscreen,
-    is_foreground_fullscreen_any, is_foreground_fullscreen_on, is_window_above, pill_is_dragging,
+    create_pill_window, destroy_pill_window, ensure_above_taskbar, fullscreen_covers_pill,
+    is_foreground_fullscreen, is_foreground_fullscreen_any, is_window_above, pill_is_dragging,
     pill_work_area, query_taskbar_dpi, query_taskbar_dpi_on, query_taskbar_edge,
     query_taskbar_edge_on, query_taskbar_geometry, query_taskbar_geometry_on, resize_pill_window,
     set_pill_click_through, set_pill_opacity, set_pill_visible, sync_floating_pill_position,
@@ -106,13 +106,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
     SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TranslateMessage, WINDOWPLACEMENT, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
-    WM_CONTEXTMENU, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
-    WM_GETMINMAXINFO, WM_HOTKEY, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
-    WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETICON, WM_SETTINGCHANGE,
-    WM_SHOWWINDOW, WM_SIZE, WM_SYSCOLORCHANGE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
-    WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WindowFromPoint,
+    WM_CONTEXTMENU, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES,
+    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_HOTKEY, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP,
+    WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETICON,
+    WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_SIZE, WM_SYSCOLORCHANGE, WM_SYSCOMMAND, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_MAXIMIZEBOX,
+    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WindowFromPoint,
 };
 use windows_core::{PCWSTR, PWSTR, w};
 
@@ -235,6 +235,7 @@ pub trait WindowHandler: 'static {
     fn on_capture_lost(&mut self, _hwnd: HWND) {}
     fn on_focus_changed(&mut self, _hwnd: HWND, _focused: bool) {}
     fn on_system_theme_changed(&mut self, _hwnd: HWND) {}
+    fn on_display_changed(&mut self, _hwnd: HWND) {}
     /// Returns true while shortcut recording owns keyboard input.
     fn on_shortcut_key(&mut self, _hwnd: HWND, _vk: u16, _modifiers: u8) -> bool {
         false
@@ -1347,6 +1348,8 @@ pub enum ElevatedHelperResult {
     Cancelled,
     TimedOut,
     LaunchFailed(u32),
+    WaitFailed(u32),
+    ExitCodeFailed(u32),
 }
 
 struct OwnedProcessHandle(HANDLE);
@@ -1367,8 +1370,11 @@ pub fn run_elevated_helper_and_wait(
     args: &str,
     timeout_ms: u32,
 ) -> ElevatedHelperResult {
-    let Ok(exe) = std::env::current_exe() else {
-        return ElevatedHelperResult::LaunchFailed(0);
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(err) => {
+            return ElevatedHelperResult::LaunchFailed(err.raw_os_error().unwrap_or(0) as u32);
+        }
     };
     run_elevated_exe_and_wait(hwnd, &exe, args, timeout_ms)
 }
@@ -1414,15 +1420,14 @@ pub fn run_elevated_exe_and_wait(
         let wait = WaitForSingleObject(handle.0, timeout_ms);
         if wait == WAIT_OBJECT_0 {
             let mut exit_code = 1u32;
-            if GetExitCodeProcess(handle.0, &mut exit_code).is_ok() {
-                ElevatedHelperResult::Exited(exit_code)
-            } else {
-                ElevatedHelperResult::LaunchFailed(0)
+            match GetExitCodeProcess(handle.0, &mut exit_code) {
+                Ok(()) => ElevatedHelperResult::Exited(exit_code),
+                Err(err) => ElevatedHelperResult::ExitCodeFailed(err.code().0 as u32 & 0xffff),
             }
         } else if wait == WAIT_TIMEOUT {
             ElevatedHelperResult::TimedOut
         } else {
-            ElevatedHelperResult::LaunchFailed(0)
+            ElevatedHelperResult::WaitFailed(GetLastError().0)
         }
     }
 }
@@ -2609,6 +2614,10 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
         WM_APP_VISIBILITY => {
             state.deferred_hidden.set(Some(wparam.0 != 0));
             state.flush_deferred(hwnd);
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE => {
+            state.with_handler(hwnd, |handler| handler.on_display_changed(hwnd));
             LRESULT(0)
         }
         WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {

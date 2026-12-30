@@ -10,12 +10,12 @@ use std::time::Instant;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_CLOAKED, DWMWA_COLOR_NONE,
-    DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
-    DwmGetWindowAttribute, DwmSetWindowAttribute,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmGetWindowAttribute,
+    DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateRoundRectRgn, DeleteObject, EndPaint, GetMonitorInfoW,
-    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromRect, MonitorFromWindow,
+    BeginPaint, ClientToScreen, CreateRoundRectRgn, DeleteObject, EndPaint, GetMonitorInfoW,
+    HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
     PAINTSTRUCT, SetWindowRgn,
 };
 use windows::Win32::System::Com::{
@@ -38,7 +38,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW,
     DestroyWindow, EVENT_SYSTEM_CAPTUREEND, EVENT_SYSTEM_CAPTURESTART, EVENT_SYSTEM_FOREGROUND,
-    FindWindowExW, FindWindowW, GW_HWNDPREV, GWL_EXSTYLE, GWLP_USERDATA, GetClassNameW,
+    FindWindowExW, FindWindowW, GW_HWNDPREV, GWL_EXSTYLE, GWL_STYLE, GWLP_USERDATA, GetClassNameW,
     GetClientRect, GetCursorPos, GetForegroundWindow, GetShellWindow, GetWindow, GetWindowLongPtrW,
     GetWindowRect, GetWindowThreadProcessId, HWND_TOPMOST, IDC_ARROW, IsIconic, IsWindow,
     IsWindowVisible, LWA_ALPHA, LoadCursorW, SIZE_MINIMIZED, SW_HIDE, SW_SHOWNOACTIVATE,
@@ -46,8 +46,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINEVENT_OUTOFCONTEXT,
     WINEVENT_SKIPOWNPROCESS, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CREATE, WM_DESTROY,
     WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE, WNDCLASSEXW, WS_CLIPCHILDREN,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE, WNDCLASSEXW, WS_CAPTION,
+    WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP, WS_THICKFRAME,
 };
 use windows_core::{PCWSTR, w};
 
@@ -150,15 +151,11 @@ impl PillState {
 }
 
 fn clamp_pos_to_nearest_monitor(x: i32, y: i32, w: i32, h: i32) -> (i32, i32) {
-    // SAFETY: MonitorFromRect and GetMonitorInfoW read stack-allocated RECT/MONITORINFO with cbSize initialized.
+    // The saved top-left corner selects the display. A wider style must not
+    // select a neighbour just because most of the new rectangle overlaps it.
+    // SAFETY: MonitorFromPoint and GetMonitorInfoW use initialized stack data.
     unsafe {
-        let rc = RECT {
-            left: x,
-            top: y,
-            right: x.saturating_add(w),
-            bottom: y.saturating_add(h),
-        };
-        let mon = MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST);
+        let mon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
         let mut mi = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
@@ -387,7 +384,8 @@ pub fn set_pill_visible(hwnd: HWND, visible: bool) {
     // SAFETY: hwnd is a valid pill window handle on the UI thread.
     unsafe {
         let currently_visible = IsWindowVisible(hwnd).as_bool();
-        if visible && !currently_visible {
+        // Minimized tool windows still have WS_VISIBLE, but aren't on the desktop.
+        if visible && (!currently_visible || IsIconic(hwnd).as_bool()) {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         } else if !visible && currently_visible {
             let _ = ShowWindow(hwnd, SW_HIDE);
@@ -1233,7 +1231,7 @@ fn cached_taskbar_uia_intervals(
     None
 }
 
-fn taskbar_window_class(hwnd: HWND) -> String {
+fn window_class(hwnd: HWND) -> String {
     let mut buf = [0u16; 96];
     // SAFETY: hwnd is a live window handle and buf is writable with its full length.
     let len = unsafe { GetClassNameW(hwnd, &mut buf) };
@@ -1260,7 +1258,7 @@ fn collect_toolbar_rects(parent: HWND, tray_rect: RECT, depth: u8, out: &mut Vec
         if !unsafe { IsWindowVisible(next).as_bool() } {
             continue;
         }
-        let class = taskbar_window_class(next);
+        let class = window_class(next);
         if class.eq_ignore_ascii_case("ToolbarWindow32") {
             let mut rc = RECT::default();
             // SAFETY: rc is a writable RECT for a live window handle.
@@ -1826,7 +1824,12 @@ pub fn sync_floating_pill_position(
 ) {
     let (x, y) = match saved_pos {
         Some((px, py)) => clamp_pos_to_nearest_monitor(px, py, pill_w, pill_h),
-        None => default_pill_pos_on_window_monitor(hwnd, pill_w, pill_h),
+        // Only creation follows the pointer. Refreshing a default-position
+        // widget must keep it on its current monitor, even while hidden.
+        None => match pill_work_area(hwnd) {
+            Some(work) => default_position_in(work, pill_w, pill_h),
+            None => return,
+        },
     };
     if !pill_is_dragging(hwnd) {
         sync_pill_exact_rect(hwnd, x, y, pill_w, pill_h, false);
@@ -1868,103 +1871,95 @@ fn is_window_cloaked(hwnd: HWND) -> bool {
     hr.is_ok() && cloaked != 0
 }
 
-fn window_visible_rect(hwnd: HWND) -> Option<RECT> {
-    let mut rect = RECT::default();
-    // SAFETY: DWMWA_EXTENDED_FRAME_BOUNDS yields the visible frame without invisible resize borders.
-    let dwm_ok = unsafe {
-        DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_EXTENDED_FRAME_BOUNDS,
-            (&raw mut rect).cast(),
-            size_of::<RECT>() as u32,
-        )
-    }
-    .is_ok();
-    if dwm_ok {
-        return Some(rect);
-    }
-    // SAFETY: Fallback to standard window bounds when DWM bounds are unavailable.
-    unsafe { GetWindowRect(hwnd, &mut rect) }
-        .is_ok()
-        .then_some(rect)
-}
-
-fn is_shell_or_desktop_class(hwnd: HWND) -> bool {
-    let class = taskbar_window_class(hwnd);
-    matches!(
-        class.as_str(),
-        "WorkerW" | "Progman" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
-    )
-}
-
-fn foreground_fullscreen_window(excluded: &[HWND], same_monitor_as: Option<HWND>) -> bool {
-    // SAFETY: Queries foreground/shell window visibility, class, DWM bounds, and monitor info.
-    unsafe {
-        let fg = GetForegroundWindow();
-        if fg.is_invalid() || excluded.contains(&fg) || fg == GetShellWindow() {
-            return false;
-        }
-        if !IsWindowVisible(fg).as_bool() || IsIconic(fg).as_bool() || is_window_cloaked(fg) {
-            return false;
-        }
-        if is_shell_or_desktop_class(fg) {
-            return false;
-        }
-        let fg_mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
-        if let Some(target) = same_monitor_as
-            && !target.is_invalid()
-        {
-            let target_mon = MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST);
-            if fg_mon != target_mon {
-                return false;
-            }
-        }
-        let Some(fg_rect) = window_visible_rect(fg) else {
-            return false;
-        };
-        let mut mi = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if !GetMonitorInfoW(fg_mon, &mut mi).as_bool() {
-            return false;
-        }
-        let m = mi.rcMonitor;
-        fg_rect.left <= m.left
-            && fg_rect.top <= m.top
-            && fg_rect.right >= m.right
-            && fg_rect.bottom >= m.bottom
-    }
-}
-
-/// Global fullscreen check across all monitors (used for sampling throttling and alert silencing).
-pub fn is_foreground_fullscreen_any(excluded: &[HWND]) -> bool {
-    foreground_fullscreen_window(excluded, None)
-}
-
-/// Same-monitor fullscreen check (used for auto-hiding floating/taskbar widgets).
-pub fn is_foreground_fullscreen_on(target_hwnd: HWND, excluded: &[HWND]) -> bool {
-    foreground_fullscreen_window(excluded, Some(target_hwnd))
-}
-
 pub fn is_foreground_fullscreen(main_hwnd: HWND, pill_hwnd: HWND) -> bool {
-    is_foreground_fullscreen_any(&[main_hwnd, pill_hwnd])
+    foreground_fullscreen_monitor(&[main_hwnd, pill_hwnd]).is_some()
 }
 
-fn default_pill_pos_on_window_monitor(hwnd: HWND, width: i32, height: i32) -> (i32, i32) {
-    // SAFETY: Anchors default placement to the pill's current monitor instead of cursor position.
+/// Global fullscreen check across all monitors, excluding app-owned windows.
+pub fn is_foreground_fullscreen_any(excluded: &[HWND]) -> bool {
+    foreground_fullscreen_monitor(excluded).is_some()
+}
+
+/// Only hide a desktop or taskbar widget on the fullscreen app's monitor.
+pub fn fullscreen_covers_pill(main_hwnd: HWND, pill_hwnd: HWND) -> bool {
+    foreground_fullscreen_monitor(&[main_hwnd, pill_hwnd]).is_some_and(|monitor| {
+        // SAFETY: read-only monitor lookup for the live floating window.
+        unsafe { MonitorFromWindow(pill_hwnd, MONITOR_DEFAULTTONEAREST) == monitor }
+    })
+}
+
+fn fullscreen_client(
+    origin: POINT,
+    client: RECT,
+    screen: RECT,
+    maximized: bool,
+    style: u32,
+) -> bool {
+    // A maximized custom frame can fill the monitor with an auto-hidden taskbar.
+    // A borderless fullscreen popup can retain the previous maximize state.
+    let borderless_popup = style & WS_POPUP.0 != 0 && style & (WS_CAPTION.0 | WS_THICKFRAME.0) == 0;
+    (!maximized || borderless_popup)
+        && origin.x == screen.left
+        && origin.y == screen.top
+        && client.right == screen.right - screen.left
+        && client.bottom == screen.bottom - screen.top
+}
+
+fn foreground_fullscreen_monitor(excluded: &[HWND]) -> Option<HMONITOR> {
+    // SAFETY: reads the current foreground handle without activating any window.
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.is_invalid() || excluded.contains(&fg) {
+        return None;
+    }
+    fullscreen_monitor(fg)
+}
+
+fn fullscreen_monitor(fg: HWND) -> Option<HMONITOR> {
+    // SAFETY: read-only queries; failed lookups during focus changes leave the pill visible.
     unsafe {
-        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if fg == GetShellWindow()
+            || !IsWindowVisible(fg).as_bool()
+            || IsIconic(fg).as_bool()
+            || is_window_cloaked(fg)
+        {
+            return None;
+        }
+        // GetWindowRect includes invisible resize borders. Compare the actual client
+        // area in screen coordinates, not the outer frame or the monitor work area.
+        let mut client = RECT::default();
+        let mut origin = POINT::default();
+        if GetClientRect(fg, &mut client).is_err() || !ClientToScreen(fg, &mut origin).as_bool() {
+            return None;
+        }
+        let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
         let mut mi = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        if GetMonitorInfoW(mon, &mut mi).as_bool() {
-            let work = mi.rcWork;
-            return (work.right - width - 16, work.bottom - height - 16);
+        if !GetMonitorInfoW(mon, &mut mi).as_bool()
+            || !fullscreen_client(
+                origin,
+                client,
+                mi.rcMonitor,
+                crate::is_window_maximized(fg),
+                GetWindowLongPtrW(fg, GWL_STYLE) as u32,
+            )
+            || matches!(
+                window_class(fg).as_str(),
+                "" | "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+            )
+        {
+            return None;
         }
-        default_pill_pos(width, height)
+        Some(mon)
     }
+}
+
+fn default_position_in(work: RECT, width: i32, height: i32) -> (i32, i32) {
+    (
+        (work.right - width - 16).max(work.left),
+        (work.bottom - height - 16).max(work.top),
+    )
 }
 
 fn default_pill_pos(width: i32, height: i32) -> (i32, i32) {
@@ -1978,8 +1973,7 @@ fn default_pill_pos(width: i32, height: i32) -> (i32, i32) {
             ..Default::default()
         };
         if GetMonitorInfoW(mon, &mut mi).as_bool() {
-            let work = mi.rcWork;
-            return (work.right - width - 16, work.bottom - height - 16);
+            return default_position_in(mi.rcWork, width, height);
         }
         (32, 32)
     }

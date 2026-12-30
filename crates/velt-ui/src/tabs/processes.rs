@@ -1395,7 +1395,7 @@ impl VeltUi {
             0.0
         };
         let thr = if self.show_col_threads {
-            self.col_w(0, 7, 78.0)
+            self.col_w(0, 7, 142.0).max(120.0)
         } else {
             0.0
         };
@@ -1507,6 +1507,7 @@ impl VeltUi {
                 SortColumn::Memory => Some((mem_x, mem_w)),
                 SortColumn::Disk if self.show_col_disk => Some((disk_x, disk_w)),
                 SortColumn::Net if self.show_col_net => Some((net_x, net_w)),
+                SortColumn::Threads if self.show_col_threads => Some((net_x + net_w, thr_w)),
                 _ => None,
             }
         };
@@ -1824,11 +1825,29 @@ impl VeltUi {
         if self.show_col_threads {
             let cur = ColSide {
                 col_idx: 7,
-                default_w: 78.0,
-                min_w: 56.0,
+                default_w: 142.0,
+                min_w: 120.0,
                 max_w: 320.0,
             };
             self.push_col_divider(cx, hdr_r, 0, prev_col, Some(cur));
+            if let Some(snap) = &state.latest {
+                let s = &snap.summary;
+                let total = format_text(
+                    &mut self.fmt_buf,
+                    format_args!("{} / {}", s.thread_count, s.handle_count),
+                );
+                self.painter.draw_text(
+                    total,
+                    Rect::new(cx, hdr_r.y + 2.0, thr_w - 10.0, tot_total_h),
+                    FontStyle::BodyMedium,
+                    TextAlign::Right,
+                    &t.text_2,
+                );
+                self.push_hit(
+                    Rect::new(cx, hdr_r.y, thr_w, tot_total_h),
+                    UiAction::SortBy(SortColumn::Threads),
+                );
+            }
             self.draw_sortable_col_header(
                 state,
                 SortColumn::Threads,
@@ -2591,7 +2610,10 @@ impl VeltUi {
                 vx += net_w;
             }
             if self.show_col_threads {
-                let th_txt = format_text(&mut self.fmt_buf, format_args!("{}", row.threads));
+                let th_txt = format_text(
+                    &mut self.fmt_buf,
+                    format_args!("{} / {}", row.threads, row.handles),
+                );
                 self.painter.draw_text(
                     th_txt,
                     Rect::new(vx, rr.y, (thr_w - 10.0).max(16.0), rr.h),

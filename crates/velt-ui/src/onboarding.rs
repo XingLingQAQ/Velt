@@ -99,7 +99,8 @@ impl VeltUi {
                 2 => A::SetAutostartStrategy(0),
                 3 => A::SetAutostartStrategy(1),
                 4 => A::SetAutostartStrategy(2),
-                5 => A::ToggleIfeo,
+                5 if self.ifeo_state_known => A::SetIfeo(!self.ifeo_enabled),
+                5 => A::RefreshIfeo,
                 6 => A::SkipOnboarding,
                 7 => A::OnboardingPrevStep,
                 8 => A::OnboardingNextStep,
@@ -486,7 +487,13 @@ impl VeltUi {
             ],
         );
 
-        let admin_hint = (!self.is_elevated).then_some(ob.row_ifeo_admin_hint);
+        let admin_hint =
+            (!self.is_elevated && self.ifeo_state_known).then_some(ob.row_ifeo_admin_hint);
+        let (desc, control) = if self.ifeo_state_known {
+            (ob.row_ifeo_desc, (32.0, 18.0))
+        } else {
+            (i18n.app.settings_taskmgr_read_failed, (104.0, 30.0))
+        };
         let c3 = self.draw_onboarding_row(
             shell.x,
             shell.y + row_h * 2.0,
@@ -494,11 +501,24 @@ impl VeltUi {
             row3_h,
             true,
             ob.row_ifeo_title,
-            ob.row_ifeo_desc,
+            desc,
             admin_hint,
-            (32.0, 18.0),
+            control,
         );
-        self.draw_pill_switch(c3, self.ifeo_enabled, UiAction::ToggleIfeo);
+        if self.ifeo_state_known {
+            self.draw_pill_switch(c3, self.ifeo_enabled, UiAction::SetIfeo(!self.ifeo_enabled));
+        } else {
+            self.draw_outline_btn_inner(
+                c3,
+                self.ifeo_refresh_label(),
+                false,
+                false,
+                UiAction::RefreshIfeo,
+                true,
+                1.0,
+                FontStyle::Small,
+            );
+        }
     }
 
     fn draw_onboarding_step_3(&mut self, x: f32, y: f32, w: f32) {
