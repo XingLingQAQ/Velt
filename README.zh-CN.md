@@ -15,7 +15,7 @@
 [![Rust](https://img.shields.io/badge/Rust-2024%20%2B%20Direct2D-DEA584?style=flat-square)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/License-MIT-16A34A?style=flat-square)](LICENSE)
 
-[下载 v0.4.0](https://github.com/XingLingQAQ/Velt/releases/latest) · [界面预览](#界面预览) · [版本与主题](#版本与主题) · [Velt+](#velt-能力) · [使用指南](docs/user-guide.md) · [从源码构建](#从源码构建)
+[下载 v0.4.1](https://github.com/XingLingQAQ/Velt/releases/latest) · [界面预览](#界面预览) · [版本与主题](#版本与主题) · [Velt+](#velt-能力) · [使用指南](docs/user-guide.md) · [从源码构建](#从源码构建)
 
 </div>
 
@@ -147,7 +147,7 @@ Velt+ 独有的内核诊断页：顶部一句话结论与“重新统计 / 导�
 
 ## 下载与安装
 
-前往 [GitHub Releases](https://github.com/XingLingQAQ/Velt/releases/latest) 获取最新 **`v0.4.0`** 版本。每个版本均提供 **Windows x64 / ARM64** 的 **安装包（含卸载程序与任务管理器替换向导）** 和 **单文件便携版**。
+前往 [GitHub Releases](https://github.com/XingLingQAQ/Velt/releases/latest) 获取最新 **`v0.4.1`** 版本。每个版本均提供 **Windows x64 / ARM64** 的 **安装包（含卸载程序与任务管理器替换向导）** 和 **单文件便携版**。
 
 ### 选哪个版本？
 
@@ -158,16 +158,16 @@ Velt+ 独有的内核诊断页：顶部一句话结论与“重新统计 / 导�
 | 只要 WinUI 3 / Fluent 2 界面 | **Velt Fluent** | `-fluent` |
 | 只要极简灰 Neutral 界面 | **Velt Neutral** | `-neutral` |
 
-文件名格式：`velt-v0.4.0-{x64|arm64}-{paper|fluent|neutral|plus}.exe`（便携版）或 `velt-v0.4.0-{x64|arm64}-{paper|fluent|neutral|plus}-setup.exe`（安装版）。
+文件名格式：`velt-v0.4.1-{x64|arm64}-{paper|fluent|neutral|plus}.exe`（便携版）或 `velt-v0.4.1-{x64|arm64}-{paper|fluent|neutral|plus}-setup.exe`（安装版）。
 
-### v0.4.0 下载文件一览
+### v0.4.1 下载文件一览
 
 | 版本 | x64 安装版 | x64 便携版 | ARM64 安装版 | ARM64 便携版 |
 | :--- | :--- | :--- | :--- | :--- |
-| **Velt Paper** | `velt-v0.4.0-x64-paper-setup.exe` | `velt-v0.4.0-x64-paper.exe` | `velt-v0.4.0-arm64-paper-setup.exe` | `velt-v0.4.0-arm64-paper.exe` |
-| **Velt Fluent** | `velt-v0.4.0-x64-fluent-setup.exe` | `velt-v0.4.0-x64-fluent.exe` | `velt-v0.4.0-arm64-fluent-setup.exe` | `velt-v0.4.0-arm64-fluent.exe` |
-| **Velt Neutral** | `velt-v0.4.0-x64-neutral-setup.exe` | `velt-v0.4.0-x64-neutral.exe` | `velt-v0.4.0-arm64-neutral-setup.exe` | `velt-v0.4.0-arm64-neutral.exe` |
-| **Velt+** | `velt-v0.4.0-x64-plus-setup.exe` | `velt-v0.4.0-x64-plus.exe` | `velt-v0.4.0-arm64-plus-setup.exe` | `velt-v0.4.0-arm64-plus.exe` |
+| **Velt Paper** | `velt-v0.4.1-x64-paper-setup.exe` | `velt-v0.4.1-x64-paper.exe` | `velt-v0.4.1-arm64-paper-setup.exe` | `velt-v0.4.1-arm64-paper.exe` |
+| **Velt Fluent** | `velt-v0.4.1-x64-fluent-setup.exe` | `velt-v0.4.1-x64-fluent.exe` | `velt-v0.4.1-arm64-fluent-setup.exe` | `velt-v0.4.1-arm64-fluent.exe` |
+| **Velt Neutral** | `velt-v0.4.1-x64-neutral-setup.exe` | `velt-v0.4.1-x64-neutral.exe` | `velt-v0.4.1-arm64-neutral-setup.exe` | `velt-v0.4.1-arm64-neutral.exe` |
+| **Velt+** | `velt-v0.4.1-x64-plus-setup.exe` | `velt-v0.4.1-x64-plus.exe` | `velt-v0.4.1-arm64-plus-setup.exe` | `velt-v0.4.1-arm64-plus.exe` |
 
 - `SHA256SUMS.txt`：以上全部 16 个 exe 的 SHA-256 校验清单。
 
