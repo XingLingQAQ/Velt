@@ -38,10 +38,10 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW,
     DestroyWindow, EVENT_SYSTEM_CAPTUREEND, EVENT_SYSTEM_CAPTURESTART, EVENT_SYSTEM_FOREGROUND,
-    EnumWindows, FindWindowExW, FindWindowW, GW_HWNDPREV, GWL_EXSTYLE, GWLP_USERDATA,
-    GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow, GetShellWindow, GetWindow,
-    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HWND_TOPMOST, IDC_ARROW, IsIconic,
-    IsWindow, IsWindowVisible, LWA_ALPHA, LoadCursorW, SIZE_MINIMIZED, SW_HIDE, SW_SHOWNOACTIVATE,
+    FindWindowExW, FindWindowW, GW_HWNDPREV, GWL_EXSTYLE, GWLP_USERDATA, GetClassNameW,
+    GetClientRect, GetCursorPos, GetForegroundWindow, GetShellWindow, GetWindow, GetWindowLongPtrW,
+    GetWindowRect, GetWindowThreadProcessId, HWND_TOPMOST, IDC_ARROW, IsIconic, IsWindow,
+    IsWindowVisible, LWA_ALPHA, LoadCursorW, SIZE_MINIMIZED, SW_HIDE, SW_SHOWNOACTIVATE,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINEVENT_OUTOFCONTEXT,
     WINEVENT_SKIPOWNPROCESS, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CREATE, WM_DESTROY,
@@ -49,7 +49,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE, WNDCLASSEXW, WS_CLIPCHILDREN,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
-use windows_core::{BOOL, PCWSTR, w};
+use windows_core::{PCWSTR, w};
 
 use crate::{restore_from_tray, to_wide};
 
@@ -457,29 +457,46 @@ impl TaskbarEdge {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TaskbarWindowEntry {
     hwnd: HWND,
-    primary: bool,
+    is_shell_tray: bool,
+    primary_monitor: bool,
     left: i32,
     top: i32,
 }
 
-unsafe extern "system" fn enum_taskbar_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    // SAFETY: lparam is the caller-provided pointer to a live Vec for this enumeration.
-    let list = unsafe { &mut *(lparam.0 as *mut Vec<TaskbarWindowEntry>) };
-    // SAFETY: hwnd is provided by EnumWindows; visibility/class/rect queries are read-only.
+impl TaskbarWindowEntry {
+    const fn is_primary(self) -> bool {
+        self.is_shell_tray || self.primary_monitor
+    }
+
+    const fn sort_key(self) -> (bool, bool, i32, i32) {
+        (
+            !self.is_shell_tray,
+            !self.primary_monitor,
+            self.left,
+            self.top,
+        )
+    }
+}
+
+fn push_taskbar_window_entry(
+    entries: &mut Vec<TaskbarWindowEntry>,
+    hwnd: HWND,
+    is_shell_tray: bool,
+) {
+    if hwnd.is_invalid() || entries.iter().any(|e| e.hwnd == hwnd) {
+        return;
+    }
+    // SAFETY: hwnd is a live top-level taskbar handle; visibility/rect/monitor queries are read-only.
     unsafe {
         if !IsWindowVisible(hwnd).as_bool() {
-            return BOOL(1);
-        }
-        let class = taskbar_window_class(hwnd);
-        if class != "Shell_TrayWnd" && class != "Shell_SecondaryTrayWnd" {
-            return BOOL(1);
+            return;
         }
         let mut rc = RECT::default();
         if GetWindowRect(hwnd, &mut rc).is_err() || rc.right <= rc.left || rc.bottom <= rc.top {
-            return BOOL(1);
+            return;
         }
         let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         let mut mi = MONITORINFO {
@@ -487,36 +504,71 @@ unsafe extern "system" fn enum_taskbar_window(hwnd: HWND, lparam: LPARAM) -> BOO
             ..Default::default()
         };
         if GetMonitorInfoW(mon, &mut mi).as_bool() {
-            list.push(TaskbarWindowEntry {
+            entries.push(TaskbarWindowEntry {
                 hwnd,
-                primary: (mi.dwFlags & 1) != 0 || class == "Shell_TrayWnd",
+                is_shell_tray,
+                primary_monitor: (mi.dwFlags & 1) != 0,
                 left: mi.rcMonitor.left,
                 top: mi.rcMonitor.top,
             });
         }
     }
-    BOOL(1)
+}
+
+/// Enumerates top-level taskbar windows by exact class via `FindWindowExW`.
+/// Unlike `EnumWindows`, `FindWindowExW` still locates `Shell_TrayWnd` and
+/// `Shell_SecondaryTrayWnd` when Windows 11 temporarily elevates a taskbar into
+/// an immersive Z-order band (e.g. while Start Menu / Search is opened).
+fn collect_taskbar_windows_by_class(
+    class_name: PCWSTR,
+    is_shell_tray: bool,
+    entries: &mut Vec<TaskbarWindowEntry>,
+) {
+    let mut after: Option<HWND> = None;
+    for _ in 0..32 {
+        // SAFETY: class_name is a static NUL-terminated UTF-16 class name; enumerates top-level matches.
+        let Ok(next) = (unsafe { FindWindowExW(None, after, class_name, PCWSTR::null()) }) else {
+            break;
+        };
+        if next.is_invalid() || after == Some(next) {
+            break;
+        }
+        push_taskbar_window_entry(entries, next, is_shell_tray);
+        after = Some(next);
+    }
+}
+
+fn collect_taskbar_window_entries() -> Vec<TaskbarWindowEntry> {
+    let mut entries: Vec<TaskbarWindowEntry> = Vec::new();
+    collect_taskbar_windows_by_class(w!("Shell_TrayWnd"), true, &mut entries);
+    collect_taskbar_windows_by_class(w!("Shell_SecondaryTrayWnd"), false, &mut entries);
+    entries.sort_by_key(|e| e.sort_key());
+    entries
+}
+
+fn select_taskbar_window(entries: &mut [TaskbarWindowEntry], monitor: u8) -> Option<HWND> {
+    entries.sort_by_key(|e| e.sort_key());
+    if monitor == 0 {
+        // Primary slot must never silently jump onto a secondary taskbar if the
+        // primary taskbar is momentarily unavailable.
+        return entries.iter().find(|e| e.is_primary()).map(|e| e.hwnd);
+    }
+    entries
+        .get(monitor as usize)
+        .or_else(|| entries.first())
+        .map(|e| e.hwnd)
 }
 
 fn sorted_taskbar_windows() -> Vec<HWND> {
-    let mut entries: Vec<TaskbarWindowEntry> = Vec::new();
-    // SAFETY: EnumWindows invokes the callback synchronously; entries remains alive for the call.
-    unsafe {
-        let _ = EnumWindows(
-            Some(enum_taskbar_window),
-            LPARAM((&mut entries as *mut Vec<TaskbarWindowEntry>) as isize),
-        );
-    }
-    entries.sort_by_key(|e| (!e.primary, e.left, e.top));
-    entries.into_iter().map(|e| e.hwnd).collect()
+    collect_taskbar_window_entries()
+        .into_iter()
+        .map(|e| e.hwnd)
+        .collect()
 }
 
 pub fn taskbar_window_for_monitor(monitor: u8) -> Option<HWND> {
-    let windows = sorted_taskbar_windows();
-    windows
-        .get(monitor as usize)
-        .or_else(|| windows.first())
-        .copied()
+    let mut entries = collect_taskbar_window_entries();
+    select_taskbar_window(&mut entries, monitor)
 }
 
 /// Number of active monitor taskbars (primary + enabled secondary monitors).
@@ -1470,6 +1522,13 @@ pub fn ensure_above_taskbar(taskbar_hwnd: HWND, tray_hwnd: HWND) -> bool {
             return false;
         }
         if is_window_above(taskbar_hwnd, tray_hwnd) {
+            return false;
+        }
+        // When Windows 11 temporarily elevates `tray_hwnd` into an immersive shell
+        // Z-order band (e.g. while Start Menu is active), desktop-band Z-order walks
+        // cannot see `tray_hwnd` in either direction. Falling back to `HWND_TOPMOST`
+        // cannot cross bands and would only cover desktop popups/menus.
+        if is_window_topmost(taskbar_hwnd) && !is_window_above(tray_hwnd, taskbar_hwnd) {
             return false;
         }
         let prev = GetWindow(tray_hwnd, GW_HWNDPREV).ok();

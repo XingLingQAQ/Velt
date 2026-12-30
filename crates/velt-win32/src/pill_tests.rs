@@ -1208,3 +1208,79 @@ fn taskbar_topmost_guard_installs_and_clears_hooks_cleanly() {
 
     destroy_pill_window(hwnd);
 }
+
+#[test]
+fn taskbar_monitor_selection_keeps_primary_pinned_and_never_falls_back_to_secondary() {
+    let primary_hwnd = HWND(0x1010 as *mut c_void);
+    let left_secondary_hwnd = HWND(0x2020 as *mut c_void);
+    let right_secondary_hwnd = HWND(0x3030 as *mut c_void);
+
+    // Secondary monitor sits at negative X to the left of primary (common multi-monitor layout).
+    let mut entries = vec![
+        TaskbarWindowEntry {
+            hwnd: right_secondary_hwnd,
+            is_shell_tray: false,
+            primary_monitor: false,
+            left: 2560,
+            top: 0,
+        },
+        TaskbarWindowEntry {
+            hwnd: left_secondary_hwnd,
+            is_shell_tray: false,
+            primary_monitor: false,
+            left: -1920,
+            top: 148,
+        },
+        TaskbarWindowEntry {
+            hwnd: primary_hwnd,
+            is_shell_tray: true,
+            primary_monitor: true,
+            left: 0,
+            top: 0,
+        },
+    ];
+    assert_eq!(select_taskbar_window(&mut entries, 0), Some(primary_hwnd));
+    assert_eq!(
+        select_taskbar_window(&mut entries, 1),
+        Some(left_secondary_hwnd)
+    );
+    assert_eq!(
+        select_taskbar_window(&mut entries, 2),
+        Some(right_secondary_hwnd)
+    );
+    // Out-of-range secondary index falls back to primary (e.g. monitor unplugged).
+    assert_eq!(select_taskbar_window(&mut entries, 3), Some(primary_hwnd));
+
+    // If the primary taskbar is temporarily missing, monitor 0 must NOT jump to secondary.
+    let mut secondary_only = vec![TaskbarWindowEntry {
+        hwnd: left_secondary_hwnd,
+        is_shell_tray: false,
+        primary_monitor: false,
+        left: -1920,
+        top: 148,
+    }];
+    assert_eq!(select_taskbar_window(&mut secondary_only, 0), None);
+    assert_eq!(
+        select_taskbar_window(&mut secondary_only, 1),
+        Some(left_secondary_hwnd)
+    );
+
+    // Shell_TrayWnd always beats Shell_SecondaryTrayWnd even if primary_monitor flags collide.
+    let mut colliding = vec![
+        TaskbarWindowEntry {
+            hwnd: left_secondary_hwnd,
+            is_shell_tray: false,
+            primary_monitor: true,
+            left: -1920,
+            top: 0,
+        },
+        TaskbarWindowEntry {
+            hwnd: primary_hwnd,
+            is_shell_tray: true,
+            primary_monitor: true,
+            left: 0,
+            top: 0,
+        },
+    ];
+    assert_eq!(select_taskbar_window(&mut colliding, 0), Some(primary_hwnd));
+}
