@@ -33,6 +33,9 @@ pub(crate) struct FluentState {
     pub ports_proto: u8,
     /// Visible listening-port indices (warmed, no per-frame allocation).
     pub port_indices: Vec<usize>,
+    pub port_rev: Option<u64>,
+    pub port_keys: Vec<Option<Arc<crate::PortKey>>>,
+    pub group_names: Vec<Option<Arc<str>>>,
     /// Display rows: (is_group_header, port_index, group_count, expanded).
     pub port_rows: Vec<(bool, usize, usize, bool)>,
     /// Settings: `None` = category home, `Some(idx)` = category detail page.
@@ -63,6 +66,9 @@ impl FluentState {
             ports_scope: 0,
             ports_proto: 0,
             port_indices: Vec::new(),
+            port_rev: None,
+            port_keys: Vec::new(),
+            group_names: Vec::new(),
             port_rows: Vec::new(),
             settings_cat: None,
             settings_anim: 1.0,

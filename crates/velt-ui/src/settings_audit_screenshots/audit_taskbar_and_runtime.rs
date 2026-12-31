@@ -370,6 +370,7 @@ fn render_native_widget_motion_audit() -> Result<(), Box<dyn std::error::Error>>
     // SAFETY: WIC and Direct2D targets are created and released on this COM-initialized thread.
     let _com = ComGuard(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok());
     let wic: IWICImagingFactory =
+        // SAFETY: The WIC factory is used and dropped within this apartment.
         unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? };
     let out = output_dir().with_file_name("widget_motion_audit");
     std::fs::create_dir_all(&out)?;
@@ -545,8 +546,7 @@ fn render_native_widget_motion_audit() -> Result<(), Box<dyn std::error::Error>>
             let top = y + h.max(146.0) + 36.0;
             audit_taskbar_frame(
                 &p,
-                final_task,
-                task,
+                (final_task, task),
                 at,
                 Rect::new(x, top, task_w, 40.0),
                 &cfg,
@@ -555,8 +555,7 @@ fn render_native_widget_motion_audit() -> Result<(), Box<dyn std::error::Error>>
             );
             audit_taskbar_frame(
                 &p,
-                final_task,
-                task,
+                (final_task, task),
                 at,
                 Rect::new(x, top + 49.0, 154.0, 28.0),
                 &cfg,
@@ -569,8 +568,7 @@ fn render_native_widget_motion_audit() -> Result<(), Box<dyn std::error::Error>>
             };
             audit_taskbar_frame(
                 &p,
-                final_task,
-                task,
+                (final_task, task),
                 at,
                 Rect::new(x + cell_w - 101.0, y + 28.0, 70.0, 188.0),
                 &vertical,
@@ -953,17 +951,28 @@ fn settings_runtime_permissions_geometry_and_sidebar_footer()
             save_wic_bitmap_png(&wic, &bitmap, pw, ph, &dir.join(format!("{name}.png")))?;
         }
         let hit = |r: crate::Rect| ui.hit_test(r.x + r.w * 0.5, r.y + r.h * 0.5);
-        assert_eq!(
-            ui.sidebar_nav_rects.len(),
-            if cfg!(feature = "plus") { 9 } else { 8 }
-        );
-        let mut right_edge = 0.0_f32;
-        for &(tab, btn, _) in &ui.sidebar_nav_rects {
-            assert!(btn.x >= right_edge - 0.5 && btn.y >= 0.0 && btn.y + btn.h <= crate::HEADER_H);
-            assert_eq!(hit(btn), A::SelectTab(tab));
-            right_edge = btn.x + btn.w;
+        if ui.uses_left_nav() {
+            for region in &ui.hit_regions {
+                if let A::SelectTab(tab) = region.action {
+                    assert_eq!(hit(region.rect), A::SelectTab(tab));
+                }
+            }
+            assert!(ui.list_scroll.viewport.y > 0.0);
+        } else {
+            assert_eq!(
+                ui.sidebar_nav_rects.len(),
+                if cfg!(feature = "plus") { 9 } else { 8 }
+            );
+            let mut right_edge = 0.0_f32;
+            for &(tab, btn, _) in &ui.sidebar_nav_rects {
+                assert!(
+                    btn.x >= right_edge - 0.5 && btn.y >= 0.0 && btn.y + btn.h <= crate::HEADER_H
+                );
+                assert_eq!(hit(btn), A::SelectTab(tab));
+                right_edge = btn.x + btn.w;
+            }
+            assert!(ui.list_scroll.viewport.x >= crate::SIDEBAR_W);
         }
-        assert!(ui.list_scroll.viewport.x >= crate::SIDEBAR_W);
         let status = ui.permission_status_rect.expect("visible permission row");
         let mut buttons = ui
             .hit_regions

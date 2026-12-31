@@ -25,6 +25,9 @@ pub(crate) fn draw(
     area: Rect,
     proc_items: &[velt_state::ProcessListItem],
 ) {
+    let Some(area) = ui.data_viewport(state, area) else {
+        return;
+    };
     match ui.active_tab {
         crate::ActiveTab::Processes => processes::draw(ui, state, area, proc_items),
         crate::ActiveTab::Performance => performance::draw(ui, state, area),

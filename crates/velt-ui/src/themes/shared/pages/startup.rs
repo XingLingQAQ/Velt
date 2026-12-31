@@ -36,64 +36,22 @@ pub(crate) fn draw(ui: &mut VeltUi, area: Rect) {
         UiAction::ExportCsv(ActiveTab::Startup),
     );
 
-    // Boot estimate summary (same deterministic model as the Paper theme).
-    let (ready, all_ready, enabled, max_cost) = {
-        let mut cursor = crate::tabs::startup::SHELL_SECS;
-        let mut ready = crate::tabs::startup::SHELL_SECS;
-        let mut all_cursor = crate::tabs::startup::SHELL_SECS;
-        let mut all_ready = crate::tabs::startup::SHELL_SECS;
-        let mut enabled = 0usize;
-        let mut max_cost = 0.5_f32;
-        for item in &ui.startups {
-            let cost = crate::tabs::startup::startup_cost_secs(item);
-            max_cost = max_cost.max(cost);
-            if item.enabled {
-                enabled += 1;
-                let to = cursor + cost;
-                if to > ready {
-                    ready = to;
-                }
-                cursor += cost * crate::tabs::startup::OVERLAP_RATIO;
-            }
-            let all_to = all_cursor + cost;
-            if all_to > all_ready {
-                all_ready = all_to;
-            }
-            all_cursor += cost * crate::tabs::startup::OVERLAP_RATIO;
-        }
-        (ready, all_ready, enabled, max_cost)
-    };
-    let saved = (all_ready - ready).max(0.0);
-
-    // Info bar: enabled / total + boot estimate.
+    let enabled = ui.startups.iter().filter(|item| item.enabled).count();
     let count = ui.startups.len();
     let mut f = kit::StackFmt::<256>::new();
     use std::fmt::Write as _;
     if kit::is_en() {
         let _ = write!(
             f,
-            "{enabled}/{count} enabled · Ready after sign-in (est.): {ready:.1} s"
+            "{enabled}/{count} enabled · Run keys + user Startup folder"
         );
     } else {
         let _ = write!(
             f,
-            "已启用 {enabled}/{count} 项 · 预计登录后 {ready:.1} 秒就绪"
+            "已启用 {enabled}/{count} 项 · 用户及本机 Run 项和用户启动文件夹"
         );
     }
     let info_r = Rect::new(area.x + 24.0, content_y, (area.w - 48.0).max(80.0), 40.0);
-    if saved > 0.05 {
-        let mut savings = kit::StackFmt::<64>::new();
-        if kit::is_en() {
-            let _ = write!(savings, " · Est. savings: {saved:.1} s");
-        } else {
-            let _ = write!(savings, " · 预计节省 {saved:.1} 秒");
-        }
-        let text_w = ui.painter.measure_text_width(f.as_str(), BASE)
-            + ui.painter.measure_text_width(savings.as_str(), BASE);
-        if text_w <= info_r.w - 48.0 {
-            let _ = f.write_str(savings.as_str());
-        }
-    }
     if count > 0 {
         kit::info_bar(ui, info_r, f.as_str(), kit::InfoTone::Info);
     }
@@ -172,7 +130,7 @@ pub(crate) fn draw(ui: &mut VeltUi, area: Rect) {
         );
     }
     ui.painter.draw_text(
-        tr("启动影响（估算）", "Est. impact"),
+        tr("启动影响", "Startup impact"),
         Rect::new(impact_x, head_r.y, impact_w - 8.0, header_h),
         SMALL,
         TextAlign::Left,
@@ -244,37 +202,18 @@ pub(crate) fn draw(ui: &mut VeltUi, area: Rect) {
             TextAlign::Left,
             &t.text_1,
         );
-        // Seconds and relative length use the same estimate as the boot timeline.
-        {
-            let cost = crate::tabs::startup::startup_cost_secs(item);
-            let mut value = kit::StackFmt::<24>::new();
-            if kit::is_en() {
-                let _ = write!(value, "{cost:.1} s");
-            } else {
-                let _ = write!(value, "{cost:.1} 秒");
-            }
-            ui.painter.draw_text(
-                value.as_str(),
-                Rect::new(impact_x, rr.y + 7.0, impact_w - 8.0, 18.0),
-                SMALL,
-                TextAlign::Left,
-                &t.text_2,
-            );
-            let bar_w = impact_w - 24.0;
-            let track = Rect::new(impact_x, rr.y + 30.0, bar_w, 3.0);
-            ui.painter.fill_rounded_rect(track, 1.5, &t.subtle);
-            let frac = (cost / max_cost).clamp(0.05, 1.0);
-            let fill_c = if enabled { t.accent } else { t.text_3 };
-            ui.painter.fill_rounded_rect(
-                Rect::new(track.x, track.y, (bar_w * frac).max(2.0), 3.0),
-                1.5,
-                &kit::alpha(fill_c, if enabled { 0.9 } else { 0.45 }),
-            );
-        }
+        ui.painter.draw_text(
+            tr("未测量", "Not measured"),
+            Rect::new(impact_x, rr.y, impact_w - 8.0, rr.h),
+            SMALL,
+            TextAlign::Left,
+            &t.text_2,
+        );
         if wide {
             let src = match source {
                 StartupSource::StartupFolder => tr("启动文件夹", "Startup folder"),
-                _ => tr("注册表", "Registry"),
+                StartupSource::RegistryCurrentUser => "HKCU Run",
+                StartupSource::RegistryLocalMachine => "HKLM Run",
             };
             ui.painter.draw_text(
                 src,

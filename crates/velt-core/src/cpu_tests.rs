@@ -662,6 +662,7 @@ fn live_frequency_reads_pdh_frequency_fallback_and_hysteresis() {
     assert_eq!(
         cpu.sample(3000, Some(12.0)),
         CpuSample {
+            held: false,
             percent: Some(100.0),
             time_percent: Some(100.0),
             live_mhz: 4500,
@@ -674,6 +675,7 @@ fn live_frequency_reads_pdh_frequency_fallback_and_hysteresis() {
     assert_eq!(
         cpu.sample(3000, None),
         CpuSample {
+            held: true,
             percent: Some(100.0),
             time_percent: Some(100.0),
             live_mhz: 3000,
@@ -684,6 +686,7 @@ fn live_frequency_reads_pdh_frequency_fallback_and_hysteresis() {
     assert_eq!(
         cpu.sample(3000, None),
         CpuSample {
+            held: false,
             percent: Some(100.0),
             time_percent: Some(100.0),
             live_mhz: 4500,
@@ -699,6 +702,7 @@ fn live_frequency_reads_pdh_frequency_fallback_and_hysteresis() {
     assert_eq!(
         cpu.sample(3000, Some(0.0)),
         CpuSample {
+            held: true,
             percent: Some(100.0),
             time_percent: Some(100.0),
             live_mhz: 3000,
@@ -710,6 +714,7 @@ fn live_frequency_reads_pdh_frequency_fallback_and_hysteresis() {
     assert_eq!(
         cpu.sample(3000, Some(15.0)),
         CpuSample {
+            held: true,
             percent: Some(100.0),
             time_percent: Some(100.0),
             live_mhz: 3000,
@@ -721,6 +726,7 @@ fn live_frequency_reads_pdh_frequency_fallback_and_hysteresis() {
     assert_eq!(
         cpu.sample(3000, Some(15.0)),
         CpuSample {
+            held: false,
             percent: Some(15.0),
             time_percent: Some(15.0),
             live_mhz: 3000,
@@ -733,6 +739,7 @@ fn live_frequency_reads_pdh_frequency_fallback_and_hysteresis() {
     assert_eq!(
         cpu.sample(3000, Some(18.0)),
         CpuSample {
+            held: false,
             percent: Some(18.0),
             time_percent: Some(18.0),
             live_mhz: 3000,
@@ -744,6 +751,7 @@ fn live_frequency_reads_pdh_frequency_fallback_and_hysteresis() {
     assert_eq!(
         cpu.sample(3000, Some(18.0)),
         CpuSample {
+            held: false,
             percent: Some(100.0),
             time_percent: Some(100.0),
             live_mhz: 4500,
@@ -797,6 +805,7 @@ fn utility_counter_uses_nocap100_and_preserves_time_basis() {
     assert_eq!(
         cpu.sample(3000, Some(40.0)),
         CpuSample {
+            held: false,
             percent: Some(100.0),
             time_percent: Some(42.0),
             live_mhz: 3600,
@@ -812,6 +821,7 @@ fn pdh_state_hysteresis_and_validation() {
     assert_eq!(
         state.resolve(None, None, None, 2400, false),
         CpuSample {
+            held: false,
             percent: None,
             time_percent: None,
             live_mhz: 2400,
@@ -828,6 +838,7 @@ fn pdh_state_hysteresis_and_validation() {
             true,
         ),
         CpuSample {
+            held: false,
             percent: Some(42.5),
             time_percent: Some(28.0),
             live_mhz: 3200,
@@ -838,6 +849,7 @@ fn pdh_state_hysteresis_and_validation() {
     assert_eq!(
         state.resolve(None, Some(29.5), Some(30.0), 3200, false),
         CpuSample {
+            held: true,
             percent: Some(42.5),
             time_percent: Some(29.5),
             live_mhz: 3200,
@@ -848,6 +860,7 @@ fn pdh_state_hysteresis_and_validation() {
     assert_eq!(
         state.resolve(None, None, Some(31.0), 3200, false),
         CpuSample {
+            held: true,
             percent: Some(42.5),
             time_percent: Some(28.0),
             live_mhz: 3200,
@@ -858,6 +871,7 @@ fn pdh_state_hysteresis_and_validation() {
     assert_eq!(
         state.resolve(None, None, Some(32.0), 3200, false),
         CpuSample {
+            held: false,
             percent: Some(32.0),
             time_percent: Some(32.0),
             live_mhz: 3200,
@@ -874,6 +888,7 @@ fn pdh_state_hysteresis_and_validation() {
             true,
         ),
         CpuSample {
+            held: false,
             percent: Some(55.0),
             time_percent: Some(35.0),
             live_mhz: 3500,

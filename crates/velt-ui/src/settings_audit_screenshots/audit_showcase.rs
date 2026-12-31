@@ -143,6 +143,7 @@ fn apply_common_ui(ui: &mut VeltUi) {
     ui.memory_overview = crate::MemoryOverview {
         phys_total_bytes: 32u64 << 30,
         phys_used_bytes: 15u64 << 30,
+        phys_avail_bytes: 17u64 << 30,
         commit_total_bytes: 19u64 << 30,
         commit_limit_bytes: 40u64 << 30,
         system_cache_bytes: 6u64 << 30,

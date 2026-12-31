@@ -91,8 +91,10 @@ fn memory_composition_does_not_draw_overlapping_system_cache() {
     assert_eq!(layout.avail_bytes, 6 * gib);
     assert!((layout.active_used_ratio - 0.5).abs() < 1e-5);
     assert!((layout.compressed_ratio - 0.125).abs() < 1e-5);
-    assert!((layout.cache_ratio - 0.25).abs() < 1e-5);
-    assert!(layout.active_used_ratio + layout.compressed_ratio + layout.cache_ratio <= 1.0 + 1e-5);
+    assert!((layout.available_ratio - 0.375).abs() < 1e-5);
+    assert!(
+        layout.active_used_ratio + layout.compressed_ratio + layout.available_ratio <= 1.0 + 1e-5
+    );
     assert_eq!(
         layout.active_used_bytes + layout.compressed_bytes + layout.avail_bytes,
         16 * gib
@@ -102,13 +104,13 @@ fn memory_composition_does_not_draw_overlapping_system_cache() {
     assert_eq!(clamped.active_used_bytes, 0);
     assert_eq!(clamped.compressed_bytes, 3 * gib);
     assert_eq!(clamped.avail_bytes, 5 * gib);
-    assert_eq!(clamped.cache_bytes, 8 * gib);
-    assert!((clamped.cache_ratio - 0.625).abs() < 1e-5);
+    assert_eq!(clamped.cache_bytes, 10 * gib);
+    assert!((clamped.available_ratio - 0.625).abs() < 1e-5);
 
     let zero = compute_memory_composition(0, 100, 50, 20);
     assert_eq!(zero.active_used_ratio, 0.0);
     assert_eq!(zero.compressed_ratio, 0.0);
-    assert_eq!(zero.cache_ratio, 0.0);
+    assert_eq!(zero.available_ratio, 0.0);
 }
 
 #[test]

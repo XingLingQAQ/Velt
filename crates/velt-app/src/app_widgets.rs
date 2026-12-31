@@ -48,8 +48,17 @@ impl VeltApp {
         let spawned = std::thread::Builder::new()
             .name("velt-update-check".to_owned())
             .spawn(move || {
-                let res =
-                    check_latest_release(env!("CARGO_PKG_VERSION")).map_err(|e| e.to_string());
+                use velt_core::ReleaseEdition;
+                let edition = if cfg!(feature = "plus") {
+                    ReleaseEdition::Plus
+                } else {
+                    match velt_ui::theme::ThemeId::compiled_default().id() {
+                        "fluent" => ReleaseEdition::Fluent,
+                        "neutral" => ReleaseEdition::Neutral,
+                        _ => ReleaseEdition::Paper,
+                    }
+                };
+                let res = check_latest_release_for(env!("CARGO_PKG_VERSION"), edition);
                 let completed_at = now_unix_secs();
                 let _ = tx.send(UpdateWorkerMsg::Checked {
                     reason,

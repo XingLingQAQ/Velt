@@ -273,6 +273,15 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
         let row_h = 44.0;
         let mut indices = std::mem::take(&mut ui.fluent.port_indices);
         ui.collect_filtered_port_indices(state, &mut indices);
+        // Index by snapshot position, not by display row: grouping and filtering can reorder rows.
+        if ui.fluent.port_rev != Some(state.view_rev) {
+            let n = state.latest.as_ref().map_or(0, |s| s.ports.len());
+            ui.fluent.port_keys.clear();
+            ui.fluent.port_keys.resize(n, None);
+            ui.fluent.group_names.clear();
+            ui.fluent.group_names.resize(n, None);
+            ui.fluent.port_rev = Some(state.view_rev);
+        }
         let query = ui.hunter_port_input.trim();
         let port_status = state
             .latest
@@ -328,12 +337,13 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
                     {
                         j += 1;
                     }
-                    let key = velt_core::to_lowercase_unicode(name);
-                    let expanded = force_expand || ui.expanded_port_groups.contains(&key);
+                    let key: &str = ui.fluent.group_names[indices[i]]
+                        .get_or_insert_with(|| Arc::from(velt_core::to_lowercase_unicode(name)));
+                    let expanded = force_expand || ui.expanded_port_groups.contains(key);
                     let anim = ui
                         .port_expand_anim
                         .as_ref()
-                        .filter(|a| !force_expand && a.matches(&key, expanded));
+                        .filter(|a| !force_expand && a.matches(key, expanded));
                     if let Some(a) = anim {
                         animated_group = Some(a.layout(rows.len(), j - i, row_h, now));
                     }
@@ -382,7 +392,8 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
                 .ceil()
         };
         let pid_w = if wide { 76.0 } else { 0.0 };
-        let act_w = if wide { 96.0 } else { 0.0 };
+        let show_action = viewport.w >= 400.0;
+        let act_w = if show_action { 96.0 } else { 0.0 };
         let mut cx = viewport.x + 16.0;
         let port_x = cx;
         cx += port_w;
@@ -495,8 +506,9 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
                         TextAlign::Left,
                         &t.text_1,
                     );
-                    let key = velt_core::to_lowercase_unicode(&p.process_name);
-                    ui.push_hit(rr, UiAction::TogglePortGroup(Arc::from(key.as_str())));
+                    if let Some(key) = ui.fluent.group_names[port_idx].clone() {
+                        ui.push_hit(rr, UiAction::TogglePortGroup(key));
+                    }
                 }
                 continue;
             }
@@ -558,23 +570,9 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
                 let create_time = proc
                     .filter(|sample| sample.pid == p.pid && sample.create_time > 0)
                     .map(|sample| sample.create_time);
-                let local_addr = if let Some(cached) = ui
-                    .port_addr_cache
-                    .iter()
-                    .find(|addr| addr.as_ref() == p.local_addr.as_str())
-                {
-                    Arc::clone(cached)
-                } else {
-                    let addr: Arc<str> = Arc::from(p.local_addr.as_str());
-                    ui.port_addr_cache.push(Arc::clone(&addr));
-                    addr
-                };
-                let key = PortKey {
-                    protocol: p.protocol,
-                    local_addr,
-                    local_port: p.local_port,
-                    pid: p.pid,
-                };
+                let key = ui.fluent.port_keys[port_idx]
+                    .get_or_insert_with(|| Arc::new(PortKey::from_port(p)))
+                    .clone();
                 if let Some(q) = proc {
                     ui.draw_process_icon(&q.exe_path, Rect::new(app_x, rr.y + 13.0, 18.0, 18.0));
                 }
@@ -608,6 +606,8 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
                         TextAlign::Right,
                         &t.text_2,
                     );
+                }
+                if show_action {
                     let hs = &velt_core::i18n::strings().ui_hunter;
                     let end = create_time.filter(|_| p.pid > 4);
                     let label = if end.is_some() {
@@ -626,7 +626,7 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
                         true,
                         end.is_some(),
                         end.map_or(UiAction::None, |created| {
-                            UiAction::KillPortPid(Arc::new(key.clone()), created)
+                            UiAction::KillPortPid(key.clone(), created)
                         }),
                     );
                 }
@@ -637,7 +637,7 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
                     title: title_start..ui.context_titles.len(),
                     target: ContextTarget::HunterPort {
                         create_time,
-                        key,
+                        key: (*key).clone(),
                         is_tcp: p.protocol == PortProtocol::Tcp,
                     },
                 });

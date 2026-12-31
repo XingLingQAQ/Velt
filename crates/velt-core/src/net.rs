@@ -17,7 +17,7 @@ use windows::Win32::Networking::WinSock::{
     AF_INET, AF_INET6, SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_INET,
 };
 
-use crate::{CoreError, decode_utf16_nul, win32_error};
+use crate::{CoreError, RateStatus, decode_utf16_nul, win32_error};
 
 const HARDWARE_INTERFACE: u8 = 1;
 const FILTER_INTERFACE: u8 = 2;
@@ -207,12 +207,21 @@ pub(super) struct ProcessNetTracker {
     curr_conns: HashMap<TcpConnKey, u64>,
     rates_by_pid: HashMap<u32, u64>,
     primed: bool,
+    coverage: TcpCoverage,
+}
+
+#[derive(Default)]
+struct TcpCoverage {
+    families: u8,
+    exceptions: HashMap<u32, RateStatus>,
     access_denied: bool,
 }
 
 pub(super) struct ProcessNetSample<'a> {
     pub(super) rates: &'a HashMap<u32, u64>,
     pub(super) pending: bool,
+    pub(super) status: RateStatus,
+    pub(super) exceptions: &'a HashMap<u32, RateStatus>,
     pub(super) access_denied: bool,
 }
 
@@ -220,17 +229,35 @@ fn note_estats_status(access_denied: &mut bool, status: u32) {
     *access_denied |= status == ERROR_ACCESS_DENIED.0;
 }
 
+impl TcpCoverage {
+    fn clear(&mut self) {
+        self.families = 0;
+        self.exceptions.clear();
+        self.access_denied = false;
+    }
+    fn failed(&mut self, pid: u32, status: u32) {
+        note_estats_status(&mut self.access_denied, status);
+        if status == 0 {
+            self.exceptions.entry(pid).or_insert(RateStatus::Pending);
+        } else {
+            self.exceptions.insert(pid, RateStatus::Unavailable);
+        }
+    }
+}
+
 impl ProcessNetTracker {
     pub(super) fn reset(&mut self) {
         self.prev_conns.clear();
         self.curr_conns.clear();
         self.rates_by_pid.clear();
+        self.coverage.clear();
         self.primed = false;
     }
 
     pub(super) fn sample(&mut self, elapsed_secs: f64) -> ProcessNetSample<'_> {
         self.curr_conns.clear();
         self.rates_by_pid.clear();
+        self.coverage.clear();
         let valid_elapsed = elapsed_secs.is_finite() && elapsed_secs >= crate::MIN_RATE_DT_SECS;
         let can_accumulate = self.primed && valid_elapsed;
         let rw_enable = TCP_ESTATS_DATA_RW_v0 {
@@ -238,29 +265,30 @@ impl ProcessNetTracker {
         };
 
         for family in [AF_INET.0 as u32, AF_INET6.0 as u32] {
-            if let Ok(len) = query_tcp_connections(&mut self.buf, family) {
-                let data = &self.buf[..len];
-                if family == AF_INET.0 as u32 {
-                    Self::collect_v4(
-                        data,
-                        &rw_enable,
-                        &self.prev_conns,
-                        &mut self.curr_conns,
-                        &mut self.rates_by_pid,
-                        can_accumulate,
-                        &mut self.access_denied,
-                    );
-                } else {
-                    Self::collect_v6(
-                        data,
-                        &rw_enable,
-                        &self.prev_conns,
-                        &mut self.curr_conns,
-                        &mut self.rates_by_pid,
-                        can_accumulate,
-                        &mut self.access_denied,
-                    );
+            let data = match query_tcp_connections(&mut self.buf, family) {
+                Ok(len) => self.buf.get(..len),
+                Err(CoreError::Win32(code)) => {
+                    note_estats_status(&mut self.coverage.access_denied, code);
+                    None
                 }
+                Err(_) => None,
+            };
+            let Some(data) = data else { continue };
+            let collect = if family == AF_INET.0 as u32 {
+                Self::collect_v4
+            } else {
+                Self::collect_v6
+            };
+            if collect(
+                data,
+                &rw_enable,
+                &self.prev_conns,
+                &mut self.curr_conns,
+                &mut self.rates_by_pid,
+                can_accumulate,
+                &mut self.coverage,
+            ) {
+                self.coverage.families += 1;
             }
         }
 
@@ -276,11 +304,24 @@ impl ProcessNetTracker {
             self.rates_by_pid.clear();
         }
         std::mem::swap(&mut self.prev_conns, &mut self.curr_conns);
-        self.primed = true;
+        self.primed = self.coverage.families != 0;
+        let status = match self.coverage.families {
+            0 => RateStatus::Unavailable,
+            _ if !can_accumulate => RateStatus::Pending,
+            1 => RateStatus::Partial,
+            _ => RateStatus::Ready,
+        };
+        for (pid, quality) in &mut self.coverage.exceptions {
+            if self.rates_by_pid.contains_key(pid) {
+                *quality = RateStatus::Partial;
+            }
+        }
         ProcessNetSample {
             rates: &self.rates_by_pid,
-            pending: !can_accumulate,
-            access_denied: self.access_denied,
+            pending: status == RateStatus::Pending,
+            status,
+            exceptions: &self.coverage.exceptions,
+            access_denied: self.coverage.access_denied,
         }
     }
 
@@ -292,8 +333,10 @@ impl ProcessNetTracker {
     ) -> ProcessNetSample<'_> {
         self.curr_conns.clear();
         self.rates_by_pid.clear();
+        self.coverage.clear();
         let valid_elapsed = elapsed_secs.is_finite() && elapsed_secs >= crate::MIN_RATE_DT_SECS;
         let can_accumulate = self.primed && valid_elapsed;
+        self.coverage.families = 2;
         for &(pid, local_port, total) in entries {
             let key = TcpConnKey {
                 pid,
@@ -321,10 +364,10 @@ impl ProcessNetTracker {
         curr_conns: &mut HashMap<TcpConnKey, u64>,
         bytes_by_pid: &mut HashMap<u32, u64>,
         accumulate: bool,
-        access_denied: &mut bool,
-    ) {
+        coverage: &mut TcpCoverage,
+    ) -> bool {
         if data.len() < size_of::<u32>() {
-            return;
+            return false;
         }
         let count = u32::from_ne_bytes([data[0], data[1], data[2], data[3]]) as usize;
         let header = std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table);
@@ -333,10 +376,10 @@ impl ProcessNetTracker {
             .checked_mul(row_size)
             .and_then(|n| header.checked_add(n))
         else {
-            return;
+            return false;
         };
         if data.len() < needed {
-            return;
+            return false;
         }
         for i in 0..count {
             // SAFETY: bounds checked above; read_unaligned handles any alignment.
@@ -377,8 +420,8 @@ impl ProcessNetTracker {
                     0,
                 )
             };
-            note_estats_status(access_denied, status);
             if status != 0 {
+                coverage.failed(row.dwOwningPid, status);
                 continue;
             }
             if !rw.EnableCollection {
@@ -395,7 +438,7 @@ impl ProcessNetTracker {
                         0,
                     )
                 };
-                note_estats_status(access_denied, status);
+                coverage.failed(row.dwOwningPid, status);
                 continue;
             }
 
@@ -412,14 +455,19 @@ impl ProcessNetTracker {
                 is_v6: false,
             };
             let total = rod.DataBytesIn.saturating_add(rod.DataBytesOut);
-            if accumulate && let Some(&prev) = prev_conns.get(&key) {
-                let delta = total.saturating_sub(prev);
-                if delta > 0 {
-                    *bytes_by_pid.entry(row.dwOwningPid).or_insert(0) += delta;
-                }
+            if accumulate
+                && let Some(delta) = prev_conns
+                    .get(&key)
+                    .and_then(|prev| total.checked_sub(*prev))
+            {
+                let bytes = bytes_by_pid.entry(key.pid).or_default();
+                *bytes = bytes.saturating_add(delta);
+            } else {
+                coverage.failed(key.pid, 0);
             }
             curr_conns.insert(key, total);
         }
+        true
     }
 
     fn collect_v6(
@@ -429,10 +477,10 @@ impl ProcessNetTracker {
         curr_conns: &mut HashMap<TcpConnKey, u64>,
         bytes_by_pid: &mut HashMap<u32, u64>,
         accumulate: bool,
-        access_denied: &mut bool,
-    ) {
+        coverage: &mut TcpCoverage,
+    ) -> bool {
         if data.len() < size_of::<u32>() {
-            return;
+            return false;
         }
         let count = u32::from_ne_bytes([data[0], data[1], data[2], data[3]]) as usize;
         let header = std::mem::offset_of!(MIB_TCP6TABLE_OWNER_PID, table);
@@ -441,10 +489,10 @@ impl ProcessNetTracker {
             .checked_mul(row_size)
             .and_then(|n| header.checked_add(n))
         else {
-            return;
+            return false;
         };
         if data.len() < needed {
-            return;
+            return false;
         }
         for i in 0..count {
             // SAFETY: bounds checked above; read_unaligned handles any alignment.
@@ -491,8 +539,8 @@ impl ProcessNetTracker {
                     0,
                 )
             };
-            note_estats_status(access_denied, status);
             if status != 0 {
+                coverage.failed(row.dwOwningPid, status);
                 continue;
             }
             if !rw.EnableCollection {
@@ -509,7 +557,7 @@ impl ProcessNetTracker {
                         0,
                     )
                 };
-                note_estats_status(access_denied, status);
+                coverage.failed(row.dwOwningPid, status);
                 continue;
             }
 
@@ -522,14 +570,19 @@ impl ProcessNetTracker {
                 is_v6: true,
             };
             let total = rod.DataBytesIn.saturating_add(rod.DataBytesOut);
-            if accumulate && let Some(&prev) = prev_conns.get(&key) {
-                let delta = total.saturating_sub(prev);
-                if delta > 0 {
-                    *bytes_by_pid.entry(row.dwOwningPid).or_insert(0) += delta;
-                }
+            if accumulate
+                && let Some(delta) = prev_conns
+                    .get(&key)
+                    .and_then(|prev| total.checked_sub(*prev))
+            {
+                let bytes = bytes_by_pid.entry(key.pid).or_default();
+                *bytes = bytes.saturating_add(delta);
+            } else {
+                coverage.failed(key.pid, 0);
             }
             curr_conns.insert(key, total);
         }
+        true
     }
 }
 

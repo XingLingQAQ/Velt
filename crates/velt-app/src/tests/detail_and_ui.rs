@@ -539,17 +539,28 @@ fn performance_compact_double_click_button_escape_and_navigation()
         ui.cpu_grid_mode = true;
         app.ui = Some(ui);
         app.ui.as_mut().unwrap().paint(hwnd, &app.state);
+        let chart_point = |ui: &VeltUi| {
+            (64..780)
+                .step_by(8)
+                .flat_map(|y| (0..1240).step_by(8).map(move |x| (x as f32, y as f32)))
+                .find(|&(x, y)| {
+                    ui.double_click_at(x, y) == Some(DoubleClickAction::TogglePerfCompact)
+                })
+                .expect("visible chart double-click target")
+        };
+        let (x, y) = chart_point(app.ui.as_ref().unwrap());
         assert_eq!(
-            app.ui.as_ref().unwrap().double_click_at(600.0, 250.0),
+            app.ui.as_ref().unwrap().double_click_at(x, y),
             Some(DoubleClickAction::TogglePerfCompact)
         );
-        app.on_mouse_down(hwnd, 600.0, 250.0);
-        app.on_mouse_up(hwnd, 600.0, 250.0);
+        app.on_mouse_down(hwnd, x, y);
+        app.on_mouse_up(hwnd, x, y);
         assert!(!app.ui.as_ref().unwrap().perf_compact());
-        app.on_mouse_double_click(hwnd, 600.0, 250.0);
+        app.on_mouse_double_click(hwnd, x, y);
         assert!(app.ui.as_ref().unwrap().perf_compact());
         app.ui.as_mut().unwrap().paint(hwnd, &app.state);
-        app.on_mouse_double_click(hwnd, 600.0, 250.0);
+        let (x, y) = chart_point(app.ui.as_ref().unwrap());
+        app.on_mouse_double_click(hwnd, x, y);
         assert!(!app.ui.as_ref().unwrap().perf_compact());
         actions::dispatch(&mut app, hwnd, &UiAction::TogglePerfCompact);
         app.on_key_down(hwnd, 0x1B, false);
@@ -558,15 +569,24 @@ fn performance_compact_double_click_button_escape_and_navigation()
         actions::dispatch(&mut app, hwnd, &UiAction::TogglePerfCompact);
         app.on_key_down(hwnd, b'F' as u16, true);
         assert!(!app.ui.as_ref().unwrap().perf_compact());
-        assert!(
-            app.ui
-                .as_ref()
-                .unwrap()
-                .is_input_focused(FocusedInput::Search)
-        );
+        if app.ui.as_ref().unwrap().is_neutral() {
+            assert!(app.ui.as_ref().unwrap().palette_open);
+            app.on_key_down(hwnd, 0x1b, false);
+        } else {
+            assert!(
+                app.ui
+                    .as_ref()
+                    .unwrap()
+                    .is_input_focused(FocusedInput::Search)
+            );
+        }
         actions::dispatch(&mut app, hwnd, &UiAction::TogglePerfCompact);
-        app.ui.as_mut().unwrap().paint(hwnd, &app.state);
-        app.on_mouse_down(hwnd, 1000.0, 20.0);
+        let ui = app.ui.as_mut().unwrap();
+        ui.paint(hwnd, &app.state);
+        let (x, y, _) = find_action(ui, 1240, 780, |a| *a == UiAction::TogglePerfCompact)
+            .expect("leave compact view");
+        app.on_mouse_down(hwnd, x, y);
+        app.on_mouse_up(hwnd, x, y);
         assert!(!app.ui.as_ref().unwrap().perf_compact());
         actions::dispatch(&mut app, hwnd, &UiAction::TogglePerfCompact);
         actions::dispatch(
@@ -892,7 +912,11 @@ fn memory_clean_in_flight_guard_and_queue_prevent_concurrent_overwrite() {
     assert!(!gentle.standby_list);
 }
 
-#[cfg(feature = "theme-fluent")]
+#[cfg(all(
+    feature = "theme-switcher",
+    feature = "theme-paper",
+    feature = "theme-fluent"
+))]
 #[test]
 fn theme_switch_action_persists_starts_curtain_and_keeps_old_skin_visible()
 -> windows::core::Result<()> {
@@ -1008,7 +1032,9 @@ fn history_subscription_publishes_only_when_history_view_is_visible() -> windows
             timestamp_secs: 1_700_000_000,
             cpu_percent: 12.0,
             memory_percent: 34.0,
-            disk_kbps: 0,
+            disk_kbps: Some(0),
+            cpu_source: Default::default(),
+            net_adapter_luid: None,
             net_kbps: Some(0),
             top_processes: Default::default(),
         }]));
@@ -1211,6 +1237,7 @@ fn user_filter_and_command_palette_keep_separate_inputs() -> windows::core::Resu
     Ok(())
 }
 
+#[cfg(feature = "theme-paper")]
 #[test]
 fn paper_user_filter_clear_and_command_clicks_do_not_overlap() -> windows::core::Result<()> {
     let (mut app, window) = input_window()?;
@@ -1340,5 +1367,67 @@ fn fluent_settings_floating_pill_toggle_hides_window() -> windows::core::Result<
     assert!(!app.pill_shared.borrow().settings.floating_pill_enabled);
     assert!(!visible());
     velt_win32::destroy_pill_window(ph);
+    Ok(())
+}
+
+#[test]
+fn rejected_clean_does_not_leave_busy_or_hold_guard() -> windows::core::Result<()> {
+    let mut app = VeltApp::new_with_data_dir(None, None, None, None);
+    app.ui = Some(VeltUi::new(96)?);
+    app.pending_toast.lock().unwrap().in_flight = 12;
+    assert!(!app.run_memory_clean_targets_with_trigger(
+        MemoryCleanMode::Gentle,
+        MemoryCleanTargets::gentle(),
+        CleanTrigger::Threshold
+    ));
+    assert!(CleanInFlightGuard::try_acquire(&app.clean_in_flight).is_some());
+    assert!(app.last_auto_clean.is_none());
+    assert!(app.pending_clean.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[test]
+fn automatic_cleanup_only_credits_successful_completion() {
+    let mut app = VeltApp::new_with_data_dir(None, None, None, None);
+    let now = std::time::Instant::now();
+    app.complete_automatic_clean(CleanTrigger::Scheduled, false, now);
+    assert!(app.last_interval_clean.is_none());
+    assert!(app.automatic_clean_retry.is_some_and(|retry| retry > now));
+    app.complete_automatic_clean(CleanTrigger::Scheduled, true, now);
+    assert_eq!(app.last_interval_clean, Some(now));
+    app.complete_automatic_clean(CleanTrigger::Threshold, false, now);
+    assert!(app.last_auto_clean.is_none());
+    app.complete_automatic_clean(CleanTrigger::Threshold, true, now);
+    assert_eq!(app.last_auto_clean, Some(now));
+    assert!(app.automatic_clean_retry.is_none());
+}
+
+#[test]
+fn sampling_failure_retains_last_good_snapshot_until_recovery() -> windows::core::Result<()> {
+    let (mut app, window) = input_window()?;
+    let last = app.state.latest.clone().unwrap();
+    let revision = app.state.view_rev;
+    for _ in 0..3 {
+        app.shared.publish_result(Err(CoreError::AccessDenied));
+        app.on_snapshot_ready(window.0);
+        assert!(app.ui.as_ref().unwrap().sample_failure.is_some());
+        assert_eq!(app.state.view_rev, revision);
+        assert!(Arc::ptr_eq(app.state.latest.as_ref().unwrap(), &last));
+    }
+    let mut next = (*last).clone();
+    next.timestamp_ms += 5000;
+    app.shared.publish_result(Ok(next));
+    app.on_snapshot_ready(window.0);
+    assert!(app.ui.as_ref().unwrap().sample_failure.is_none());
+    assert!(!app.ui.as_ref().unwrap().has_error_toast());
+    let ui = app.ui.as_mut().unwrap();
+    ui.show_error_details("Service error", "Win32 5");
+    ui.report_sample_failure("interrupted".into(), "timeout");
+    ui.sample_recovered();
+    assert!(ui.has_error_toast());
+    ui.dismiss_error_toast();
+    assert!(!ui.has_error_toast());
+    assert!(app.last_sample_success.is_some());
+    assert_ne!(app.state.view_rev, revision);
     Ok(())
 }

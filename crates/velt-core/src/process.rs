@@ -30,8 +30,8 @@ use windows::Win32::System::Registry::{
     HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, REG_EXPAND_SZ, REG_SZ,
 };
 use windows::Win32::System::SystemInformation::{
-    IMAGE_FILE_MACHINE, IMAGE_FILE_MACHINE_ARM64, IMAGE_FILE_MACHINE_I386,
-    IMAGE_FILE_MACHINE_UNKNOWN,
+    IMAGE_FILE_MACHINE, IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64,
+    IMAGE_FILE_MACHINE_I386, IMAGE_FILE_MACHINE_UNKNOWN,
 };
 use windows::Win32::System::Threading::{
     ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetPriorityClass,
@@ -1455,7 +1455,8 @@ fn query_process_arch(handle: HANDLE) -> String {
     match effective {
         IMAGE_FILE_MACHINE_I386 => "x86".to_owned(),
         IMAGE_FILE_MACHINE_ARM64 => "ARM64".to_owned(),
-        _ => "x64".to_owned(),
+        IMAGE_FILE_MACHINE_AMD64 => "x64".to_owned(),
+        _ => String::new(),
     }
 }
 

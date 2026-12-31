@@ -221,6 +221,7 @@ impl WindowHandler for VeltApp {
         }
         self.refresh_tab_data();
         self.restart_collector(settings_copy.sample_interval_ms);
+        velt_win32::start_health_timer(hwnd);
         if settings_copy.effective_update_policy() != UpdatePolicy::Manual {
             self.spawn_update_check(hwnd.0 as isize, 4, UpdateCheckReason::Startup);
         }
@@ -621,6 +622,15 @@ impl WindowHandler for VeltApp {
             return;
         }
 
+        if let Some(key) = self.ui.as_ref().and_then(VeltUi::context_process_instance)
+            && !self.state.is_process_live(key)
+        {
+            if let Some(ui) = &mut self.ui {
+                ui.close_context_menu();
+            }
+            invalidate(hwnd);
+            return;
+        }
         if action == UiAction::OpenUserSessionMenu {
             self.on_mouse_right_up(hwnd, x, y);
             return;
@@ -1137,6 +1147,17 @@ impl WindowHandler for VeltApp {
             return;
         }
 
+        if vk == 0x5D
+            && self
+                .ui
+                .as_ref()
+                .is_some_and(|ui| ui.active_tab == ActiveTab::Processes && !ui.any_overlay_open())
+            && let Some((pid, created)) = self.state.selected_process
+        {
+            actions::dispatch(self, hwnd, &UiAction::OpenProcessMenu(pid, created));
+            invalidate(hwnd);
+            return;
+        }
         if ctrl && (vk == b'K' as u16) {
             if let Some(ui) = &mut self.ui {
                 ui.close_context_menu();
@@ -1237,6 +1258,7 @@ impl WindowHandler for VeltApp {
             }
             if let Some(ui) = &mut self.ui {
                 if ui.uses_left_nav() {
+                    ui.set_perf_compact(false);
                     let input = match ui.active_tab {
                         ActiveTab::Processes | ActiveTab::Users | ActiveTab::Services => {
                             FocusedInput::Search
@@ -1247,7 +1269,12 @@ impl WindowHandler for VeltApp {
                         ActiveTab::Hunter => FocusedInput::HunterFile,
                         ActiveTab::Settings => FocusedInput::SettingsSearch,
                         _ if ui.is_fluent() && !ui.is_neutral() => FocusedInput::Search,
-                        _ => return,
+                        _ => {
+                            ui.close_context_menu();
+                            actions::dispatch(self, hwnd, &UiAction::OpenPalette);
+                            invalidate(hwnd);
+                            return;
+                        }
                     };
                     ui.close_context_menu();
                     ui.set_focused_input(input);
@@ -1355,7 +1382,14 @@ impl WindowHandler for VeltApp {
         if vk == 0x74 {
             self.refresh_tab_data();
             self.sync_port_collection();
-            if let Some(collector) = &self.collector {
+            if self
+                .collector
+                .as_ref()
+                .is_none_or(CollectorLoop::is_finished)
+            {
+                let interval = self.pill_shared.borrow().settings.sample_interval_ms;
+                self.restart_collector(interval);
+            } else if let Some(collector) = &self.collector {
                 collector.refresh();
             }
             if let Some(ui) = &mut self.ui {
@@ -1729,6 +1763,48 @@ impl WindowHandler for VeltApp {
             invalidate(t);
         }
     }
+    fn on_health_timer(&mut self, hwnd: HWND) {
+        // Page workers can recover independently even if the sampler stopped notifying us.
+        if self.tab_poll_due.is_some() {
+            // SAFETY: only query visibility of the timer's live main window.
+            self.poll_tab_data(std::time::Instant::now(), unsafe {
+                IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool()
+            });
+        }
+        let interval = self
+            .pill_shared
+            .borrow()
+            .settings
+            .sample_interval_ms
+            .max(if self.fullscreen_throttled { 2000 } else { 0 });
+        let since = self
+            .last_sample_success
+            .unwrap_or(self.collector_started)
+            .max(self.collector_started);
+        if since.elapsed().as_millis() >= u128::from(interval.saturating_mul(3).max(6000)) {
+            let stopped = self
+                .collector
+                .as_ref()
+                .is_none_or(CollectorLoop::is_finished);
+            if self
+                .ui
+                .as_ref()
+                .is_some_and(|ui| ui.sample_failure.is_none())
+            {
+                let reason = if stopped {
+                    velt_core::i18n::choose("采集线程已退出", "Collector stopped")
+                } else {
+                    velt_core::i18n::choose("采集超时", "Collector timed out")
+                };
+                self.report_sampling_failure(reason.into());
+                invalidate(hwnd);
+            }
+            if stopped {
+                self.restart_collector(interval);
+            }
+        }
+    }
+
     fn on_caret_timer(&mut self, hwnd: HWND) {
         let keep = self.ui.as_mut().is_some_and(|ui| ui.toggle_caret());
         if !keep {
@@ -1762,22 +1838,35 @@ impl WindowHandler for VeltApp {
         {
             ui.run_input.clear();
         }
-        let clean_reports = self
-            .pending_clean
-            .lock()
-            .map(|mut queue| std::mem::take(&mut *queue))
-            .unwrap_or_default();
-        for (trigger, report) in clean_reports {
-            self.record_memory_clean(trigger, &report);
+        let clean_reports = self.pending_clean.lock().map_or_else(
+            |err| std::mem::take(&mut *err.into_inner()),
+            |mut q| std::mem::take(&mut *q),
+        );
+        for (trigger, report, ok) in clean_reports {
+            self.complete_automatic_clean(trigger, ok, std::time::Instant::now());
+            if ok {
+                self.record_memory_clean(trigger, &report);
+            } else if let Some(ui) = &mut self.ui {
+                ui.cancel_memory_clean_animation();
+                ui.last_mem_clean_summary = Some(report.message.clone());
+                refresh_memory_overview(ui, &self.state);
+            }
             // SAFETY: hwnd is the live main window; these queries do not change visibility.
             let visible = unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() };
             if trigger == CleanTrigger::Hotkey && !visible {
                 velt_win32::show_tray_notification(hwnd, &report.message);
             }
-            if trigger == CleanTrigger::Pill
+            if matches!(trigger, CleanTrigger::Pill | CleanTrigger::Taskbar)
                 && let Some(ui) = &mut self.ui
             {
-                ui.show_toast(report.message);
+                ui.show_toast_with_tone(
+                    if ok {
+                        ToastTone::Info
+                    } else {
+                        ToastTone::Error
+                    },
+                    report.message,
+                );
             }
             self.ensure_animating(hwnd);
             dirty = true;
@@ -2043,13 +2132,20 @@ impl WindowHandler for VeltApp {
                                 std::time::Instant::now() + std::time::Duration::from_secs(2),
                             )
                         });
+                    self.tab_poll_due.get_or_insert_with(|| {
+                        (
+                            page,
+                            std::time::Instant::now() + std::time::Duration::from_secs(10),
+                        )
+                    });
                     ui.set_services(items);
                     dirty = true;
                 }
                 Err(e) => {
-                    ui.show_toast(actions::fmt_err(
-                        velt_core::i18n::strings().errors.read_page_failed,
-                        &e,
+                    ui.report_page_failure(&e);
+                    self.tab_poll_due = Some((
+                        page,
+                        std::time::Instant::now() + std::time::Duration::from_secs(5),
                     ));
                     dirty = true;
                 }
@@ -2118,7 +2214,18 @@ impl WindowHandler for VeltApp {
             dirty = true;
         }
 
-        if let Some(snap) = self.shared.take() {
+        let event = self.shared.take_event();
+        if let Some(velt_state::CollectorEvent::Failed(reason)) = &event {
+            self.report_sampling_failure(reason.clone());
+            dirty = true;
+        }
+        if let Some(velt_state::CollectorEvent::Snapshot(snap)) = event {
+            if !snap.summary.telemetry_pending {
+                self.last_sample_success = Some(std::time::Instant::now());
+                if let Some(ui) = &mut self.ui {
+                    ui.sample_recovered();
+                }
+            }
             let cpu = snap.summary.cpu_rate();
             let mem_pct = if snap.summary.memory_total_bytes == 0 {
                 0.0
@@ -2150,7 +2257,7 @@ impl WindowHandler for VeltApp {
             }
             self.retry_window_pick(hwnd);
             dirty = true;
-            if !self.state.paused && !self.state.ctrl_frozen {
+            {
                 let previous = self.state.process_watch.omitted_instances;
                 self.state.record_process_watch(now_unix_secs());
                 let omitted = self.state.process_watch.omitted_instances;
@@ -2183,8 +2290,8 @@ impl WindowHandler for VeltApp {
             {
                 self.save_process_watch();
             }
-            let mut spark_full = [0.0f32; 60];
-            let vals = self.state.cpu_history.copy_values(&mut spark_full);
+            let mut spark_full = [0.0f32; 16];
+            let vals = self.state.live_cpu_history.copy_values(&mut spark_full);
             let mut cpu_spark = [0.0f32; 16];
             let start = vals.len().saturating_sub(16);
             let slice = &vals[start..];
@@ -2211,31 +2318,34 @@ impl WindowHandler for VeltApp {
                     st.settings.mem_clean_targets,
                 )
             };
-            if let Some(thresh) = auto_thresh
-                && mem_pct >= f32::from(thresh)
-                && self
-                    .last_auto_clean
-                    .is_none_or(|t| t.elapsed().as_secs() >= 300)
-                && self.run_memory_clean_targets_with_trigger(
-                    MemoryCleanMode::Gentle,
-                    MemoryCleanTargets::gentle(),
-                    CleanTrigger::Threshold,
-                )
+            let now = std::time::Instant::now();
+            if !snap.summary.telemetry_pending
+                && self.automatic_clean_retry.is_none_or(|t| now >= t)
+                && !self.clean_in_flight.load(Ordering::Acquire)
             {
-                self.last_auto_clean = Some(std::time::Instant::now());
-            }
-            if let Some(mins) = auto_interval {
-                let due = self
-                    .last_interval_clean
-                    .is_none_or(|t| t.elapsed().as_secs() >= u64::from(mins) * 60);
-                if due
-                    && self.run_memory_clean_targets_with_trigger(
+                let threshold_due = auto_thresh.is_some_and(|thresh| mem_pct >= f32::from(thresh))
+                    && self
+                        .last_auto_clean
+                        .is_none_or(|t| t.elapsed().as_secs() >= 300);
+                let scheduled_due = auto_interval.is_some_and(|mins| {
+                    self.last_interval_clean
+                        .is_none_or(|t| t.elapsed().as_secs() >= u64::from(mins) * 60)
+                }) && !mem_targets.is_empty();
+                let request = if threshold_due {
+                    Some((MemoryCleanTargets::gentle(), CleanTrigger::Threshold))
+                } else if scheduled_due {
+                    Some((mem_targets, CleanTrigger::Scheduled))
+                } else {
+                    None
+                };
+                if let Some((targets, trigger)) = request {
+                    // Also cover a full queue, a failed spawn or a completion waiting in the mailbox.
+                    self.automatic_clean_retry = Some(now + std::time::Duration::from_secs(60));
+                    self.run_memory_clean_targets_with_trigger(
                         MemoryCleanMode::Gentle,
-                        mem_targets,
-                        CleanTrigger::Scheduled,
-                    )
-                {
-                    self.last_interval_clean = Some(std::time::Instant::now());
+                        targets,
+                        trigger,
+                    );
                 }
             }
             if let Some(ui) = &mut self.ui

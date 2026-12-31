@@ -38,14 +38,13 @@ fn format_cell_unit<'a>(
             let _ = write!(buf, "{:.1}%", row.cpu_percent);
             buf.as_str()
         }
-        SortColumn::Gpu => {
-            buf.clear();
-            let _ = write!(buf, "{:.1}%", row.gpu_percent);
-            buf.as_str()
-        }
+        SortColumn::Gpu => row.gpu_status.format_percent(buf, row.gpu_percent),
         SortColumn::Memory => format_mem_unit_into(buf, row.memory_bytes, ui.byte_unit),
+        SortColumn::Disk if row.io_pending => {
+            velt_core::i18n::strings().ui_performance.pending_sample
+        }
         SortColumn::Disk => format_rate_unit_into(buf, row.disk_bytes_per_sec, ui.byte_unit),
-        SortColumn::Net => format_rate_unit_into(buf, row.net_bps, ui.byte_unit),
+        SortColumn::Net => row.net_status.format_rate(buf, row.net_bps, ui.byte_unit),
         SortColumn::Threads => {
             buf.clear();
             let _ = write!(buf, "{} / {}", row.threads, row.handles);
@@ -132,9 +131,26 @@ fn draw_sort_label(
 }
 
 pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[ProcessListItem]) {
+    let full_area = area;
     let hit_start = ui.hit_regions.len();
     let dbl_start = ui.dbl_regions.len();
     let rclick_start = ui.rclick_regions.len();
+    let area = if state.leak_filter_only {
+        let r = Rect::new(area.x + 24.0, area.y + 3.0, area.w - 48.0, 28.0);
+        kit::button(
+            ui,
+            r,
+            tr("仅看异常 · 清除筛选", "Anomalies only · Clear filter"),
+            None,
+            kit::ButtonTone::Standard,
+            true,
+            true,
+            UiAction::ToggleLeakFilter,
+        );
+        Rect::new(area.x, area.y + 34.0, area.w, (area.h - 34.0).max(1.0))
+    } else {
+        area
+    };
     let t = ui.theme;
     let active_metric = sort_metric(state.sort);
     let now = ui.animation_time();
@@ -546,22 +562,28 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
                 }
             }
             SortColumn::Disk => {
-                if let Some(s) = latest {
+                if let Some(s) = latest.filter(|s| {
+                    s.disk_throughput_available
+                        && s.process_io_source == velt_core::ProcessIoSource::PhysicalDisk
+                }) {
                     format_rate_unit_into(&mut fmt_buf, s.disk_total_bytes_per_sec, ui.byte_unit)
                 } else {
                     "—"
                 }
             }
             SortColumn::Net => {
-                if let Some((rx, tx)) = latest.and_then(|s| s.network_rates()) {
+                if let Some((rx, tx)) = latest
+                    .filter(|s| s.process_net_source == velt_core::ProcessNetSource::Etw)
+                    .and_then(|s| s.network_rates())
+                {
                     format_rate_unit_into(&mut fmt_buf, rx.saturating_add(tx), ui.byte_unit)
                 } else {
                     "—"
                 }
             }
             SortColumn::Gpu => {
-                if let Some(s) = latest {
-                    let _ = write!(fmt_buf, "{:.0}%", s.gpu_utilization_percent);
+                if let Some(v) = latest.and_then(|s| s.widget_gpu_rate()) {
+                    let _ = write!(fmt_buf, "{v:.0}%");
                     fmt_buf.as_str()
                 } else {
                     "—"
@@ -587,7 +609,17 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
         draw_sort_label(
             ui,
             cr,
-            sort_label(col),
+            if col == SortColumn::Net {
+                latest
+                    .map_or(Default::default(), |s| s.process_net_source)
+                    .label()
+            } else if col == SortColumn::Disk {
+                latest
+                    .map_or(Default::default(), |s| s.process_io_source)
+                    .label()
+            } else {
+                sort_label(col)
+            },
             TextAlign::Right,
             37.0,
             on.then_some(angle),
@@ -1000,6 +1032,8 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
     ui.clip_regions_since(row_hit_start, row_dbl_start, row_rclick_start, viewport);
 
     // ── Details inspector (reuses the shared process drawer) ────────────
+    // The shared drawer also borrows this scratch buffer.
+    ui.fmt_buf = fmt_buf;
     if show_drawer {
         if side {
             let drawer_rect = Rect::new(
@@ -1052,6 +1086,5 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
             );
         }
     }
-    ui.clip_regions_since(hit_start, dbl_start, rclick_start, area);
-    ui.fmt_buf = fmt_buf;
+    ui.clip_regions_since(hit_start, dbl_start, rclick_start, full_area);
 }

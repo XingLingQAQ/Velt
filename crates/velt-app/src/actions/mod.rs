@@ -92,6 +92,9 @@ pub(crate) fn dispatch(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Disp
         | UiAction::ToggleDrawer
         | UiAction::JumpSettingsSection(..)
         | UiAction::OpenProInspectorPid(..)
+        | UiAction::InspectInstance(..)
+        | UiAction::OpenDayHistory(..)
+        | UiAction::OpenProcessMenu(..)
         | UiAction::CloseWaitChainModal
         | UiAction::ExportCsv(..)
         | UiAction::ToggleColMenu

@@ -9,6 +9,22 @@ impl VeltUi {
             .any(|s| s.session_id == id && s.logon_time > 0)
     }
 
+    /// Anchor both the row button and the keyboard menu to the same live instance.
+    pub fn open_process_menu(&mut self, pid: u32, created: i64) -> bool {
+        let Some(rect) = self.rclick_regions.iter().rev().find_map(|r| {
+            matches!(r.target, ContextTarget::Process {pid:p,create_time:c,..} if (p,c)==(pid,created)).then_some(r.rect)
+        }) else { return false; };
+        let x = rect.x + rect.w - (rect.w * 0.5).min(20.0);
+        let y = rect.y + rect.h * 0.5;
+        if self.open_context_menu_at(x, y)
+            && self.context_process_instance() == Some((pid, created))
+        {
+            return true;
+        }
+        self.close_context_menu();
+        false
+    }
+
     pub fn open_context_menu_at(&mut self, x: f32, y: f32) -> bool {
         if self.process_motion_blocks_at(x, y)
             || self.run_modal_open

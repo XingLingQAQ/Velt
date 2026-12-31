@@ -208,11 +208,22 @@ impl ProcessColumnWidths {
 #[derive(Default)]
 pub(crate) struct InspectorTrend {
     key: Option<(u32, i64, ViewMode, usize)>,
+    net_source: velt_core::ProcessNetSource,
+    io_source: velt_core::ProcessIoSource,
     last_ms: u64,
     samples: velt_state::RingBuffer<60>,
 }
 
 impl InspectorTrend {
+    fn set_io_source(&mut self, source: velt_core::ProcessIoSource) {
+        if self.io_source != source {
+            *self = Self {
+                io_source: source,
+                ..Self::default()
+            };
+        }
+    }
+
     fn observe(&mut self, key: (u32, i64, ViewMode, usize), now: u64, value: f32) {
         if self.key != Some(key) || now < self.last_ms || now.saturating_sub(self.last_ms) > 2500 {
             self.key = Some(key);
@@ -556,7 +567,7 @@ impl VeltUi {
                 Some(s) if s.telemetry_pending || s.gpu_pending => {
                     (sperf.pending_sample.to_owned(), String::new())
                 }
-                Some(s) if !s.gpu_name.is_empty() => (
+                Some(s) if s.widget_gpu_rate().is_some() => (
                     format!("{:.0}%", Fixed::new(s.gpu_utilization_percent as f64)),
                     s.gpu_name.clone(),
                 ),
@@ -616,15 +627,17 @@ impl VeltUi {
             self.hero_metric_idx = sort_hero;
         }
         let hero_idx = self.hero_metric_idx.min(4);
+        let tcp_only = state
+            .latest
+            .as_ref()
+            .is_some_and(|s| s.summary.process_net_source == velt_core::ProcessNetSource::TcpOnly);
+        let physical_io = state.latest.as_ref().is_some_and(|s| {
+            s.summary.process_io_source == velt_core::ProcessIoSource::PhysicalDisk
+        });
 
-        // Find live #1 top process for the active hero metric (zero heap allocation),
-        // with 1.18x hysteresis matching React `Headline.tsx` so names don't jitter.
-        let held_pid = self
-            .held_top_proc
-            .and_then(|(m, pid)| (m == hero_idx).then_some(pid));
-        let top_proc: Option<(&str, u32, f64)> = state.latest.as_ref().and_then(|snap| {
-            let mut best: Option<(&str, u32, f64)> = None;
-            let mut holder: Option<(&str, u32, f64)> = None;
+        // This headline ranks individual live processes system-wide, not filtered groups.
+        let top_proc = state.latest.as_ref().and_then(|snap| {
+            let mut best: Option<(&str, u32, i64, f64)> = None;
             for p in &snap.processes {
                 if p.pid == 0 {
                     continue;
@@ -632,45 +645,55 @@ impl VeltUi {
                 let score = match hero_idx {
                     0 => p.cpu_percent as f64,
                     1 => p.private_working_set as f64,
-                    2 => p.gpu_percent as f64,
-                    3 => p.disk_bytes_per_sec as f64,
-                    _ => p.net_bps as f64,
+                    2 if snap.summary.gpu_status_for(p) == velt_core::RateStatus::Ready => {
+                        p.gpu_percent as f64
+                    }
+                    2 => continue,
+                    3 if physical_io && !snap.summary.process_rates_pending(p.into()) => {
+                        p.disk_bytes_per_sec as f64
+                    }
+                    3 => continue,
+                    _ if snap.summary.net_status_for(p.into()) == velt_core::RateStatus::Ready => {
+                        p.net_bps as f64
+                    }
+                    _ => continue,
                 };
                 let display = p.name.strip_suffix(".exe").unwrap_or(p.name.as_str());
-                if held_pid == Some(p.pid) && score > 0.0 {
-                    holder = Some((display, p.pid, score));
-                }
-                if score > 0.0 && best.is_none_or(|b| score > b.2) {
-                    best = Some((display, p.pid, score));
+                if score > 0.0 && best.is_none_or(|b| score > b.3) {
+                    best = Some((display, p.pid, p.create_time, score));
                 }
             }
-            match (best, holder) {
-                (Some(b), Some(h)) if b.1 != h.1 && b.2 < h.2 * 1.18 => Some(h),
-                (b, _) => b,
-            }
+            best
         });
-        if !state.paused
-            && let Some((_, pid, _)) = top_proc
-        {
-            self.held_top_proc = Some((hero_idx, pid));
-        }
 
         let headline_y = r.y + if stage_h < 130.0 { 1.0 } else { 4.0 };
         let headline_max_w = (r.w - 2.0 * pad_x - 92.0).max(160.0);
-        if state.paused {
+        if self.sample_failure.is_some() || state.ctrl_frozen || state.paused {
             self.painter.draw_text(
-                if is_en { "Paused" } else { "已暂停采集" },
+                if self.sample_failure.is_some() {
+                    velt_core::i18n::choose("上次采样", "Last snapshot")
+                } else if state.ctrl_frozen {
+                    velt_core::i18n::choose(
+                        "按住 Ctrl 已冻结列表",
+                        "List frozen while Ctrl is held",
+                    )
+                } else if is_en {
+                    "View paused · monitoring continues"
+                } else {
+                    "已暂停列表刷新 · 后台仍在监控"
+                },
                 Rect::new(r.x + pad_x, headline_y, headline_max_w, 32.0),
                 FontStyle::Headline,
                 TextAlign::Left,
                 &t.text_1,
             );
-        } else if let Some((top_name, top_pid, _)) = top_proc {
+        } else if let Some((top_name, top_pid, created, _)) = top_proc {
             let lead_zh = match hero_idx {
                 0 => "此刻最占 CPU 的是 ",
                 1 => "此刻占内存最多的是 ",
                 2 => "此刻最占显卡的是 ",
                 3 => "此刻读写磁盘最多的是 ",
+                _ if tcp_only => "当前可测 TCP 流量最高的是 ",
                 _ => "此刻流量最大的是 ",
             };
             let lead_en = match hero_idx {
@@ -678,6 +701,7 @@ impl VeltUi {
                 1 => " is using the most memory",
                 2 => " is using the most GPU",
                 3 => " is using the disk the most",
+                _ if tcp_only => " has the most observed TCP traffic",
                 _ => " is using the most network",
             };
             if is_en {
@@ -701,7 +725,7 @@ impl VeltUi {
                         &fade_color(t.accent, 0.55),
                     );
                 }
-                self.push_hit(name_r, UiAction::OpenProInspectorPid(top_pid));
+                self.push_hit(name_r, UiAction::InspectInstance(top_pid, created));
                 self.painter.draw_text(
                     lead_en,
                     Rect::new(
@@ -746,11 +770,21 @@ impl VeltUi {
                         &fade_color(t.accent, 0.55),
                     );
                 }
-                self.push_hit(name_r, UiAction::OpenProInspectorPid(top_pid));
+                self.push_hit(name_r, UiAction::InspectInstance(top_pid, created));
             }
         } else {
             self.painter.draw_text(
-                if is_en {
+                if hero_idx == 4 && tcp_only {
+                    velt_core::i18n::choose(
+                        "仅统计可读取的 TCP 连接",
+                        "Only readable TCP connections are counted",
+                    )
+                } else if hero_idx == 3 && !physical_io {
+                    velt_core::i18n::choose(
+                        "当前无法按进程归因磁盘读写",
+                        "Per-process disk activity unavailable",
+                    )
+                } else if is_en {
                     "Everything is calm"
                 } else {
                     "一切平稳"
@@ -860,7 +894,11 @@ impl VeltUi {
             self.push_hit(cad_r, UiAction::TogglePause);
         }
         // Right-aligned clean "● Live" / "● Paused" LivePulse indicator
-        let live_lbl = if state.paused {
+        let live_lbl = if self.sample_failure.is_some() {
+            velt_core::i18n::choose("已过期", "Stale")
+        } else if state.ctrl_frozen {
+            velt_core::i18n::choose("已冻结", "Frozen")
+        } else if state.paused {
             if is_en { "Resume" } else { "恢复实时" }
         } else if is_en {
             "Live"
@@ -877,7 +915,7 @@ impl VeltUi {
                 .fill_rounded_rect(live_r, 11.0, &fade_color(t.ink, 0.06));
         }
         let cy = live_r.y + live_r.h * 0.5;
-        if live_hov && !state.paused {
+        if live_hov && !state.paused && self.sample_failure.is_none() && !state.ctrl_frozen {
             for offset in [5.0, 9.0] {
                 self.painter.fill_rounded_rect(
                     Rect::new(live_r.x + offset, cy - 4.0, 2.0, 8.0),
@@ -900,7 +938,9 @@ impl VeltUi {
             TextAlign::Left,
             &if state.paused { t.amber } else { t.text_2 },
         );
-        self.push_hit(live_r, UiAction::TogglePause);
+        if self.sample_failure.is_none() && !state.ctrl_frozen {
+            self.push_hit(live_r, UiAction::TogglePause);
+        }
 
         // 3. Copy 60-sample history ring buffers onto the stack (zero heap allocation).
         let mut cpu_hist_buf = [0.0f32; 60];
@@ -910,7 +950,7 @@ impl VeltUi {
         let mut net_hist_buf = [0.0f32; 60];
         let cpu_hist = state.cpu_history.copy_values(&mut cpu_hist_buf);
         let mem_hist = state.mem_history.copy_values(&mut mem_hist_buf);
-        let gpu_hist = state.active_gpu_history().copy_values(&mut gpu_hist_buf);
+        let gpu_hist = state.gpu_history.copy_values(&mut gpu_hist_buf);
         let dsk_hist = state.disk_active_history.copy_values(&mut dsk_hist_buf);
         let net_hist = state.net_history.copy_values(&mut net_hist_buf);
 
@@ -1538,15 +1578,16 @@ impl VeltUi {
                 format_text(&mut self.fmt_buf, format_args!("{:.1}%", Fixed::new(v)))
             });
             tot_lens[0] = copy_tot(&mut tot_bufs[0], c_str);
-            let g_str = format_text(
-                &mut self.fmt_buf,
-                format_args!("{:.0}%", Fixed::new(s.gpu_utilization_percent as f64)),
-            );
+            let g_str = s.widget_gpu_rate().map_or("—", |v| {
+                format_text(&mut self.fmt_buf, format_args!("{:.0}%", Fixed::new(v)))
+            });
             tot_lens[1] = copy_tot(&mut tot_bufs[1], g_str);
             let m_str =
                 format_mem_unit_into(&mut self.fmt_buf, s.memory_used_bytes, self.byte_unit);
             tot_lens[2] = copy_tot(&mut tot_bufs[2], m_str);
-            let d_str = if s.disk_throughput_available {
+            let d_str = if s.process_io_source == velt_core::ProcessIoSource::PhysicalDisk
+                && s.disk_throughput_available
+            {
                 format_rate_unit_into(
                     &mut self.fmt_buf,
                     s.disk_total_bytes_per_sec,
@@ -1556,9 +1597,12 @@ impl VeltUi {
                 "—"
             };
             tot_lens[3] = copy_tot(&mut tot_bufs[3], d_str);
-            let n_str = s.network_rates().map_or("—", |(rx, tx)| {
-                format_rate_unit_into(&mut self.fmt_buf, rx.saturating_add(tx), self.byte_unit)
-            });
+            let n_str = s
+                .network_rates()
+                .filter(|_| s.process_net_source == velt_core::ProcessNetSource::Etw)
+                .map_or("—", |(rx, tx)| {
+                    format_rate_unit_into(&mut self.fmt_buf, rx.saturating_add(tx), self.byte_unit)
+                });
             tot_lens[4] = copy_tot(&mut tot_bufs[4], n_str);
         } else {
             for k in 0..5 {
@@ -1776,7 +1820,13 @@ impl VeltUi {
             self.draw_sortable_col_header(
                 state,
                 SortColumn::Disk,
-                sp.col_disk,
+                state
+                    .latest
+                    .as_ref()
+                    .map_or(velt_core::ProcessIoSource::Unknown, |s| {
+                        s.summary.process_io_source
+                    })
+                    .label(),
                 Rect::new(cx, tot_lbl_y, disk_w, tot_lbl_h),
                 FontStyle::Small,
                 TextAlign::Center,
@@ -1813,7 +1863,11 @@ impl VeltUi {
             self.draw_sortable_col_header(
                 state,
                 SortColumn::Net,
-                sp.col_network,
+                state
+                    .latest
+                    .as_ref()
+                    .map_or(Default::default(), |s| s.summary.process_net_source)
+                    .label(),
                 Rect::new(cx, tot_lbl_y, net_w, tot_lbl_h),
                 FontStyle::Small,
                 TextAlign::Center,
@@ -2506,14 +2560,9 @@ impl VeltUi {
             vx += cpu_w;
             if self.show_col_gpu {
                 let gpu_quiet = row.gpu_percent < 0.1;
-                let gpu_txt = if gpu_quiet {
-                    "–"
-                } else {
-                    format_text(
-                        &mut self.fmt_buf,
-                        format_args!("{:.1}%", Fixed::new(row.gpu_percent)),
-                    )
-                };
+                let gpu_txt = row
+                    .gpu_status
+                    .format_percent(&mut self.fmt_buf, row.gpu_percent);
                 let gpu_col = if gpu_quiet {
                     t.text_3
                 } else if offset_i == pk_gpu.0 {
@@ -2545,15 +2594,13 @@ impl VeltUi {
             );
             vx += mem_w;
             if self.show_col_disk {
-                let dsk_quiet = !row_rates_pending && row.disk_bytes_per_sec < 1024;
-                let dsk_txt = if row_rates_pending {
+                let dsk_quiet = row.disk_bytes_per_sec == 0;
+                let dsk_txt = if row.io_pending {
                     sperf.pending_sample
-                } else if dsk_quiet {
-                    "–"
                 } else {
                     format_rate_unit_into(&mut self.fmt_buf, row.disk_bytes_per_sec, self.byte_unit)
                 };
-                let dsk_col = if row_rates_pending || dsk_quiet {
+                let dsk_col = if row.io_pending || dsk_quiet {
                     t.text_3
                 } else if offset_i == pk_dsk.0 {
                     t.accent
@@ -2571,28 +2618,10 @@ impl VeltUi {
                 vx += disk_w;
             }
             if self.show_col_net {
-                let net_pending = row_rates_pending
-                    || state
-                        .latest
-                        .as_ref()
-                        .is_some_and(|s| s.summary.process_net_pending);
-                let net_quiet = !row_rates_pending && !net_pending && row.net_bps < 1024;
-                let net_txt = if row_rates_pending {
-                    sperf.pending_sample
-                } else if !net_quiet && row.net_bps > 0 {
-                    format_rate_unit_into(&mut self.fmt_buf, row.net_bps, self.byte_unit)
-                } else if state
-                    .latest
-                    .as_ref()
-                    .is_some_and(|s| s.summary.process_net_access_denied)
-                {
-                    sp.need_admin_short
-                } else if net_pending {
-                    sperf.pending_sample
-                } else {
-                    "–"
-                };
-                let net_col = if net_pending || net_quiet || row.net_bps == 0 {
+                let net_txt =
+                    row.net_status
+                        .format_rate(&mut self.fmt_buf, row.net_bps, self.byte_unit);
+                let net_col = if !row.net_status.measured() || row.net_bps == 0 {
                     t.text_3
                 } else if offset_i == pk_net.0 {
                     t.accent
@@ -2834,7 +2863,9 @@ impl VeltUi {
                 }
                 velt_core::EXTRA_COL_ELEVATED => {
                     let sp = &velt_core::i18n::strings().ui_processes;
-                    if row.is_elevated() {
+                    if row.integrity.is_empty() {
+                        "—"
+                    } else if row.is_elevated() {
                         color = t.text_1;
                         sp.yes
                     } else {
@@ -3229,36 +3260,59 @@ impl VeltUi {
                 _ => row.net_bps as f32,
             };
             let trend = &mut self.inspector_trend;
-            trend.observe(
-                (row.pid, row.create_time, state.mode, active_hero),
-                snapshot.timestamp_ms,
-                value,
-            );
-            let mut wave_buf = [0.0; 60];
-            let values = trend.samples.copy_values(&mut wave_buf);
-            let max = (values.iter().copied().fold(0.0_f32, f32::max) * 1.15).max(1.0);
-            let wave = Rect::new(px, r.y + 56.0 + header_extra, pw, 38.0);
-            self.painter.draw_line(
-                px,
-                wave.y + wave.h,
-                px + pw,
-                wave.y + wave.h,
-                1.0,
-                &t.border,
-            );
-            self.painter
-                .draw_sparkline(wave, values, max, 1.4, t.text_1);
-            self.painter.fill_circle(
-                px + pw,
-                wave.y + wave.h * (1.0 - value / max),
-                2.5,
-                &t.accent,
-            );
+            trend.set_io_source(if active_hero == 3 {
+                row.io_source
+            } else {
+                Default::default()
+            });
+            if active_hero == 4 && trend.net_source != row.net_source {
+                trend.key = None;
+                trend.net_source = row.net_source;
+            }
+            if (active_hero == 2 && row.gpu_status != velt_core::RateStatus::Ready)
+                || (active_hero == 3 && row.io_pending)
+                || (active_hero == 4 && row.net_status != velt_core::RateStatus::Ready)
+            {
+                trend.key = None;
+                trend.samples = Default::default();
+            } else {
+                trend.observe(
+                    (row.pid, row.create_time, state.mode, active_hero),
+                    snapshot.timestamp_ms,
+                    value,
+                );
+                let mut wave_buf = [0.0; 60];
+                let values = trend.samples.copy_values(&mut wave_buf);
+                let max = (values.iter().copied().fold(0.0_f32, f32::max) * 1.15).max(1.0);
+                let wave = Rect::new(px, r.y + 56.0 + header_extra, pw, 38.0);
+                self.painter.draw_line(
+                    px,
+                    wave.y + wave.h,
+                    px + pw,
+                    wave.y + wave.h,
+                    1.0,
+                    &t.border,
+                );
+                self.painter
+                    .draw_sparkline(wave, values, max, 1.4, t.text_1);
+                self.painter.fill_circle(
+                    px + pw,
+                    wave.y + wave.h * (1.0 - value / max),
+                    2.5,
+                    &t.accent,
+                );
+            }
         }
         let strip_y = r.y + 54.0 + wave_h + header_extra;
         let strip_h = 38.0;
         let cell_w = pw / 5.0;
-        let m_labels = ["CPU", sp.kpi_memory, "GPU", sp.kpi_disk, sp.kpi_network];
+        let m_labels = [
+            "CPU",
+            sp.kpi_memory,
+            "GPU",
+            row.io_source.label(),
+            row.net_source.label(),
+        ];
         for (i, label) in m_labels.iter().enumerate() {
             let mr = Rect::new(px + i as f32 * cell_w, strip_y, cell_w - 2.0, strip_h);
             let on = i == active_hero;
@@ -3273,18 +3327,11 @@ impl VeltUi {
                     format_args!("{:.1}%", Fixed::new(row.cpu_percent)),
                 ),
                 1 => format_mem_unit_into(&mut self.fmt_buf, row.memory_bytes, self.byte_unit),
-                2 => {
-                    if row.gpu_percent >= 0.1 {
-                        format_text(
-                            &mut self.fmt_buf,
-                            format_args!("{:.0}%", Fixed::new(row.gpu_percent as f64)),
-                        )
-                    } else {
-                        "–"
-                    }
-                }
+                2 => row
+                    .gpu_status
+                    .format_percent(&mut self.fmt_buf, row.gpu_percent),
                 3 => {
-                    if row.disk_bytes_per_sec > 0 {
+                    if !row.io_pending {
                         format_rate_unit_into(
                             &mut self.fmt_buf,
                             row.disk_bytes_per_sec,
@@ -3294,13 +3341,9 @@ impl VeltUi {
                         "–"
                     }
                 }
-                _ => {
-                    if row.net_bps > 0 {
-                        format_rate_unit_into(&mut self.fmt_buf, row.net_bps, self.byte_unit)
-                    } else {
-                        "–"
-                    }
-                }
+                _ => row
+                    .net_status
+                    .format_rate(&mut self.fmt_buf, row.net_bps, self.byte_unit),
             };
             let value_w = (mr.w - 4.0).max(16.0);
             let mut style = if on {
@@ -3311,7 +3354,10 @@ impl VeltUi {
             if self.painter.measure_text_width(val_str, style) > value_w {
                 style = FontStyle::Small;
             }
-            if i >= 3 && self.painter.measure_text_width(val_str, style) > value_w {
+            if ((i == 3 && !row.io_pending)
+                || (i == 4 && row.net_status == velt_core::RateStatus::Ready))
+                && self.painter.measure_text_width(val_str, style) > value_w
+            {
                 let rate = if i == 3 {
                     row.disk_bytes_per_sec
                 } else {
@@ -3475,7 +3521,11 @@ impl VeltUi {
             active: state.drawer_tab == DrawerTab::Modules,
         };
         drawer_tabs[3] = widgets::UnderlineTabItem {
-            label: sp.tab_threads_handles,
+            label: if is_en && tab_w < 124.0 {
+                "Threads"
+            } else {
+                sp.tab_threads_handles
+            },
             width: tab_w,
             active: state.drawer_tab == DrawerTab::ThreadsHandles,
         };

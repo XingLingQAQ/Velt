@@ -112,20 +112,35 @@ fn drawer_close_button_and_tree_expand_work_while_inspector_open()
             UiAction::CloseDrawer
         );
 
-        // Toggle tree view via unified View popover while inspector drawer is open.
-        ui.col_menu_open = true;
+        // Neutral exposes its own View menu, the other shells use the column popover.
+        #[cfg(feature = "theme-neutral")]
+        if ui.is_neutral() {
+            ui.open_neutral_columns_menu(state.mode);
+            ui.menu_progress = 1.0;
+        }
+        ui.col_menu_open = !ui.is_neutral();
         ui.paint(hwnd, &state);
-        let tree_btn = ui
-            .hit_regions
-            .iter()
-            .find(|r| r.action == UiAction::ToggleTreeView)
-            .map(|r| r.rect)
-            .expect("ToggleTreeView hit region missing");
-        assert_eq!(
-            ui.hit_test(tree_btn.x + tree_btn.w * 0.5, tree_btn.y + tree_btn.h * 0.5),
-            UiAction::ToggleTreeView
-        );
+        if ui.is_neutral() {
+            assert!(
+                ui.context_menu
+                    .items
+                    .iter()
+                    .any(|item| item.action == UiAction::ToggleTreeView)
+            );
+        } else {
+            let tree_btn = ui
+                .hit_regions
+                .iter()
+                .find(|r| r.action == UiAction::ToggleTreeView)
+                .map(|r| r.rect)
+                .expect("ToggleTreeView hit region missing");
+            assert_eq!(
+                ui.hit_test(tree_btn.x + tree_btn.w * 0.5, tree_btn.y + tree_btn.h * 0.5),
+                UiAction::ToggleTreeView
+            );
+        }
         ui.col_menu_open = false;
+        ui.close_context_menu();
         state.tree_view = true;
         ui.paint(hwnd, &state);
         assert_eq!(state.visible_process_items().len(), 3);
@@ -222,6 +237,22 @@ fn column_divider_drag_moves_with_mouse_and_complements_neighbors()
         ui.resize(1280, 760, 96);
         ui.paint(hwnd, &state);
 
+        if ui.uses_left_nav() {
+            assert!(ui.col_dividers.is_empty());
+            let cpu = ui
+                .hit_regions
+                .iter()
+                .rev()
+                .find(|r| r.action == UiAction::SortBy(SortColumn::Cpu))
+                .unwrap()
+                .rect;
+            assert!(!ui.start_resize_drag(cpu.x, cpu.y + cpu.h / 2.0));
+            assert_eq!(
+                ui.hit_test(cpu.x + 2.0, cpu.y + cpu.h / 2.0),
+                UiAction::SortBy(SortColumn::Cpu)
+            );
+            return Ok(());
+        }
         // Divider 0: Name (flex) | PID (col 0, default 60, min 56)
         let d0 = ui.col_dividers[0];
         let d1 = ui.col_dividers[1];
@@ -326,13 +357,15 @@ fn search_and_palette_clear_buttons_hit_test_and_selection_render()
             .find(|r| r.action == UiAction::ClearSearch)
             .map(|r| r.rect)
             .expect("ClearSearch hit region missing when search_query is non-empty");
-        let palette = ui
-            .hit_regions
-            .iter()
-            .find(|r| r.action == UiAction::OpenPalette)
-            .unwrap()
-            .rect;
-        assert!(clear_region.x + clear_region.w <= palette.x);
+        if !ui.uses_left_nav() {
+            let palette = ui
+                .hit_regions
+                .iter()
+                .find(|r| r.action == UiAction::OpenPalette)
+                .unwrap()
+                .rect;
+            assert!(clear_region.x + clear_region.w <= palette.x);
+        }
         assert!(clear_region.x >= ui.search_text_rect.x + ui.search_text_rect.w);
         assert_eq!(
             ui.hit_test(
@@ -438,9 +471,9 @@ fn network_adapter_panel_emits_all_and_single_adapter_hit_regions()
         ui.paint(hwnd, &state);
 
         for expected in [
-            UiAction::SelectNetAdapter(None),
             UiAction::SelectNetAdapter(Some(101)),
             UiAction::SelectNetAdapter(Some(202)),
+            UiAction::SelectNetAdapter(None),
         ] {
             let rect = ui
                 .hit_regions
@@ -452,6 +485,12 @@ fn network_adapter_panel_emits_all_and_single_adapter_hit_regions()
                 ui.hit_test(rect.x + rect.w * 0.5, rect.y + rect.h * 0.5),
                 expected
             );
+            if ui.uses_left_nav()
+                && let UiAction::SelectNetAdapter(luid) = expected
+            {
+                state.selected_net_adapter = luid;
+                ui.paint(hwnd, &state);
+            }
         }
 
         let dns_rect = ui
@@ -464,36 +503,59 @@ fn network_adapter_panel_emits_all_and_single_adapter_hit_regions()
             ui.hit_test(dns_rect.x + dns_rect.w * 0.5, dns_rect.y + dns_rect.h * 0.5),
             UiAction::FlushDnsCache
         );
-        assert!(
-            ui.net_adapter_panel_y >= ui.net_stats_bottom_y + 12.0,
-            "adapter panel top ({}) must be >= 12px below stat cards bottom ({})",
-            ui.net_adapter_panel_y,
-            ui.net_stats_bottom_y
-        );
+        if !ui.uses_left_nav() {
+            assert!(
+                ui.net_adapter_panel_y >= ui.net_stats_bottom_y + 12.0,
+                "adapter panel top ({}) must be >= 12px below stat cards bottom ({})",
+                ui.net_adapter_panel_y,
+                ui.net_stats_bottom_y
+            );
 
-        state.select_net_adapter(Some(101));
-        ui.paint(hwnd, &state);
-        let (title, value, scale, stats) = ui.perf_text.as_ref().unwrap();
-        assert_eq!(title, "网络 · Ethernet");
-        assert_eq!(value, "1.1 MB/s");
-        assert!((*scale - network_chart_max(1_000_000.0 / (1024.0 * 1024.0))).abs() < 0.001);
-        assert_eq!(stats[0].1, "0.95 MB/s");
-        assert_eq!(stats[1].1, "0.19 MB/s");
-        state.paused = true;
-        state.select_net_adapter(Some(202));
-        ui.paint(hwnd, &state);
-        let (title, value, _, stats) = ui.perf_text.as_ref().unwrap();
-        assert_eq!(title, "网络 · VPN");
-        assert_eq!(value, "0.6 MB/s");
-        assert_eq!(stats[0].1, "0.48 MB/s");
-        assert_eq!(stats[1].1, "0.10 MB/s");
-        state.select_net_adapter(Some(999));
-        ui.paint(hwnd, &state);
-        let (title, value, scale, _) = ui.perf_text.as_ref().unwrap();
-        assert_eq!(title, "网络 · 所选网卡已断开");
-        assert_eq!(value, "已断开");
-        assert_eq!(*scale, 0.5);
-
+            state.select_net_adapter(Some(101));
+            ui.paint(hwnd, &state);
+            let (title, value, scale, stats) = ui.perf_text.as_ref().unwrap();
+            assert_eq!(title, "网络 · Ethernet");
+            assert_eq!(value, "1.1 MB/s");
+            assert!(
+                (*scale - network_chart_max((1_000_000.0 + 200_000.0) / (1024.0 * 1024.0))).abs()
+                    < 0.001
+            );
+            assert_eq!(stats[0].1, "0.95 MB/s");
+            assert_eq!(stats[1].1, "0.19 MB/s");
+            state.paused = true;
+            state.select_net_adapter(Some(202));
+            ui.paint(hwnd, &state);
+            let (title, value, _, stats) = ui.perf_text.as_ref().unwrap();
+            assert_eq!(title, "网络 · VPN");
+            assert_eq!(value, "0.6 MB/s");
+            assert_eq!(stats[0].1, "0.48 MB/s");
+            assert_eq!(stats[1].1, "0.10 MB/s");
+            state.select_net_adapter(Some(999));
+            ui.paint(hwnd, &state);
+            let (title, value, scale, _) = ui.perf_text.as_ref().unwrap();
+            assert_eq!(title, "网络 · 所选网卡已断开");
+            assert_eq!(value, "已断开");
+            assert_eq!(*scale, 0.5);
+        }
+        #[cfg(any(feature = "theme-neutral", feature = "theme-fluent"))]
+        if ui.uses_left_nav() {
+            for (luid, expected) in [
+                (101, Some((1_000_000, 200_000))),
+                (202, Some((500_000, 100_000))),
+                (999, None),
+            ] {
+                state.select_net_adapter(Some(luid));
+                ui.paint(hwnd, &state);
+                assert_eq!(
+                    themes::shared::pages::performance::network_rates(
+                        &state,
+                        &state.latest.as_ref().unwrap().summary
+                    )
+                    .map(|(rx, tx, _)| (rx, tx)),
+                    expected
+                );
+            }
+        }
         // The selected NIC disappears, returns without a baseline, then
         // records a genuine idle interval. The other NIC remains live.
         state.paused = false;
@@ -518,6 +580,19 @@ fn network_adapter_panel_emits_all_and_single_adapter_hit_regions()
             }
             assert_eq!(s.history_network_kbps(), (i == 2).then_some(0));
             state.apply_snapshot(Arc::new(snap));
+            #[cfg(any(feature = "theme-neutral", feature = "theme-fluent"))]
+            if ui.uses_left_nav() {
+                ui.paint(hwnd, &state);
+                assert_eq!(
+                    themes::shared::pages::performance::network_rates(
+                        &state,
+                        &state.latest.as_ref().unwrap().summary
+                    )
+                    .map(|(rx, tx, _)| (rx, tx)),
+                    (i == 2).then_some((0, 0))
+                );
+                continue;
+            }
             let cpu = if i == 2 { "0.0%" } else { "待采样" };
             ui.set_active_tab(ActiveTab::Processes);
             ui.paint(hwnd, &state);
@@ -558,7 +633,7 @@ fn process_and_detail_column_headers_hit_test_and_toggle_sort_without_divider_co
             WS_POPUP,
             0,
             0,
-            1280,
+            1720,
             760,
             None,
             None,
@@ -577,21 +652,26 @@ fn process_and_detail_column_headers_hit_test_and_toggle_sort_without_divider_co
         ui.show_col_disk = true;
         ui.show_col_net = true;
         ui.show_col_threads = true;
-        ui.resize(1280, 760, 96);
+        ui.resize(1720, 760, 96);
         ui.paint(hwnd, &state);
 
-        for expected_col in [
-            SortColumn::Name,
-            SortColumn::Pid,
-            SortColumn::Status,
+        let mut expected = vec![
             SortColumn::Cpu,
             SortColumn::Gpu,
             SortColumn::Memory,
             SortColumn::Disk,
             SortColumn::Net,
             SortColumn::Threads,
-            SortColumn::Port,
-        ] {
+        ];
+        if !ui.is_neutral() {
+            expected.extend([SortColumn::Name, SortColumn::Pid, SortColumn::Status]);
+            expected.push(if ui.is_fluent() {
+                SortColumn::User
+            } else {
+                SortColumn::Port
+            });
+        }
+        for expected_col in expected {
             let rect = ui
                 .hit_regions
                 .iter()
@@ -630,6 +710,10 @@ fn process_and_detail_column_headers_hit_test_and_toggle_sort_without_divider_co
         assert_eq!(state.sort, SortColumn::Disk);
         assert!(state.sort_asc);
 
+        if ui.uses_left_nav() {
+            assert!(ui.col_dividers.is_empty());
+            return Ok(());
+        }
         // Divider drag zone must not trigger header sort.
         let d0 = ui.col_dividers[0];
         let div_y = (d0.y0 + d0.y1) * 0.5;
@@ -686,6 +770,25 @@ fn sidebar_icons_have_consistent_centered_non_overlapping_layout()
             ActiveTab::Kernel,
             ActiveTab::Settings,
         ];
+        if ui.uses_left_nav() {
+            let mut prev_bottom = 0.0;
+            for tab in expected_tabs {
+                let r = ui
+                    .hit_regions
+                    .iter()
+                    .rev()
+                    .find(|h| h.action == UiAction::SelectTab(tab))
+                    .unwrap()
+                    .rect;
+                assert!(r.y >= prev_bottom && r.y + r.h <= 760.0, "{tab:?}: {r:?}");
+                assert_eq!(
+                    ui.hit_test(r.x + r.w / 2.0, r.y + r.h / 2.0),
+                    UiAction::SelectTab(tab)
+                );
+                prev_bottom = r.y + r.h;
+            }
+            return Ok(());
+        }
         assert_eq!(ui.sidebar_nav_rects.len(), expected_tabs.len());
         let mut prev_right = 0.0_f32;
         for (idx, &tab) in expected_tabs.iter().enumerate() {

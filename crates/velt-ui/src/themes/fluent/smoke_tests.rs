@@ -45,6 +45,7 @@ fn sidebar_state_round_trips_through_fluent_and_neutral_layout() {
 #[test]
 fn fluent_titlebar_search_is_direct_and_widget_hide_is_reachable() {
     use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+    // SAFETY: The built-in STATIC class creates a hidden popup owned by this test thread.
     let hwnd = unsafe {
         CreateWindowExW(
             Default::default(),
@@ -158,6 +159,7 @@ fn fluent_titlebar_search_is_direct_and_widget_hide_is_reachable() {
         "Fluent widget category must expose hide/show without scrolling"
     );
 
+    // SAFETY: Painting has finished; this thread owns the temporary window.
     unsafe {
         let _ = DestroyWindow(hwnd);
     }
@@ -166,6 +168,7 @@ fn fluent_titlebar_search_is_direct_and_widget_hide_is_reachable() {
 #[test]
 fn fluent_paint_all_tabs_and_switch_curtain_do_not_panic() {
     use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+    // SAFETY: The built-in STATIC class creates a hidden popup owned by this test thread.
     let hwnd = unsafe {
         CreateWindowExW(
             Default::default(),
@@ -332,6 +335,7 @@ fn fluent_paint_all_tabs_and_switch_curtain_do_not_panic() {
     assert_eq!(ui.theme_id(), ThemeId::Fluent);
     ui.paint(hwnd, &state);
 
+    // SAFETY: Painting has finished; this thread owns the temporary window.
     unsafe {
         let _ = DestroyWindow(hwnd);
     }
@@ -341,6 +345,7 @@ fn fluent_paint_all_tabs_and_switch_curtain_do_not_panic() {
 fn fluent_widget_and_taskbar_content_controls_match_paper() -> Result<(), Box<dyn std::error::Error>>
 {
     use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+    // SAFETY: The built-in STATIC class creates a hidden popup owned by this test thread.
     let hwnd = unsafe {
         CreateWindowExW(
             Default::default(),
@@ -441,6 +446,7 @@ fn fluent_widget_and_taskbar_content_controls_match_paper() -> Result<(), Box<dy
         );
     }
 
+    // SAFETY: Painting has finished; this thread owns the temporary window.
     unsafe {
         let _ = DestroyWindow(hwnd);
     }

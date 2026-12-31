@@ -27,10 +27,13 @@ fn neutral_pages_render_offscreen() -> Result<(), Box<dyn std::error::Error>> {
     let _ = std::fs::remove_dir_all(&out);
     std::fs::create_dir_all(&out)?;
 
-    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    // SAFETY: The guard balances a successful apartment initialization on this thread.
+    let _com = crate::settings_audit_screenshots::ComGuard(
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok(),
+    );
     let wic: IWICImagingFactory =
+        // SAFETY: The WIC factory is used and dropped within this apartment.
         unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? };
-    let _ = hr;
 
     let state = velt_state::AppState::new();
     let mut ui = crate::VeltUi::new(96)?;
@@ -103,6 +106,7 @@ fn neutral_widget_and_taskbar_content_controls_work() -> Result<(), Box<dyn std:
     use velt_state::AppState;
     use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
 
+    // SAFETY: The built-in STATIC class creates a hidden popup owned by this test thread.
     let hwnd = unsafe {
         CreateWindowExW(
             Default::default(),
@@ -207,6 +211,7 @@ fn neutral_widget_and_taskbar_content_controls_work() -> Result<(), Box<dyn std:
         );
     }
 
+    // SAFETY: Painting has finished; this thread owns the temporary window.
     unsafe {
         let _ = DestroyWindow(hwnd);
     }

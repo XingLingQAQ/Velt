@@ -162,7 +162,7 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
     );
     for (i, &col) in cols.iter().enumerate() {
         ui.painter.draw_text(
-            col.label(),
+            col.label(layout.summary),
             Rect::new(
                 layout.x + i as f32 * col_w,
                 content_y,
@@ -312,6 +312,8 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
                     activity: UserProcessActivity {
                         disk: u.disk_bytes_per_sec,
                         net: u.net_bytes_per_sec,
+                        net_status: u.net_status,
+                        gpu_status: u.gpu_status,
                         gpu: u.gpu_percent,
                         rates_pending: u.all_rates_pending,
                     },

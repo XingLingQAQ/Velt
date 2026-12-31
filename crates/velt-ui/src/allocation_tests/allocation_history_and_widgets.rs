@@ -94,7 +94,9 @@ fn zoomed_and_empty_history_frames_reuse_labels_and_geometry()
                     timestamp_secs: now - age,
                     cpu_percent: 25.0,
                     memory_percent: 40.0,
-                    disk_kbps: 0,
+                    disk_kbps: Some(0),
+                    cpu_source: Default::default(),
+                    net_adapter_luid: None,
                     net_kbps: Some(0),
                     top_processes: Default::default(),
                 })
@@ -585,6 +587,15 @@ fn telemetry_units_permissions_and_disk_availability_preserve_allocation_free_fr
                 snap.summary.disk_active_available = available;
                 state.apply_snapshot(Arc::new(snap.clone()));
                 assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
+                #[cfg(any(feature = "theme-fluent", feature = "theme-neutral"))]
+                if ui.uses_left_nav() {
+                    assert_eq!(
+                        crate::themes::shared::pages::performance::disk_rate(&state, &snap.summary),
+                        available.then_some(4096)
+                    );
+                    assert_eq!(ui.byte_unit, unit);
+                    continue;
+                }
                 assert_eq!(
                     ui.kpi_text[2].1,
                     if available {
@@ -635,6 +646,17 @@ fn disk_performance_distinguishes_unavailable_idle_and_disconnected_samples()
                 for selected in [None, Some("1 D:".to_owned())] {
                     state.select_disk(selected);
                     assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
+                    #[cfg(any(feature = "theme-fluent", feature = "theme-neutral"))]
+                    if ui.uses_left_nav() {
+                        assert_eq!(
+                            crate::themes::shared::pages::performance::disk_rate(
+                                &state,
+                                &snap.summary
+                            ),
+                            available.then_some(rate)
+                        );
+                        continue;
+                    }
                     let (_, big, _, stats) = ui.perf_text.as_ref().unwrap();
                     let expected = if available {
                         format_rate_unit(rate, ui.byte_unit)
@@ -653,10 +675,19 @@ fn disk_performance_distinguishes_unavailable_idle_and_disconnected_samples()
         state.apply_snapshot(Arc::new(snap.clone()));
         assert_eq!(state.selected_disk_instance.as_deref(), Some("1 D:"));
         assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
-        let (title, big, _, stats) = ui.perf_text.as_ref().unwrap();
-        assert!(!title.contains("1 D:"));
-        assert_eq!(big, "—");
-        assert!(stats.iter().all(|(_, value)| value == "—"));
+        #[cfg(any(feature = "theme-fluent", feature = "theme-neutral"))]
+        if ui.uses_left_nav() {
+            assert_eq!(
+                crate::themes::shared::pages::performance::disk_rate(&state, &snap.summary),
+                None
+            );
+        }
+        if !ui.uses_left_nav() {
+            let (title, big, _, stats) = ui.perf_text.as_ref().unwrap();
+            assert!(!title.contains("1 D:"));
+            assert_eq!(big, "—");
+            assert!(stats.iter().all(|(_, value)| value == "—"));
+        }
         snap.timestamp_ms += 1_000;
         snap.summary.disks.push(velt_core::DiskSample {
             instance: "0 C:".to_owned(),

@@ -463,7 +463,6 @@ pub(crate) fn contrast(a: D2D1_COLOR_F, b: D2D1_COLOR_F) -> f32 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
-#[cfg(feature = "theme-paper")]
 pub(crate) fn foreground(bg: D2D1_COLOR_F) -> D2D1_COLOR_F {
     if luminance(bg) > 0.179_129 {
         rgb(0)
@@ -757,12 +756,25 @@ mod tests {
             for hex in [
                 0x00ff00, 0xffffff, 0, 0x777777, 0xf7f7f8, 0x16171a, 0x25272d,
             ] {
-                let t = Theme::with_custom_accent(mode, AccentColor::Custom, Some(hex));
-                assert_eq!(t.custom_accent_hex, Some(hex));
-                assert!(contrast(t.accent, t.accent_inv) >= 4.5);
-                for bg in [t.surface, t.panel, t.subtle, t.hover, t.selected] {
-                    assert!(contrast(t.focus, bg) >= 3.);
-                    assert!(contrast(t.text_3, bg) >= 4.5);
+                for &id in ThemeId::ALL {
+                    let t = Theme::for_theme(id, mode, AccentColor::Custom, Some(hex));
+                    assert_eq!(t.custom_accent_hex, Some(hex));
+                    assert!(contrast(t.accent, t.accent_inv) >= 4.5);
+                    for bg in [t.surface, t.panel, t.subtle, t.hover, t.selected] {
+                        let over = |fg: f32, base: f32| fg * bg.a + base * (1.0 - bg.a);
+                        let bg = D2D1_COLOR_F {
+                            r: over(bg.r, t.surface.r),
+                            g: over(bg.g, t.surface.g),
+                            b: over(bg.b, t.surface.b),
+                            a: 1.0,
+                        };
+                        assert!(contrast(t.focus, bg) >= 3., "{id:?} {mode:?} focus");
+                        assert!(
+                            contrast(t.text_3, bg) >= 4.5,
+                            "{id:?} {mode:?} muted text: {}",
+                            contrast(t.text_3, bg)
+                        );
+                    }
                 }
             }
         }
@@ -805,20 +817,28 @@ mod tests {
         let mut t =
             Theme::with_custom_accent(ThemeMode::Light, AccentColor::Custom, Some(0xE11D48));
         assert_eq!(t.custom_accent_hex, Some(0xE11D48));
-        let expected_r = (0xE1 as f32) / 255.0;
-        assert!((t.accent.r - expected_r).abs() < 0.001);
+        let expected_r = |t: &Theme| {
+            if t.style() == ThemeStyle::Neutral {
+                Theme::for_theme(t.id, t.mode, AccentColor::Mono, None)
+                    .accent
+                    .r
+            } else {
+                (0xE1 as f32) / 255.0
+            }
+        };
+        assert!((t.accent.r - expected_r(&t)).abs() < 0.001);
 
         t.toggle();
         assert_eq!(t.mode, ThemeMode::Dark);
         assert_eq!(t.accent_color, AccentColor::Custom);
         assert_eq!(t.custom_accent_hex, Some(0xE11D48));
-        assert!((t.accent.r - expected_r).abs() < 0.001);
+        assert!((t.accent.r - expected_r(&t)).abs() < 0.001);
 
         t.set_accent(AccentColor::Cobalt);
         assert_eq!(t.custom_accent_hex, Some(0xE11D48));
         t.set_accent(AccentColor::Custom);
         assert_eq!(t.custom_accent_hex, Some(0xE11D48));
-        assert!((t.accent.r - expected_r).abs() < 0.001);
+        assert!((t.accent.r - expected_r(&t)).abs() < 0.001);
     }
 
     #[test]

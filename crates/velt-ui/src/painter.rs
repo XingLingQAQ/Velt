@@ -755,13 +755,23 @@ fn build_formats(
 /// Split before constructing any Direct2D geometry. Missing seconds are
 /// represented by NaN, never by an invented measured value or coordinate.
 fn measured_segments(values: &[f32]) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    split_measurements(values, &[])
+}
+
+fn split_measurements<'a>(
+    values: &'a [f32],
+    breaks: &'a [bool],
+) -> impl Iterator<Item = std::ops::Range<usize>> + 'a {
     let mut start = 0;
     std::iter::from_fn(move || {
         while start < values.len() && !values[start].is_finite() {
             start += 1;
         }
         let first = start;
-        while start < values.len() && values[start].is_finite() {
+        while start < values.len()
+            && values[start].is_finite()
+            && (start == first || !breaks.get(start).copied().unwrap_or(false))
+        {
             start += 1;
         }
         (first != start).then_some(first..start)
@@ -1451,13 +1461,6 @@ impl Painter {
             return;
         };
         if values.len() < 2 || max_val <= 0.0 {
-            // Flat calm horizon fallback when no samples exist yet.
-            let mid_y = (rect.y + rect.h * 0.68).round();
-            self.fill_rect(
-                Rect::new(rect.x, mid_y, rect.w, (rect.y + rect.h - mid_y).max(0.0)),
-                &sheet_color,
-            );
-            self.draw_line(rect.x, mid_y, rect.x + rect.w, mid_y, 1.5, &stroke_color);
             return;
         }
 
@@ -1480,7 +1483,7 @@ impl Painter {
                 Y: plot.y + (1.0 - norm) * plot.h,
             }
         };
-        let p_end = pt(n - 1);
+        let current = values[n - 1].is_finite().then(|| pt(n - 1));
 
         let key = (
             revision,
@@ -1506,55 +1509,56 @@ impl Painter {
                     let asink = area.Open()?;
                     let lsink = line.Open()?;
 
-                    let p0 = pt(0);
-                    asink.BeginFigure(
-                        Vector2 {
-                            X: rect.x,
+                    for run in measured_segments(values) {
+                        let p0 = pt(run.start);
+                        let last = run.end - 1;
+                        asink.BeginFigure(
+                            Vector2 {
+                                X: p0.X,
+                                Y: rect.y + rect.h + 1.0,
+                            },
+                            D2D1_FIGURE_BEGIN_FILLED,
+                        );
+                        asink.AddLine(p0);
+                        lsink.BeginFigure(p0, D2D1_FIGURE_BEGIN_HOLLOW);
+
+                        // Smooth Catmull-Rom -> Cubic Bezier segments (tension 0.18).
+                        let tension = 0.18_f32;
+                        for i in run.start..last {
+                            let p_prev = pt(i.saturating_sub(1).max(run.start));
+                            let p_cur = pt(i);
+                            let p_next = pt(i + 1);
+                            let p_after = pt((i + 2).min(last));
+
+                            let c1 = Vector2 {
+                                X: p_cur.X + (p_next.X - p_prev.X) * tension,
+                                Y: (p_cur.Y + (p_next.Y - p_prev.Y) * tension)
+                                    .clamp(p_cur.Y.min(p_next.Y), p_cur.Y.max(p_next.Y)),
+                            };
+                            let c2 = Vector2 {
+                                X: p_next.X - (p_after.X - p_cur.X) * tension,
+                                Y: (p_next.Y - (p_after.Y - p_cur.Y) * tension)
+                                    .clamp(p_cur.Y.min(p_next.Y), p_cur.Y.max(p_next.Y)),
+                            };
+                            let seg = D2D1_BEZIER_SEGMENT {
+                                point1: c1,
+                                point2: c2,
+                                point3: p_next,
+                            };
+                            asink.AddBezier(&seg);
+                            lsink.AddBezier(&seg);
+                        }
+
+                        let end = pt(last);
+                        let right = if run.end == n { rect.x + rect.w } else { end.X };
+                        asink.AddLine(Vector2 { X: right, Y: end.Y });
+                        asink.AddLine(Vector2 {
+                            X: right,
                             Y: rect.y + rect.h + 1.0,
-                        },
-                        D2D1_FIGURE_BEGIN_FILLED,
-                    );
-                    asink.AddLine(p0);
-                    lsink.BeginFigure(p0, D2D1_FIGURE_BEGIN_HOLLOW);
-
-                    // Smooth Catmull-Rom -> Cubic Bezier segments (tension 0.18).
-                    let tension = 0.18_f32;
-                    for i in 0..(n - 1) {
-                        let p_prev = pt(i.saturating_sub(1));
-                        let p_cur = pt(i);
-                        let p_next = pt(i + 1);
-                        let p_after = pt((i + 2).min(n - 1));
-
-                        let c1 = Vector2 {
-                            X: p_cur.X + (p_next.X - p_prev.X) * tension,
-                            Y: (p_cur.Y + (p_next.Y - p_prev.Y) * tension)
-                                .clamp(rect.y + 1.0, rect.y + rect.h - 1.0),
-                        };
-                        let c2 = Vector2 {
-                            X: p_next.X - (p_after.X - p_cur.X) * tension,
-                            Y: (p_next.Y - (p_after.Y - p_cur.Y) * tension)
-                                .clamp(rect.y + 1.0, rect.y + rect.h - 1.0),
-                        };
-                        let seg = D2D1_BEZIER_SEGMENT {
-                            point1: c1,
-                            point2: c2,
-                            point3: p_next,
-                        };
-                        asink.AddBezier(&seg);
-                        lsink.AddBezier(&seg);
+                        });
+                        asink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                        lsink.EndFigure(D2D1_FIGURE_END_OPEN);
                     }
-
-                    // Extend flat future waterline from x_now to rect right edge
-                    asink.AddLine(Vector2 {
-                        X: rect.x + rect.w,
-                        Y: p_end.Y,
-                    });
-                    asink.AddLine(Vector2 {
-                        X: rect.x + rect.w,
-                        Y: rect.y + rect.h + 1.0,
-                    });
-                    asink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                    lsink.EndFigure(D2D1_FIGURE_END_OPEN);
                     asink.Close()?;
                     lsink.Close()?;
                     Ok(ChartGeometry { key, area, line })
@@ -1610,6 +1614,20 @@ impl Painter {
                 brush.SetColor(&stroke_color);
                 target.DrawGeometry(&chart.line, brush, stroke_w, self.round_style.as_ref());
 
+                for run in measured_segments(values).filter(|r| r.len() == 1 && r.end < n) {
+                    let p = pt(run.start);
+                    target.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: p,
+                            radiusX: 1.8,
+                            radiusY: 1.8,
+                        },
+                        brush,
+                    );
+                }
+                let Some(p_end) = current else {
+                    return;
+                };
                 // Future waterline extension (0.20 alpha)
                 let future_col = D2D1_COLOR_F {
                     a: stroke_color.a * 0.20,
@@ -2350,7 +2368,7 @@ impl Painter {
         max_val: f32,
         colors: ChartColors,
     ) {
-        self.draw_area_chart_x(slot, revision, rect, (values, &[]), max_val, colors);
+        self.draw_area_chart_x(slot, revision, rect, (values, &[], &[]), max_val, colors);
     }
 
     /// Draws a dashed curve overlay without gridlines or area fill.
@@ -2373,7 +2391,7 @@ impl Painter {
             slot,
             revision,
             rect,
-            (values, &[]),
+            (values, &[], &[]),
             max_val,
             ChartColors {
                 stroke: color,
@@ -2390,7 +2408,7 @@ impl Painter {
         slot: usize,
         revision: u64,
         rect: Rect,
-        series: (&[f32], &[f32]),
+        series: (&[f32], &[f32], &[bool]),
         max_val: f32,
         colors: ChartColors,
     ) {
@@ -2404,12 +2422,12 @@ impl Painter {
         slot: usize,
         revision: u64,
         rect: Rect,
-        series: (&[f32], &[f32]),
+        series: (&[f32], &[f32], &[bool]),
         max_val: f32,
         colors: ChartColors,
         dashed_only: bool,
     ) {
-        let (values, x_positions) = series;
+        let (values, x_positions, breaks) = series;
         let ChartColors { stroke, fill, grid } = colors;
         if !dashed_only
             && grid.a > 0.0
@@ -2506,7 +2524,7 @@ impl Painter {
                     let area = self.factory.CreatePathGeometry()?;
                     if !dashed_only {
                         let sink = area.Open()?;
-                        for run in measured_segments(values).filter(|r| r.len() >= 2) {
+                        for run in split_measurements(values, breaks).filter(|r| r.len() >= 2) {
                             let start = point_at(run.start, 0.0).X;
                             let end = point_at(run.end - 1, 0.0).X;
                             sink.BeginFigure(
@@ -2529,7 +2547,7 @@ impl Painter {
                     }
                     let line = self.factory.CreatePathGeometry()?;
                     let sink = line.Open()?;
-                    for run in measured_segments(values).filter(|r| r.len() >= 2) {
+                    for run in split_measurements(values, breaks).filter(|r| r.len() >= 2) {
                         sink.BeginFigure(
                             point_at(run.start, values[run.start]),
                             D2D1_FIGURE_BEGIN_HOLLOW,

@@ -11,7 +11,7 @@ use velt_core::plus::{
 };
 
 fn snapshot(i: u64) -> EtwDiagSnapshot {
-    let peak = 20 + (i * 59) % 660 + if i % 11 == 0 { 740 } else { 0 };
+    let peak = 20 + (i * 59) % 660 + if i.is_multiple_of(11) { 740 } else { 0 };
     EtwDiagSnapshot {
         active: true,
         active_flags: etw_diag_flags::DPC
@@ -50,7 +50,7 @@ fn snapshot(i: u64) -> EtwDiagSnapshot {
             timestamp_100ns: i as i64 * 10_000_000,
             pid: 6260 + i as u32,
             parent_pid: 1,
-            is_start: i % 2 == 0,
+            is_start: i.is_multiple_of(2),
             image_name: "WorkspaceAgent.exe".into(),
         }],
     }

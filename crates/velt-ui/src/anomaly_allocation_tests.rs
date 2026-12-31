@@ -274,7 +274,7 @@ fn custom_rule_threshold_edits_validates_and_renders_without_allocations()
         ui.set_render_preference(RenderPreference::Software);
         ui.resize(900, 780, 96);
         ui.set_active_tab(ActiveTab::Settings);
-        ui.set_settings_category(3);
+        ui.reveal_process_rules();
         ui.rule_action_idx = 2;
         ui.set_focused_input(FocusedInput::RuleMemory);
         ui.rule_memory_input = "512".into();
@@ -300,7 +300,7 @@ fn typed_rule_input_supports_mouse_selection_and_replacement()
         ui.set_render_preference(RenderPreference::Software);
         ui.resize(900, 780, 96);
         ui.set_active_tab(ActiveTab::Settings);
-        ui.set_settings_category(3);
+        ui.reveal_process_rules();
         ui.rule_action_idx = 2;
         let state = AppState::new();
         ui.paint(hwnd, &state);

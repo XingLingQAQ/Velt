@@ -429,3 +429,24 @@ fn estats_fallback_resets_during_healthy_etw_and_marks_first_lost_tick_pending()
     assert!(!second_fallback.pending);
     assert_eq!(second_fallback.rates.get(&42), Some(&10_000));
 }
+
+#[test]
+fn tcp_family_failure_does_not_prime_or_poison_next_frame() {
+    let mut tracker = ProcessNetTracker::default();
+    tracker.coverage.failed(41, ERROR_ACCESS_DENIED.0);
+    let failed = tracker.finish_sample(1.0, false);
+    assert_eq!(failed.status, RateStatus::Unavailable);
+    assert!(failed.access_denied);
+    let first = tracker.sample_entries(1.0, &[(41, 10, 100)]);
+    assert!(first.pending && !first.access_denied && first.exceptions.is_empty());
+    tracker.coverage.families = 1;
+    tracker.coverage.failed(41, ERROR_ACCESS_DENIED.0);
+    tracker.rates_by_pid.insert(41, 100);
+    tracker.coverage.failed(42, 5);
+    let partial = tracker.finish_sample(1.0, true);
+    assert_eq!(partial.status, RateStatus::Partial);
+    assert_eq!(partial.exceptions[&41], RateStatus::Partial);
+    assert_eq!(partial.exceptions[&42], RateStatus::Unavailable);
+    tracker.reset();
+    assert!(!tracker.coverage.access_denied && !tracker.primed);
+}

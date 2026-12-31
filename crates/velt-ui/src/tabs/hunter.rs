@@ -213,7 +213,37 @@ impl VeltUi {
 
         // ── 1. Sky Headline (`Headline.tsx` `PortsLine`) ──
         let body = self.draw_page_header(r, "", "", "");
-        {
+        let status = state
+            .latest
+            .as_ref()
+            .map_or(velt_core::SampleStatus::NotRequested, |s| {
+                s.summary.port_status
+            });
+        if self.hunter_mode == HunterMode::File || status != velt_core::SampleStatus::Ready {
+            let caption = if self.hunter_mode == HunterMode::Port {
+                empty_ports_message(status, true)
+            } else if self.hunter_error.is_some() {
+                velt_core::i18n::choose("文件占用查询失败", "File lock query failed")
+            } else if self.hunter_query_pending {
+                velt_core::i18n::choose("正在检查文件占用…", "Checking file locks…")
+            } else if self.hunter_queried_path.is_some() {
+                let count = self.hunter_lockers.len();
+                if is_en {
+                    format_text(&mut label_buf, format_args!("Locking processes: {count}"))
+                } else {
+                    format_text(&mut label_buf, format_args!("占用此路径的进程：{count}"))
+                }
+            } else {
+                velt_core::i18n::choose("查找文件占用", "Find file locks")
+            };
+            self.painter.draw_text(
+                caption,
+                Rect::new(r.x + 28.0, r.y + 12.0, r.w - 56.0, 32.0),
+                FontStyle::Headline,
+                TextAlign::Left,
+                &t.text_1,
+            );
+        } else {
             let hx = r.x + 28.0;
             let hy = r.y + 12.0;
             let hh = 32.0;

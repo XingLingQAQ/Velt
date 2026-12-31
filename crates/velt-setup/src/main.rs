@@ -30,7 +30,9 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, GetDpiForWindow,
     SetProcessDpiAwarenessContext,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetCapture, VK_SHIFT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
     DispatchMessageW, GWLP_USERDATA, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, HTCAPTION,
@@ -38,9 +40,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LoadImageW, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN,
     SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursor,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WM_CHAR, WM_CLOSE, WM_CREATE,
-    WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WNDCLASSEXW, WS_MINIMIZEBOX, WS_POPUP,
-    WS_SYSMENU,
+    WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WNDCLASSEXW, WS_MINIMIZEBOX,
+    WS_POPUP, WS_SYSMENU,
 };
 use windows_core::{PCWSTR, w};
 
@@ -327,16 +329,26 @@ unsafe extern "system" fn wnd_proc(
             invalidate(hwnd);
             LRESULT(0)
         }
-        WM_LBUTTONUP => {
-            let x = dip_x(lparam, state.dpi);
-            let y = dip_y(lparam, state.dpi);
-            let released_over = state.ui.hit_test(x, y);
-            let pressed = state.ui.pressed.take();
-            let browse = if let Some(hit) = pressed {
-                Some(hit) == released_over && state.ui.on_click(hwnd, hit)
+        WM_LBUTTONUP | WM_KEYDOWN
+            if msg == WM_LBUTTONUP || matches!(wparam.0, 9 | 13 | 27 | 32) =>
+        {
+            let browse = if msg == WM_KEYDOWN {
+                // SAFETY: reads Shift state from this window thread's message queue.
+                let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
+                state
+                    .ui
+                    .on_key(hwnd, wparam.0 as u32, shift, lparam.0 & (1 << 30) != 0)
             } else {
-                state.ui.path_focused = false;
-                false
+                let x = dip_x(lparam, state.dpi);
+                let y = dip_y(lparam, state.dpi);
+                let released_over = state.ui.hit_test(x, y);
+                let pressed = state.ui.pressed.take();
+                if let Some(hit) = pressed {
+                    Some(hit) == released_over && state.ui.on_click(hwnd, hit)
+                } else {
+                    state.ui.focus = None;
+                    false
+                }
             };
             drop(state_guard);
             if browse && let Some(dir) = ops::pick_folder_dialog(hwnd) {

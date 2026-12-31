@@ -334,7 +334,22 @@ impl VeltUi {
             self.history_cpu.clear();
             self.history_x.clear();
             self.history_display_range = Some((range_start, range_end));
-            for point in points {
+            self.history_breaks.clear();
+            for (i, point) in points.iter().enumerate() {
+                let split = i > 0 && {
+                    let prev = &points[i - 1];
+                    point.timestamp_secs.saturating_sub(prev.timestamp_secs) > 90
+                        || match self.history_metric {
+                            HistoryMetric::Cpu => prev.cpu_source != point.cpu_source,
+                            HistoryMetric::Network => {
+                                prev.net_adapter_luid != point.net_adapter_luid
+                                    || (prev.cpu_source == velt_core::CpuSource::Pending)
+                                        != (point.cpu_source == velt_core::CpuSource::Pending)
+                            }
+                            _ => false,
+                        }
+                };
+                self.history_breaks.push(split);
                 self.history_x.push(history_fraction(
                     point.timestamp_secs,
                     (range_start, range_end),
@@ -342,7 +357,7 @@ impl VeltUi {
                 let val = match self.history_metric {
                     HistoryMetric::Cpu => point.cpu_percent,
                     HistoryMetric::Memory => point.memory_percent,
-                    HistoryMetric::Disk => point.disk_kbps as f32 / 1024.0,
+                    HistoryMetric::Disk => point.disk_kbps.map_or(f32::NAN, |v| v as f32 / 1024.0),
                     HistoryMetric::Network => {
                         point.net_kbps.map_or(f32::NAN, |v| v as f32 / 1024.0)
                     }
@@ -382,7 +397,7 @@ impl VeltUi {
         let chart_title = format_text(
             &mut tbuf,
             format_args!(
-                "{}{win_label} {metric_label}{} · {:.1}x)",
+                "{}{win_label} {metric_label}{}{:.1}x)",
                 his.chart_title_prefix,
                 his.chart_title_suffix,
                 Fixed::new(zoom_mult)
@@ -532,7 +547,7 @@ impl VeltUi {
                 1,
                 self.history_revision,
                 plot_r,
-                (&self.history_cpu, &self.history_x),
+                (&self.history_cpu, &self.history_x, &self.history_breaks),
                 self.history_max,
                 ChartColors {
                     stroke: stroke_col,
@@ -1351,12 +1366,17 @@ impl VeltUi {
         let run_idx = self.watch_selected_run.min(runs.len() - 1);
         let run = &runs[run_idx];
 
-        // Metric selector for watch chart
+        // Never connect NT transfers to physical-disk ETW samples.
+        let io_source = run.latest_io_source();
+        let disk_label = match io_source {
+            Some(velt_core::ProcessIoSource::PhysicalDisk) => his.watch_metric_disk,
+            _ => "I/O",
+        };
         let m_items = [
             ("CPU", WatchMetric::Cpu),
             (his.watch_metric_mem, WatchMetric::Memory),
             ("GPU", WatchMetric::Gpu),
-            (his.watch_metric_disk, WatchMetric::Disk),
+            (disk_label, WatchMetric::Disk),
             (his.watch_metric_threads, WatchMetric::Threads),
             (his.watch_metric_handles, WatchMetric::Handles),
         ];
@@ -1399,8 +1419,11 @@ impl VeltUi {
                 let val = match self.watch_metric {
                     WatchMetric::Cpu => s.cpu_percent,
                     WatchMetric::Memory => s.memory_bytes as f32 / (1024.0 * 1024.0),
-                    WatchMetric::Gpu => s.gpu_percent,
-                    WatchMetric::Disk => s.disk_bytes_per_sec as f32 / 1024.0,
+                    WatchMetric::Gpu => s.gpu_percent.unwrap_or(f32::NAN),
+                    WatchMetric::Disk if io_source.is_some() && s.io_source == io_source => {
+                        s.disk_bytes_per_sec as f32 / 1024.0
+                    }
+                    WatchMetric::Disk => f32::NAN,
                     WatchMetric::Threads => s.threads as f32,
                     WatchMetric::Handles => s.handles as f32,
                 };
@@ -1416,12 +1439,28 @@ impl VeltUi {
         let chart_h = 150.0;
         let chart_r = Rect::new(px, chart_y, pw, chart_h);
         widgets::draw_card_frame(&self.painter, chart_r, 10.0, t.panel, t.border);
+        let inset = if self.watch_metric == WatchMetric::Disk {
+            let caption = io_source.map_or(
+                velt_core::i18n::strings().ui_performance.pending_sample,
+                |s| s.description(),
+            );
+            self.painter.draw_text(
+                caption,
+                Rect::new(px + 12.0, chart_y + 4.0, pw - 24.0, 20.0),
+                FontStyle::Small,
+                TextAlign::Left,
+                &t.text_2,
+            );
+            18.0
+        } else {
+            0.0
+        };
         if !self.watch_series.is_empty() {
             let plot_r = Rect::new(
                 chart_r.x + 12.0,
-                chart_r.y + 10.0,
+                chart_r.y + 10.0 + inset,
                 (chart_r.w - 24.0).max(40.0),
-                (chart_r.h - 20.0).max(20.0),
+                (chart_r.h - 20.0 - inset).max(20.0),
             );
             let mkind = match self.watch_metric {
                 WatchMetric::Cpu | WatchMetric::Threads | WatchMetric::Handles => MetricKind::Cpu,
@@ -1458,10 +1497,19 @@ impl VeltUi {
         widgets::draw_card_frame(&self.painter, cmp_r, 9.0, t.panel, t.border);
 
         let mut cbuf = std::mem::take(&mut self.label_buf);
+        struct GpuPeak(Option<f32>);
+        impl std::fmt::Display for GpuPeak {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                match self.0 {
+                    Some(v) => write!(f, "{v:.1}%"),
+                    None => f.write_str("—"),
+                }
+            }
+        }
         let line1 = format_text(
             &mut cbuf,
             format_args!(
-                "{}{} (PID {}){}{:.1}%{}{:.1}%{}{}M{}{}M{}{:.1}%{}{}/{}",
+                "{}{} (PID {}){}{:.1}%{}{:.1}%{}{}M{}{}M{}{}{}{}/{}",
                 his.watch_instance_prefix,
                 run.run_id,
                 run.pid,
@@ -1474,7 +1522,7 @@ impl VeltUi {
                 his.watch_avg_slash,
                 stats.avg_memory_bytes / (1024 * 1024),
                 his.watch_gpu_peak_mid,
-                Fixed::new(stats.peak_gpu),
+                GpuPeak(stats.peak_gpu),
                 his.watch_th_peak_mid,
                 stats.peak_threads,
                 stats.peak_handles,
@@ -1492,7 +1540,7 @@ impl VeltUi {
             let line2 = format_text(
                 &mut cbuf,
                 format_args!(
-                    "{}{} (PID {}){}{:.1}%{}{:.1}%{}{}M{}{}M{}{:.1}%{}{}/{}",
+                    "{}{} (PID {}){}{:.1}%{}{:.1}%{}{}M{}{}M{}{}{}{}/{}",
                     his.watch_compare_prefix,
                     cr.run_id,
                     cr.pid,
@@ -1505,7 +1553,7 @@ impl VeltUi {
                     his.watch_avg_slash,
                     cs.avg_memory_bytes / (1024 * 1024),
                     his.watch_gpu_peak_mid,
-                    Fixed::new(cs.peak_gpu),
+                    GpuPeak(cs.peak_gpu),
                     his.watch_th_peak_mid,
                     cs.peak_threads,
                     cs.peak_handles,

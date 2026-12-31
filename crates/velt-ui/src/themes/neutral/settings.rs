@@ -5,7 +5,7 @@
 use crate::painter::{Rect, TextAlign};
 use crate::themes::neutral::state::ease;
 use crate::themes::neutral::tokens::RADIUS_NAV;
-use crate::themes::shared::kit::{self, NSM, NSM_MED, SMALL, alpha, tr};
+use crate::themes::shared::kit::{self, NSM, NSM_MED, tr};
 use crate::{UiAction, VeltUi};
 use velt_state::AppState;
 
@@ -50,52 +50,7 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
     );
     ui.settings_search = search_txt;
 
-    if let Some(msg) = ui.settings_warning {
-        let ss = &velt_core::i18n::strings().ui_settings;
-        let warn_r = Rect::new(content_x, content_y + 8.0, content_w, 38.0);
-        ui.painter
-            .fill_rounded_rect(warn_r, RADIUS_NAV, &alpha(t.danger, 0.08));
-        ui.painter
-            .stroke_rounded_rect(warn_r, RADIUS_NAV, 1.0, &alpha(t.danger, 0.32));
-        let btn_w = 72.0;
-        let btn_y = warn_r.y + 4.0;
-        let export_x = warn_r.x + warn_r.w - 8.0 - btn_w;
-        let retry_x = export_x - 8.0 - btn_w;
-        ui.painter.draw_text(
-            msg,
-            Rect::new(
-                warn_r.x + 12.0,
-                warn_r.y,
-                (retry_x - warn_r.x - 20.0).max(60.0),
-                warn_r.h,
-            ),
-            SMALL,
-            TextAlign::Left,
-            &t.danger,
-        );
-        kit::button(
-            ui,
-            Rect::new(retry_x, btn_y, btn_w, 30.0),
-            ss.btn_retry,
-            None,
-            kit::ButtonTone::Standard,
-            false,
-            true,
-            UiAction::RetrySettingsSave,
-        );
-        kit::button(
-            ui,
-            Rect::new(export_x, btn_y, btn_w, 30.0),
-            ss.btn_export,
-            None,
-            kit::ButtonTone::Standard,
-            false,
-            true,
-            UiAction::ExportSettingsJson,
-        );
-        content_y = warn_r.y + warn_r.h + 4.0;
-    }
-
+    content_y = kit::settings_warning(ui, content_x, content_y, content_w);
     let cats = [
         (
             tr("外观", "Appearance"),
@@ -277,5 +232,5 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
 
     drop(clip);
     ui.clip_regions_since(hit_start, dbl_start, rclick_start, viewport);
-    ui.clear_permission_focus();
+    ui.sync_settings_focus(input_start, viewport);
 }

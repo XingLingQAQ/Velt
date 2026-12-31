@@ -32,8 +32,8 @@ pub use watch::{
 
 use velt_core::{
     CoreError, DiskSample, GpuAdapterSample, ListeningPort, NetworkAdapterSample, NpuAdapterSample,
-    PortProtocol, ProcessCategory, ProcessGroup, ProcessSample, ServiceInfo, SessionState,
-    SystemCollector, SystemSnapshot, SystemSummary, UserSession,
+    PortProtocol, ProcessCategory, ProcessGroup, ProcessIoSource, ProcessKey, ProcessSample,
+    ServiceInfo, SessionState, SystemCollector, SystemSnapshot, SystemSummary, UserSession,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,7 +125,13 @@ pub struct ProcessRow {
     pub memory_bytes: u64,
     pub commit_bytes: u64,
     pub disk_bytes_per_sec: u64,
+    pub io_source: ProcessIoSource,
+    /// No comparable process I/O samples contributed to this row.
+    pub io_pending: bool,
     pub net_bps: u64,
+    pub net_source: velt_core::ProcessNetSource,
+    pub net_status: velt_core::RateStatus,
+    pub gpu_status: velt_core::RateStatus,
     pub read_total_bytes: u64,
     pub write_total_bytes: u64,
     pub threads: u32,
@@ -175,7 +181,12 @@ impl ProcessRow {
             memory_bytes: 0,
             commit_bytes: 0,
             disk_bytes_per_sec: 0,
+            io_source: ProcessIoSource::Unknown,
+            io_pending: false,
             net_bps: 0,
+            net_source: Default::default(),
+            net_status: Default::default(),
+            gpu_status: Default::default(),
             read_total_bytes: 0,
             write_total_bytes: 0,
             threads: 0,
@@ -220,10 +231,34 @@ impl ProcessRow {
         velt_core::i18n::is_elevated_integrity(&self.integrity)
     }
 
+    /// Project live data using its snapshot's measurement scope and baseline.
+    pub fn from_snapshot(process: &ProcessSample, summary: &SystemSummary) -> Self {
+        let mut row = Self::from(process);
+        row.io_source = summary.process_io_source;
+        row.net_source = summary.process_net_source;
+        row.net_status = summary.net_status_for(process.into());
+        row.gpu_status = summary.gpu_status_for(process);
+        if !row.gpu_status.measured() {
+            row.gpu_percent = 0.0;
+        }
+        if !row.net_status.measured() {
+            row.net_bps = 0;
+        }
+        row.io_pending = summary.process_rates_pending(ProcessKey::from(process));
+        if row.io_pending {
+            row.disk_bytes_per_sec = 0;
+        }
+        row
+    }
+
     /// Estimates power impact level (`0..=4`) from CPU, GPU, and disk activity.
     pub fn power_usage_level(&self) -> (&'static str, u8) {
         let s = &velt_core::i18n::strings().state;
-        let disk_mb = self.disk_bytes_per_sec as f32 / (1024.0 * 1024.0);
+        let disk_mb = if self.io_source == ProcessIoSource::PhysicalDisk && !self.io_pending {
+            self.disk_bytes_per_sec as f32 / (1024.0 * 1024.0)
+        } else {
+            0.0
+        };
         let score = self.cpu_percent + self.gpu_percent * 0.5 + disk_mb * 0.5;
         if score >= 35.0 {
             (s.power_very_high, 4)
@@ -333,6 +368,8 @@ pub struct UserSessionRow {
     pub memory_bytes: u64,
     pub disk_bytes_per_sec: u64,
     pub net_bytes_per_sec: u64,
+    pub net_status: velt_core::RateStatus,
+    pub gpu_status: velt_core::RateStatus,
     pub gpu_percent: f32,
     pub process_count: u32,
     /// No process in this nonempty session has a comparable rate sample yet.
@@ -363,7 +400,12 @@ impl From<&ProcessSample> for ProcessRow {
             memory_bytes: process.private_working_set,
             commit_bytes: process.commit_bytes,
             disk_bytes_per_sec: process.disk_bytes_per_sec,
+            io_source: ProcessIoSource::Unknown,
+            io_pending: false,
             net_bps: process.net_bps,
+            net_source: Default::default(),
+            net_status: Default::default(),
+            gpu_status: Default::default(),
             read_total_bytes: process.read_total_bytes,
             write_total_bytes: process.write_total_bytes,
             threads: process.threads,
@@ -427,6 +469,13 @@ impl<const N: usize> RingBuffer<N> {
         self.len = (self.len + 1).min(N);
     }
 
+    // Only break existing lines. Warming up an absent device must not manufacture a history.
+    fn gap_at(&mut self, now_ms: u64) {
+        if !self.is_empty() {
+            self.push_at(now_ms, f32::NAN, false);
+        }
+    }
+
     /// One slot per elapsed second. Same-second readings are duration-weighted
     /// averaged, normal two-second cadence uses an interpolated segment (or the
     /// measured interval average for rate counters). Real gaps have no measured value.
@@ -469,7 +518,7 @@ impl<const N: usize> RingBuffer<N> {
         }
         let previous = self.latest();
         for i in 1..steps {
-            let slot = if now_ms - last > 2500 {
+            let slot = if now_ms - last > 2500 || !previous.is_finite() {
                 f32::NAN
             } else if interval_rate {
                 value
@@ -530,6 +579,24 @@ pub struct NetworkHistory {
 }
 
 impl NetworkHistory {
+    fn gap_at(&mut self, now_ms: u64) {
+        self.rx.gap_at(now_ms);
+        self.tx.gap_at(now_ms);
+    }
+
+    /// Both directions have one sample per bucket. A missing direction leaves a gap.
+    pub fn copy_total<'a>(&self, out: &'a mut [f32; 60]) -> &'a [f32] {
+        let len = self.rx.copy_values(out).len();
+        let mut scratch = [0.0; 60];
+        let tx = self.tx.copy_values(&mut scratch);
+        if len != tx.len() {
+            return &[];
+        }
+        for (value, send) in out.iter_mut().zip(tx) {
+            *value += send;
+        }
+        &out[..len]
+    }
     fn push(&mut self, timestamp_ms: u64, rx: u64, tx: u64) {
         let rx = rx as f32 / (1024.0 * 1024.0);
         let tx = tx as f32 / (1024.0 * 1024.0);
@@ -550,6 +617,15 @@ pub struct GpuEngineHistories {
 }
 
 impl GpuEngineHistories {
+    fn gap_at(&mut self, now_ms: u64) {
+        self.engine_3d.gap_at(now_ms);
+        self.engine_copy.gap_at(now_ms);
+        self.engine_video_decode.gap_at(now_ms);
+        self.engine_video_encode.gap_at(now_ms);
+        self.dedicated_vram_pct.gap_at(now_ms);
+        self.shared_vram_pct.gap_at(now_ms);
+    }
+
     fn push(&mut self, timestamp_ms: u64, gpu: &GpuAdapterSample) {
         self.engine_3d.push_at(timestamp_ms, gpu.engine_3d, false);
         self.engine_copy
@@ -577,38 +653,55 @@ impl GpuEngineHistories {
     }
 }
 
+/// One atomic mailbox: a failed tick must supersede an unread success, and vice versa.
 #[derive(Clone, Default)]
-/// Latest published [`SystemSnapshot`] shared between the collector thread and UI thread.
 pub struct SharedSnapshot {
-    snapshot: Arc<RwLock<Option<Arc<SystemSnapshot>>>>,
+    slot: Arc<RwLock<Option<CollectorEvent>>>,
 }
 
+#[derive(Clone)]
+pub enum CollectorEvent {
+    Snapshot(Arc<SystemSnapshot>),
+    Failed(Arc<str>),
+}
 impl SharedSnapshot {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn publish(&self, snapshot: SystemSnapshot) {
-        let snapshot = Arc::new(snapshot);
-        let previous = {
-            let mut slot = self.snapshot.write().unwrap_or_else(|e| e.into_inner());
-            slot.replace(snapshot)
+        self.publish_result(Ok(snapshot));
+    }
+    pub fn publish_result(&self, result: Result<SystemSnapshot, CoreError>) {
+        let event = match result {
+            Ok(snapshot) => CollectorEvent::Snapshot(Arc::new(snapshot)),
+            Err(e) => CollectorEvent::Failed(e.to_string().into()),
         };
-        drop(previous);
-    }
-
-    pub fn load(&self) -> Option<Arc<SystemSnapshot>> {
-        self.snapshot
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-
-    pub fn take(&self) -> Option<Arc<SystemSnapshot>> {
-        self.snapshot
+        let previous = self
+            .slot
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .take()
+            .replace(event);
+        drop(previous);
+    }
+    pub fn load(&self) -> Option<Arc<SystemSnapshot>> {
+        match self
+            .slot
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()?
+        {
+            CollectorEvent::Snapshot(snapshot) => Some(snapshot.clone()),
+            CollectorEvent::Failed(_) => None,
+        }
+    }
+    pub fn take_event(&self) -> Option<CollectorEvent> {
+        self.slot.write().unwrap_or_else(|e| e.into_inner()).take()
+    }
+    pub fn take(&self) -> Option<Arc<SystemSnapshot>> {
+        match self.take_event()? {
+            CollectorEvent::Snapshot(snapshot) => Some(snapshot),
+            CollectorEvent::Failed(_) => None,
+        }
     }
 }
 
@@ -655,17 +748,21 @@ impl CollectorLoop {
                 if stop_flag.load(AtomicOrdering::Acquire) {
                     return;
                 }
-                let Ok(mut collector) = SystemCollector::new_fast() else {
-                    return;
-                };
-                collector.set_stop_flag(Arc::clone(&stop_flag));
-                if let Ok(snapshot) = collector.collect_fast_initial() {
-                    if stop_flag.load(AtomicOrdering::Acquire) {
+                let mut collector = match SystemCollector::new_fast() {
+                    Ok(collector) => collector,
+                    Err(error) => {
+                        shared.publish_result(Err(error));
+                        on_update();
                         return;
                     }
-                    shared.publish(snapshot);
-                    on_update();
+                };
+                collector.set_stop_flag(Arc::clone(&stop_flag));
+                let initial = collector.collect_fast_initial();
+                if stop_flag.load(AtomicOrdering::Acquire) {
+                    return;
                 }
+                shared.publish_result(initial);
+                on_update();
                 loop {
                     match command_receiver.try_recv() {
                         Ok(CollectorCommand::Stop) | Err(mpsc::TryRecvError::Disconnected) => {
@@ -713,15 +810,12 @@ impl CollectorLoop {
                             Err(mpsc::TryRecvError::Empty) => break,
                         }
                     }
-                    if let Ok(snapshot) =
-                        collector.collect_with_ports_batched(collect_ports, Some(64))
-                    {
-                        if stop_flag.load(AtomicOrdering::Acquire) {
-                            return;
-                        }
-                        shared.publish(snapshot);
-                        on_update();
+                    let result = collector.collect_with_ports_batched(collect_ports, Some(64));
+                    if stop_flag.load(AtomicOrdering::Acquire) {
+                        return;
                     }
+                    shared.publish_result(result);
+                    on_update();
                     let sampled_at = std::time::Instant::now();
                     let last_sample_at = Some(sampled_at);
                     periodic_deadline =
@@ -783,6 +877,10 @@ impl CollectorLoop {
             collect_ports,
             thread: Some(thread),
         })
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.thread.as_ref().is_none_or(|t| t.is_finished())
     }
 
     pub fn set_collect_ports(&mut self, enabled: bool) {
@@ -946,6 +1044,9 @@ pub struct AppState {
     pub expanded_groups: HashSet<String>,
     pub collapsed_tree_pids: HashSet<(u32, i64)>,
     pub cpu_history: RingBuffer<60>,
+    /// Tray and widgets track incoming readings even while the list is frozen.
+    pub live_cpu_history: RingBuffer<16>,
+    live_cpu_utility: Option<bool>,
     pub kernel_cpu_history: RingBuffer<60>,
     last_cpu_utility_mode: Option<bool>,
     /// One-second buckets in processor-group order; storage changes only with core count.
@@ -1041,6 +1142,8 @@ impl AppState {
             expanded_groups: HashSet::new(),
             collapsed_tree_pids: HashSet::new(),
             cpu_history: RingBuffer::new(),
+            live_cpu_history: RingBuffer::new(),
+            live_cpu_utility: None,
             kernel_cpu_history: RingBuffer::new(),
             last_cpu_utility_mode: None,
             per_core_cpu_history: Vec::new(),
@@ -1138,23 +1241,25 @@ impl AppState {
             self.leak_filter_only = false;
         }
         if let Some(snapshot) = self.deferred_snapshot.take() {
-            self.apply_snapshot(snapshot);
+            self.apply_to_view(snapshot);
         }
         self.reveal_process(key.pid)
     }
 
     pub fn record_process_watch(&mut self, now_secs: u64) -> bool {
-        if self.paused || self.ctrl_frozen {
-            return false;
-        }
-        let Some(snap) = &self.latest else {
+        let snap = if self.paused || self.ctrl_frozen {
+            self.deferred_snapshot.as_ref()
+        } else {
+            self.latest.as_ref()
+        };
+        let Some(snap) = snap else {
             return false;
         };
         if snap.summary.telemetry_pending {
             return false;
         }
         self.process_watch
-            .record_snapshot(&snap.processes, now_secs)
+            .record_with_summary(&snap.processes, Some(&snap.summary), now_secs)
     }
 
     pub fn toggle_leak_filter(&mut self) -> bool {
@@ -1174,10 +1279,23 @@ impl AppState {
             return false;
         }
         self.ctrl_frozen = frozen;
-        if !frozen && let Some(snapshot) = self.deferred_snapshot.take() {
-            self.apply_snapshot(snapshot);
-        }
+        self.resume_view_if_ready();
         true
+    }
+
+    /// Pause the displayed projection, not telemetry, monitoring or tray updates.
+    pub fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
+        self.resume_view_if_ready();
+    }
+
+    fn resume_view_if_ready(&mut self) {
+        if !self.paused
+            && !self.ctrl_frozen
+            && let Some(snapshot) = self.deferred_snapshot.take()
+        {
+            self.apply_to_view(snapshot);
+        }
     }
 
     /// Ensures `pid` is visible in `visible_process_items()` by clearing occluding
@@ -1429,10 +1547,25 @@ impl AppState {
             self.leak_detector
                 .update(&snapshot.processes, snapshot.timestamp_ms);
         }
+        let utility = snapshot.summary.cpu_source == velt_core::CpuSource::PdhUtility;
+        if let Some(cpu) = snapshot.summary.cpu_rate() {
+            if self.live_cpu_utility != Some(utility) {
+                self.live_cpu_history = RingBuffer::new();
+                self.live_cpu_utility = Some(utility);
+            }
+            self.live_cpu_history
+                .push_at(snapshot.timestamp_ms, cpu, false);
+        } else {
+            self.live_cpu_history = RingBuffer::new();
+        }
         if self.paused || self.ctrl_frozen {
             self.deferred_snapshot = Some(snapshot);
             return;
         }
+        self.apply_to_view(snapshot);
+    }
+
+    fn apply_to_view(&mut self, snapshot: Arc<SystemSnapshot>) {
         self.deferred_snapshot = None;
         self.view_rev = self.view_rev.wrapping_add(1);
         let summary = &snapshot.summary;
@@ -1490,6 +1623,8 @@ impl AppState {
                     summary.disk_total_bytes_per_sec as f32 / (1024.0 * 1024.0),
                     true,
                 );
+            } else {
+                self.disk_history.gap_at(now);
             }
             if summary.disk_active_available {
                 self.disk_active_history.push_at(
@@ -1497,6 +1632,8 @@ impl AppState {
                     summary.disk_active_percent.clamp(0.0, 100.0),
                     false,
                 );
+            } else {
+                self.disk_active_history.gap_at(now);
             }
             if !summary.disks.is_empty() {
                 for disk in &summary.disks {
@@ -1538,10 +1675,15 @@ impl AppState {
                 {
                     self.selected_disk_instance = None;
                 }
+            } else {
+                for history in self.disk_histories.values_mut() {
+                    history.gap_at(now);
+                }
             }
-            if !summary.gpu_pending {
-                self.gpu_history
-                    .push_at(now, summary.gpu_utilization_percent, false);
+            if let Some(rate) = summary.widget_gpu_rate() {
+                self.gpu_history.push_at(now, rate, false);
+            } else {
+                self.gpu_history.gap_at(now);
             }
             if let Some((rx, tx)) = summary.network_rates() {
                 if self.latest.as_ref().is_some_and(|old| {
@@ -1564,6 +1706,9 @@ impl AppState {
                 let (mut rx, mut tx) = (0_u64, 0_u64);
                 for adapter in &summary.net_adapters {
                     if summary.net_pending_luids.contains(&adapter.luid) {
+                        if let Some(history) = self.net_histories.get_mut(&adapter.luid) {
+                            history.gap_at(now);
+                        }
                         continue;
                     }
                     self.net_histories.entry(adapter.luid).or_default().push(
@@ -1578,6 +1723,13 @@ impl AppState {
                 }
                 if summary.network_availability_for(None) == velt_core::NetworkAvailability::Ready {
                     self.net_all_history.push(now, rx, tx);
+                } else {
+                    self.net_all_history.gap_at(now);
+                }
+            } else {
+                self.net_all_history.gap_at(now);
+                for history in self.net_histories.values_mut() {
+                    history.gap_at(now);
                 }
             }
             if !summary.gpu_pending {
@@ -1596,8 +1748,12 @@ impl AppState {
                         .or_default()
                         .push(now, gpu);
                 }
-                let primary_npu_util = summary.npus.first().map_or(0.0, |n| n.utilization_percent);
-                self.npu_history.push_at(now, primary_npu_util, false);
+                if let Some(npu) = summary.npus.first() {
+                    self.npu_history
+                        .push_at(now, npu.utilization_percent, false);
+                } else {
+                    self.npu_history.gap_at(now);
+                }
                 self.npu_histories
                     .retain(|luid, _| summary.npus.iter().any(|n| n.luid == *luid));
                 for npu in &summary.npus {
@@ -1607,9 +1763,24 @@ impl AppState {
                         false,
                     );
                 }
+            } else {
+                self.npu_history.gap_at(now);
+                for history in self
+                    .gpu_histories
+                    .values_mut()
+                    .chain(self.npu_histories.values_mut())
+                {
+                    history.gap_at(now);
+                }
+                for history in self.gpu_detail_histories.values_mut() {
+                    history.gap_at(now);
+                }
             }
             for disk in &summary.disks {
                 if !disk.throughput_available {
+                    if let Some(history) = self.disk_histories.get_mut(&disk.instance) {
+                        history.gap_at(now);
+                    }
                     continue;
                 }
                 let mb_per_sec =
@@ -1665,7 +1836,14 @@ impl AppState {
                 }
                 for p in &prev.processes {
                     if !curr_pids.contains(&(p.pid, p.create_time)) {
-                        self.exited_rows.push((ProcessRow::from(p), now));
+                        let mut row = ProcessRow::from_snapshot(p, &prev.summary);
+                        // A disappearing row is a visual transition, not a live I/O sample.
+                        row.io_pending = true;
+                        row.net_status = velt_core::RateStatus::Unavailable;
+                        row.gpu_status = velt_core::RateStatus::Unavailable;
+                        row.net_bps = 0;
+                        row.disk_bytes_per_sec = 0;
+                        self.exited_rows.push((row, now));
                     }
                 }
             }
@@ -1763,14 +1941,14 @@ impl AppState {
                 &snapshot.processes,
                 &primary_ports,
                 &snapshot.summary.gpu_process_engines,
-                &snapshot.summary.pid_rates_pending,
+                &snapshot.summary,
             )
         } else {
             snapshot
                 .processes
                 .iter()
                 .map(|process| {
-                    let mut row = ProcessRow::from(process);
+                    let mut row = ProcessRow::from_snapshot(process, &snapshot.summary);
                     row.primary_port = primary_ports.get(&process.pid).copied();
                     row
                 })
@@ -1881,7 +2059,7 @@ impl AppState {
                         .into_iter()
                         .flatten()
                         .map(|p| {
-                            let mut child = ProcessRow::from(p);
+                            let mut child = ProcessRow::from_snapshot(p, &snapshot.summary);
                             child.primary_port = primary_ports.get(&p.pid).copied();
                             child
                         })
@@ -1961,6 +2139,8 @@ impl AppState {
             mem: u64,
             disk: u64,
             net: u64,
+            net_status: Option<velt_core::RateStatus>,
+            gpu_status: Option<velt_core::RateStatus>,
             gpu: f32,
             count: u32,
             sampled_count: u32,
@@ -1973,8 +2153,16 @@ impl AppState {
                 totals.cpu += p.cpu_percent;
                 totals.mem = totals.mem.saturating_add(p.private_working_set);
                 totals.disk = totals.disk.saturating_add(p.disk_bytes_per_sec);
-                totals.net = totals.net.saturating_add(p.net_bps);
-                totals.gpu += p.gpu_percent;
+                let status = snapshot.summary.net_status_for(p.into());
+                if status.measured() {
+                    totals.net = totals.net.saturating_add(p.net_bps);
+                }
+                totals.net_status = Some(totals.net_status.map_or(status, |s| s.merge(status)));
+                let gpu = snapshot.summary.gpu_status_for(p);
+                totals.gpu_status = Some(totals.gpu_status.map_or(gpu, |s| s.merge(gpu)));
+                if gpu.measured() {
+                    totals.gpu += p.gpu_percent;
+                }
                 totals.count = totals.count.saturating_add(1);
                 if !pending.contains(&velt_core::ProcessKey::from(p)) {
                     totals.sampled_count += 1;
@@ -2012,7 +2200,13 @@ impl AppState {
                     memory_bytes: totals.map_or(0, |s| s.mem),
                     disk_bytes_per_sec: totals.map_or(0, |s| s.disk),
                     net_bytes_per_sec: totals.map_or(0, |s| s.net),
+                    net_status: totals
+                        .and_then(|t| t.net_status)
+                        .unwrap_or(velt_core::RateStatus::Unavailable),
                     gpu_percent: totals.map_or(0.0, |s| s.gpu),
+                    gpu_status: totals
+                        .and_then(|s| s.gpu_status)
+                        .unwrap_or(velt_core::RateStatus::Unavailable),
                     process_count: totals.map_or(0, |s| s.count),
                     all_rates_pending: totals.is_some_and(|s| s.sampled_count == 0),
                 }
@@ -2093,9 +2287,24 @@ fn sort_rows(rows: &mut [ProcessRow], sort: SortColumn, asc: bool, is_group_chil
         let cmp = match sort {
             SortColumn::Memory => a.memory_bytes.cmp(&b.memory_bytes),
             SortColumn::Cpu => a.cpu_percent.total_cmp(&b.cpu_percent),
-            SortColumn::Gpu => a.gpu_percent.total_cmp(&b.gpu_percent),
-            SortColumn::Disk => a.disk_bytes_per_sec.cmp(&b.disk_bytes_per_sec),
-            SortColumn::Net => a.net_bps.cmp(&b.net_bps),
+            SortColumn::Gpu => {
+                if a.gpu_status.measured() != b.gpu_status.measured() {
+                    return b.gpu_status.measured().cmp(&a.gpu_status.measured());
+                }
+                a.gpu_percent.total_cmp(&b.gpu_percent)
+            }
+            SortColumn::Disk => {
+                if a.io_pending != b.io_pending {
+                    return a.io_pending.cmp(&b.io_pending);
+                }
+                a.disk_bytes_per_sec.cmp(&b.disk_bytes_per_sec)
+            }
+            SortColumn::Net => {
+                if a.net_status.measured() != b.net_status.measured() {
+                    return b.net_status.measured().cmp(&a.net_status.measured());
+                }
+                a.net_bps.cmp(&b.net_bps)
+            }
             SortColumn::Threads => a.threads.cmp(&b.threads).then(a.handles.cmp(&b.handles)),
             SortColumn::Pid => a.pid.cmp(&b.pid),
             SortColumn::Status => a
@@ -2169,14 +2378,14 @@ fn aggregate(
     processes: &[ProcessSample],
     primary_ports: &HashMap<u32, u16>,
     engines: &[velt_core::GpuProcessEngine],
-    pid_rates_pending: &[velt_core::ProcessKey],
+    summary: &SystemSummary,
 ) -> Vec<ProcessRow> {
     let mut groups: HashMap<String, (ProcessRow, u64)> = HashMap::new();
     for process in processes {
-        let is_pending = pid_rates_pending.contains(&velt_core::ProcessKey::from(process));
+        let is_pending = summary.process_rates_pending(ProcessKey::from(process));
         match groups.entry(process.group_key()) {
             Entry::Vacant(entry) => {
-                let mut row = ProcessRow::from(process);
+                let mut row = ProcessRow::from_snapshot(process, summary);
                 row.primary_port = primary_ports.get(&process.pid).copied();
                 row.all_members_pending = is_pending;
                 entry.insert((row, process.private_working_set));
@@ -2184,6 +2393,7 @@ fn aggregate(
             Entry::Occupied(mut entry) => {
                 let (row, largest_memory) = entry.get_mut();
                 row.all_members_pending &= is_pending;
+                row.io_pending &= is_pending;
                 if process.private_working_set > *largest_memory
                     || (process.private_working_set == *largest_memory && process.pid < row.pid)
                 {
@@ -2224,12 +2434,22 @@ fn aggregate(
                 }
                 row.child_count += 1;
                 row.cpu_percent += process.cpu_percent;
-                row.gpu_percent = row.gpu_percent.max(process.gpu_percent);
+                let gpu = summary.gpu_status_for(process);
+                row.gpu_status = row.gpu_status.merge(gpu);
+                if gpu.measured() {
+                    row.gpu_percent = row.gpu_percent.max(process.gpu_percent);
+                }
                 row.memory_bytes = row.memory_bytes.saturating_add(process.private_working_set);
-                row.disk_bytes_per_sec = row
-                    .disk_bytes_per_sec
-                    .saturating_add(process.disk_bytes_per_sec);
-                row.net_bps = row.net_bps.saturating_add(process.net_bps);
+                if !is_pending {
+                    row.disk_bytes_per_sec = row
+                        .disk_bytes_per_sec
+                        .saturating_add(process.disk_bytes_per_sec);
+                }
+                let status = summary.net_status_for(process.into());
+                row.net_status = row.net_status.merge(status);
+                if status.measured() {
+                    row.net_bps = row.net_bps.saturating_add(process.net_bps);
+                }
                 row.threads = row.threads.saturating_add(process.threads);
                 row.handles = row.handles.saturating_add(process.handles);
                 row.commit_bytes = row.commit_bytes.saturating_add(process.commit_bytes);

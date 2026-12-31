@@ -236,7 +236,7 @@ fn live_telemetry_sanity_check() -> Result<(), CoreError> {
             s.disk_max_active_percent,
             s.disk_total_bytes_per_sec,
             collector.etw.as_ref().is_some_and(|e| e.is_active()),
-            collector.last_etw_disk_valid,
+            s.process_io_source == ProcessIoSource::PhysicalDisk,
             s.gpu_utilization_percent,
             s.gpu_pending,
         );

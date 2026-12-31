@@ -47,7 +47,9 @@ impl VeltApp {
     }
 
     pub(crate) fn restart_collector(&mut self, interval_ms: u64) {
-        if let Some(collector) = &self.collector {
+        if let Some(collector) = &self.collector
+            && !collector.is_finished()
+        {
             collector.set_interval_ms(interval_ms);
             return;
         }
@@ -60,21 +62,28 @@ impl VeltApp {
             .ui
             .as_ref()
             .is_some_and(|ui| ui.needs_ports(&self.state));
-        if let Ok(loop_handle) = CollectorLoop::start_with_ports(
+        self.collector_started = std::time::Instant::now();
+        match CollectorLoop::start_with_ports(
             shared,
             interval_ms,
             include_ports,
             Box::new(move || post_snapshot_ready(raw_hwnd)),
         ) {
-            let net_luid = self.pill_shared.borrow().settings.selected_net_adapter_luid;
-            if net_luid.is_some() {
-                loop_handle.set_net_adapter(net_luid);
+            Err(e) => {
+                self.shared.publish_result(Err(e));
+                post_snapshot_ready(raw_hwnd);
             }
-            let cpu_use_utility = self.pill_shared.borrow().settings.cpu_use_utility;
-            loop_handle.set_cpu_use_utility(cpu_use_utility);
-            let extra_cols_mask = self.pill_shared.borrow().settings.proc_extra_cols;
-            loop_handle.set_extra_cols_mask(extra_cols_mask);
-            self.collector = Some(loop_handle);
+            Ok(loop_handle) => {
+                let net_luid = self.pill_shared.borrow().settings.selected_net_adapter_luid;
+                if net_luid.is_some() {
+                    loop_handle.set_net_adapter(net_luid);
+                }
+                let cpu_use_utility = self.pill_shared.borrow().settings.cpu_use_utility;
+                loop_handle.set_cpu_use_utility(cpu_use_utility);
+                let extra_cols_mask = self.pill_shared.borrow().settings.proc_extra_cols;
+                loop_handle.set_extra_cols_mask(extra_cols_mask);
+                self.collector = Some(loop_handle);
+            }
         }
     }
 
@@ -721,6 +730,27 @@ impl VeltApp {
         if !hwnd.0.is_null() {
             set_window_dark_mode(hwnd, effective_dark);
             invalidate(hwnd);
+        }
+    }
+}
+
+impl VeltApp {
+    pub(crate) fn report_sampling_failure(&mut self, reason: Arc<str>) {
+        let Some(ui) = &mut self.ui else {
+            return;
+        };
+        if ui.sample_failure.as_deref() != Some(reason.as_ref()) {
+            let detail = if let Some(last) = self.last_sample_success {
+                let seconds = last.elapsed().as_secs();
+                if velt_core::i18n::is_en() {
+                    format!("{reason} · Last successful sample {seconds}s before failure")
+                } else {
+                    format!("{reason} · 出错时距上次成功采样 {seconds} 秒")
+                }
+            } else {
+                reason.to_string()
+            };
+            ui.report_sample_failure(reason, &detail);
         }
     }
 }

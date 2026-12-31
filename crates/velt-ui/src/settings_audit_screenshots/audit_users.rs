@@ -844,7 +844,8 @@ fn render_performance_audit_screenshots() -> Result<(), Box<dyn std::error::Erro
         let hits: Vec<_> = ui
             .hit_regions
             .iter()
-            .filter(|h| matches!(h.action, UiAction::OpenProInspectorPid(_)))
+            .filter(|h| matches!(h.action, UiAction::InspectInstance(pid, created)
+                if state.latest.as_ref().unwrap().processes.iter().any(|p| p.pid == pid && p.create_time == created && p.net_bps > 0)))
             .collect();
         assert_eq!(
             hits.len(),

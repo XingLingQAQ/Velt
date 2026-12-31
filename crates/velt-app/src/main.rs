@@ -29,8 +29,8 @@ use velt_core::{
     IfeoChangeError, IfeoRegistration, IfeoRemoveOutcome, MAX_CLEAN_LOG_ENTRIES,
     MemoryCleanLogEntry, MemoryCleanMode, MemoryCleanReport, MemoryCleanTargets, PaletteCommand,
     ReleaseInfo, RuleEvaluator, ServiceInfo, ServiceOp, TaskbarDockSide, TrustReport, UpdatePolicy,
-    VeltSettings, WaitChainReport, WatchdogRule, analyze_process_wait_chain, check_latest_release,
-    clean_system_memory, download_and_apply_update, extract_exe_icon, find_lockers_for_paths,
+    VeltSettings, WaitChainReport, WatchdogRule, analyze_process_wait_chain,
+    check_latest_release_for, download_and_apply_update, extract_exe_icon, find_lockers_for_paths,
     flush_dns_cache, inspect_process, inspect_process_for_instance,
     inspect_process_handles_for_instance, inspect_process_modules_for_instance,
     inspect_process_threads_for_instance, is_elevated, is_taskmgr_replaced, list_listening_ports,
@@ -181,7 +181,7 @@ impl CleanTrigger {
     }
 }
 
-type PendingCleanQueue = Arc<Mutex<Vec<(CleanTrigger, MemoryCleanReport)>>>;
+type PendingCleanQueue = Arc<Mutex<Vec<(CleanTrigger, MemoryCleanReport, bool)>>>;
 
 struct CleanInFlightGuard(Arc<AtomicBool>);
 
@@ -382,16 +382,59 @@ fn spawn_pill_clean(shared: &Rc<RefCell<PillShared>>, source: CleanTrigger) {
         )
     };
     if let Some(guard) = CleanInFlightGuard::try_acquire(&clean_in_flight) {
-        std::thread::spawn(Box::new(move || {
-            let _guard = guard;
-            let report = clean_system_memory(MemoryCleanMode::Gentle);
-            if let Ok(mut queue) = pending_clean.lock() {
-                queue.push((source, report));
-            }
+        let post = move |queue: &PendingCleanQueue, result| {
+            queue.lock().unwrap_or_else(|e| e.into_inner()).push(result);
             if raw_main != 0 {
                 post_snapshot_ready(raw_main);
             }
-        }) as Box<dyn FnOnce() + Send>);
+        };
+        let failed = move |message: String| {
+            (
+                source,
+                MemoryCleanReport {
+                    mode: MemoryCleanMode::Gentle,
+                    before_used: 0,
+                    after_used: 0,
+                    freed_bytes: 0,
+                    before_pct: 0,
+                    after_pct: 0,
+                    elevated_needed: false,
+                    message,
+                },
+                false,
+            )
+        };
+        let queue = pending_clean.clone();
+        if let Err(error) = std::thread::Builder::new()
+            .name("velt-widget-clean".into())
+            .spawn(move || {
+                let _guard = guard;
+                let outcome = std::panic::catch_unwind(|| {
+                    velt_core::clean_system_memory_with_targets_status(
+                        MemoryCleanMode::Gentle,
+                        MemoryCleanTargets::gentle(),
+                    )
+                });
+                let receipt = match outcome {
+                    Ok((report, ok)) => (source, report, ok),
+                    Err(_) => failed(
+                        velt_core::i18n::strings()
+                            .app
+                            .bg_task_interrupted
+                            .to_owned(),
+                    ),
+                };
+                post(&queue, receipt);
+            })
+        {
+            post(
+                &pending_clean,
+                failed(format!(
+                    "{}: {error}",
+                    velt_core::i18n::strings().app.bg_task_interrupted
+                )),
+            );
+        }
     }
 }
 
@@ -1112,11 +1155,15 @@ struct VeltApp {
     icon_queued: HashSet<String>,
     pill_shared: Rc<RefCell<PillShared>>,
     last_auto_clean: Option<std::time::Instant>,
+    // A rejected or failed automatic request gets a short retry delay, never a success timestamp.
+    automatic_clean_retry: Option<std::time::Instant>,
     last_watch_save: Option<std::time::Instant>,
     watch_writer: Option<velt_state::ProcessWatchWriter>,
     last_interval_clean: Option<std::time::Instant>,
     fullscreen_throttled: bool,
     collector: Option<CollectorLoop>,
+    collector_started: std::time::Instant,
+    last_sample_success: Option<std::time::Instant>,
     ui: Option<VeltUi>,
     hwnd: Option<HWND>,
     dpi: u32,
@@ -1767,8 +1814,11 @@ impl VeltApp {
                                     (s.memory_used_bytes as f64 / s.memory_total_bytes as f64
                                         * 100.0) as f32
                                 },
-                                disk_kbps: (s.disk_total_bytes_per_sec / 1024).min(u32::MAX as u64)
-                                    as u32,
+                                disk_kbps: s.disk_throughput_available.then_some(
+                                    (s.disk_total_bytes_per_sec / 1024).min(u32::MAX as u64) as u32,
+                                ),
+                                cpu_source: s.cpu_source,
+                                net_adapter_luid: s.active_net_adapter_luid,
                                 net_kbps: s.history_network_kbps(),
                                 top_processes: top5_from_processes(&snap.processes),
                             });

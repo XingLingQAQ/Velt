@@ -59,6 +59,74 @@ impl VeltUi {
         self.painter.end_offscreen()
     }
 
+    // All three shells reserve the same space for missing or stale data. Don't leave a stale list interactive after a failed query.
+    pub(crate) fn data_viewport(&self, state: &AppState, area: Rect) -> Option<Rect> {
+        use velt_core::i18n::choose;
+        if self.page_read_failed
+            && matches!(self.active_tab, ActiveTab::Startup | ActiveTab::Services)
+        {
+            self.painter.draw_text(
+                choose(
+                    "读取失败，正在重试 · 按 F5 立即刷新",
+                    "Read failed. Retrying · F5 to refresh now",
+                ),
+                area,
+                FontStyle::Body,
+                TextAlign::Center,
+                &self.theme.text_1,
+            );
+            return None;
+        }
+        if !matches!(
+            self.active_tab,
+            ActiveTab::Processes
+                | ActiveTab::Performance
+                | ActiveTab::MemoryCleaner
+                | ActiveTab::Hunter
+        ) {
+            return Some(area);
+        }
+        let status = if self.sample_failure.is_some() {
+            if state.latest.is_some() {
+                choose(
+                    "采样中断 · 数据已过期 · 按 F5 重试",
+                    "Sampling interrupted · Data out of date · F5 to retry",
+                )
+            } else {
+                choose(
+                    "尚未取得采样 · 按 F5 重试",
+                    "No samples available · F5 to retry",
+                )
+            }
+        } else if (state.paused || state.ctrl_frozen)
+            && (self.active_tab == ActiveTab::Performance
+                || self.uses_left_nav() && self.active_tab == ActiveTab::Processes)
+        {
+            choose(
+                "视图已冻结 · 后台仍在监控",
+                "View frozen · Monitoring continues",
+            )
+        } else {
+            return Some(area);
+        };
+        let banner = Rect::new(area.x, area.y, area.w, 26.0);
+        self.painter
+            .fill_rect(banner, &fade_color(self.theme.amber, 0.13));
+        self.painter.draw_text(
+            status,
+            banner,
+            FontStyle::Small,
+            TextAlign::Center,
+            &self.theme.text_1,
+        );
+        Some(Rect::new(
+            area.x,
+            area.y + banner.h,
+            area.w,
+            (area.h - banner.h).max(0.0),
+        ))
+    }
+
     pub(crate) fn paint_body(&mut self, state: &AppState) {
         self.toast_rect = None;
         self.service_progress_visible.set(false);
@@ -156,17 +224,19 @@ impl VeltUi {
             self.update_horizon_target(vals, 100.0);
         }
 
-        match self.active_tab {
-            ActiveTab::Processes => self.draw_processes_tab(tab_body, state, &proc_items),
-            ActiveTab::Performance => self.draw_performance_tab(tab_body, state),
-            ActiveTab::Startup => self.draw_startup_tab(tab_body),
-            ActiveTab::Users => self.draw_users_tab(tab_body, state),
-            ActiveTab::Services => self.draw_services_tab(tab_body, state),
-            ActiveTab::Hunter => self.draw_hunter_tab(tab_body, state),
-            ActiveTab::MemoryCleaner => self.draw_memory_cleaner_tab(tab_body, state),
-            ActiveTab::Settings => self.draw_settings_tab(tab_body, state),
-            #[cfg(feature = "plus")]
-            ActiveTab::Kernel => crate::plus::pages::draw_kernel(self, state, tab_body),
+        if let Some(tab_body) = self.data_viewport(state, tab_body) {
+            match self.active_tab {
+                ActiveTab::Processes => self.draw_processes_tab(tab_body, state, &proc_items),
+                ActiveTab::Performance => self.draw_performance_tab(tab_body, state),
+                ActiveTab::Startup => self.draw_startup_tab(tab_body),
+                ActiveTab::Users => self.draw_users_tab(tab_body, state),
+                ActiveTab::Services => self.draw_services_tab(tab_body, state),
+                ActiveTab::Hunter => self.draw_hunter_tab(tab_body, state),
+                ActiveTab::MemoryCleaner => self.draw_memory_cleaner_tab(tab_body, state),
+                ActiveTab::Settings => self.draw_settings_tab(tab_body, state),
+                #[cfg(feature = "plus")]
+                ActiveTab::Kernel => crate::plus::pages::draw_kernel(self, state, tab_body),
+            }
         }
         if tab_fading {
             let veil_a = ((1.0 - tab_t) * 0.45).clamp(0.0, 0.45);

@@ -106,7 +106,7 @@ fn accumulate_process_engine(
     instance: &GpuEngineInstance<'_>,
     value: f64,
 ) {
-    if !value.is_finite() || value <= 0.0 {
+    if !value.is_finite() || value < 0.0 {
         return;
     }
     if let Some(canonical) = gpus
@@ -133,6 +133,11 @@ fn finish_process_engines(
         let utilization_percent = value.clamp(0.0, 100.0) as f32;
         let pct = per_pid.entry(pid).or_default();
         *pct = pct.max(utilization_percent);
+        // A zero-valued engine confirms that the PID was measured. Keep that
+        // evidence in per_pid without growing the positive-only group engine table.
+        if utilization_percent == 0.0 {
+            continue;
+        }
         engines.push(GpuProcessEngine {
             pid,
             luid,

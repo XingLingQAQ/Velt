@@ -63,13 +63,19 @@ fn warmed_frames_do_not_allocate_rust_heap_storage() -> Result<(), Box<dyn std::
                     timestamp_secs: now_unix_secs().saturating_sub(120 - i),
                     cpu_percent: i as f32 / 2.0,
                     memory_percent: 42.0,
-                    disk_kbps: 2048,
+                    disk_kbps: Some(2048),
+                    cpu_source: Default::default(),
+                    net_adapter_luid: None,
                     net_kbps: Some(1024),
                     top_processes: Default::default(),
                 })
                 .collect::<Vec<_>>()
                 .into(),
         );
+        // The minute boundary invalidates history aggregates. Keep the sampled window
+        // fixed while measuring renders of an unchanged frame.
+        let end = ui.history_points.last().unwrap().timestamp_secs;
+        ui.history_zoom_range = Some((end.saturating_sub(3600), end));
         for metric in [
             PerfMetric::Cpu,
             PerfMetric::Memory,
@@ -481,7 +487,7 @@ fn widget_metric_order_card_rows_and_controls_align_within_card_bounds()
                 .collect();
             assert_eq!(visible_metrics.len(), expected_rows);
 
-            let row_h = 42.0_f32;
+            let row_h = if ui.is_fluent() { 48.0 } else { 42.0 };
             let expected_card_h = expected_rows as f32 * row_h;
             let bounds = ui.settings_row_bounds.borrow();
             let card_idx = bounds

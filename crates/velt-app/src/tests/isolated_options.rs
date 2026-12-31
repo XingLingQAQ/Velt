@@ -17,6 +17,7 @@ fn process_counts_menu_changes_visible_column_and_export_together() -> windows::
         let menu = match id {
             #[cfg(feature = "theme-neutral")]
             ThemeId::Neutral => UiAction::NeutralOpenColumnsMenu,
+            #[cfg(any(feature = "theme-paper", feature = "theme-fluent"))]
             _ => UiAction::ToggleColMenu,
         };
         for action in [menu, UiAction::ToggleProcCol(4)] {

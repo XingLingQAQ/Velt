@@ -648,7 +648,6 @@ impl VeltUi {
         }
 
         let mut y = content.y + 44.0 + 8.0;
-        let item_h = 34.0;
         let gap = 2.0;
         let group_monitor = [ActiveTab::Processes, ActiveTab::Performance];
         let group_manage = [
@@ -671,8 +670,20 @@ impl VeltUi {
             (&group_manage, "管理", "Manage"),
             (&group_plus, "Velt+", "Velt+"),
         ];
-        for (gi, (tabs, zh, eng)) in groups.iter().enumerate() {
+        let separators = (groups.len() - 1) as f32;
+        let (grouped, item_h) = kit::nav_metrics(
+            content.y + content.h - y,
+            groups.iter().map(|g| g.0.len()).sum(),
             if wide {
+                24.0 + separators * 40.0
+            } else {
+                separators * 25.0
+            },
+            34.0,
+            gap,
+        );
+        for (gi, (tabs, zh, eng)) in groups.iter().enumerate() {
+            if grouped && wide {
                 if gi > 0 {
                     y += 16.0;
                 }
@@ -684,7 +695,7 @@ impl VeltUi {
                     &t.text_3,
                 );
                 y += 24.0;
-            } else if gi > 0 {
+            } else if grouped && gi > 0 {
                 y += 8.0;
                 self.painter.draw_line(
                     content.x + 8.0,

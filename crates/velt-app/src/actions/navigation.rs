@@ -203,6 +203,17 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 ui.set_perf_compact(!ui.perf_compact());
             }
         }
+        UiAction::OpenDayHistory(metric) => {
+            if let Some(ui) = &mut app.ui {
+                ui.active_metric = velt_ui::PerfMetric::History;
+                ui.history_view_mode = velt_ui::HistoryViewMode::System;
+                ui.history_metric = *metric;
+                ui.history_window_7d = false;
+                ui.set_history_zoom(None);
+                ui.reset_scroll();
+            }
+            app.sync_history_subscription();
+        }
         UiAction::SelectMetric(metric) => {
             if let Some(ui) = &mut app.ui {
                 ui.active_metric = *metric;
@@ -350,7 +361,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             }
         }
         UiAction::TogglePause => {
-            app.state.paused = !app.state.paused;
+            app.state.set_paused(!app.state.paused);
         }
         UiAction::CloseDrawer => {
             if let Some(ui) = &mut app.ui {
@@ -374,6 +385,23 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         UiAction::JumpSettingsSection(idx) => {
             if let Some(ui) = &mut app.ui {
                 ui.set_settings_category(*idx);
+            }
+        }
+        UiAction::InspectInstance(pid, created) => {
+            if app.state.is_process_live((*pid, *created)) {
+                open_pro_inspector(app, *pid);
+            }
+        }
+        UiAction::OpenProcessMenu(pid, created) => {
+            if app.state.is_process_live((*pid, *created))
+                && app
+                    .ui
+                    .as_mut()
+                    .is_some_and(|ui| ui.open_process_menu(*pid, *created))
+            {
+                app.state.select_process_instance(*pid, *created);
+                app.refresh_selected_detail();
+                app.ensure_animating(hwnd);
             }
         }
         UiAction::OpenProInspectorPid(pid) => open_pro_inspector(app, *pid),

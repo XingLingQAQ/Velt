@@ -964,6 +964,65 @@ fn pill_blocks(face: PillFace) -> Bones {
     blocks
 }
 
+#[cfg(all(
+    test,
+    feature = "theme-paper",
+    feature = "theme-neutral",
+    feature = "theme-fluent"
+))]
+pub(crate) fn audit_floating_frame(
+    p: &Painter,
+    tr: PillTransition,
+    now: Instant,
+    area: Rect,
+    metrics: PillMetrics,
+    text: &mut String,
+) {
+    let anchor = PillAnchor {
+        right: true,
+        bottom: true,
+    };
+    // Translations in world coordinates keep the tested anchor identical to the HWND path.
+    let _offset = p.translate(area.x, area.y);
+    tr.paint(p, now, (area.w, area.h), anchor, metrics, 23.0, 61.0, text);
+}
+
+#[cfg(all(
+    test,
+    feature = "theme-paper",
+    feature = "theme-neutral",
+    feature = "theme-fluent"
+))]
+pub(crate) fn audit_taskbar_frame(
+    p: &Painter,
+    (face, tr): (TaskbarFace, Option<TaskbarTransition>),
+    now: Instant,
+    area: Rect,
+    cfg: &TaskbarDisplayConfig,
+    metrics: PillMetrics,
+    text: &mut String,
+) {
+    p.fill_rect(
+        area,
+        &tr.map_or_else(|| taskbar_clear_color(face.dark), |t| t.clear_color(now)),
+    );
+    if let Some(tr) = tr {
+        tr.paint(
+            p,
+            now,
+            area,
+            cfg,
+            metrics,
+            23.0,
+            61.0,
+            text,
+            &mut TaskbarLayoutCache::default(),
+        );
+    } else {
+        draw_native_taskbar_face(p, face, area, cfg, metrics, 23.0, 61.0, text, false, None);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1117,65 +1176,5 @@ mod tests {
         assert_eq!(first.bones[0].rect.x, x);
         assert_eq!(first.bones[0].alpha, mid.bones[0].alpha);
         assert!(first.faces.iter().all(Option::is_none));
-    }
-}
-
-#[cfg(all(
-    test,
-    feature = "theme-paper",
-    feature = "theme-neutral",
-    feature = "theme-fluent"
-))]
-pub(crate) fn audit_floating_frame(
-    p: &Painter,
-    tr: PillTransition,
-    now: Instant,
-    area: Rect,
-    metrics: PillMetrics,
-    text: &mut String,
-) {
-    let anchor = PillAnchor {
-        right: true,
-        bottom: true,
-    };
-    // Translations in world coordinates keep the tested anchor identical to the HWND path.
-    let _offset = p.translate(area.x, area.y);
-    tr.paint(p, now, (area.w, area.h), anchor, metrics, 23.0, 61.0, text);
-}
-
-#[cfg(all(
-    test,
-    feature = "theme-paper",
-    feature = "theme-neutral",
-    feature = "theme-fluent"
-))]
-pub(crate) fn audit_taskbar_frame(
-    p: &Painter,
-    face: TaskbarFace,
-    tr: Option<TaskbarTransition>,
-    now: Instant,
-    area: Rect,
-    cfg: &TaskbarDisplayConfig,
-    metrics: PillMetrics,
-    text: &mut String,
-) {
-    p.fill_rect(
-        area,
-        &tr.map_or_else(|| taskbar_clear_color(face.dark), |t| t.clear_color(now)),
-    );
-    if let Some(tr) = tr {
-        tr.paint(
-            p,
-            now,
-            area,
-            cfg,
-            metrics,
-            23.0,
-            61.0,
-            text,
-            &mut TaskbarLayoutCache::default(),
-        );
-    } else {
-        draw_native_taskbar_face(p, face, area, cfg, metrics, 23.0, 61.0, text, false, None);
     }
 }

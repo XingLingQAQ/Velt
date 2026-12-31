@@ -824,3 +824,26 @@ fn exited_process_cache_entries_evicted_despite_cross_cache_arc_sharing() -> Res
     );
     Ok(())
 }
+
+#[test]
+fn process_io_scope_follows_attribution_not_activity() {
+    let mut frame = etw::EtwRates {
+        by_pid: Default::default(),
+        disk_valid: false,
+        net_valid: true,
+    };
+    assert_eq!(process_io_source(None), ProcessIoSource::ProcessTransfers);
+    assert_eq!(
+        process_io_source(Some(&frame)),
+        ProcessIoSource::ProcessTransfers
+    );
+    assert_eq!(frame.disk_rate(42, 9_227_966), 9_227_966);
+    frame.disk_valid = true;
+    assert_eq!(
+        process_io_source(Some(&frame)),
+        ProcessIoSource::PhysicalDisk
+    );
+    assert_eq!(frame.disk_rate(42, 9_227_966), 0);
+    frame.by_pid.insert(42, (1234, 0));
+    assert_eq!(frame.disk_rate(42, 9_227_966), 1234);
+}

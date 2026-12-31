@@ -115,27 +115,9 @@ pub(crate) fn draw(ui: &mut VeltUi, x: f32, y: f32, inner_w: f32) -> f32 {
 
 fn copy_for(id: ThemeId) -> (&'static str, &'static str) {
     match id.style() {
-        crate::themes::ThemeStyle::Paper => (
-            "Velt",
-            tr(
-                "顶部导航，负载曲线贯穿页面",
-                "Top navigation with a full-width load curve",
-            ),
-        ),
-        crate::themes::ThemeStyle::Fluent => (
-            "WinUI 3",
-            tr(
-                "左侧导航，Windows 11 的材质与控件",
-                "Side navigation with Windows 11 materials and controls",
-            ),
-        ),
-        _ => (
-            tr("中性灰", "Neutral"),
-            tr(
-                "灰阶卡片与数据表格",
-                "Greyscale cards and data tables, shadcn/ui style",
-            ),
-        ),
+        crate::themes::ThemeStyle::Paper => ("Velt", tr("顶部导航", "Top tabs")),
+        crate::themes::ThemeStyle::Fluent => ("WinUI 3", tr("左侧导航", "Sidebar")),
+        _ => (tr("中性灰", "Neutral"), tr("灰阶表格", "Grayscale")),
     }
 }
 

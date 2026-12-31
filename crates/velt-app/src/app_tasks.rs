@@ -38,8 +38,7 @@ impl VeltApp {
         };
         let slot = self.pending_toast.clone();
         let hwnd = self.hwnd.map_or(0, |h| h.0 as isize);
-        self.spawn_receipt_worker(id, slot.clone(), hwnd, task);
-        true
+        self.spawn_receipt_worker(id, slot, hwnd, task)
     }
 
     fn spawn_receipt_worker(
@@ -48,7 +47,7 @@ impl VeltApp {
         slot: Arc<Mutex<ActionReceipts>>,
         hwnd: isize,
         task: Box<dyn FnOnce() -> (ToastTone, String) + Send>,
-    ) {
+    ) -> bool {
         if let Err(err) = std::thread::Builder::new()
             .name("velt-action".into())
             .spawn(Box::new(move || {
@@ -86,7 +85,9 @@ impl VeltApp {
             if hwnd != 0 {
                 post_snapshot_ready(hwnd);
             }
+            return false;
         }
+        true
     }
 
     pub(crate) fn run_flush_dns(&mut self) {
@@ -100,6 +101,25 @@ impl VeltApp {
                 Err(e) => actions::fmt_err(s.errors.flush_dns_failed, &e),
             }
         });
+    }
+
+    pub(crate) fn complete_automatic_clean(
+        &mut self,
+        trigger: CleanTrigger,
+        ok: bool,
+        now: std::time::Instant,
+    ) {
+        let last = match trigger {
+            CleanTrigger::Threshold => &mut self.last_auto_clean,
+            CleanTrigger::Scheduled => &mut self.last_interval_clean,
+            _ => return,
+        };
+        if ok {
+            *last = Some(now);
+            self.automatic_clean_retry = None;
+        } else {
+            self.automatic_clean_retry = Some(now + std::time::Duration::from_secs(60));
+        }
     }
 
     pub(crate) fn record_memory_clean(
@@ -197,6 +217,17 @@ impl VeltApp {
         targets: MemoryCleanTargets,
         trigger: CleanTrigger,
     ) -> bool {
+        if targets.is_empty() {
+            if trigger == CleanTrigger::Manual
+                && let Some(ui) = &mut self.ui
+            {
+                ui.show_toast_with_tone(
+                    ToastTone::Warning,
+                    velt_core::i18n::choose("请先选择清理项目", "Select items first"),
+                );
+            }
+            return false;
+        }
         let Some(guard) = CleanInFlightGuard::try_acquire(&self.clean_in_flight) else {
             if trigger == CleanTrigger::Manual
                 && let Some(ui) = &mut self.ui
@@ -205,45 +236,74 @@ impl VeltApp {
             }
             return false;
         };
-        if let Some(ui) = &mut self.ui {
-            ui.start_memory_clean_animation();
-        }
         let queue = self.pending_clean.clone();
         #[cfg(feature = "plus")]
         let svc_accel = Arc::clone(&self.plus_service_accelerated);
-        self.run_task(move || {
+        let accepted = self.run_notice_task(move || {
             let _guard = guard;
-            #[cfg(feature = "plus")]
-            let (mut report, service_pipe_state, clean_succeeded) =
-                actions::plus::clean_system_memory_prefer_service(mode, targets);
-            #[cfg(not(feature = "plus"))]
-            let (mut report, clean_succeeded) = {
-                let (report, ok) =
-                    velt_core::clean_system_memory_with_targets_status(mode, targets);
-                (report, ok)
-            };
-            #[cfg(feature = "plus")]
-            if let Some(ok) = service_pipe_state {
-                svc_accel.store(if ok { 2 } else { 1 }, Ordering::Release);
-            }
-            if trigger == CleanTrigger::Hotkey && clean_succeeded {
-                let s = velt_core::i18n::strings();
-                report.message.clear();
-                report.message.push_str(s.app.mem_clean_hotkey_freed_prefix);
-                velt_core::write_freed_bytes(&mut report.message, report.freed_bytes);
-                if report.elevated_needed {
-                    report
-                        .message
-                        .push_str(s.app.mem_clean_partial_admin_suffix);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                #[cfg(feature = "plus")]
+                let (mut report, service_pipe_state, clean_succeeded) =
+                    actions::plus::clean_system_memory_prefer_service(mode, targets);
+                #[cfg(not(feature = "plus"))]
+                let (mut report, clean_succeeded) = {
+                    let (report, ok) =
+                        velt_core::clean_system_memory_with_targets_status(mode, targets);
+                    (report, ok)
+                };
+                #[cfg(feature = "plus")]
+                if let Some(ok) = service_pipe_state {
+                    svc_accel.store(if ok { 2 } else { 1 }, Ordering::Release);
                 }
-            }
+                if trigger == CleanTrigger::Hotkey && clean_succeeded {
+                    let s = velt_core::i18n::strings();
+                    report.message.clear();
+                    report.message.push_str(s.app.mem_clean_hotkey_freed_prefix);
+                    velt_core::write_freed_bytes(&mut report.message, report.freed_bytes);
+                    if report.elevated_needed {
+                        report
+                            .message
+                            .push_str(s.app.mem_clean_partial_admin_suffix);
+                    }
+                }
+                (report, clean_succeeded)
+            }));
+            let (report, ok) = result.unwrap_or_else(|_| {
+                (
+                    MemoryCleanReport {
+                        mode,
+                        before_used: 0,
+                        after_used: 0,
+                        freed_bytes: 0,
+                        before_pct: 0,
+                        after_pct: 0,
+                        elevated_needed: false,
+                        message: velt_core::i18n::strings()
+                            .app
+                            .bg_task_interrupted
+                            .to_owned(),
+                    },
+                    false,
+                )
+            });
             let message = report.message.clone();
-            if let Ok(mut queue) = queue.lock() {
-                queue.push((trigger, report));
-            }
-            message
+            queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((trigger, report, ok));
+            (
+                if ok {
+                    ToastTone::Info
+                } else {
+                    ToastTone::Error
+                },
+                message,
+            )
         });
-        true
+        if accepted && let Some(ui) = &mut self.ui {
+            ui.start_memory_clean_animation();
+        }
+        accepted
     }
 
     pub(crate) fn run_memory_clean_with_trigger(

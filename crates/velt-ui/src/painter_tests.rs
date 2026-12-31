@@ -587,7 +587,14 @@ fn software_resources_are_bounded_reused_and_recreated() -> windows_core::Result
             first,
             painter.charts.borrow()[0].as_ref().map(|c| c.line.clone())
         );
-        painter.draw_area_chart_x(0, 3, rect, (&values, &[0.1, 0.2, 0.5, 0.9]), 100.0, colors);
+        painter.draw_area_chart_x(
+            0,
+            3,
+            rect,
+            (&values, &[0.1, 0.2, 0.5, 0.9], &[]),
+            100.0,
+            colors,
+        );
         let charts = painter.charts.borrow();
         let chart = charts[0].as_ref().expect("chart geometry");
         // SAFETY: the closed paths belong to this painter; no transform is supplied.
@@ -681,4 +688,18 @@ fn software_resources_are_bounded_reused_and_recreated() -> windows_core::Result
         DestroyWindow(hwnd)?;
     }
     result
+}
+
+#[test]
+fn unavailable_seconds_and_source_changes_split_geometry() {
+    let vals = [f32::NAN, 1.0, 2.0, f32::NAN, 0.0, 3.0, 4.0, f32::NAN];
+    assert_eq!(
+        super::measured_segments(&vals).collect::<Vec<_>>(),
+        [1..3, 4..7]
+    );
+    assert_eq!(
+        super::split_measurements(&vals, &[false, false, false, false, false, true])
+            .collect::<Vec<_>>(),
+        [1..3, 4..5, 5..7]
+    );
 }

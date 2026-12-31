@@ -81,7 +81,7 @@ pub(crate) struct MemoryCompositionLayout {
     pub(crate) avail_bytes: u64,
     pub(crate) active_used_ratio: f32,
     pub(crate) compressed_ratio: f32,
-    pub(crate) cache_ratio: f32,
+    pub(crate) available_ratio: f32,
 }
 
 pub(crate) fn compute_memory_composition(
@@ -98,29 +98,27 @@ pub(crate) fn compute_memory_composition(
             avail_bytes: 0,
             active_used_ratio: 0.0,
             compressed_ratio: 0.0,
-            cache_ratio: 0.0,
+            available_ratio: 0.0,
         };
     }
     let used = used_bytes.min(total_bytes);
     let compressed = compressed_bytes.min(used);
     let active_used = used.saturating_sub(compressed);
     let avail = total_bytes.saturating_sub(used);
-    // Clamp standby/system cache to available bytes so segments never exceed total memory.
-    let cache = cache_bytes.min(total_bytes);
-    let cache_in_avail = cache.min(avail);
+    // SystemCache can overlap both used and available memory; it is not a partition.
     let total_f = total_bytes as f32;
     let active_used_ratio = (active_used as f32 / total_f).clamp(0.0, 1.0);
     let compressed_ratio = (compressed as f32 / total_f).clamp(0.0, 1.0 - active_used_ratio);
-    let cache_ratio = (cache_in_avail as f32 / total_f)
-        .clamp(0.0, (1.0 - active_used_ratio - compressed_ratio).max(0.0));
+    let available_ratio =
+        (avail as f32 / total_f).clamp(0.0, (1.0 - active_used_ratio - compressed_ratio).max(0.0));
     MemoryCompositionLayout {
         active_used_bytes: active_used,
         compressed_bytes: compressed,
-        cache_bytes: cache,
+        cache_bytes,
         avail_bytes: avail,
         active_used_ratio,
         compressed_ratio,
-        cache_ratio,
+        available_ratio,
     }
 }
 
@@ -608,14 +606,7 @@ impl VeltUi {
                     PerfMetric::Disk => (state.disk_history.copy_values(&mut spark_buf), 50.0),
                     PerfMetric::Network => {
                         let values = if let Some(history) = state.active_net_history() {
-                            let mut tx = [0.0; 60];
-                            let len = history.rx.copy_values(&mut spark_buf).len();
-                            for (rx, tx) in
-                                spark_buf.iter_mut().zip(history.tx.copy_values(&mut tx))
-                            {
-                                *rx += tx;
-                            }
-                            &spark_buf[..len]
+                            history.copy_total(&mut spark_buf)
                         } else {
                             &[][..]
                         };
@@ -667,206 +658,113 @@ impl VeltUi {
         }
     }
 
-    /// Draws the vertical rounded pill logical-processor bars matching `Performance.tsx` (`Cores`):
-    /// split into 2 CCD groups when >= 8 cores, busiest core highlighted in `t.accent` (`--peak`),
-    /// interactive hover highlights core and updates the header aside readout.
+    /// Use logical indices only: neither CCD topology nor per-core clocks are measured.
     fn draw_perf_cpu_cores_bars(&mut self, r: Rect, state: &AppState) -> f32 {
         let t = self.theme;
-        let is_en = velt_core::i18n::is_en();
         let s = state.latest.as_ref().map(|x| &x.summary);
-        let cores_slice: &[f32] = s.map_or(&[], |x| x.per_core_cpu.as_slice());
-        let n_cores = cores_slice
-            .len()
-            .max(s.map_or(0, |x| x.logical_cpus as usize))
-            .clamp(1, 64);
-
-        let mut core_vals = [0.0f32; 64];
-        let base_cpu = s.and_then(|x| x.cpu_rate()).unwrap_or(0.0);
-        for (i, slot) in core_vals[..n_cores].iter_mut().enumerate() {
-            *slot = cores_slice
-                .get(i)
-                .copied()
-                .unwrap_or(base_cpu)
-                .clamp(0.0, 100.0);
-            self.core_vals_targets[i] = *slot;
-        }
-        if !self.core_vals_initialized {
-            self.anim_core_vals = self.core_vals_targets;
-            self.core_vals_initialized = true;
-        }
-        let top_idx = core_vals[..n_cores]
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .map_or(0, |(i, _)| i);
-
-        let bars_y = r.y + 26.0;
-        let bars_h = 92.0;
-        let two_groups = n_cores >= 8;
-        let half = if two_groups { n_cores / 2 } else { n_cores };
-        let group_gap = if two_groups {
-            (r.w * 0.04).clamp(16.0, 34.0)
-        } else {
-            0.0
-        };
-        let group_w = if two_groups {
-            (r.w - group_gap) * 0.5
-        } else {
-            r.w
-        };
-
-        // Detect hovered core bar
-        let mut hovered_core: Option<usize> = None;
-        if !self.any_overlay_open()
-            && !self.col_menu_open
-            && self.hover_pos.1 >= bars_y
-            && self.hover_pos.1 <= bars_y + bars_h
-        {
-            for g in 0..if two_groups { 2 } else { 1 } {
-                let gx = r.x + g as f32 * (group_w + group_gap);
-                let start = g * half;
-                let end = if g == 0 { half } else { n_cores };
-                let count = (end - start).max(1);
-                if self.hover_pos.0 >= gx && self.hover_pos.0 <= gx + group_w {
-                    let slot =
-                        (((self.hover_pos.0 - gx) / group_w) * count as f32).floor() as usize;
-                    hovered_core = Some((start + slot.min(count - 1)).min(n_cores - 1));
-                }
-            }
-        }
-
-        // Section title left + busiest/hovered core aside right
-        let show_idx = hovered_core.unwrap_or(top_idx);
-        let show_pct = core_vals[show_idx];
-        let base_ghz = s.map_or(0.0, |x| x.cpu_mhz as f64 / 1000.0);
-        let sec_title = if is_en {
+        let values = s.map_or(&[][..], |x| x.per_core_cpu.as_slice());
+        let count = values.len().max(s.map_or(0, |x| x.logical_cpus as usize));
+        let label = if velt_core::i18n::is_en() {
             format_text(
                 &mut self.fmt_buf,
-                format_args!("{n_cores} logical processors"),
+                format_args!("{count} logical processors"),
             )
         } else {
-            format_text(&mut self.fmt_buf, format_args!("{n_cores} 个逻辑处理器"))
+            format_text(&mut self.fmt_buf, format_args!("{count} 个逻辑处理器"))
         };
         self.painter.draw_text(
-            sec_title,
-            Rect::new(r.x, r.y, r.w * 0.45, 20.0),
+            label,
+            Rect::new(r.x, r.y, r.w * 0.55, 20.0),
             FontStyle::BodyMedium,
             TextAlign::Left,
             &t.text_1,
         );
-        let aside_txt = if hovered_core.is_some() {
-            if base_ghz > 0.0 {
-                format_text(
-                    &mut self.label_buf,
-                    format_args!(
-                        "CPU {show_idx}  {:.0}%  {:.2} GHz",
-                        Fixed::new(show_pct),
-                        Fixed::new(base_ghz)
-                    ),
-                )
-            } else {
-                format_text(
-                    &mut self.label_buf,
-                    format_args!("CPU {show_idx}  {:.0}%", Fixed::new(show_pct)),
-                )
-            }
-        } else if is_en {
-            if base_ghz > 0.0 {
-                format_text(
-                    &mut self.label_buf,
-                    format_args!(
-                        "Busiest: CPU {show_idx}  {:.0}%  {:.2} GHz",
-                        Fixed::new(show_pct),
-                        Fixed::new(base_ghz)
-                    ),
-                )
-            } else {
-                format_text(
-                    &mut self.label_buf,
-                    format_args!("Busiest: CPU {show_idx}  {:.0}%", Fixed::new(show_pct)),
-                )
-            }
-        } else if base_ghz > 0.0 {
-            format_text(
-                &mut self.label_buf,
-                format_args!(
-                    "最忙的是 CPU {show_idx}  {:.0}%  {:.2} GHz",
-                    Fixed::new(show_pct),
-                    Fixed::new(base_ghz)
-                ),
-            )
+        let bars = Rect::new(r.x, r.y + 26.0, r.w, 92.0);
+        let cols = count.min((r.w / 5.0).floor().max(1.0) as usize).max(1);
+        let rows = count.div_ceil(cols).max(1);
+        let sw = bars.w / cols as f32;
+        let sh = bars.h / rows as f32;
+        let w = (sw * 0.52).min(14.0);
+        let h = (sh - 3.0).max(1.0);
+        let top = values
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.is_finite() && **v > 0.0)
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i);
+        let hovered = if !self.any_overlay_open()
+            && !self.col_menu_open
+            && bars.contains(self.hover_pos.0, self.hover_pos.1)
+        {
+            let col = ((self.hover_pos.0 - bars.x) / sw) as usize;
+            let row = ((self.hover_pos.1 - bars.y) / sh) as usize;
+            (col < cols && row * cols + col < count).then_some(row * cols + col)
         } else {
-            format_text(
-                &mut self.label_buf,
-                format_args!("最忙的是 CPU {show_idx}  {:.0}%", Fixed::new(show_pct)),
-            )
+            None
+        };
+        let aside = if let Some(i) = hovered.or(top) {
+            if let Some(v) = values.get(i).filter(|v| v.is_finite()) {
+                let prefix = if hovered.is_some() {
+                    ""
+                } else {
+                    velt_core::i18n::choose("最忙：", "Busiest: ")
+                };
+                format_text(
+                    &mut self.label_buf,
+                    format_args!("{prefix}CPU {i}  {:.1}%", Fixed::new(*v)),
+                )
+            } else {
+                format_text(&mut self.label_buf, format_args!("CPU {i}  —"))
+            }
+        } else if values.is_empty() {
+            velt_core::i18n::strings().ui_performance.unavailable
+        } else {
+            ""
         };
         self.painter.draw_text(
-            aside_txt,
-            Rect::new(r.x + r.w * 0.42, r.y, r.w * 0.58, 20.0),
+            aside,
+            Rect::new(r.x + r.w * 0.55, r.y, r.w * 0.45, 20.0),
             FontStyle::SmallMono,
             TextAlign::Right,
             &t.text_2,
         );
-
-        let track_col = fade_color(
-            t.ink,
-            if t.mode == ThemeMode::Dark {
-                0.08
+        let init = self.core_vals_targets.len() != count;
+        self.core_vals_targets.resize(count, 0.0);
+        self.anim_core_vals.resize(count, 0.0);
+        for idx in 0..count {
+            let x = bars.x + (idx % cols) as f32 * sw + (sw - w) * 0.5;
+            let y = bars.y + (idx / cols) as f32 * sh;
+            let Some(&v) = values.get(idx).filter(|v| v.is_finite()) else {
+                self.core_vals_targets[idx] = 0.0;
+                self.anim_core_vals[idx] = 0.0;
+                self.painter
+                    .draw_line(x, y + h * 0.5, x + w, y + h * 0.5, 1.0, &t.text_3);
+                continue;
+            };
+            self.painter
+                .fill_rounded_rect(Rect::new(x, y, w, h), w * 0.5, &t.track);
+            self.core_vals_targets[idx] = v.clamp(0.0, 100.0);
+            if init || v <= 0.0 {
+                self.anim_core_vals[idx] = self.core_vals_targets[idx];
+            }
+            let fill = h * self.anim_core_vals[idx].clamp(0.0, 100.0) / 100.0;
+            if fill <= 0.0 {
+                continue;
+            }
+            let color = if top == Some(idx) {
+                t.accent
+            } else if hovered == Some(idx) {
+                t.ink
             } else {
-                0.065
-            },
-        );
-        for g in 0..if two_groups { 2 } else { 1 } {
-            let gx = r.x + g as f32 * (group_w + group_gap);
-            let start = g * half;
-            let end = if g == 0 { half } else { n_cores };
-            let count = (end - start).max(1);
-            let slot_w = group_w / count as f32;
-            let pill_w = (slot_w * 0.48).clamp(4.0, 14.0);
-            let rad = pill_w * 0.5;
-            for j in 0..count {
-                let idx = start + j;
-                let px = (gx + j as f32 * slot_w + (slot_w - pill_w) * 0.5).round();
-                let track_r = Rect::new(px, bars_y, pill_w, bars_h);
-                self.painter.fill_rounded_rect(track_r, rad, &track_col);
-                let anim_v = self.anim_core_vals[idx].clamp(0.0, 100.0);
-                let frac = (anim_v / 100.0).clamp(0.12, 1.0);
-                let fh = (bars_h * frac).max(pill_w);
-                let fill_r = Rect::new(px, bars_y + bars_h - fh, pill_w, fh);
-                let fill_col = if idx == top_idx {
-                    t.accent
-                } else if hovered_core == Some(idx) {
-                    t.ink
-                } else if hovered_core.is_some() {
-                    fade_color(t.ink, 0.35)
-                } else {
-                    fade_color(t.ink, 0.78)
-                };
-                self.painter.fill_rounded_rect(fill_r, rad, &fill_col);
-            }
-            if two_groups {
-                let ccd_lbl = if is_en {
-                    format_text(
-                        &mut self.fmt_buf,
-                        format_args!("CCD {g}, logical {start}–{}", end.saturating_sub(1)),
-                    )
-                } else {
-                    format_text(
-                        &mut self.fmt_buf,
-                        format_args!("CCD {g}，逻辑核 {start}–{}", end.saturating_sub(1)),
-                    )
-                };
-                self.painter.draw_text(
-                    ccd_lbl,
-                    Rect::new(gx, bars_y + bars_h + 6.0, group_w, 16.0),
-                    FontStyle::Small,
-                    TextAlign::Left,
-                    &t.text_3,
-                );
-            }
+                fade_color(t.ink, if hovered.is_some() { 0.35 } else { 0.78 })
+            };
+            self.painter.fill_rounded_rect(
+                Rect::new(x, y + h - fill, w, fill),
+                w.min(fill) * 0.5,
+                &color,
+            );
         }
-        (bars_y - r.y) + bars_h + if two_groups { 28.0 } else { 12.0 }
+        128.0
     }
 
     /// Draws the right-hand "Top users" (`Users5`) top-6 process consumer list matching `Performance.tsx`.
@@ -875,7 +773,22 @@ impl VeltUi {
         let t = self.theme;
         let is_en = velt_core::i18n::is_en();
         self.painter.draw_text(
-            if is_en { "Who's using it" } else { "谁在用" },
+            if self.active_metric == PerfMetric::Network
+                && state.latest.as_ref().is_some_and(|s| {
+                    s.summary.process_net_source == velt_core::ProcessNetSource::TcpOnly
+                })
+            {
+                velt_core::i18n::choose("全机进程 · 仅可测 TCP", "System-wide · measured TCP only")
+            } else if matches!(
+                self.active_metric,
+                PerfMetric::Disk | PerfMetric::Network | PerfMetric::Gpu
+            ) {
+                velt_core::i18n::choose("全机进程 · 未按设备筛选", "Top processes · system-wide")
+            } else if is_en {
+                "Top processes"
+            } else {
+                "占用最高的进程"
+            },
             Rect::new(r.x, r.y, r.w, 20.0),
             FontStyle::BodyMedium,
             TextAlign::Left,
@@ -884,6 +797,22 @@ impl VeltUi {
         let Some(snap) = state.latest.as_ref() else {
             return;
         };
+        if self.active_metric == PerfMetric::Disk
+            && snap.summary.process_io_source != velt_core::ProcessIoSource::PhysicalDisk
+        {
+            self.perf_user_bar_targets = [0.0; 6];
+            self.painter.draw_text(
+                velt_core::i18n::choose(
+                    "当前无法按进程归因磁盘读写",
+                    "Per-process disk activity unavailable",
+                ),
+                Rect::new(r.x, r.y + 24.0, r.w, 28.0),
+                FontStyle::Small,
+                TextAlign::Left,
+                &t.text_2,
+            );
+            return;
+        }
 
         // Top-6 stack insertion sort (zero heap allocations)
         let mut top: [(usize, f64); 6] = [(usize::MAX, -1.0); 6];
@@ -895,12 +824,23 @@ impl VeltUi {
             let score = match self.active_metric {
                 PerfMetric::Cpu => p.cpu_percent as f64,
                 PerfMetric::Memory => p.private_working_set as f64,
+                PerfMetric::Disk if snap.summary.process_rates_pending(p.into()) => continue,
                 PerfMetric::Disk => p.disk_bytes_per_sec as f64,
+                PerfMetric::Network
+                    if snap.summary.net_status_for(p.into()) != velt_core::RateStatus::Ready =>
+                {
+                    continue;
+                }
                 PerfMetric::Network => p.net_bps as f64,
+                PerfMetric::Gpu
+                    if snap.summary.gpu_status_for(p) != velt_core::RateStatus::Ready =>
+                {
+                    continue;
+                }
                 PerfMetric::Gpu => p.gpu_percent as f64,
-                _ => p.cpu_percent as f64,
+                _ => return,
             };
-            if count == 6 && score <= top[5].1 {
+            if !score.is_finite() || score <= 0.0 || (count == 6 && score <= top[5].1) {
                 continue;
             }
             let mut pos = count.min(5);
@@ -1007,7 +947,7 @@ impl VeltUi {
                     },
                 );
             }
-            self.push_hit(rr, UiAction::OpenProInspectorPid(p.pid));
+            self.push_hit(rr, UiAction::InspectInstance(p.pid, p.create_time));
             y += row_h + 2.0;
         }
     }
@@ -1141,21 +1081,20 @@ impl VeltUi {
                 },
                 hist_sub,
             );
-            // Hardware resource strip matches `Performance.tsx` (CPU, Memory, Disk, Network, GPU,
-            // plus NPU when present); 24h History lives in the top-right `RangeSwitch` pill.
+            // General history remains accessible even for devices without day history.
             let (sixth_card, card_count) = if has_npu {
                 let npu = state
                     .latest
                     .as_ref()
                     .and_then(|s| state.active_npu(&s.summary));
                 let value = npu.map_or_else(
-                    || "0%".to_owned(),
+                    || "—".to_owned(),
                     |n| fmt_pct0(n.utilization_percent as f64),
                 );
                 let subtitle = npu.map_or_else(String::new, |n| n.name.clone());
-                ((PerfMetric::Npu, "NPU", value, subtitle), 6)
+                ((PerfMetric::Npu, "NPU", value, subtitle), 7)
             } else {
-                (hist_card.clone(), 5)
+                (hist_card.clone(), 6)
             };
             self.perf_cards = Some((
                 [
@@ -1463,10 +1402,8 @@ impl VeltUi {
                 }
                 PerfMetric::Network => {
                     let history = state.active_net_history();
-                    let vals = history.map_or(&[][..], |h| h.rx.copy_values(&mut series_buf));
-                    let mut tx_buf = [0.0; 60];
-                    let tx = history.map_or(&[][..], |h| h.tx.copy_values(&mut tx_buf));
-                    let peak = vals.iter().chain(tx).copied().fold(0.0_f32, f32::max);
+                    let vals = history.map_or(&[][..], |h| h.copy_total(&mut series_buf));
+                    let peak = vals.iter().copied().fold(0.0_f32, f32::max);
                     let s = state.latest.as_ref().map(|x| &x.summary);
                     let adapter = state.active_net_adapter();
                     let title = if let Some(a) = adapter {
@@ -1730,7 +1667,7 @@ impl VeltUi {
             PerfMetric::Disk => state.active_disk_history().copy_values(&mut series_buf),
             PerfMetric::Network => state
                 .active_net_history()
-                .map_or(&[][..], |h| h.rx.copy_values(&mut series_buf)),
+                .map_or(&[][..], |h| h.copy_total(&mut series_buf)),
             PerfMetric::Npu => state.active_npu_history().copy_values(&mut series_buf),
             _ => state.active_gpu_history().copy_values(&mut series_buf),
         };
@@ -1745,7 +1682,11 @@ impl VeltUi {
             self.draw_perf_heading(
                 Rect::new(px, r.y, pw, 64.0),
                 &title,
-                velt_core::i18n::strings().ui_performance.last_60s,
+                if self.active_metric == PerfMetric::Network {
+                    velt_core::i18n::choose("收发合计 · 60 秒", "Download + upload · 60 s")
+                } else {
+                    velt_core::i18n::strings().ui_performance.last_60s
+                },
                 &big_val,
                 144.0,
             );
@@ -1885,14 +1826,10 @@ impl VeltUi {
                     .and_then(|x| state.active_gpu(x).map(|g| g.name.as_str()))
                     .or_else(|| s.map(|x| x.gpu_name.as_str()).filter(|n| !n.is_empty()))
                     .unwrap_or("GPU");
-                let util = s
-                    .and_then(|x| state.active_gpu(x).map(|g| g.utilization_percent))
-                    .or_else(|| s.map(|x| x.gpu_utilization_percent))
-                    .unwrap_or(0.0);
                 if is_en {
-                    let _ = write!(self.fmt_buf, "{gpu_name} at {:.0}% load", Fixed::new(util));
+                    let _ = write!(self.fmt_buf, "{gpu_name} load: {big_val}");
                 } else {
-                    let _ = write!(self.fmt_buf, "{gpu_name} 负载 {:.0}%", Fixed::new(util));
+                    let _ = write!(self.fmt_buf, "{gpu_name} 负载 {big_val}");
                 }
             }
             PerfMetric::Disk => {
@@ -1908,9 +1845,15 @@ impl VeltUi {
                     .map(|a| a.name.as_str())
                     .unwrap_or(if is_en { "Network" } else { "网络" });
                 if is_en {
-                    let _ = write!(self.fmt_buf, "{adapter_name} at {big_val}");
+                    let _ = write!(
+                        self.fmt_buf,
+                        "{big_val} total · dashed: upload · {adapter_name}"
+                    );
                 } else {
-                    let _ = write!(self.fmt_buf, "{adapter_name} 正以 {big_val} 收发");
+                    let _ = write!(
+                        self.fmt_buf,
+                        "收发合计 {big_val} · 虚线上传 · {adapter_name}"
+                    );
                 }
             }
             PerfMetric::Npu | PerfMetric::History => {
@@ -1918,12 +1861,15 @@ impl VeltUi {
             }
         }
         // Top-right RangeSwitch segmented pill (`[ 60 s | 24 h ]`, vertically centered with Headline)
-        if self.active_metric == PerfMetric::Gpu {
-            let gpu_hint = if is_en {
-                "GPU keeps 60 seconds of data"
-            } else {
-                "显卡只有近 60 秒的数据"
-            };
+        let history = match self.active_metric {
+            PerfMetric::Cpu => Some(HistoryMetric::Cpu),
+            PerfMetric::Memory => Some(HistoryMetric::Memory),
+            PerfMetric::Disk => Some(HistoryMetric::Disk),
+            PerfMetric::Network => Some(HistoryMetric::Network),
+            _ => None,
+        };
+        if history.is_none() {
+            let gpu_hint = velt_core::i18n::choose("仅保留近 60 秒数据", "Last 60 seconds only");
             let hint_w = self.painter.measure_text_width(gpu_hint, FontStyle::Small) + 8.0;
             let headline_w = (pw - hint_w - 14.0).max(100.0);
             self.painter.draw_text(
@@ -1995,7 +1941,9 @@ impl VeltUi {
                 &if right_hov { t.text_1 } else { t.text_2 },
             );
             self.push_hit(left_hit, UiAction::SelectMetric(self.active_metric));
-            self.push_hit(right_hit, UiAction::SelectMetric(PerfMetric::History));
+            if let Some(metric) = history {
+                self.push_hit(right_hit, UiAction::OpenDayHistory(metric));
+            }
         }
 
         // Full-bleed Horizon 60s curve carving Sky into Sheet (Horizon.tsx: stroke=ink, peak dot=--peak)
@@ -2401,7 +2349,8 @@ impl VeltUi {
         // ── 4. 2-Column Main Body: Left Detail + Right `Top users` (`Users5`) ──
         let body_y = body_y + (1.0 - self.perf_body_anim.clamp(0.0, 1.0)) * 8.0;
         let body_h = (r.y + r.h - body_y - 14.0).max(140.0);
-        let show_users = pw >= 740.0;
+        let show_users =
+            pw >= 740.0 && !matches!(self.active_metric, PerfMetric::Npu | PerfMetric::History);
         let users_w = if show_users { 270.0 } else { 0.0 };
         let col_gap = if show_users { 32.0 } else { 0.0 };
         let left_w = (pw - users_w - col_gap).max(220.0);
@@ -2485,14 +2434,14 @@ impl VeltUi {
             self.painter.fill_rounded_rect(bar_r, 6.0, &t.track);
             let active_col = t.ink;
             let comp_col = fade_color(t.ink, 0.50);
-            let cache_col = fade_color(t.ink, 0.22);
+            let available_col = fade_color(t.ink, 0.22);
             let mut seg_rects = [Rect::default(); 3];
             let mut hovered_seg: Option<usize> = None;
             if total_b > 0 {
                 self.mem_comp_targets = [
                     comp.active_used_ratio,
                     comp.compressed_ratio,
-                    comp.cache_ratio,
+                    comp.available_ratio,
                 ];
                 if !self.mem_comp_initialized {
                     self.anim_mem_comp = self.mem_comp_targets;
@@ -2500,9 +2449,9 @@ impl VeltUi {
                 }
                 let anim_active = self.anim_mem_comp[0].clamp(0.0, 1.0);
                 let anim_comp = self.anim_mem_comp[1].clamp(0.0, 1.0 - anim_active);
-                let anim_cache =
+                let anim_available =
                     self.anim_mem_comp[2].clamp(0.0, (1.0 - anim_active - anim_comp).max(0.0));
-                seg_rects = memory_bar_segments(bar_r, [anim_active, anim_comp, anim_cache]);
+                seg_rects = memory_bar_segments(bar_r, [anim_active, anim_comp, anim_available]);
                 if !self.any_overlay_open() {
                     for (idx, sr) in seg_rects.iter().enumerate() {
                         if sr.w > 0.0 && sr.contains(self.hover_pos.0, self.hover_pos.1) {
@@ -2512,7 +2461,6 @@ impl VeltUi {
                     }
                 }
             }
-            let free_b = comp.avail_bytes.saturating_sub(comp.cache_bytes);
             let legend_items = [
                 (
                     p.mem_seg_active,
@@ -2526,8 +2474,12 @@ impl VeltUi {
                     true,
                     comp_col,
                 ),
-                (p.mem_seg_standby, Some(comp.cache_bytes), false, cache_col),
-                (p.mem_seg_free, Some(free_b), false, t.border_strong),
+                (
+                    velt_core::i18n::choose("可用", "Available"),
+                    Some(comp.avail_bytes),
+                    false,
+                    available_col,
+                ),
             ];
             let ly = comp_r.y + 54.0;
             // Detect legend hover for interactive segment dimming (Performance.tsx MemView)
@@ -2563,7 +2515,7 @@ impl VeltUi {
                 }
             }
             if total_b > 0 {
-                let seg_cols = [active_col, comp_col, cache_col];
+                let seg_cols = [active_col, comp_col, available_col];
                 let seg_rads = [5.0_f32, 3.0, 3.0];
                 for idx in 0..3 {
                     let sr = seg_rects[idx];

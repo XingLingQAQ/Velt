@@ -157,13 +157,18 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
     let dbl_start = ui.dbl_regions.len();
     let rclick_start = ui.rclick_regions.len();
     ui.metric_order_card = None;
+    #[cfg(test)]
+    ui.settings_row_bounds.borrow_mut().clear();
+    let full_area = area;
+    let top = kit::settings_warning(ui, area.x + 24.0, area.y, area.w - 48.0);
+    let area = Rect::new(area.x, top, area.w, (area.y + area.h - top).max(1.0));
     let searching = !ui.settings_search.trim().is_empty();
     match ui.fluent.settings_cat {
-        None if searching => draw_search(ui, state, area),
+        _ if searching => draw_search(ui, state, area),
         None => draw_home(ui, state, area),
         Some(cat) => draw_detail(ui, state, area, cat.min(CAT_COUNT - 1)),
     }
-    ui.clip_regions_since(hit_start, dbl_start, rclick_start, area);
+    ui.clip_regions_since(hit_start, dbl_start, rclick_start, full_area);
 }
 
 fn search_box(ui: &mut VeltUi, area: Rect, content_y: f32) {
@@ -231,6 +236,10 @@ fn draw_search(ui: &mut VeltUi, state: &AppState, area: Rect) {
     );
     let search = std::mem::take(&mut ui.settings_search);
     let q = search.trim();
+    let hit_start = ui.hit_regions.len();
+    let dbl_start = ui.dbl_regions.len();
+    let rclick_start = ui.rclick_regions.len();
+    let input_start = ui.text_input_rects.len();
     let mut total_h = 8.0;
     for cat in 0..CAT_COUNT {
         total_h += (estimate_detail_h(ui, cat, q, inner_w) - 32.0).max(0.0);
@@ -271,6 +280,16 @@ fn draw_search(ui: &mut VeltUi, state: &AppState, area: Rect) {
         );
     }
     drop(clip);
+    ui.clip_regions_since(hit_start, dbl_start, rclick_start, viewport);
+    ui.sync_settings_focus(input_start, viewport);
+    if let Some(action) = &ui.permission_focus
+        && let Some(hit) = ui.hit_regions[hit_start..]
+            .iter()
+            .find(|h| &h.action == action)
+    {
+        ui.painter
+            .stroke_rounded_rect(hit.rect, 4.0, 2.0, &ui.theme.focus);
+    }
     ui.settings_search = search;
 }
 
@@ -583,8 +602,8 @@ fn draw_home(ui: &mut VeltUi, state: &AppState, area: Rect) {
             let r = Rect::new(inner_x, y.round(), inner_w, cat_h);
             let t = ui.theme;
             kit::card(ui, r);
-            let hov = hovered_rect(ui, r);
-            if hov {
+            let visible = r.intersect(viewport);
+            if visible.is_some_and(|v| hovered_rect(ui, v)) {
                 ui.painter.fill_rounded_rect(r, RADIUS_XL, &t.hover);
             }
             kit::draw_icon(
@@ -614,7 +633,9 @@ fn draw_home(ui: &mut VeltUi, state: &AppState, area: Rect) {
                 Rect::new(r.x + r.w - 36.0, r.y + (r.h - 16.0) * 0.5, 16.0, 16.0),
                 t.text_3,
             );
-            ui.push_hit(r, UiAction::FluentSettingsCat(i));
+            if let Some(hit) = visible {
+                ui.push_hit(hit, UiAction::FluentSettingsCat(i));
+            }
         }
         y += cat_h + 6.0;
     }
@@ -677,7 +698,7 @@ fn draw_detail(ui: &mut VeltUi, state: &AppState, area: Rect, cat: usize) {
     let dbl_start = ui.dbl_regions.len();
     let rclick_start = ui.rclick_regions.len();
     let input_start = ui.text_input_rects.len();
-    let reveal_rules = cat == 3 && q.is_empty() && std::mem::take(&mut ui.settings_reveal_rules);
+    let reveal_rules = cat == 3 && q.is_empty() && ui.settings_reveal_rules;
     let clip = ui.painter.push_clip(viewport);
     let ctx = DetailCtx {
         x: inner_x,
@@ -704,6 +725,7 @@ fn draw_detail(ui: &mut VeltUi, state: &AppState, area: Rect, cat: usize) {
                 y = crate::plus::pages::draw_infrastructure_section(ui, ctx.x, y + 10.0, ctx.w);
             }
         }
+        ui.settings_reveal_rules = false;
         if reveal_rules
             && pass == 0
             && let Some(input) = ui.hit_regions[hit_start..]
@@ -715,7 +737,8 @@ fn draw_detail(ui: &mut VeltUi, state: &AppState, area: Rect, cat: usize) {
             ui.list_scroll.offset = target;
             ui.list_scroll.target = target;
         }
-        let _ = y;
+        ui.list_scroll.content_h = (y + 24.0) - (viewport.y - offset);
+        ui.clamp_list_scroll(viewport.h, ui.list_scroll.content_h);
         if pass == 1 || (ui.list_scroll.offset - offset).abs() < 0.5 {
             break;
         }
@@ -725,6 +748,16 @@ fn draw_detail(ui: &mut VeltUi, state: &AppState, area: Rect, cat: usize) {
         ui.text_input_rects.truncate(input_start);
     }
     drop(clip);
+    ui.clip_regions_since(hit_start, dbl_start, rclick_start, viewport);
+    ui.sync_settings_focus(input_start, viewport);
+    if let Some(action) = &ui.permission_focus
+        && let Some(hit) = ui.hit_regions[hit_start..]
+            .iter()
+            .find(|h| &h.action == action)
+    {
+        ui.painter
+            .stroke_rounded_rect(hit.rect, 4.0, 2.0, &ui.theme.focus);
+    }
     ui.settings_search = search;
 }
 
@@ -757,6 +790,10 @@ fn setting_row(
     if !ctx.visible(y, ROW_H) {
         return;
     }
+    #[cfg(test)]
+    ui.settings_row_bounds
+        .borrow_mut()
+        .push(Rect::new(ctx.x, y, ctx.w, ROW_H));
     let row = Rect::new(ctx.x + 16.0, y, ctx.w - 32.0, ROW_H);
     let tr_w = (row.w - ctrl_w - 16.0).max(80.0);
     row_text(ui, Rect::new(row.x, row.y, tr_w, ROW_H), title, desc);
@@ -1171,6 +1208,23 @@ fn draw_metric_order_card(
     let checkbox_x = card.x + 34.0;
     let checkbox_w = 18.0;
     let grip_end_x = checkbox_x - 6.0;
+    #[cfg(test)]
+    {
+        let mut bounds = ui.settings_row_bounds.borrow_mut();
+        // kit::card already records visible Fluent shells. Keep exactly one
+        // shell before its row bounds, also when the card is outside the viewport.
+        if !ui.is_fluent() || !ctx.visible(cy, card_h) {
+            bounds.push(card);
+        }
+        for i in 0..row_count {
+            bounds.push(Rect::new(
+                card.x,
+                card.y + i as f32 * METRIC_ROW_H,
+                card.w,
+                METRIC_ROW_H,
+            ));
+        }
+    }
     ui.metric_order_card = Some(crate::MetricOrderCardLayout {
         card,
         row_h: METRIC_ROW_H,
@@ -2643,7 +2697,8 @@ fn draw_cat_monitor(ui: &mut VeltUi, _state: &AppState, ctx: &DetailCtx, y: &mut
         let rule_rows_h = (ui.rules.len() as f32 * row_h).max(row_h);
         let card_h = add_bar_h + rule_rows_h;
         let card_r = Rect::new(ctx.x, cy, ctx.w, card_h);
-        if ctx.visible(cy, card_h) {
+        // Keep the editor geometry available for the first reveal pass, even below the fold.
+        if ctx.visible(cy, card_h) || ui.settings_reveal_rules {
             kit::card(ui, card_r);
             let t = ui.theme;
             let pad = 16.0;
@@ -3231,6 +3286,13 @@ fn system_perm_rows() -> [(&'static str, &'static str); 5] {
     let i18n = &velt_core::i18n::strings().onboarding;
     [
         (
+            tr("运行权限", "Run privileges"),
+            tr(
+                "立即以管理员身份重新启动 Velt",
+                "Restart Velt as administrator now",
+            ),
+        ),
+        (
             tr("默认权限", "Default permission"),
             tr(
                 "以普通用户或管理员身份运行 Velt",
@@ -3249,13 +3311,6 @@ fn system_perm_rows() -> [(&'static str, &'static str); 5] {
             tr(
                 "接管系统任务管理器入口",
                 "Take over the system Task Manager entry",
-            ),
-        ),
-        (
-            tr("申请管理员权限", "Request elevation"),
-            tr(
-                "立即以管理员身份重新启动 Velt",
-                "Restart Velt as administrator now",
             ),
         ),
         (i18n.settings_rerun_title, i18n.settings_rerun_desc),
@@ -3319,6 +3374,38 @@ fn draw_cat_system(ui: &mut VeltUi, _state: &AppState, ctx: &DetailCtx, y: &mut 
             first = false;
             match i {
                 0 => {
+                    let l = tr("申请管理员权限", "Restart as admin");
+                    let w = kit::button_width(ui, l, None, false);
+                    ui.permission_status_rect =
+                        Rect::new(ctx.x + 16.0, ry, (ctx.w - w - 48.0).max(1.0), ROW_H)
+                            .intersect(ctx.viewport);
+                    let status = if ui.is_elevated {
+                        ss.perm_current_admin
+                    } else {
+                        ss.perm_current_standard
+                    };
+                    setting_row(
+                        ui,
+                        ctx,
+                        ry,
+                        title,
+                        if ctx.q.is_empty() { status } else { desc },
+                        w,
+                        |ui, r| {
+                            kit::button(
+                                ui,
+                                ctrl_r(r, w),
+                                l,
+                                None,
+                                kit::ButtonTone::Standard,
+                                false,
+                                !ui.is_elevated,
+                                UiAction::RequestElevation,
+                            );
+                        },
+                    );
+                }
+                1 => {
                     let opts = [tr("普通", "Standard"), tr("管理员", "Admin")];
                     let sel = if ui.default_run_as_admin { 1 } else { 0 };
                     let w = kit::segmented_width(ui, &opts);
@@ -3328,7 +3415,7 @@ fn draw_cat_system(ui: &mut VeltUi, _state: &AppState, ctx: &DetailCtx, y: &mut 
                         });
                     });
                 }
-                1 => {
+                2 => {
                     let opts = [
                         tr("关闭", "Off"),
                         tr("标准", "Standard"),
@@ -3348,13 +3435,13 @@ fn draw_cat_system(ui: &mut VeltUi, _state: &AppState, ctx: &DetailCtx, y: &mut 
                         });
                     });
                 }
-                2 if ui.ifeo_state_known => {
+                3 if ui.ifeo_state_known => {
                     let on = ui.ifeo_enabled;
                     setting_row(ui, ctx, ry, title, desc, 40.0, |ui, r| {
                         switch_at(ui, r, on, UiAction::SetIfeo(!on));
                     });
                 }
-                2 => {
+                3 => {
                     let label = ui.ifeo_refresh_label();
                     let w = kit::button_width(ui, label, None, false);
                     let desc = velt_core::i18n::strings().app.settings_taskmgr_read_failed;
@@ -3368,22 +3455,6 @@ fn draw_cat_system(ui: &mut VeltUi, _state: &AppState, ctx: &DetailCtx, y: &mut 
                             false,
                             true,
                             UiAction::RefreshIfeo,
-                        );
-                    });
-                }
-                3 => {
-                    let l = tr("申请管理员权限", "Restart as admin");
-                    let w = kit::button_width(ui, l, None, false);
-                    setting_row(ui, ctx, ry, title, desc, w, |ui, r| {
-                        kit::button(
-                            ui,
-                            ctrl_r(r, w),
-                            l,
-                            None,
-                            kit::ButtonTone::Standard,
-                            false,
-                            !ui.is_elevated,
-                            UiAction::RequestElevation,
                         );
                     });
                 }
@@ -3715,16 +3786,14 @@ fn draw_cat_system(ui: &mut VeltUi, _state: &AppState, ctx: &DetailCtx, y: &mut 
                     );
                 }
             }
-            let avail_detail = match &ui.update_status {
-                UpdateStatus::Available {
-                    latest_tag,
-                    summary,
-                    skipped,
-                    ..
-                } => Some((latest_tag.clone(), summary.clone(), *skipped)),
-                _ => None,
-            };
-            if let Some((latest_tag, summary, skipped)) = avail_detail {
+            if let UpdateStatus::Available {
+                latest_tag,
+                summary,
+                skipped,
+                ..
+            } = &ui.update_status
+            {
+                let skipped = *skipped;
                 let ry = card.y + hero_h;
                 ui.painter.draw_line(
                     card.x + 16.0,
@@ -3739,6 +3808,12 @@ fn draw_cat_system(ui: &mut VeltUi, _state: &AppState, ctx: &DetailCtx, y: &mut 
                 let summary_txt = summary.trim();
                 if !summary_txt.is_empty() {
                     let _ = write!(detail_buf, " · {summary_txt}");
+                }
+                let mut skip_buf = kit::StackFmt::<96>::new();
+                if skipped {
+                    let _ = write!(skip_buf, "{}{latest_tag}", ss.skipped_prefix);
+                } else {
+                    let _ = write!(skip_buf, "{}{latest_tag}", ss.skip_prefix);
                 }
                 kit::draw_ellipsis(
                     ui,
@@ -3760,12 +3835,6 @@ fn draw_cat_system(ui: &mut VeltUi, _state: &AppState, ctx: &DetailCtx, y: &mut 
                     true,
                     UiAction::OpenReleasePage,
                 );
-                let mut skip_buf = kit::StackFmt::<96>::new();
-                if skipped {
-                    let _ = write!(skip_buf, "{}{latest_tag}", ss.skipped_prefix);
-                } else {
-                    let _ = write!(skip_buf, "{}{latest_tag}", ss.skip_prefix);
-                }
                 let skip_w = (kit::button_width(ui, skip_buf.as_str(), None, true) + 12.0)
                     .min((card.w * 0.42).max(80.0));
                 kit::button(

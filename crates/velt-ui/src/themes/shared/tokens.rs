@@ -105,7 +105,7 @@ pub(crate) fn build(
             border_strong: rect_rgba(255, 255, 255, 0.05),
             text_1: rgb(0xffffff),
             text_2: rgb(0xcccccc),
-            text_3: rgb(0xa0a0a0),
+            text_3: rgb(0xababab),
             ink: rgb(0xffffff),
             ink_inv: rgb(0x000000),
             accent,
@@ -130,8 +130,10 @@ pub(crate) fn build(
     tokens.into_theme(id, mode, accent_color, custom_accent_hex)
 }
 
-/// Fluent keeps the prototype's exact token values; no contrast clamping.
-pub(crate) fn adjust_contrast(_theme: &mut Theme) {}
+/// Keep the selected background and choose readable text independently.
+pub(crate) fn adjust_contrast(theme: &mut Theme) {
+    theme.accent_inv = super::super::foreground(theme.accent);
+}
 
 // ---------------------------------------------------------------------------
 // Style constants shared by the Fluent renderer.

@@ -1709,7 +1709,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             if id.id() != "velt-paper" {
                 // Process view states that only Paper can exit fully should not stay locked
                 // when switching to a theme with a different process layout.
-                app.state.paused = false;
+                app.state.set_paused(false);
                 app.state.mode = velt_state::ViewMode::Normal;
                 app.state.tree_view = false;
                 app.state.leak_filter_only = false;

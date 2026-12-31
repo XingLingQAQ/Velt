@@ -327,7 +327,9 @@ fn history_timestamps_zoom_and_empty_ranges_share_plot_coordinates() -> windows_
                 timestamp_secs: start + offset,
                 cpu_percent: 30.0,
                 memory_percent: 40.0,
-                disk_kbps: 0,
+                disk_kbps: Some(0),
+                cpu_source: Default::default(),
+                net_adapter_luid: None,
                 net_kbps: Some(0),
                 top_processes: Default::default(),
             })
@@ -426,7 +428,9 @@ fn trim_for_tray_hide_releases_icon_and_history_caches() -> Result<(), Box<dyn s
         timestamp_secs: 1_700_000_000,
         cpu_percent: 25.0,
         memory_percent: 50.0,
-        disk_kbps: 0,
+        disk_kbps: Some(0),
+        cpu_source: Default::default(),
+        net_adapter_luid: None,
         net_kbps: Some(0),
         top_processes: Default::default(),
     }]));

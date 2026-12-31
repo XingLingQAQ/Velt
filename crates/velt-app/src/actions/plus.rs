@@ -616,9 +616,9 @@ pub(crate) fn clean_system_memory_prefer_service(
                 let freed_bytes = before_used.saturating_sub(after_used);
                 let after_pct = pct(after_used, total_phys);
                 let mut message = String::from(if is_en {
-                    "System file cache cleaned: freed "
+                    "System file cache cleaned: net decrease "
                 } else {
-                    "已清理系统文件缓存，释放 "
+                    "已清理系统文件缓存，占用净减少 "
                 });
                 velt_core::write_freed_bytes(&mut message, freed_bytes);
                 (
@@ -802,18 +802,18 @@ pub(crate) fn clean_system_memory_prefer_service(
     let mut message = String::new();
     if all_succeeded {
         message.push_str(if is_en {
-            "Memory cleaned via VeltService: freed "
+            "Memory cleaned via VeltService: net decrease "
         } else {
-            "已通过 VeltService 清理内存，释放 "
+            "已通过 VeltService 清理内存，占用净减少 "
         });
         velt_core::write_freed_bytes(&mut message, freed_bytes);
     } else {
         message.push_str(&if is_en {
             format!(
-                "Memory partially cleaned ({total_succeeded}/{total_requested} targets): freed "
+                "Memory partially cleaned ({total_succeeded}/{total_requested} targets): net decrease "
             )
         } else {
-            format!("内存部分清理完成（{total_succeeded}/{total_requested} 项成功），释放 ")
+            format!("内存部分清理完成（{total_succeeded}/{total_requested} 项成功），占用净减少 ")
         });
         velt_core::write_freed_bytes(&mut message, freed_bytes);
         if !failed_targets.is_empty() {
@@ -3342,6 +3342,15 @@ pub(crate) fn load_plus_alerts_config(app: &mut VeltApp) {
     }
 }
 
+fn elevated_result_read_failed(is_en: bool, waiting: bool, code: u32) -> String {
+    match (is_en, waiting) {
+        (true, true) => format!("Could not wait for the elevated helper (Win32 {code})."),
+        (true, false) => format!("Could not read the elevated helper exit code (Win32 {code})."),
+        (false, true) => format!("等待提权助手失败（Win32 {code}）。"),
+        (false, false) => format!("无法读取提权助手退出码（Win32 {code}）。"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3451,14 +3460,5 @@ mod tests {
             assert_eq!(parsed.post_action, rule.post_action);
             assert_eq!(parsed.severity, rule.severity);
         }
-    }
-}
-
-fn elevated_result_read_failed(is_en: bool, waiting: bool, code: u32) -> String {
-    match (is_en, waiting) {
-        (true, true) => format!("Could not wait for the elevated helper (Win32 {code})."),
-        (true, false) => format!("Could not read the elevated helper exit code (Win32 {code})."),
-        (false, true) => format!("等待提权助手失败（Win32 {code}）。"),
-        (false, false) => format!("无法读取提权助手退出码（Win32 {code}）。"),
     }
 }

@@ -48,6 +48,7 @@ impl VeltUi {
             self.nav_glider_w = None;
         }
         self.active_tab = tab;
+        self.clear_page_failure();
         self.service_start_marks.clear();
         self.memory_scroll_width = None;
         self.process_motion = Default::default();
@@ -229,6 +230,12 @@ impl VeltUi {
             self.startup_enabled = 0;
         }
         if self.active_tab != ActiveTab::Hunter {
+            #[cfg(any(feature = "theme-fluent", feature = "theme-neutral"))]
+            {
+                self.fluent.port_rev = None;
+                self.fluent.port_keys = Vec::new();
+                self.fluent.group_names = Vec::new();
+            }
             self.hunter_lockers = Vec::new();
             self.hunter_queried_path = None;
             self.hunter_query_pending = false;
@@ -253,6 +260,7 @@ impl VeltUi {
         self.history_cpu.shrink_to_fit();
         self.history_x.clear();
         self.history_x.shrink_to_fit();
+        self.history_breaks = Vec::new();
         self.heatmap_anomalies.clear();
         self.heatmap_anomalies.shrink_to_fit();
         self.heatmap_data = velt_state::HourlyHeatmap30d::default();
@@ -287,6 +295,7 @@ impl VeltUi {
             .iter()
             .map(|item| Arc::from(item.id.as_str()))
             .collect();
+        self.clear_page_failure();
         self.startups = items;
     }
 
@@ -349,6 +358,7 @@ impl VeltUi {
     }
 
     pub(crate) fn set_services_at(&mut self, services: Vec<ServiceInfo>, now: Instant) {
+        self.clear_page_failure();
         use velt_core::ServiceStatus::{Running, StartPending};
 
         if self.context_menu.open

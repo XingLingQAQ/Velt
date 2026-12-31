@@ -9,47 +9,6 @@ use crate::*;
 use velt_core::{MemoryCleanTargets, format_unix_local_into};
 use velt_state::AppState;
 
-/// Estimate reclaimable bytes for each of the 6 clean targets from live memory overview.
-pub(crate) fn estimate_target_bytes(ov: &velt_core::MemoryOverview) -> [u64; 6] {
-    let active = ov.phys_used_bytes.saturating_sub(
-        ov.kernel_paged_bytes
-            .saturating_add(ov.kernel_nonpaged_bytes),
-    );
-    let standby = ov.system_cache_bytes;
-    let modified = ov.kernel_paged_bytes / 3;
-    [
-        active / 8,  // 0: working_sets
-        standby / 3, // 1: low_priority_standby
-        standby,     // 2: standby_list (full)
-        standby / 5, // 3: system_file_cache
-        modified,    // 4: modified_page_list
-        active / 24, // 5: combine_pages
-    ]
-}
-
-pub(crate) fn estimate_selected_reclaim(targets: &MemoryCleanTargets, est: &[u64; 6]) -> u64 {
-    let mut sum = 0u64;
-    if targets.working_sets {
-        sum = sum.saturating_add(est[0]);
-    }
-    if targets.low_priority_standby && !targets.standby_list {
-        sum = sum.saturating_add(est[1]);
-    }
-    if targets.standby_list {
-        sum = sum.saturating_add(est[2]);
-    }
-    if targets.system_file_cache {
-        sum = sum.saturating_add(est[3]);
-    }
-    if targets.modified_page_list {
-        sum = sum.saturating_add(est[4]);
-    }
-    if targets.combine_pages {
-        sum = sum.saturating_add(est[5]);
-    }
-    sum
-}
-
 impl VeltUi {
     // Kernel pools and the system cache overlap physical memory counters.
     // The field partitions only the complementary used and available values.
@@ -70,10 +29,6 @@ impl VeltUi {
         let allow_hover = !self.any_overlay_open() && !self.col_menu_open;
 
         let ov = self.memory_overview;
-        let est = estimate_target_bytes(&ov);
-        let reclaim_bytes =
-            estimate_selected_reclaim(&self.mem_targets, &est).min(ov.phys_used_bytes);
-
         // ── 1. Sky Headline (`Headline.tsx` `MemoryLine`) ──
         let body = self.draw_page_header(r, "", "", "");
         {
@@ -107,9 +62,9 @@ impl VeltUi {
             cur_x += n1_w;
 
             let mid = if is_en {
-                " in use · Est. savings: "
+                " in use · Available: "
             } else {
-                "，预计可释放 "
+                "，可用 "
             };
             let mid_w = self.painter.measure_text_width(mid, FontStyle::Headline);
             self.painter.draw_text(
@@ -122,7 +77,11 @@ impl VeltUi {
             cur_x += mid_w;
 
             text.clear();
-            write_mem_unit(&mut text, reclaim_bytes, self.byte_unit);
+            write_mem_unit(
+                &mut text,
+                ov.phys_total_bytes.saturating_sub(ov.phys_used_bytes),
+                self.byte_unit,
+            );
             let n2_w = self.draw_rolling_text(
                 7,
                 &text,
@@ -231,36 +190,11 @@ impl VeltUi {
             top_y + left_section_h + 28.0
         };
 
-        // Pre-detect which clean target row is hovered so the Memory Field can highlight its cells (`Memory.tsx`)
-        let target_order: [usize; 6] = [0, 1, 5, 2, 3, 4];
-        let mut hovered_target: Option<usize> = None;
-        if allow_hover {
-            let list_y0 = right_top_y + 34.0;
-            for (slot_i, &tid) in target_order.iter().enumerate() {
-                let cr = Rect::new(
-                    rx - 8.0,
-                    list_y0 + slot_i as f32 * (row_h + row_gap),
-                    right_w + 16.0,
-                    row_h,
-                );
-                if cr.contains(self.hover_pos.0, self.hover_pos.1) {
-                    hovered_target = Some(tid);
-                    break;
-                }
-            }
-        }
-
-        // ── 2. LEFT COLUMN: 448-Cell (32×14) Live Memory Field + Borderless Legend ──
-        let total_cells = (cols * rows) as f32;
-        let total_bytes = ov.phys_total_bytes.max(1) as f64;
+        // Only the two complementary physical memory counters map to grid cells.
         let kernel_bytes = ov
             .kernel_paged_bytes
             .saturating_add(ov.kernel_nonpaged_bytes);
-        let avail_bytes = if ov.phys_avail_bytes > 0 {
-            ov.phys_avail_bytes
-        } else {
-            ov.phys_total_bytes.saturating_sub(ov.phys_used_bytes)
-        };
+        let avail_bytes = ov.phys_total_bytes.saturating_sub(ov.phys_used_bytes);
         let commit_pct = if ov.commit_limit_bytes > 0 {
             (ov.commit_total_bytes as f32 / ov.commit_limit_bytes as f32) * 100.0
         } else {
@@ -269,11 +203,6 @@ impl VeltUi {
 
         let used = self.memory_used_cells();
         let previous = self.mem_prev_used.unwrap_or(used);
-        let hover_cells = hovered_target.map_or(0, |index| {
-            let bytes = est[index].min(ov.phys_used_bytes);
-            ((bytes as f64 / total_bytes * total_cells as f64).round() as usize).min(used)
-        });
-
         let gx0 = px + (left_w - grid_w) * 0.5;
         let gy0 = top_y;
         let rad = (cell_h * 0.22).clamp(1.6, 4.0);
@@ -296,8 +225,13 @@ impl VeltUi {
             1.0
         };
         let sweep_col = scan_t * (cols as f32);
-        let active_hover = if phase == 0 && hover_cells > 0 {
-            hovered_target
+        let leg_y = gy0 + grid_h + 20.0;
+        let leg_col_w = (left_w / 5.35).floor();
+        let active_hover = if phase == 0 && allow_hover {
+            (0..2).find(|&i| {
+                Rect::new(px + i as f32 * leg_col_w, leg_y, leg_col_w - 5.0, 42.0)
+                    .contains(self.hover_pos.0, self.hover_pos.1)
+            })
         } else {
             None
         };
@@ -318,8 +252,7 @@ impl VeltUi {
                 let cy = gy0 + row_i as f32 * (cell_h + gap);
                 let col_idx = col_i * rows + row_i;
                 let base_col = color_for_cut(col_idx, used);
-                let is_lit_now =
-                    active_hover.is_some() && col_idx < used && col_idx >= used - hover_cells;
+                let is_lit_now = active_hover == Some(usize::from(col_idx >= used));
                 self.mem_cell_lit_target[col_idx] = u8::from(is_lit_now);
 
                 let mut shrink = 0.0_f32;
@@ -374,7 +307,6 @@ impl VeltUi {
         }
 
         // Borderless editorial legend row beneath the Memory Field
-        let leg_y = gy0 + grid_h + 20.0;
         let leg_items = [
             (
                 if is_en { "In use" } else { "使用中" },
@@ -406,7 +338,6 @@ impl VeltUi {
                 None,
             ),
         ];
-        let leg_col_w = (left_w / 5.35).floor();
         for (idx, (lbl, bytes, swatch)) in leg_items.into_iter().enumerate() {
             let lx = px + idx as f32 * leg_col_w + if idx >= 2 { 8.0 } else { 0.0 };
             let w = if idx == 4 {
@@ -584,16 +515,13 @@ impl VeltUi {
                 1.0,
             );
 
-            // Right-aligned estimated reclaimable bytes (`Memory.tsx`)
             let covered = idx == 1 && self.mem_targets.standby_list;
             text.clear();
-            write_mem_unit(&mut text, est[idx], self.byte_unit);
             if covered {
-                text.clear();
-                text.push_str(if is_en { "Included" } else { "已包含" });
+                text.push_str(velt_core::i18n::choose("已包含", "Included"));
             }
             let est_w =
-                (self.painter.measure_text_width(&text, FontStyle::SmallMono) + 2.0).max(68.0);
+                (self.painter.measure_text_width(&text, FontStyle::SmallMono) + 2.0).max(0.0);
             self.painter.draw_text(
                 &text,
                 Rect::new(rx + right_w - est_w, ry, est_w, row_h),
@@ -643,12 +571,7 @@ impl VeltUi {
         // Full-width Solid Ink Clean Button (`Memory.tsx` `h-12 w-full rounded-xl bg-ink`)
         ry += 12.0;
         let btn_r = Rect::new(rx, ry, right_w, 46.0);
-        let any_target = self.mem_targets.working_sets
-            || self.mem_targets.low_priority_standby
-            || self.mem_targets.standby_list
-            || self.mem_targets.system_file_cache
-            || self.mem_targets.modified_page_list
-            || self.mem_targets.combine_pages;
+        let any_target = !self.mem_targets.is_empty();
         let can_click = any_target && phase == 0;
         let bhov = allow_hover && can_click && btn_r.contains(self.hover_pos.0, self.hover_pos.1);
         let btn_bg = if !any_target {
@@ -687,7 +610,11 @@ impl VeltUi {
                 );
             } else if phase == 2 {
                 if self.mem_clean_done_freed > 0 {
-                    text.push_str(if is_en { "Freed " } else { "已释放 " });
+                    text.push_str(if is_en {
+                        "Net decrease: "
+                    } else {
+                        "占用净减少 "
+                    });
                     write_mem_unit(&mut text, self.mem_clean_done_freed, self.byte_unit);
                 } else {
                     text.push_str(ms.trimmed_label);
@@ -719,12 +646,10 @@ impl VeltUi {
                     &lbl_col,
                 );
             } else {
-                text.push_str(if is_en {
-                    "Free up about "
-                } else {
-                    "清理，腾出约 "
-                });
-                write_mem_unit(&mut text, reclaim_bytes, self.byte_unit);
+                text.push_str(velt_core::i18n::choose(
+                    "清理所选项目",
+                    "Clean selected items",
+                ));
                 self.painter.draw_text(
                     &text,
                     lbl_r,
@@ -865,7 +790,11 @@ impl VeltUi {
         );
         if self.mem_session_freed_bytes > 0 {
             text.clear();
-            text.push_str(if is_en { "Session: " } else { "本次累计 " });
+            text.push_str(if is_en {
+                "Total decreases: "
+            } else {
+                "累计净减少 "
+            });
             write_mem_unit(&mut text, self.mem_session_freed_bytes, self.byte_unit);
             self.painter.draw_text(
                 &text,

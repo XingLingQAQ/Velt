@@ -100,13 +100,13 @@ fn format_cell<'a>(ui: &VeltUi, row: &ProcessRow, col: SortColumn, buf: &'a mut 
             let _ = write!(buf, "{:.1}%", row.cpu_percent);
             buf.as_str()
         }
-        SortColumn::Gpu => {
-            let _ = write!(buf, "{:.1}%", row.gpu_percent);
-            buf.as_str()
-        }
+        SortColumn::Gpu => row.gpu_status.format_percent(buf, row.gpu_percent),
         SortColumn::Memory => format_mem_unit_into(buf, row.memory_bytes, ui.byte_unit),
+        SortColumn::Disk if row.io_pending => {
+            velt_core::i18n::strings().ui_performance.pending_sample
+        }
         SortColumn::Disk => format_rate_unit_into(buf, row.disk_bytes_per_sec, ui.byte_unit),
-        SortColumn::Net => format_rate_unit_into(buf, row.net_bps, ui.byte_unit),
+        SortColumn::Net => row.net_status.format_rate(buf, row.net_bps, ui.byte_unit),
         SortColumn::Threads => {
             let _ = write!(buf, "{} / {}", row.threads, row.handles);
             buf.as_str()
@@ -162,6 +162,10 @@ pub(crate) fn draw_mini_wave(
     // Build the ground fill as vertical strips beneath the polyline.
     if draw_n >= 2 {
         for (i, &value) in values.iter().take(draw_n).enumerate() {
+            if !value.is_finite() {
+                prev = None;
+                continue;
+            }
             let t = i as f32 / (draw_n - 1) as f32;
             let v = (value / max).clamp(0.0, 1.0);
             let x = r.x + t * r.w;
@@ -180,13 +184,31 @@ pub(crate) fn draw_mini_wave(
             }
             prev = Some((x, y));
         }
-    } else {
-        let y = r.y + r.h * 0.5;
-        ui.painter.draw_line(r.x, y, r.x + r.w, y, line_w, &stroke);
+    } else if let [value] = values
+        && value.is_finite()
+    {
+        let y = r.y + r.h - pad - (value / max).clamp(0.0, 1.0) * (r.h - pad * 2.0);
+        ui.painter.fill_circle(r.x + r.w - pad, y, pad, &stroke);
     }
 }
 
 pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[ProcessListItem]) {
+    let area = if state.leak_filter_only {
+        let r = Rect::new(area.x + 24.0, area.y + 3.0, area.w - 48.0, 28.0);
+        kit::button(
+            ui,
+            r,
+            tr("仅看异常 · 清除筛选", "Anomalies only · Clear filter"),
+            None,
+            kit::ButtonTone::Standard,
+            true,
+            true,
+            UiAction::ToggleLeakFilter,
+        );
+        Rect::new(area.x, area.y + 34.0, area.w, (area.h - 34.0).max(1.0))
+    } else {
+        area
+    };
     let t = ui.theme;
     let en = kit::is_en();
     let h = ui.height;
@@ -467,10 +489,7 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
         let used_gb = snap
             .map(|s| s.memory_used_bytes as f64 / 1_073_741_824.0)
             .unwrap_or(0.0);
-        let cpu_rate = snap.and_then(|s| s.cpu_rate()).unwrap_or(0.0);
-        let gpu_pct = snap.map(|s| s.gpu_utilization_percent).unwrap_or(0.0);
         let net_rates = snap.and_then(|s| s.network_rates());
-        let (rx, tx) = net_rates.unwrap_or((0, 0));
         let proc_count = state
             .latest
             .as_ref()
@@ -504,28 +523,37 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
             );
             sfmt.clear();
             match m {
-                SortColumn::Memory => {
-                    let pct = if total_gb > 0.0 {
-                        (used_gb / total_gb) * 100.0
-                    } else {
-                        0.0
-                    };
-                    let _ = write!(sfmt, "{pct:.0}%");
+                SortColumn::Memory if total_gb > 0.0 => {
+                    let _ = write!(sfmt, "{:.0}%", (used_gb / total_gb) * 100.0);
                 }
-                SortColumn::Cpu => {
-                    let _ = write!(sfmt, "{cpu_rate:.1}%");
-                }
-                SortColumn::Gpu => {
-                    let _ = write!(sfmt, "{gpu_pct:.1}%");
+                SortColumn::Cpu | SortColumn::Gpu => {
+                    if let Some(rate) = snap.and_then(|s| {
+                        if m == SortColumn::Cpu {
+                            s.cpu_rate()
+                        } else {
+                            s.widget_gpu_rate()
+                        }
+                    }) {
+                        let _ = write!(sfmt, "{rate:.1}%");
+                    }
                 }
                 SortColumn::Net => {
-                    let _ = write!(
-                        sfmt,
-                        "{}",
-                        format_rate_unit_into(&mut fmt_buf, rx.saturating_add(tx), ui.byte_unit)
-                    );
+                    if let Some((rx, tx)) = net_rates {
+                        let _ = write!(
+                            sfmt,
+                            "{}",
+                            format_rate_unit_into(
+                                &mut fmt_buf,
+                                rx.saturating_add(tx),
+                                ui.byte_unit
+                            )
+                        );
+                    }
                 }
                 _ => {}
+            }
+            if sfmt.as_str().is_empty() {
+                let _ = write!(sfmt, "—");
             }
             ui.painter.draw_text(
                 sfmt.as_str(),
@@ -536,14 +564,14 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
             );
             sfmt.clear();
             match m {
-                SortColumn::Cpu => {
+                SortColumn::Cpu if snap.is_some() => {
                     if en {
                         let _ = write!(sfmt, "{proc_count} processes running");
                     } else {
                         let _ = write!(sfmt, "{proc_count} 个进程在运行");
                     }
                 }
-                SortColumn::Memory => {
+                SortColumn::Memory if total_gb > 0.0 => {
                     if en {
                         let _ = write!(sfmt, "{used_gb:.1} / {total_gb:.0} GB");
                     } else {
@@ -562,12 +590,13 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
                     }
                 }
                 SortColumn::Net => {
-                    let up = format_rate_unit_into(&mut fmt_buf, tx, ui.byte_unit);
-                    sfmt.clear();
-                    if en {
-                        let _ = write!(sfmt, "{up} up");
-                    } else {
-                        let _ = write!(sfmt, "上传 {up}");
+                    if let Some((_, tx)) = net_rates {
+                        let up = format_rate_unit_into(&mut fmt_buf, tx, ui.byte_unit);
+                        if en {
+                            let _ = write!(sfmt, "{up} up");
+                        } else {
+                            let _ = write!(sfmt, "上传 {up}");
+                        }
                     }
                 }
                 _ => {}
@@ -600,11 +629,8 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
                     SortColumn::Cpu => state.cpu_history.copy_values(&mut vals).len(),
                     SortColumn::Memory => state.mem_history.copy_values(&mut vals).len(),
                     SortColumn::Disk => state.disk_active_history.copy_values(&mut vals).len(),
-                    SortColumn::Gpu => state.active_gpu_history().copy_values(&mut vals).len(),
-                    SortColumn::Net => state
-                        .active_net_history()
-                        .map(|h| h.rx.copy_values(&mut vals).len())
-                        .unwrap_or(0),
+                    SortColumn::Gpu => state.gpu_history.copy_values(&mut vals).len(),
+                    SortColumn::Net => state.net_history.copy_values(&mut vals).len(),
                     _ => 0,
                 };
                 // `mem_history` stores percentage (0..100), not GB.
@@ -828,7 +854,21 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
             let cr = Rect::new(metrics_x + c as f32 * col_w, hr.y, width_of(m), hr.h);
             let on = m == active;
             let hov = kit::hovered(ui, cr);
-            let label = metric_label(m);
+            let label = if m == SortColumn::Net {
+                state
+                    .latest
+                    .as_ref()
+                    .map_or(Default::default(), |s| s.summary.process_net_source)
+                    .label()
+            } else if m == SortColumn::Disk {
+                state
+                    .latest
+                    .as_ref()
+                    .map_or(Default::default(), |s| s.summary.process_io_source)
+                    .label()
+            } else {
+                metric_label(m)
+            };
             let lw = ui.painter.measure_text_width(label, SMALL_MED);
             let arrow_sz = 13.5_f32;
             let arrow_w = if on { arrow_sz + 3.0 } else { 0.0 };
@@ -863,6 +903,14 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
         }
     }
 
+    let start = ui.context_titles.len();
+    ui.context_titles
+        .push_str(velt_core::i18n::strings().ui_processes.ctx_title_columns);
+    ui.rclick_regions.push(RClickRegion {
+        rect: Rect::new(table_inner.x, table_inner.y, table_inner.w, head_h),
+        title: start..ui.context_titles.len(),
+        target: ContextTarget::ProcessHeader,
+    });
     // Rows.
     let selected_key = state.selected_process;
     let hit_start = ui.hit_regions.len();
@@ -1004,8 +1052,6 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
                     is_explorer: row.name.eq_ignore_ascii_case("explorer.exe"),
                 },
             });
-        } else {
-            ui.push_hit(rr, UiAction::SelectProcess(row.pid, row.create_time));
         }
 
         if let Some(key) = batch_identity(it, state.mode, std::process::id()) {
@@ -1208,7 +1254,7 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
 
         // Tail ellipsis button (visible on hover / selected rows).
         let ell_r = Rect::new(tail_x + 8.0, (rr.y + (rh - 28.0) * 0.5).round(), 28.0, 28.0);
-        if hov || is_selected {
+        if (hov || is_selected) && (identity.is_some() || it.has_children) {
             let eh = kit::hovered(ui, ell_r);
             if eh {
                 ui.painter.fill_rounded_rect(ell_r, 6.0, &t.track);
@@ -1219,14 +1265,7 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
                 Rect::new(ell_r.x + 6.5, ell_r.y + 6.5, 15.0, 15.0),
                 if eh { t.text_1 } else { t.text_3 },
             );
-            ui.push_hit(
-                ell_r,
-                if let Some(key) = identity {
-                    UiAction::SelectProcess(key.0, key.1)
-                } else {
-                    UiAction::SelectProcess(row.pid, row.create_time)
-                },
-            );
+            ui.push_hit(ell_r, UiAction::OpenProcessMenu(row.pid, row.create_time));
         }
 
         if let Some(checkpoint) = checkpoint {
@@ -1279,6 +1318,8 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
     }
 
     // ── Inspector: side card or right overlay drawer ────────────────────
+    // The shared drawer also borrows this scratch buffer.
+    ui.fmt_buf = fmt_buf;
     if show_drawer {
         if side {
             let card_r = Rect::new(inner_x + main_w + aside_gap, table_r.y, aside_w, table_r.h);
@@ -1329,8 +1370,6 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
             );
         }
     }
-
-    ui.fmt_buf = fmt_buf;
 }
 
 /// In grouped mode a summary represents a group, not the representative's

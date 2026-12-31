@@ -55,7 +55,27 @@ fn header_controls_never_overlap_across_window_sizes() -> Result<(), Box<dyn std
                 for scale in [95, 100, 110] {
                     ui.set_font_scale_pct(scale);
                     ui.paint(hwnd, &state);
-                    if w >= 600 {
+                    if ui.uses_left_nav() {
+                        let header = ui.header_rect;
+                        let tools = ui
+                            .hit_regions
+                            .iter()
+                            .filter(|h| {
+                                h.rect.y >= header.y && h.rect.y + h.rect.h <= header.y + header.h
+                            })
+                            .collect::<Vec<_>>();
+                        assert!(!tools.is_empty());
+                        for (idx, a) in tools.iter().enumerate() {
+                            for b in &tools[idx + 1..] {
+                                assert!(
+                                    !rects_overlap(a.rect, b.rect),
+                                    "{w} {:?} overlaps {:?}",
+                                    a.action,
+                                    b.action
+                                );
+                            }
+                        }
+                    } else if w >= 600 {
                         assert!(
                             ui.search_text_rect.w >= 36.,
                             "hidden editor: {w} {tab:?} {scale}"
@@ -276,15 +296,28 @@ fn settings_category_pages_switch_cleanly_and_reset_scroll()
             (1, UiAction::ToggleFloatingPill),
             (0, UiAction::SetThemeDark(true)),
         ] {
+            let category = if ui.is_fluent() {
+                #[cfg(feature = "theme-fluent")]
+                ui.apply_fluent_action(&UiAction::FluentSettingsHome);
+                ui.paint(hwnd, &state);
+                ui.list_scroll.offset = (idx as f32 * 82.0).min(ui.list_scroll.max_scroll());
+                ui.list_scroll.target = ui.list_scroll.offset;
+                ui.paint(hwnd, &state);
+                UiAction::FluentSettingsCat(idx)
+            } else if ui.is_neutral() {
+                UiAction::NeutralSettingsCat(idx)
+            } else {
+                UiAction::JumpSettingsSection(idx)
+            };
             let hr = ui
                 .hit_regions
                 .iter()
-                .find(|h| h.action == UiAction::JumpSettingsSection(idx))
+                .find(|h| h.action == category)
                 .map(|h| h.rect)
                 .ok_or_else(|| format!("missing settings category button {idx}"))?;
             let cx = hr.x + hr.w * 0.5;
             let cy = hr.y + hr.h * 0.5;
-            assert_eq!(ui.hit_test(cx, cy), UiAction::JumpSettingsSection(idx));
+            assert_eq!(ui.hit_test(cx, cy), category);
 
             ui.set_settings_category(idx);
             assert_eq!(ui.settings_category, idx);

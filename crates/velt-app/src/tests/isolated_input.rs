@@ -39,7 +39,15 @@ fn isolated_input_settings_permission_requires_deliberate_activation() -> window
             })
             .expect("missing visible settings control")
     };
-    let (x, y) = point(ui, UiAction::JumpSettingsSection(5));
+    let category = match ui.theme.id {
+        #[cfg(feature = "theme-neutral")]
+        velt_ui::theme::ThemeId::Neutral => UiAction::NeutralSettingsCat(5),
+        #[cfg(feature = "theme-fluent")]
+        velt_ui::theme::ThemeId::Fluent => UiAction::FluentSettingsCat(5),
+        #[cfg(feature = "theme-paper")]
+        velt_ui::theme::ThemeId::VeltPaper => UiAction::JumpSettingsSection(5),
+    };
+    let (x, y) = point(ui, category);
     app.on_mouse_down(hwnd, x, y);
     app.on_mouse_up(hwnd, x, y);
     let ui = app.ui.as_mut().unwrap();

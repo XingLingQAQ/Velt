@@ -205,6 +205,9 @@ impl VeltUi {
             // Subtle left-to-right wave cascade so switching metrics morphs the Horizon organically
             for i in 0..60 {
                 let prev = self.horizon_curr[i];
+                if !prev.is_finite() {
+                    continue;
+                }
                 let wave_rate = 11.5 + (i as f32 / 59.0) * 5.0;
                 let h_decay = 1.0 - (-wave_rate * dt).exp();
                 if step_toward(&mut self.horizon_curr[i], self.horizon_target[i], h_decay) {
@@ -357,8 +360,8 @@ impl VeltUi {
         // Rate 10 settles the longest bar (100 → 0.15px) in ~0.65s so the UI can
         // idle between one-second samples instead of repainting continuously.
         let bar_decay = 1.0 - (-10.0 * dt).exp();
-        if self.core_vals_initialized {
-            for i in 0..64 {
+        if !self.core_vals_targets.is_empty() {
+            for i in 0..self.core_vals_targets.len() {
                 let prev = self.anim_core_vals[i];
                 if step_toward_px(
                     &mut self.anim_core_vals[i],
@@ -394,32 +397,6 @@ impl VeltUi {
             }
             if (self.anim_gpu_vram - prev).abs() > 1e-4 {
                 perf_bars_changed = true;
-            }
-        }
-        if self.startup_anim_initialized {
-            let prev_r = self.anim_startup_ready;
-            if step_toward(
-                &mut self.anim_startup_ready,
-                self.startup_ready_target,
-                glide_decay,
-            ) {
-                active = true;
-            }
-            if (self.anim_startup_ready - prev_r).abs() > 1e-4 {
-                perf_bars_changed = true;
-            }
-            for i in 0..64 {
-                let prev = self.anim_startup_from[i];
-                if step_toward(
-                    &mut self.anim_startup_from[i],
-                    self.startup_from_targets[i],
-                    glide_decay,
-                ) {
-                    active = true;
-                }
-                if (self.anim_startup_from[i] - prev).abs() > 1e-4 {
-                    perf_bars_changed = true;
-                }
             }
         }
         let mut switch_changed = false;

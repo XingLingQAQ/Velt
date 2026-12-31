@@ -97,11 +97,23 @@ pub fn is_newer_version(current: &str, candidate: &str) -> bool {
     }
 }
 
-fn current_arch_suffix() -> &'static str {
-    if cfg!(target_arch = "aarch64") {
-        "-arm64.exe"
-    } else {
-        "-x64.exe"
+/// Self-update replaces the running application, never the setup program.
+#[derive(Clone, Copy, Debug)]
+pub enum ReleaseEdition {
+    Paper,
+    Fluent,
+    Neutral,
+    Plus,
+}
+impl ReleaseEdition {
+    fn suffix(self, arch: &str) -> String {
+        let edition = match self {
+            Self::Paper => "paper",
+            Self::Fluent => "fluent",
+            Self::Neutral => "neutral",
+            Self::Plus => "plus",
+        };
+        format!("-{arch}-{edition}.exe")
     }
 }
 
@@ -503,6 +515,7 @@ fn extract_top_level_u64(json: &str, key: &str) -> Option<u64> {
 
 fn extract_matching_assets(
     json: &str,
+    tag: &str,
     suffix: &str,
 ) -> (Option<String>, Option<u64>, Option<String>) {
     let Some(assets_rest) = find_top_level_value(json, "assets") else {
@@ -517,6 +530,9 @@ fn extract_matching_assets(
     let mut escaped = false;
     let mut depth = 0i32;
     let mut obj_start: Option<usize> = None;
+    let prefix = format!("{OFFICIAL_RELEASE_URL_PREFIX}download/{tag}/");
+    let expected = format!("{prefix}velt-{tag}{suffix}");
+    let sums = format!("{prefix}SHA256SUMS.txt");
     let mut download_url: Option<String> = None;
     let mut asset_size: Option<u64> = None;
     let mut sha256sums_url: Option<String> = None;
@@ -547,18 +563,22 @@ fn extract_matching_assets(
                     && let Some(start) = obj_start.take()
                 {
                     let obj = &assets_rest[start..=i];
-                    if let Some(url) = extract_top_level_string(obj, "browser_download_url") {
-                        if download_url.is_none()
-                            && url.ends_with(suffix)
-                            && !url.ends_with("-setup.exe")
+                    if let Some(url) = extract_top_level_string(obj, "browser_download_url")
+                        && (url == expected || url == sums)
+                    {
+                        if extract_top_level_string(obj, "name")
+                            .is_some_and(|name| Some(name.as_str()) != extract_asset_filename(&url))
                         {
+                            return (None, None, None);
+                        }
+                        if url == expected {
+                            if download_url.is_some() {
+                                return (None, None, None);
+                            }
                             asset_size = extract_top_level_u64(obj, "size");
                             download_url = Some(url);
-                        } else if sha256sums_url.is_none()
-                            && extract_asset_filename(&url)
-                                .is_some_and(|name| name.eq_ignore_ascii_case("SHA256SUMS.txt"))
-                        {
-                            sha256sums_url = Some(url);
+                        } else if sha256sums_url.replace(url).is_some() {
+                            return (None, None, None);
                         }
                     }
                 }
@@ -567,6 +587,9 @@ fn extract_matching_assets(
             _ => {}
         }
         i += 1;
+    }
+    if bytes.get(i) != Some(&b']') || download_url.is_none() || sha256sums_url.is_none() {
+        return (None, None, None);
     }
     (download_url, asset_size, sha256sums_url)
 }
@@ -636,9 +659,17 @@ pub(crate) fn parse_latest_release_json(
         .unwrap_or_default();
     let published_at = extract_top_level_string(json, "published_at");
     let prerelease = extract_top_level_bool(json, "prerelease");
-    let (download_url, asset_size_bytes, sha256sums_url) =
-        extract_matching_assets(json, arch_suffix);
-    let is_newer = prerelease != Some(true) && is_newer_version(current_version, &tag_name);
+    let (download_url, asset_size_bytes, sha256sums_url) = if prerelease == Some(true)
+        || extract_top_level_bool(json, "draft") == Some(true)
+        || !matches!(channel_version(&tag_name), Some((_, false)))
+    {
+        (None, None, None)
+    } else {
+        extract_matching_assets(json, &tag_name, arch_suffix)
+    };
+    let is_newer = prerelease != Some(true)
+        && extract_top_level_bool(json, "draft") != Some(true)
+        && is_newer_version(current_version, &tag_name);
     Some(ReleaseInfo {
         tag_name,
         html_url,
@@ -668,11 +699,7 @@ pub(crate) fn parse_tags_json(json: &str, current_version: &str) -> Option<Relea
     })
 }
 
-pub(crate) fn parse_latest_release_html(
-    html: &str,
-    current_version: &str,
-    arch_suffix: &str,
-) -> Option<ReleaseInfo> {
+pub(crate) fn parse_latest_release_html(html: &str, current_version: &str) -> Option<ReleaseInfo> {
     let needle = "/XingLingQAQ/Velt/releases/tag/";
     let pos = html.find(needle)?;
     let rest = &html[pos + needle.len()..];
@@ -687,12 +714,9 @@ pub(crate) fn parse_latest_release_html(
     let is_newer = is_newer_version(current_version, &tag);
     Some(ReleaseInfo {
         html_url: format!("https://github.com/XingLingQAQ/Velt/releases/tag/{tag}"),
-        download_url: Some(format!(
-            "https://github.com/XingLingQAQ/Velt/releases/download/{tag}/velt-{tag}{arch_suffix}"
-        )),
-        sha256sums_url: Some(format!(
-            "https://github.com/XingLingQAQ/Velt/releases/download/{tag}/SHA256SUMS.txt"
-        )),
+        // A release tag is not evidence that a particular asset exists.
+        download_url: None,
+        sha256sums_url: None,
         tag_name: tag,
         body_summary: String::new(),
         asset_size_bytes: None,
@@ -703,13 +727,33 @@ pub(crate) fn parse_latest_release_html(
 }
 
 pub fn check_latest_release(current_version: &str) -> Result<ReleaseInfo, String> {
+    check_latest_release_for(
+        current_version,
+        if cfg!(feature = "plus") {
+            ReleaseEdition::Plus
+        } else {
+            ReleaseEdition::Paper
+        },
+    )
+}
+
+/// Resolve the portable build for this compiled edition, not the selected skin.
+pub fn check_latest_release_for(
+    current_version: &str,
+    edition: ReleaseEdition,
+) -> Result<ReleaseInfo, String> {
+    let arch = if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        "x64"
+    };
     let (status, bytes) = winhttp_get_bytes(
         GITHUB_LATEST_RELEASE_URL,
         Some("application/vnd.github+json"),
     )?;
     if status == 200 {
         let text = String::from_utf8_lossy(&bytes);
-        if let Some(info) = parse_latest_release_json(&text, current_version, current_arch_suffix())
+        if let Some(info) = parse_latest_release_json(&text, current_version, &edition.suffix(arch))
         {
             return Ok(info);
         }
@@ -717,9 +761,7 @@ pub fn check_latest_release(current_version: &str) -> Result<ReleaseInfo, String
         let (web_status, web_bytes) = winhttp_get_bytes(GITHUB_LATEST_WEB_URL, Some("text/html"))?;
         if web_status == 200 {
             let html = String::from_utf8_lossy(&web_bytes);
-            if let Some(info) =
-                parse_latest_release_html(&html, current_version, current_arch_suffix())
-            {
+            if let Some(info) = parse_latest_release_html(&html, current_version) {
                 return Ok(info);
             }
         }
@@ -1145,6 +1187,7 @@ mod tests {
             "html_url": "https://github.com/XingLingQAQ/Velt/releases/tag/v0.2.0",
             "body": "新增自动更新\n修复高 DPI 布局",
             "assets": [
+                {"browser_download_url":"https://github.com/XingLingQAQ/Velt/releases/download/v0.2.0/SHA256SUMS.txt"},
                 {"browser_download_url": "https://github.com/XingLingQAQ/Velt/releases/download/v0.2.0/velt-v0.2.0-x64-setup.exe"},
                 {"browser_download_url": "https://github.com/XingLingQAQ/Velt/releases/download/v0.2.0/velt-v0.2.0-x64.exe"},
                 {"browser_download_url": "https://github.com/XingLingQAQ/Velt/releases/download/v0.2.0/velt-v0.2.0-arm64.exe"}
@@ -1179,6 +1222,7 @@ mod tests {
             "prerelease": false,
             "body": "## 更新亮点\n- 优化 **内存清理** 与 `WinHTTP` 超时处理\n- 修复侧边栏图标",
             "assets": [
+                {"browser_download_url":"https://github.com/XingLingQAQ/Velt/releases/download/v0.2.9/SHA256SUMS.txt"},
                 {"name": "velt-v0.2.9-x64-setup.exe", "size": 9999999, "browser_download_url": "https://github.com/XingLingQAQ/Velt/releases/download/v0.2.9/velt-v0.2.9-x64-setup.exe"},
                 {"name": "velt-v0.2.9-x64.exe", "size": 5033164, "browser_download_url": "https://github.com/XingLingQAQ/Velt/releases/download/v0.2.9/velt-v0.2.9-x64.exe"},
                 {"name": "velt-v0.2.9-arm64.exe", "size": 4194304, "browser_download_url": "https://github.com/XingLingQAQ/Velt/releases/download/v0.2.9/velt-v0.2.9-arm64.exe"}
@@ -1197,10 +1241,59 @@ mod tests {
         assert_eq!(arm64.asset_size_bytes, Some(4_194_304));
 
         let html = r#"<a href="/XingLingQAQ/Velt/releases/tag/v0.2.9">v0.2.9</a>"#;
-        let web = parse_latest_release_html(html, "0.2.8", "-x64.exe").unwrap();
+        let web = parse_latest_release_html(html, "0.2.8").unwrap();
+        assert!(web.download_url.is_none() && web.sha256sums_url.is_none());
         assert_eq!(web.asset_size_bytes, None);
         assert_eq!(web.published_at, None);
         assert_eq!(web.prerelease, None);
+    }
+
+    #[test]
+    fn release_matrix_selects_only_the_unique_verified_portable() {
+        let root = "https://github.com/XingLingQAQ/Velt/releases/download/v0.4.1/";
+        let mut files = Vec::new();
+        let editions = [
+            ReleaseEdition::Paper,
+            ReleaseEdition::Fluent,
+            ReleaseEdition::Neutral,
+            ReleaseEdition::Plus,
+        ];
+        for arch in ["x64", "arm64"] {
+            for edition in ["paper", "fluent", "neutral", "plus"] {
+                for kind in ["-setup", ""] {
+                    files.push(format!("velt-v0.4.1-{arch}-{edition}{kind}.exe"));
+                }
+            }
+        }
+        let parse = |files: &[String], suffix: &str| {
+            let entries = files
+                .iter()
+                .map(|name| format!(r#"{{"name":"{name}","browser_download_url":"{root}{name}"}}"#))
+                .collect::<Vec<_>>()
+                .join(",");
+            parse_latest_release_json(
+                &format!(r#"{{"tag_name":"v0.4.1","assets":[{entries}]}}"#),
+                "0.4.0",
+                suffix,
+            )
+            .unwrap()
+        };
+        assert!(parse(&files, "-x64-paper.exe").download_url.is_none());
+        files.push("SHA256SUMS.txt".into());
+        for arch in ["x64", "arm64"] {
+            for edition in editions {
+                let suffix = edition.suffix(arch);
+                let parsed = parse(&files, &suffix);
+                assert_eq!(
+                    parsed.download_url,
+                    Some(format!("{root}velt-v0.4.1{suffix}"))
+                );
+                assert_eq!(parsed.sha256sums_url, Some(format!("{root}SHA256SUMS.txt")));
+            }
+        }
+        files.push("velt-v0.4.1-x64-paper.exe".into());
+        assert!(parse(&files, "-x64-paper.exe").download_url.is_none());
+        assert!(parse(&files, "-x64.exe").download_url.is_none());
     }
 
     #[test]

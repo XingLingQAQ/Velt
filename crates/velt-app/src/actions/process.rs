@@ -275,10 +275,11 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 })
                 .cloned();
             if let Some(proc_item) = target {
-                let watching = app.state.process_watch.toggle_watch(
+                let watching = app.state.process_watch.toggle_watch_with_summary(
                     &proc_item.exe_path,
                     &proc_item.name,
                     Some(&proc_item),
+                    app.state.latest.as_ref().map(|s| &s.summary),
                     now_unix_secs(),
                 );
                 app.save_process_watch();
@@ -1055,10 +1056,15 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                     app.state
                         .latest
                         .as_ref()
-                        .and_then(|s| s.processes.iter().find(|p| p.pid == pid))
-                        .map(|p| {
+                        .and_then(|s| {
+                            s.processes
+                                .iter()
+                                .find(|p| p.pid == pid)
+                                .map(|p| (p, &s.summary))
+                        })
+                        .map(|(p, summary)| {
                             velt_state::csv::format_process_row_detail_with_unit(
-                                &velt_state::ProcessRow::from(p),
+                                &velt_state::ProcessRow::from_snapshot(p, summary),
                                 byte_unit,
                             )
                         })

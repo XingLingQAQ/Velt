@@ -6,10 +6,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
-use velt_core::{HistoryPoint, ProcessSample, app_data_dir};
+use velt_core::{
+    HistoryPoint, ProcessIoSource, ProcessKey, ProcessSample, SystemSummary, app_data_dir,
+};
 
 const WATCH_MAGIC: &[u8; 4] = b"VLWT";
-const WATCH_VERSION: u32 = 2;
+// v4 reserves bit 2 of the v3 I/O validity byte for absent GPU samples.
+const WATCH_VERSION: u32 = 4;
 const MAX_WATCH_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 pub const WATCH_RETENTION_SECS: u64 = 7 * 24 * 3600;
@@ -30,8 +33,10 @@ pub struct ProcessWatchSample {
     pub timestamp_secs: u64,
     pub cpu_percent: f32,
     pub memory_bytes: u64,
-    pub gpu_percent: f32,
+    pub gpu_percent: Option<f32>,
     pub disk_bytes_per_sec: u64,
+    /// None denotes a missing rate; Unknown preserves the original legacy value.
+    pub io_source: Option<ProcessIoSource>,
     pub threads: u32,
     pub handles: u32,
 }
@@ -55,8 +60,8 @@ pub struct RunStats {
     pub avg_cpu: f32,
     pub peak_memory_bytes: u64,
     pub avg_memory_bytes: u64,
-    pub peak_gpu: f32,
-    pub avg_gpu: f32,
+    pub peak_gpu: Option<f32>,
+    pub avg_gpu: Option<f32>,
     pub peak_disk_bps: u64,
     pub avg_disk_bps: u64,
     pub peak_threads: u32,
@@ -66,6 +71,12 @@ pub struct RunStats {
 }
 
 impl ProcessWatchRun {
+    /// The latest recorded I/O scope. Other scopes remain in the store but are not
+    /// connected to this one in the chart or mixed into its statistics.
+    pub fn latest_io_source(&self) -> Option<ProcessIoSource> {
+        self.samples.iter().rev().find_map(|s| s.io_source)
+    }
+
     pub fn stats(&self) -> RunStats {
         if self.samples.is_empty() {
             return RunStats {
@@ -79,8 +90,11 @@ impl ProcessWatchRun {
         let mut sum_mem = 0_u128;
         let mut peak_gpu = 0.0_f32;
         let mut sum_gpu = 0.0_f64;
+        let mut gpu_count = 0;
         let mut peak_disk = 0_u64;
         let mut sum_disk = 0_u128;
+        let mut disk_count = 0_u128;
+        let io_source = self.latest_io_source();
         let mut peak_threads = 0_u32;
         let mut sum_threads = 0_u64;
         let mut peak_handles = 0_u32;
@@ -91,10 +105,16 @@ impl ProcessWatchRun {
             sum_cpu += f64::from(s.cpu_percent);
             peak_mem = peak_mem.max(s.memory_bytes);
             sum_mem += u128::from(s.memory_bytes);
-            peak_gpu = peak_gpu.max(s.gpu_percent);
-            sum_gpu += f64::from(s.gpu_percent);
-            peak_disk = peak_disk.max(s.disk_bytes_per_sec);
-            sum_disk += u128::from(s.disk_bytes_per_sec);
+            if let Some(gpu) = s.gpu_percent {
+                peak_gpu = peak_gpu.max(gpu);
+                sum_gpu += f64::from(gpu);
+                gpu_count += 1;
+            }
+            if s.io_source.is_some() && s.io_source == io_source {
+                peak_disk = peak_disk.max(s.disk_bytes_per_sec);
+                sum_disk += u128::from(s.disk_bytes_per_sec);
+                disk_count += 1;
+            }
             peak_threads = peak_threads.max(s.threads);
             sum_threads += u64::from(s.threads);
             peak_handles = peak_handles.max(s.handles);
@@ -109,10 +129,10 @@ impl ProcessWatchRun {
             avg_cpu: (sum_cpu / n) as f32,
             peak_memory_bytes: peak_mem,
             avg_memory_bytes: (sum_mem / n_u128) as u64,
-            peak_gpu,
-            avg_gpu: (sum_gpu / n) as f32,
+            peak_gpu: (gpu_count > 0).then_some(peak_gpu),
+            avg_gpu: (gpu_count > 0).then(|| (sum_gpu / f64::from(gpu_count)) as f32),
             peak_disk_bps: peak_disk,
-            avg_disk_bps: (sum_disk / n_u128) as u64,
+            avg_disk_bps: sum_disk.checked_div(disk_count).unwrap_or(0) as u64,
             peak_threads,
             avg_threads: (sum_threads as f64 / n) as f32,
             peak_handles,
@@ -269,6 +289,18 @@ impl ProcessWatchStore {
         initial_proc: Option<&ProcessSample>,
         now_secs: u64,
     ) -> Result<bool, WatchLimitReached> {
+        self.toggle_watch_with_summary(exe_path, name, initial_proc, None, now_secs)
+    }
+
+    /// Start or stop a watch, preserving the source of the optional first reading.
+    pub fn toggle_watch_with_summary(
+        &mut self,
+        exe_path: &str,
+        name: &str,
+        initial_proc: Option<&ProcessSample>,
+        summary: Option<&SystemSummary>,
+        now_secs: u64,
+    ) -> Result<bool, WatchLimitReached> {
         let trimmed_exe = exe_path.trim();
         let trimmed_name = name.trim();
         if self.prune_stopped(now_secs) {
@@ -286,7 +318,7 @@ impl ProcessWatchStore {
             if prog.watching
                 && let Some(proc_item) = initial_proc
             {
-                Self::record_program_sample(prog, &[proc_item], now_secs);
+                Self::record_program_sample(prog, &[proc_item], summary, now_secs);
             } else if !prog.watching {
                 for run in prog.runs.iter_mut().filter(|r| !r.ended) {
                     Arc::make_mut(run).ended = true;
@@ -317,7 +349,7 @@ impl ProcessWatchStore {
             runs: VecDeque::new(),
         };
         if let Some(proc_item) = initial_proc {
-            Self::record_program_sample(&mut prog, &[proc_item], now_secs);
+            Self::record_program_sample(&mut prog, &[proc_item], summary, now_secs);
         }
         self.programs.push(prog);
         self.dirty = true;
@@ -352,6 +384,7 @@ impl ProcessWatchStore {
     fn record_program_sample(
         prog: &mut WatchedProgram,
         matching: &[&ProcessSample],
+        summary: Option<&SystemSummary>,
         now_secs: u64,
     ) -> bool {
         let cutoff = now_secs.saturating_sub(WATCH_RETENTION_SECS);
@@ -402,8 +435,14 @@ impl ProcessWatchStore {
                         timestamp_secs: now_secs,
                         cpu_percent: p.cpu_percent.clamp(0.0, 100.0),
                         memory_bytes: p.private_working_set,
-                        gpu_percent: p.gpu_percent.clamp(0.0, 100.0),
+                        gpu_percent: summary
+                            .is_none_or(|s| s.gpu_status_for(p).measured())
+                            .then_some(p.gpu_percent.clamp(0.0, 100.0)),
                         disk_bytes_per_sec: p.disk_bytes_per_sec,
+                        io_source: summary.map_or(Some(ProcessIoSource::Unknown), |s| {
+                            (!s.process_rates_pending(ProcessKey::from(*p)))
+                                .then_some(s.process_io_source)
+                        }),
                         threads: p.threads,
                         handles: p.handles,
                     },
@@ -416,6 +455,15 @@ impl ProcessWatchStore {
     }
 
     pub fn record_snapshot(&mut self, processes: &[ProcessSample], now_secs: u64) -> bool {
+        self.record_with_summary(processes, None, now_secs)
+    }
+
+    pub(crate) fn record_with_summary(
+        &mut self,
+        processes: &[ProcessSample],
+        summary: Option<&SystemSummary>,
+        now_secs: u64,
+    ) -> bool {
         let mut changed = self.prune_stopped(now_secs);
         self.omitted_instances = 0;
         let mut matched = Vec::new();
@@ -444,7 +492,7 @@ impl ProcessWatchStore {
                     .filter(|p| p.pid != 0 && prog.matches_process(p)),
             );
             self.omitted_instances += matched.len().saturating_sub(MAX_RUNS_PER_PROGRAM);
-            changed |= Self::record_program_sample(prog, &matched, now_secs);
+            changed |= Self::record_program_sample(prog, &matched, summary, now_secs);
         }
         self.dirty |= changed;
         if changed {
@@ -541,7 +589,7 @@ impl ProcessWatchStore {
             for run in &prog.runs {
                 estimated = estimated
                     .saturating_add(41)
-                    .saturating_add(run.samples.len().saturating_mul(40));
+                    .saturating_add(run.samples.len().saturating_mul(41));
             }
         }
         let mut out = Vec::with_capacity(estimated);
@@ -567,10 +615,19 @@ impl ProcessWatchStore {
                     out.extend_from_slice(&s.timestamp_secs.to_le_bytes());
                     out.extend_from_slice(&s.cpu_percent.to_le_bytes());
                     out.extend_from_slice(&s.memory_bytes.to_le_bytes());
-                    out.extend_from_slice(&s.gpu_percent.to_le_bytes());
+                    out.extend_from_slice(&s.gpu_percent.unwrap_or_default().to_le_bytes());
                     out.extend_from_slice(&s.disk_bytes_per_sec.to_le_bytes());
                     out.extend_from_slice(&s.threads.to_le_bytes());
                     out.extend_from_slice(&s.handles.to_le_bytes());
+                    out.push(
+                        (u8::from(s.gpu_percent.is_none()) << 2)
+                            | match s.io_source {
+                                None => 0,
+                                Some(ProcessIoSource::Unknown) => 1,
+                                Some(ProcessIoSource::PhysicalDisk) => 2,
+                                Some(ProcessIoSource::ProcessTransfers) => 3,
+                            },
+                    );
                 }
             }
         }
@@ -586,7 +643,7 @@ impl ProcessWatchStore {
                 return None;
             }
             let ver = r.read_u32()?;
-            if !matches!(ver, 1 | WATCH_VERSION) {
+            if !(1..=WATCH_VERSION).contains(&ver) {
                 return None;
             }
             let prog_count = r.read_u32()?;
@@ -625,12 +682,32 @@ impl ProcessWatchStore {
                         let disk_bytes_per_sec = r.read_u64()?;
                         let threads = r.read_u32()?;
                         let handles = r.read_u32()?;
+                        let flags = if ver >= 3 { r.read_u8()? } else { 1 };
+                        if (ver < 4 && flags > 3)
+                            || flags > 7
+                            || flags & 4 != 0 && gpu_percent != 0.0
+                        {
+                            return None;
+                        }
+                        let gpu_percent = (flags & 4 == 0).then_some(gpu_percent);
+                        let io_source = if ver < 3 {
+                            Some(ProcessIoSource::Unknown)
+                        } else {
+                            match flags & 3 {
+                                0 => None,
+                                1 => Some(ProcessIoSource::Unknown),
+                                2 => Some(ProcessIoSource::PhysicalDisk),
+                                3 => Some(ProcessIoSource::ProcessTransfers),
+                                _ => return None,
+                            }
+                        };
                         samples.push_back(ProcessWatchSample {
                             timestamp_secs,
                             cpu_percent,
                             memory_bytes,
                             gpu_percent,
                             disk_bytes_per_sec,
+                            io_source,
                             threads,
                             handles,
                         });
@@ -1064,6 +1141,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn watch_gpu_gaps_round_trip_without_changing_measured_zero_or_legacy_samples() {
+        let mut store = ProcessWatchStore::new();
+        let process = make_proc(10, 100, "worker.exe", "", 10.0, 100);
+        store
+            .toggle_watch("", &process.name, Some(&process), 1000)
+            .unwrap();
+        let mut bytes = store.encode();
+        bytes[4..8].copy_from_slice(&3_u32.to_le_bytes());
+        let decoded = ProcessWatchStore::decode(&bytes).unwrap();
+        assert_eq!(decoded.programs[0].runs[0].stats().avg_gpu, Some(12.5));
+        *bytes.last_mut().unwrap() |= 4;
+        assert!(ProcessWatchStore::decode(&bytes).is_err());
+        bytes[4..8].copy_from_slice(&4_u32.to_le_bytes());
+        assert!(ProcessWatchStore::decode(&bytes).is_err());
+        Arc::make_mut(&mut store.programs[0].runs[0]).samples[0].gpu_percent = None;
+        let mut restored = ProcessWatchStore::decode(&store.encode()).unwrap();
+        let run = Arc::make_mut(&mut restored.programs[0].runs[0]);
+        assert_eq!(run.stats().peak_gpu, None);
+        for (i, gpu) in [0.0, 40.0].into_iter().enumerate() {
+            let mut next = run.samples[0].clone();
+            next.timestamp_secs += 1 + i as u64;
+            next.gpu_percent = Some(gpu);
+            run.samples.push_back(next);
+        }
+        let restored = ProcessWatchStore::decode(&restored.encode()).unwrap();
+        let run = &restored.programs[0].runs[0];
+        assert_eq!(run.samples[0].gpu_percent, None);
+        assert_eq!(run.samples[1].gpu_percent, Some(0.0));
+        assert_eq!(run.stats().avg_gpu, Some(20.0));
+    }
+
+    #[test]
     fn legacy_aggregate_runs_require_reselection_when_identity_is_missing() {
         let mut store = ProcessWatchStore::new();
         let process = make_proc(10, 100, "worker.exe", "", 10.0, 100);
@@ -1071,6 +1180,8 @@ mod tests {
             .toggle_watch("", &process.name, Some(&process), 1000)
             .unwrap();
         let mut bytes = store.encode();
+        // The v1 fixture has one run with one sample and no I/O source byte.
+        assert_eq!(bytes.pop(), Some(1));
         bytes[4..8].copy_from_slice(&1_u32.to_le_bytes());
         let mut migrated = ProcessWatchStore::decode(&bytes).unwrap();
         assert!(migrated.dirty);
@@ -1078,6 +1189,10 @@ mod tests {
         migrated.record_snapshot(&[process], 1060);
         assert_eq!(migrated.programs[0].runs.len(), 1);
         assert_eq!(migrated.programs[0].runs[0].samples.len(), 1);
+        assert_eq!(
+            migrated.programs[0].runs[0].samples[0].io_source,
+            Some(ProcessIoSource::Unknown)
+        );
         assert!(migrated.programs[0].runs[0].ended);
         assert_eq!(&migrated.encode()[4..8], &WATCH_VERSION.to_le_bytes());
     }
@@ -1602,7 +1717,9 @@ mod tests {
             timestamp_secs: ts,
             cpu_percent: cpu,
             memory_percent: mem,
-            disk_kbps: 100,
+            disk_kbps: Some(100),
+            cpu_source: Default::default(),
+            net_adapter_luid: None,
             net_kbps: Some(50),
             top_processes: [
                 TopProcessStat::default(),

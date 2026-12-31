@@ -99,7 +99,7 @@ fn format_total(
             let _ = write!(out, "{r}");
         }
         PerfMetric::Npu => {
-            if let Some(n) = state.active_npu(s) {
+            if let Some(n) = state.active_npu(s).filter(|_| !s.gpu_pending) {
                 let _ = write!(out, "{:.1}%", n.utilization_percent);
             } else {
                 let _ = write!(out, "—");
@@ -449,7 +449,7 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
                 users_r.h - 40.0,
             );
             ui.painter.draw_text(
-                fl_perf::top_processes_title(active),
+                fl_perf::top_processes_title(state, active),
                 Rect::new(inner.x, inner.y, inner.w, 20.0),
                 NSM_SEMI,
                 TextAlign::Left,

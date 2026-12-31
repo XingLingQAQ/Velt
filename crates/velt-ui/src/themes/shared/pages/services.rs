@@ -10,7 +10,7 @@ use crate::{ActiveTab, ContextTarget, FocusedInput, RClickRegion, UiAction, Velt
 use velt_core::{ServiceInfo, ServiceStartType, ServiceStatus};
 use velt_state::AppState;
 
-fn service_is_missed(s: &ServiceInfo) -> bool {
+fn auto_stopped(s: &ServiceInfo) -> bool {
     matches!(
         s.start_type,
         ServiceStartType::Auto | ServiceStartType::AutoDelayed
@@ -51,7 +51,7 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
         .iter()
         .filter(|s| s.status == ServiceStatus::Stopped)
         .count();
-    let missed = ui.services.iter().filter(|s| service_is_missed(s)).count();
+    let missed = ui.services.iter().filter(|s| auto_stopped(s)).count();
 
     // Selected service info.
     let picked_idx = ui.fluent.selected_service.as_ref().and_then(|sel| {
@@ -164,7 +164,7 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
         (tr("全部", "All"), Some(total as u32)),
         (tr("正在运行", "Running"), Some(running as u32)),
         (tr("已停止", "Stopped"), Some(stopped as u32)),
-        (tr("需留意", "Needs attention"), Some(missed as u32)),
+        (tr("自动已停止", "Auto · stopped"), Some(missed as u32)),
     ];
     let selector = kit::selector_tabs(ui, area.x + 20.0, bar_y, &tabs, view, |i| {
         UiAction::FluentServiceView(i as u8)
@@ -206,7 +206,7 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
             let pass = match view {
                 1 => s.status == ServiceStatus::Running,
                 2 => s.status == ServiceStatus::Stopped,
-                3 => service_is_missed(s),
+                3 => auto_stopped(s),
                 _ => true,
             };
             if pass && velt_state::service_matches_query(s, q) {
@@ -214,7 +214,7 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
             }
         }
         // Pin needs-attention services to the top, matching the Paper theme.
-        indices.sort_by_key(|&i| u8::from(!service_is_missed(&ui.services[i])));
+        indices.sort_by_key(|&i| u8::from(!auto_stopped(&ui.services[i])));
         ui.svc_cache_key = Some((total, view as u8, q.to_owned()));
     }
     let count = indices.len();
@@ -240,7 +240,7 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
 
     // Grid columns.
     let action_w = button_width(ui, start_l, None, false) + 20.0;
-    let warn_label = tr("应运行，已停止", "Expected to run · stopped");
+    let warn_label = tr("自动 · 已停止", "Auto · stopped");
     let status_w = ui.painter.measure_text_width(warn_label, SMALL).ceil() + 32.0;
     let start_w = if slim { 0.0 } else { 136.0 };
     let start_x = viewport.x + viewport.w - action_w - start_w;
@@ -350,7 +350,7 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
             ui.painter.fill_rect(rr, &t.subtle);
         }
         let s = &ui.services[idx];
-        let warn = service_is_missed(s);
+        let warn = auto_stopped(s);
         let name = if s.display_name.is_empty() {
             s.name.as_str()
         } else {

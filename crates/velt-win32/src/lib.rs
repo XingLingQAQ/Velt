@@ -126,6 +126,7 @@ const ANIM_TIMER_ID: usize = 1;
 const CARET_TIMER_ID: usize = 2;
 const ICON_TIMER_ID: usize = 3;
 const TRAY_RETRY_TIMER_ID: usize = 4;
+const HEALTH_TIMER_ID: usize = 5;
 const TRAY_RETRY_INTERVAL_MS: u32 = 500;
 const TRAY_RETRY_MAX_ATTEMPTS: u8 = 120;
 const TRAY_ICON_ID: u32 = 1;
@@ -242,6 +243,7 @@ pub trait WindowHandler: 'static {
     fn on_key_up(&mut self, _hwnd: HWND, _vk: u16, _ctrl: bool) {}
     fn on_char(&mut self, hwnd: HWND, ch: char);
     fn on_timer(&mut self, hwnd: HWND);
+    fn on_health_timer(&mut self, _hwnd: HWND) {}
     fn on_caret_timer(&mut self, _hwnd: HWND) {}
     fn on_files_dropped(&mut self, hwnd: HWND, paths: Vec<String>);
     fn on_snapshot_ready(&mut self, hwnd: HWND);
@@ -2749,6 +2751,8 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                 {
                     state.deferred_anim_timer.set(true);
                 }
+            } else if wparam.0 == HEALTH_TIMER_ID {
+                let _ = state.try_with_handler(|handler| handler.on_health_timer(hwnd));
             } else if wparam.0 == CARET_TIMER_ID {
                 if state
                     .try_with_handler(|handler| handler.on_caret_timer(hwnd))
@@ -3090,3 +3094,11 @@ mod tray_tests;
 #[cfg(test)]
 #[path = "lib_tests.rs"]
 mod tests;
+
+/// A low-frequency watchdog independent of animation and sampler notifications.
+pub fn start_health_timer(hwnd: HWND) {
+    // SAFETY: The main HWND owns the timer and Windows discards it on destruction.
+    unsafe {
+        let _ = SetTimer(Some(hwnd), HEALTH_TIMER_ID, 2000, None);
+    }
+}

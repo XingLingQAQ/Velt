@@ -169,6 +169,10 @@ pub fn paint_mica(ui: &VeltUi) {
 }
 
 pub fn card(ui: &VeltUi, r: Rect) {
+    #[cfg(test)]
+    if ui.active_tab == crate::ActiveTab::Settings && ui.is_fluent() {
+        ui.settings_row_bounds.borrow_mut().push(r);
+    }
     let t = ui.theme;
     let radius = if is_neutral(ui) {
         neutral_card_radius(ui)
@@ -1246,15 +1250,22 @@ pub fn text_box(
             );
         }
     }
-    let icon_w = 22.0;
+    let icon_w = 28.0;
     let pad_l = 11.0;
     let text_r = Rect::new(r.x + pad_l, r.y, (r.w - pad_l - icon_w).max(0.0), r.h);
     let has_text = !text.is_empty();
     if focused_input == crate::FocusedInput::Search {
+        ui.search_rect = r;
         ui.search_text_rect = text_r;
     }
     let slot = focused_input.slot().unwrap_or(crate::InputSlot::Search);
-    let focus_w = (r.w - if has_text { 26.0 } else { 0.0 }).max(1.0);
+    let focus_w = (r.w
+        - if has_text && clear_action.is_some() {
+            28.0
+        } else {
+            0.0
+        })
+    .max(1.0);
     let focus_r = Rect::new(r.x, r.y, focus_w, r.h);
     ui.register_text_input_layout(slot, focus_r, text_r, text_style);
     ui.draw_input_text(slot, text, placeholder, text_r, text_style, focused, 1.0);
@@ -1494,9 +1505,82 @@ pub fn ring_gauge(
     );
 }
 
+/// Reserve a full slot for Settings. Drop group captions/separators before
+/// shrinking the targets, including in the short Plus rail with one extra tab.
+pub(crate) fn nav_metrics(
+    available: f32,
+    rows: usize,
+    group_space: f32,
+    height: f32,
+    gap: f32,
+) -> (bool, f32) {
+    let gaps = rows as f32 * gap;
+    let slots = (rows + 1) as f32;
+    let grouped = available >= slots * height + gaps + group_space;
+    let free = available - gaps - if grouped { group_space } else { 0.0 };
+    (grouped, (free / slots).floor().clamp(1.0, height))
+}
+
 /// Vertical WinUI accent bar used as the selected-item indicator (3×16px).
 #[cfg(feature = "theme-fluent")]
 pub fn nav_indicator(ui: &VeltUi, x: f32, y: f32) {
     ui.painter
         .fill_rounded_rect(Rect::new(x, y, 3.0, 16.0), 1.5, &ui.theme.accent);
+}
+
+/// Leave the recovery controls reachable even when opening a settings sub-page.
+pub(crate) fn settings_warning(
+    ui: &mut VeltUi,
+    content_x: f32,
+    mut content_y: f32,
+    content_w: f32,
+) -> f32 {
+    let t = ui.theme;
+    if let Some(msg) = ui.settings_warning {
+        let ss = &velt_core::i18n::strings().ui_settings;
+        let warn_r = Rect::new(content_x, content_y + 8.0, content_w, 38.0);
+        ui.painter
+            .fill_rounded_rect(warn_r, 6.0, &alpha(t.danger, 0.08));
+        ui.painter
+            .stroke_rounded_rect(warn_r, 6.0, 1.0, &alpha(t.danger, 0.32));
+        let btn_w = 72.0;
+        let btn_y = warn_r.y + 4.0;
+        let export_x = warn_r.x + warn_r.w - 8.0 - btn_w;
+        let retry_x = export_x - 8.0 - btn_w;
+        ui.painter.draw_text(
+            msg,
+            Rect::new(
+                warn_r.x + 12.0,
+                warn_r.y,
+                (retry_x - warn_r.x - 20.0).max(60.0),
+                warn_r.h,
+            ),
+            SMALL,
+            TextAlign::Left,
+            &t.danger,
+        );
+        button(
+            ui,
+            Rect::new(retry_x, btn_y, btn_w, 30.0),
+            ss.btn_retry,
+            None,
+            ButtonTone::Standard,
+            false,
+            true,
+            UiAction::RetrySettingsSave,
+        );
+        button(
+            ui,
+            Rect::new(export_x, btn_y, btn_w, 30.0),
+            ss.btn_export,
+            None,
+            ButtonTone::Standard,
+            false,
+            true,
+            UiAction::ExportSettingsJson,
+        );
+        content_y = warn_r.y + warn_r.h + 4.0;
+    }
+
+    content_y
 }

@@ -61,12 +61,16 @@ pub(crate) fn metric_columns(width: f32, col_width: f32, name_width: f32) -> &'s
 }
 
 impl UserMetric {
-    pub(crate) fn label(self) -> &'static str {
+    pub(crate) fn label(self, summary: Option<&SystemSummary>) -> &'static str {
         match self {
             Self::Cpu => "CPU",
             Self::Mem => velt_core::i18n::strings().ui_users.col_memory,
-            Self::Disk => velt_core::i18n::choose("磁盘", "Disk"),
-            Self::Net => velt_core::i18n::choose("网络", "Network"),
+            Self::Disk => summary
+                .map_or(Default::default(), |s| s.process_io_source)
+                .label(),
+            Self::Net => summary
+                .map_or(Default::default(), |s| s.process_net_source)
+                .label(),
             Self::Gpu => "GPU",
         }
     }
@@ -98,13 +102,17 @@ impl UserMetric {
                 write_rate_unit(fmt, m.activity.disk, unit);
                 m.activity.disk == 0
             }
-            Self::Net if !s.process_net_access_denied && !s.process_net_pending => {
-                write_rate_unit(fmt, m.activity.net, unit);
-                m.activity.net == 0
+            Self::Net => {
+                return (
+                    m.activity.net_status.format_rate(fmt, m.activity.net, unit),
+                    m.activity.net == 0,
+                );
             }
-            Self::Gpu if !s.gpu_pending && !s.gpu_name.is_empty() && m.activity.gpu.is_finite() => {
-                let _ = write!(fmt, "{:.1}%", m.activity.gpu);
-                m.activity.gpu < 0.05
+            Self::Gpu if !s.gpu_pending && !s.gpu_name.is_empty() => {
+                return (
+                    m.activity.gpu_status.format_percent(fmt, m.activity.gpu),
+                    m.activity.gpu < 0.05,
+                );
             }
             _ => return ("—", true),
         };
@@ -121,15 +129,19 @@ impl UserMetric {
                     }
                 }
                 Self::Mem => write_mem_unit(fmt, s.memory_used_bytes, unit),
-                Self::Disk if !s.telemetry_pending && s.disk_throughput_available => {
+                Self::Disk
+                    if !s.telemetry_pending
+                        && s.disk_throughput_available
+                        && s.process_io_source == velt_core::ProcessIoSource::PhysicalDisk =>
+                {
                     write_rate_unit(fmt, s.disk_total_bytes_per_sec, unit);
                 }
-                Self::Net => {
+                Self::Net if s.process_net_source == velt_core::ProcessNetSource::Etw => {
                     if let Some((rx, tx)) = s.network_rates() {
                         write_rate_unit(fmt, rx.saturating_add(tx), unit);
                     }
                 }
-                Self::Gpu if !s.telemetry_pending && !s.gpu_pending && !s.gpu_name.is_empty() => {
+                Self::Gpu if s.widget_gpu_rate().is_some() => {
                     let _ = write!(fmt, "{:.0}%", s.gpu_utilization_percent);
                 }
                 _ => {}
@@ -270,7 +282,9 @@ fn build_user_tree(
                         activity: UserProcessActivity {
                             disk: p.disk_bytes_per_sec,
                             net: p.net_bps,
+                            net_status: snap.summary.net_status_for(p.into()),
                             gpu: p.gpu_percent,
+                            gpu_status: snap.summary.gpu_status_for(p),
                             rates_pending: pending.contains(&velt_core::ProcessKey::from(p)),
                         },
                         _marker: std::marker::PhantomData,
@@ -288,13 +302,19 @@ fn build_user_tree(
                     let total_mem: u64 = children.iter().map(|c| c.memory_bytes).sum();
                     let activity = children.iter().fold(
                         UserProcessActivity {
+                            net_status: children[0].activity.net_status,
+                            gpu_status: children[0].activity.gpu_status,
                             rates_pending: true,
                             ..Default::default()
                         },
                         |mut total, c| {
                             total.disk = total.disk.saturating_add(c.activity.disk);
+                            total.net_status = total.net_status.merge(c.activity.net_status);
                             total.net = total.net.saturating_add(c.activity.net);
-                            total.gpu += c.activity.gpu;
+                            total.gpu_status = total.gpu_status.merge(c.activity.gpu_status);
+                            if c.activity.gpu_status.measured() {
+                                total.gpu += c.activity.gpu;
+                            }
                             total.rates_pending &= c.activity.rates_pending;
                             total
                         },
@@ -655,7 +675,7 @@ impl VeltUi {
                 );
             }
             self.painter.draw_text(
-                metric.label(),
+                metric.label(metrics.summary),
                 Rect::new(x, hdr_y + hdr_h - 20.0, cell_width - 8.0, 17.0),
                 FontStyle::Small,
                 TextAlign::Right,
@@ -978,6 +998,8 @@ impl VeltUi {
                             activity: UserProcessActivity {
                                 disk: u.disk_bytes_per_sec,
                                 net: u.net_bytes_per_sec,
+                                net_status: u.net_status,
+                                gpu_status: u.gpu_status,
                                 gpu: u.gpu_percent,
                                 rates_pending: u.all_rates_pending,
                             },

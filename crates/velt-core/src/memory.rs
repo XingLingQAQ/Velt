@@ -73,6 +73,15 @@ impl Default for MemoryCleanTargets {
 }
 
 impl MemoryCleanTargets {
+    pub const fn is_empty(self) -> bool {
+        !(self.working_sets
+            || self.low_priority_standby
+            || self.standby_list
+            || self.system_file_cache
+            || self.modified_page_list
+            || self.combine_pages)
+    }
+
     pub const fn gentle() -> Self {
         Self {
             working_sets: true,
@@ -600,86 +609,143 @@ pub fn clean_system_memory_with_targets_status(
     let _ = enable_privilege(SE_PROF_SINGLE_PROCESS_NAME);
     let _ = enable_privilege(SE_INCREASE_QUOTA_NAME);
 
-    let any_target = targets.system_file_cache
-        || targets.modified_page_list
-        || targets.standby_list
-        || targets.low_priority_standby
-        || targets.combine_pages
-        || targets.working_sets;
-    let mut privilege_denied = false;
-    let mut any_failed = false;
-
-    let mut apply_nt = |res: Result<(), i32>| match res {
-        Ok(()) => {}
-        Err(code) if code == STATUS_PRIVILEGE_NOT_HELD || code == STATUS_ACCESS_DENIED => {
-            privilege_denied = true;
-            any_failed = true;
-        }
-        Err(_) => {
-            any_failed = true;
-        }
-    };
-
-    let cache_res = if targets.system_file_cache {
-        Some(flush_system_file_cache())
-    } else {
-        None
-    };
-
+    let mut outcome = CleanOutcome::default();
+    if targets.system_file_cache {
+        outcome.windows("SystemFileCache", flush_system_file_cache());
+    }
     if targets.modified_page_list {
-        apply_nt(set_memory_list(MEMORY_FLUSH_MODIFIED_LIST));
+        outcome.nt(
+            "ModifiedPageList",
+            set_memory_list(MEMORY_FLUSH_MODIFIED_LIST),
+        );
     }
     if targets.standby_list {
-        apply_nt(set_memory_list(MEMORY_PURGE_STANDBY_LIST));
+        outcome.nt("StandbyList", set_memory_list(MEMORY_PURGE_STANDBY_LIST));
     } else if targets.low_priority_standby {
-        apply_nt(set_memory_list(MEMORY_PURGE_LOW_PRIORITY_STANDBY_LIST));
+        outcome.nt(
+            "LowPriorityStandby",
+            set_memory_list(MEMORY_PURGE_LOW_PRIORITY_STANDBY_LIST),
+        );
     }
     if targets.combine_pages {
-        apply_nt(combine_physical_memory());
+        outcome.nt("CombinePages", combine_physical_memory());
     }
-
     if targets.working_sets {
         match empty_other_working_sets() {
-            Ok(outcome) => {
-                if outcome.permission_denied > 0 {
-                    privilege_denied = true;
-                    any_failed = true;
-                }
-                if outcome.succeeded == 0 || outcome.other_failed > 0 {
-                    any_failed = true;
-                }
+            Ok(ws) if ws.permission_denied > 0 || ws.other_failed > 0 || ws.succeeded == 0 => {
+                outcome.denied |= ws.permission_denied > 0;
+                outcome.failures.push(format!(
+                    "WorkingSets: {} OK, {} denied, {} failed",
+                    ws.succeeded, ws.permission_denied, ws.other_failed
+                ));
             }
-            Err(err) if permission_denied(err.code()) => {
-                privilege_denied = true;
-                any_failed = true;
-            }
-            Err(_) => {
-                any_failed = true;
+            Ok(_) => outcome.successes.push("WorkingSets"),
+            Err(e) => outcome.windows("WorkingSets", Err(e)),
+        }
+    }
+    let (after_used, after_total) = query_memory_usage();
+    if total_phys == 0 || after_total == 0 {
+        outcome.failures.push(
+            crate::i18n::choose(
+                "无法读取物理内存占用",
+                "Physical memory reading unavailable",
+            )
+            .to_owned(),
+        );
+    }
+    outcome.finish(mode, before_used, after_used, total_phys)
+}
+
+#[derive(Default)]
+struct CleanOutcome {
+    successes: Vec<&'static str>,
+    failures: Vec<String>,
+    denied: bool,
+}
+impl CleanOutcome {
+    fn nt(&mut self, label: &'static str, result: Result<(), i32>) {
+        match result {
+            Ok(()) => self.successes.push(label),
+            Err(code) => {
+                self.denied |= matches!(code, STATUS_PRIVILEGE_NOT_HELD | STATUS_ACCESS_DENIED);
+                self.failures
+                    .push(format!("{label}: NTSTATUS 0x{code:08X}"));
             }
         }
     }
-
-    if let Some(res) = cache_res {
-        match res {
-            Ok(()) => {}
-            Err(err) if permission_denied(err.code()) => {
-                privilege_denied = true;
-                any_failed = true;
-            }
-            Err(_) => {
-                any_failed = true;
+    fn windows(&mut self, label: &'static str, result: windows::core::Result<()>) {
+        match result {
+            Ok(()) => self.successes.push(label),
+            Err(err) => {
+                self.denied |= permission_denied(err.code());
+                self.failures
+                    .push(format!("{label}: {err} (0x{:08X})", err.code().0));
             }
         }
     }
-
-    let (after_used, _) = query_memory_usage();
-    let report = compute_report(mode, before_used, after_used, total_phys, privilege_denied);
-    (report, any_target && !any_failed && !privilege_denied)
+    fn finish(
+        self,
+        mode: MemoryCleanMode,
+        before: u64,
+        after: u64,
+        total: u64,
+    ) -> (MemoryCleanReport, bool) {
+        let mut report = compute_report(mode, before, after, total, self.denied);
+        let ok = !self.successes.is_empty() && self.failures.is_empty();
+        if !ok {
+            report.freed_bytes = 0;
+            report.message = if self.failures.is_empty() {
+                crate::i18n::choose("未选择清理项目", "No targets selected").to_owned()
+            } else {
+                let title = if self.successes.is_empty() {
+                    crate::i18n::choose("内存清理失败", "Memory cleanup failed")
+                } else {
+                    crate::i18n::choose("部分项目未完成", "Some targets failed")
+                };
+                format!("{title}: {}", self.failures.join("; "))
+            };
+            if !self.successes.is_empty() {
+                report
+                    .message
+                    .push_str(crate::i18n::choose("；成功：", "; succeeded: "));
+                report.message.push_str(&self.successes.join(", "));
+            }
+            if self.denied {
+                report
+                    .message
+                    .push_str(crate::i18n::strings().app.mem_clean_partial_admin_suffix);
+            }
+        }
+        (report, ok)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_cleanup_never_credits_background_changes() {
+        for partial in [false, true] {
+            let mut outcome = CleanOutcome::default();
+            if partial {
+                outcome.nt("StandbyList", Ok(()));
+            }
+            outcome.nt("ModifiedPageList", Err(-1));
+            let (report, ok) = outcome.finish(MemoryCleanMode::Deep, 400, 100, 500);
+            assert!(!ok && report.freed_bytes == 0);
+            assert!(report.message.contains("0xFFFFFFFF"));
+            assert_eq!(report.message.contains("StandbyList"), partial);
+        }
+        let mut outcome = CleanOutcome::default();
+        outcome.nt("StandbyList", Err(STATUS_PRIVILEGE_NOT_HELD));
+        assert!(
+            outcome
+                .finish(MemoryCleanMode::Deep, 400, 100, 500)
+                .0
+                .elevated_needed
+        );
+    }
 
     #[test]
     fn permission_errors_use_hresult_encoding() {

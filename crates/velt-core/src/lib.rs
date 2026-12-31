@@ -163,8 +163,9 @@ pub use trust::{
     SignatureStatus, TrustReport, compute_file_sha256, verify_process_trust, virustotal_file_url,
 };
 pub use updater::{
-    ReleaseInfo, SemVer, check_latest_release, download_and_apply_update, is_newer_version,
-    parse_semver, run_update_helper, signal_update_ready,
+    ReleaseEdition, ReleaseInfo, SemVer, check_latest_release, check_latest_release_for,
+    download_and_apply_update, is_newer_version, parse_semver, run_update_helper,
+    signal_update_ready,
 };
 pub use wait_chain::{
     WaitChainNode, WaitChainReport, analyze_process_wait_chain, analyze_wait_chain,
@@ -315,6 +316,7 @@ pub struct ProcessSample {
     pub cpu_percent: f32,
     pub private_working_set: u64,
     pub working_set_size: u64,
+    /// Per-process read/write rate; interpret using the owning snapshot's process I/O source.
     pub disk_bytes_per_sec: u64,
     pub net_bps: u64,
     pub threads: u32,
@@ -464,6 +466,40 @@ pub enum NetworkAvailability {
     Unavailable,
 }
 
+/// The observation behind per-process read/write throughput. It never describes
+/// the independent physical-disk counters in the same snapshot.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ProcessIoSource {
+    #[default]
+    Unknown,
+    PhysicalDisk,
+    /// NT process transfer counters also include non-disk I/O (e.g. pipes).
+    ProcessTransfers,
+}
+
+impl ProcessIoSource {
+    /// Compact label for process tables and charts.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unknown => "I/O",
+            Self::PhysicalDisk => i18n::choose("磁盘", "Disk"),
+            Self::ProcessTransfers => i18n::choose("进程 I/O", "Process I/O"),
+        }
+    }
+
+    /// Scope shown when a rate is copied or exported with no surrounding UI.
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Unknown => i18n::choose("来源未记录", "Source not recorded"),
+            Self::PhysicalDisk => i18n::choose("物理磁盘（ETW）", "Physical disk (ETW)"),
+            Self::ProcessTransfers => i18n::choose(
+                "进程 I/O（含非磁盘读写）",
+                "Process I/O (includes non-disk transfers)",
+            ),
+        }
+    }
+}
+
 fn collect_optional<T, E>(
     requested: bool,
     fetch: impl FnOnce() -> Result<Vec<T>, E>,
@@ -477,11 +513,95 @@ fn collect_optional<T, E>(
     }
 }
 
+/// Per-process network attribution is independent of the selected adapter.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ProcessNetSource {
+    #[default]
+    Unknown,
+    Etw,
+    TcpOnly,
+}
+impl ProcessNetSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TcpOnly => i18n::choose("仅 TCP", "TCP only"),
+            _ => i18n::choose("网络", "Network"),
+        }
+    }
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Etw => "TCP + UDP (ETW)",
+            Self::TcpOnly => "TCP (EStats)",
+            Self::Unknown => i18n::choose("来源未记录", "Source not recorded"),
+        }
+    }
+}
+
+/// Whether a rate can be used, including a measured zero. Partial observations
+/// are lower bounds and must not be interpreted as exact totals.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RateStatus {
+    #[default]
+    Ready,
+    Pending,
+    Unavailable,
+    Partial,
+}
+impl RateStatus {
+    pub fn measured(self) -> bool {
+        matches!(self, Self::Ready | Self::Partial)
+    }
+    pub fn merge(self, other: Self) -> Self {
+        if self == other {
+            self
+        } else if self.measured() || other.measured() {
+            Self::Partial
+        } else {
+            Self::Unavailable
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ready => i18n::choose("已测量", "Measured"),
+            Self::Pending => i18n::strings().ui_performance.pending_sample,
+            Self::Unavailable => i18n::strings().ui_performance.unavailable,
+            Self::Partial => i18n::choose("部分数据", "Partial"),
+        }
+    }
+    pub fn format_percent(self, buf: &mut String, value: f32) -> &str {
+        use std::fmt::Write as _;
+        buf.clear();
+        match self {
+            Self::Pending => return self.label(),
+            Self::Unavailable => return "—",
+            Self::Partial if value <= 0.0 => return self.label(),
+            Self::Partial => buf.push('≥'),
+            Self::Ready => (),
+        }
+        let _ = write!(buf, "{value:.1}%");
+        buf
+    }
+    pub fn format_rate(self, buf: &mut String, bytes: u64, unit: ByteUnit) -> &str {
+        buf.clear();
+        match self {
+            Self::Pending => return self.label(),
+            Self::Unavailable => return "—",
+            Self::Partial if bytes == 0 => return self.label(),
+            Self::Partial => buf.push('≥'),
+            Self::Ready => (),
+        }
+        write_rate_unit(buf, bytes, unit);
+        buf
+    }
+}
+
 /// Minimum elapsed sampling window (seconds) accepted for delta-based rate calculations.
 pub(crate) const MIN_RATE_DT_SECS: f64 = 0.05;
 
 #[derive(Debug, Clone, Default)]
 pub struct SystemSummary {
+    /// Source of this frame's process rates. Some process instances can still be warming up.
+    pub process_io_source: ProcessIoSource,
     /// Enumeration status only. Use network_rates() for the selected series.
     pub network_status: SampleStatus,
     /// Interfaces seen this frame, without two adjacent comparable observations.
@@ -492,6 +612,8 @@ pub struct SystemSummary {
     pub cpu_source: CpuSource,
     /// GPU/NPU PDH sample was not ready or failed on this tick (previous valid values held if any).
     pub gpu_pending: bool,
+    /// Observed zero is different from no PDH engine instance for this PID.
+    pub gpu_idle_pids: HashSet<u32>,
     pub port_status: SampleStatus,
     /// PID-only deltas have no safe baseline for these process instances.
     pub pid_rates_pending: Vec<ProcessKey>,
@@ -525,6 +647,10 @@ pub struct SystemSummary {
     pub net_adapters: Vec<NetworkAdapterSample>,
     pub active_net_adapter_luid: Option<u64>,
     pub net_link_speed_bps: u64,
+    pub process_net_source: ProcessNetSource,
+    pub process_net_status: RateStatus,
+    /// PID exceptions apply to this snapshot only. Instance continuity is checked first.
+    pub process_net_exceptions: HashMap<u32, RateStatus>,
     pub process_net_access_denied: bool,
     /// Per-process network fallback (TCP EStats) is priming a fresh baseline on this tick.
     pub process_net_pending: bool,
@@ -547,6 +673,32 @@ pub struct SystemSummary {
 }
 
 impl SystemSummary {
+    pub fn process_rates_pending(&self, key: ProcessKey) -> bool {
+        self.telemetry_pending || self.pid_rates_pending.contains(&key)
+    }
+
+    pub fn net_status_for(&self, key: ProcessKey) -> RateStatus {
+        if self.process_rates_pending(key) || self.process_net_pending {
+            return RateStatus::Pending;
+        }
+        self.process_net_exceptions
+            .get(&key.pid)
+            .copied()
+            .unwrap_or(self.process_net_status)
+    }
+
+    pub fn gpu_status_for(&self, p: &ProcessSample) -> RateStatus {
+        if self.process_rates_pending(p.into()) || self.gpu_pending {
+            RateStatus::Pending
+        } else if p.gpu_percent.is_finite()
+            && (p.gpu_percent > 0.0 || self.gpu_idle_pids.contains(&p.pid))
+        {
+            RateStatus::Ready
+        } else {
+            RateStatus::Unavailable
+        }
+    }
+
     pub fn widget_gpu_rate(&self) -> Option<f32> {
         (!self.telemetry_pending
             && !self.gpu_pending
@@ -801,7 +953,6 @@ pub struct SystemCollector {
     selected_net_adapter: Option<u64>,
     net_tracker: net::ProcessNetTracker,
     etw: Option<etw::EtwCollector>,
-    last_etw_disk_valid: bool,
     telemetry_ready: bool,
     stop_flag: Arc<AtomicBool>,
 }
@@ -856,7 +1007,6 @@ impl SystemCollector {
             selected_net_adapter: None,
             net_tracker: net::ProcessNetTracker::default(),
             etw: None,
-            last_etw_disk_valid: false,
             telemetry_ready: false,
             stop_flag: Arc::new(AtomicBool::new(false)),
         })
@@ -972,12 +1122,9 @@ impl SystemCollector {
                     process.window_title = title;
                     process.is_hung = hung;
                 }
-                process.arch = "x64".to_owned();
-                process.integrity = crate::i18n::strings().core.integrity_medium.to_owned();
             } else {
                 process.semantic_tag = semantic::classify_semantic_tag(&process.name, None, None);
                 process.user = "SYSTEM".into();
-                process.arch = "x64".to_owned();
                 process.integrity = crate::i18n::strings().core.integrity_system.to_owned();
             }
             process.category = classify_process_category(
@@ -1080,6 +1227,7 @@ impl SystemCollector {
         self.previous_cores = curr_cores;
         let cpu_sample = self.cpu.as_mut().map_or_else(
             || CpuSample {
+                held: false,
                 percent: fallback_cpu,
                 time_percent: fallback_cpu,
                 live_mhz: self.cpu_mhz,
@@ -1146,7 +1294,7 @@ impl SystemCollector {
             self.last_etw_sample = Some(etw_sampled_at);
             e.take_rates(etw_elapsed_secs)
         });
-        self.last_etw_disk_valid = etw_rates.as_ref().is_some_and(|r| r.disk_valid);
+        let process_io_source = process_io_source(etw_rates.as_ref());
         let etw_net_valid = etw_rates.as_ref().is_some_and(|r| r.net_valid);
         let net_per_pid = step_process_net_fallback(
             etw_net_valid,
@@ -1159,13 +1307,25 @@ impl SystemCollector {
         let process_net_access_denied = net_per_pid.as_ref().is_some_and(|s| s.access_denied);
         let process_net_pending = net_per_pid.as_ref().is_some_and(|s| s.pending);
         let mut summary = SystemSummary {
-            cpu_pending: cpu_sample.percent.is_none(),
+            process_io_source,
+            cpu_pending: cpu_sample.held || cpu_sample.percent.is_none(),
             cpu_source: cpu_sample.source,
             gpu_pending,
+            gpu_idle_pids: HashSet::new(),
             total_cpu_percent: cpu_sample.percent.unwrap_or_default(),
             cpu_time_percent: cpu_sample.time_percent,
             network_status,
             net_pending_luids,
+            process_net_source: if etw_net_valid {
+                ProcessNetSource::Etw
+            } else {
+                ProcessNetSource::TcpOnly
+            },
+            process_net_status: net_per_pid.as_ref().map_or(RateStatus::Ready, |s| s.status),
+            process_net_exceptions: net_per_pid
+                .as_ref()
+                .map(|s| s.exceptions.clone())
+                .unwrap_or_default(),
             process_net_access_denied,
             process_net_pending,
             disk_active_available: disk_active_available(&disks),
@@ -1214,7 +1374,7 @@ impl SystemCollector {
         let mut processes = Vec::with_capacity(records.len());
         for (mut process, counters) in records {
             Self::check_stop(&self.stop_flag)?;
-            let (cpu, kernel_pct, user_pct, disk) = counters.rates(
+            let (cpu, kernel_pct, user_pct, process_io) = counters.rates(
                 self.previous.get(&process.pid),
                 elapsed_secs,
                 self.logical_cpus,
@@ -1229,11 +1389,13 @@ impl SystemCollector {
                 process.kernel_percent = kernel_pct;
                 process.user_percent = user_pct;
             }
-            let continuous = counters.continuous_with(self.previous.get(&process.pid));
+            let continuous = elapsed_secs.is_finite()
+                && elapsed_secs >= MIN_RATE_DT_SECS
+                && counters.continuous_with(self.previous.get(&process.pid));
             if continuous {
                 process.disk_bytes_per_sec = etw_rates
                     .as_ref()
-                    .map_or(disk, |r| r.disk_rate(process.pid, disk));
+                    .map_or(process_io, |r| r.disk_rate(process.pid, process_io));
                 let fallback_net = net_per_pid
                     .as_ref()
                     .and_then(|s| s.rates.get(&process.pid).copied())
@@ -1241,7 +1403,14 @@ impl SystemCollector {
                 process.net_bps = etw_rates
                     .as_ref()
                     .map_or(fallback_net, |r| r.net_rate(process.pid, fallback_net));
-                process.gpu_percent = gpu_per_pid.get(&process.pid).copied().unwrap_or(0.0);
+                if let Some(&value) = gpu_per_pid.get(&process.pid) {
+                    process.gpu_percent = value;
+                    if value == 0.0 {
+                        summary.gpu_idle_pids.insert(process.pid);
+                    }
+                } else {
+                    process.gpu_percent = 0.0;
+                }
                 if need_dedicated || need_shared {
                     process.gpu_dedicated_bytes = gpu_per_pid_dedicated
                         .get(&process.pid)
@@ -1280,6 +1449,8 @@ impl SystemCollector {
                         self.retry_meta
                             .insert(key, timestamp_ms.saturating_add(5_000));
                         process.user = meta.user;
+                        process.arch = meta.arch;
+                        process.integrity = meta.integrity;
                     }
                 }
                 if let Some(meta) = self.meta_cache.get(&key) {
@@ -1292,9 +1463,6 @@ impl SystemCollector {
                     process.integrity = meta.integrity.clone();
                     process.is_efficiency_mode =
                         process::query_efficiency_mode(process.pid, Some(process.create_time));
-                } else {
-                    process.arch = "x64".to_owned();
-                    process.integrity = crate::i18n::strings().core.integrity_medium.to_owned();
                 }
                 if (self.extra_cols_mask & EXTRA_COL_COMMAND_LINE) != 0 {
                     if !self.cmd_cache.contains_key(&key)
@@ -1345,7 +1513,6 @@ impl SystemCollector {
             } else {
                 process.semantic_tag = semantic::classify_semantic_tag(&process.name, None, None);
                 process.user = "SYSTEM".into();
-                process.arch = "x64".to_owned();
                 process.integrity = crate::i18n::strings().core.integrity_system.to_owned();
             }
             process.category = classify_process_category(
@@ -1432,6 +1599,14 @@ impl SystemCollector {
             processes,
             ports,
         })
+    }
+}
+
+fn process_io_source(etw: Option<&etw::EtwRates>) -> ProcessIoSource {
+    if etw.is_some_and(|rates| rates.disk_valid) {
+        ProcessIoSource::PhysicalDisk
+    } else {
+        ProcessIoSource::ProcessTransfers
     }
 }
 

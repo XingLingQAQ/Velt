@@ -3,8 +3,7 @@
 use std::fmt::Write as _;
 
 use crate::components::scroll::SCROLL_GUTTER;
-use crate::painter::{FontStyle, Rect, TextAlign};
-use crate::tabs::memory_cleaner::{estimate_selected_reclaim, estimate_target_bytes};
+use crate::painter::{Rect, TextAlign};
 use crate::themes::shared::kit::{self, BASE, BASE_SEMI, Icon, SECTION, SMALL, tr};
 use crate::{UiAction, VeltUi, format_mem_unit_into};
 use velt_core::{MemoryCleanTargets, format_unix_local_into};
@@ -18,8 +17,6 @@ pub(crate) fn draw(ui: &mut VeltUi, area: Rect) {
     let total = ov.phys_total_bytes.max(1);
     let used = ov.phys_used_bytes.min(total);
     let used_pct = used as f32 / total as f32 * 100.0;
-    let est = estimate_target_bytes(&ov);
-    let reclaim = estimate_selected_reclaim(&ui.mem_targets, &est).min(used);
     let busy = ui.mem_clean_phase == 1;
 
     let mut hotkey_note = kit::StackFmt::<48>::new();
@@ -192,20 +189,14 @@ pub(crate) fn draw(ui: &mut VeltUi, area: Rect) {
         };
 
         {
-            let mut bf = kit::StackFmt::<64>::new();
-            if busy {
-                let _ = write!(bf, "{}", tr("正在清理…", "Cleaning…"));
-            } else if !measured {
-                let _ = write!(bf, "{}", tr("清理内存", "Clean memory"));
+            let selected = !ui.mem_targets.is_empty();
+            let label = if busy {
+                tr("正在清理…", "Cleaning…")
+            } else if !selected {
+                tr("请先选择清理项目", "Select items first")
             } else {
-                let rs = format_mem_unit_into(&mut fmt_buf, reclaim, ui.byte_unit);
-                if kit::is_en() {
-                    let _ = write!(bf, "Free about {rs}");
-                } else {
-                    let _ = write!(bf, "清理约 {rs}");
-                }
-            }
-            let label = bf.as_str();
+                tr("清理所选项目", "Clean selected items")
+            };
             kit::button(
                 ui,
                 btn_r,
@@ -217,7 +208,7 @@ pub(crate) fn draw(ui: &mut VeltUi, area: Rect) {
                 },
                 kit::ButtonTone::Accent,
                 false,
-                !busy,
+                selected && !busy,
                 UiAction::CleanMemoryCustom,
             );
             ui.painter.draw_text(
@@ -371,18 +362,15 @@ pub(crate) fn draw(ui: &mut VeltUi, area: Rect) {
                     &t.text_2,
                 );
                 let covered = idx == 1 && ui.mem_targets.standby_list;
-                let est_s = if covered {
-                    tr("已包含", "Included")
-                } else {
-                    format_mem_unit_into(&mut fmt_buf, est[idx], ui.byte_unit)
-                };
-                ui.painter.draw_text(
-                    est_s,
-                    Rect::new(rr.x + rr.w - 96.0, rr.y, 80.0, row_h),
-                    if covered { SMALL } else { FontStyle::SmallMono },
-                    TextAlign::Right,
-                    if on && !covered { &t.text_1 } else { &t.text_2 },
-                );
+                if covered {
+                    ui.painter.draw_text(
+                        tr("已包含", "Included"),
+                        Rect::new(rr.x + rr.w - 96.0, rr.y, 80.0, row_h),
+                        SMALL,
+                        TextAlign::Right,
+                        &t.text_2,
+                    );
+                }
                 ui.push_hit(rr, UiAction::ToggleMemTarget(idx));
             }
             ty += row_h + target_gap;
@@ -448,7 +436,7 @@ pub(crate) fn draw(ui: &mut VeltUi, area: Rect) {
             &t.text_1,
         );
         ui.painter.draw_text(
-            tr("两次清理至少间隔 5 分钟", "At least 5 minutes apart"),
+            tr("温和清理 · 间隔至少 5 分钟", "Gentle · 5 min minimum"),
             Rect::new(
                 r1.x + 16.0,
                 r1.y + 34.0,

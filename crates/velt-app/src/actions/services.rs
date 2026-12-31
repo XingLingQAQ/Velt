@@ -39,32 +39,47 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                     false,
                 );
                 let slot = app.pending_services.clone();
-                app.run_task(move || match set_startup_enabled(&item, target) {
-                    Ok(()) => {
-                        if let Ok(mut slot) = slot.lock() {
-                            *slot = Some(());
+                app.run_notice_task(move || {
+                    let result = set_startup_enabled(&item, target);
+                    let mut tone = if result.is_ok() {
+                        ToastTone::Success
+                    } else {
+                        ToastTone::Error
+                    };
+                    let message = match result {
+                        Ok(()) => {
+                            if let Ok(mut slot) = slot.lock() {
+                                *slot = Some(());
+                            }
+                            let s = velt_core::i18n::strings();
+                            super::concat_str(
+                                &item.name,
+                                " ",
+                                if target {
+                                    s.common.enabled
+                                } else {
+                                    s.common.disabled
+                                },
+                            )
                         }
-                        let s = velt_core::i18n::strings();
-                        super::concat_str(
-                            &item.name,
-                            " ",
-                            if target {
-                                s.common.enabled
+                        Err(CoreError::AccessDenied) => {
+                            let s = velt_core::i18n::strings();
+                            if relaunch_elevated_with_args(&takeover_args) {
+                                tone = ToastTone::Info;
+                                s.app.admin_requested_retry.to_string()
                             } else {
-                                s.common.disabled
-                            },
-                        )
-                    }
-                    Err(CoreError::AccessDenied) => {
-                        let s = velt_core::i18n::strings();
-                        if relaunch_elevated_with_args(&takeover_args) {
-                            s.app.admin_requested_retry.to_string()
-                        } else {
-                            s.app.admin_required_modify_startup.to_string()
+                                s.app.admin_required_modify_startup.to_string()
+                            }
                         }
-                    }
-                    Err(e) => {
-                        super::fmt_err(velt_core::i18n::strings().errors.modify_startup_failed, &e)
+                        Err(e) => super::fmt_err(
+                            velt_core::i18n::strings().errors.modify_startup_failed,
+                            &e,
+                        ),
+                    };
+                    if tone == ToastTone::Error {
+                        (tone, format!("{} · {message}", item.name))
+                    } else {
+                        (tone, message)
                     }
                 });
             } else if let Some(ui) = &mut app.ui {
@@ -74,19 +89,32 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         UiAction::AddStartupItem => {
             if let Some(path) = pick_startup_file_dialog(hwnd) {
                 let slot = app.pending_services.clone();
-                app.run_task(move || match add_startup_item(&path, None) {
-                    Ok(name) => {
-                        if let Ok(mut slot) = slot.lock() {
-                            *slot = Some(());
+                app.run_notice_task(move || {
+                    let result = add_startup_item(&path, None);
+                    let tone = if result.is_ok() {
+                        ToastTone::Success
+                    } else {
+                        ToastTone::Error
+                    };
+                    let message = match result {
+                        Ok(name) => {
+                            if let Ok(mut slot) = slot.lock() {
+                                *slot = Some(());
+                            }
+                            super::concat_str(
+                                velt_core::i18n::strings().app.startup_added_prefix,
+                                &name,
+                                "",
+                            )
                         }
-                        super::concat_str(
-                            velt_core::i18n::strings().app.startup_added_prefix,
-                            &name,
-                            "",
-                        )
-                    }
-                    Err(e) => {
-                        super::fmt_err(velt_core::i18n::strings().errors.add_startup_failed, &e)
+                        Err(e) => {
+                            super::fmt_err(velt_core::i18n::strings().errors.add_startup_failed, &e)
+                        }
+                    };
+                    if tone == ToastTone::Error {
+                        (tone, format!("{} · {message}", path))
+                    } else {
+                        (tone, message)
                     }
                 });
             }
@@ -151,38 +179,55 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                         false,
                     );
                     let slot = app.pending_services.clone();
-                    app.run_task(move || match remove_startup_item(&item) {
-                        Ok(()) => {
-                            if let Ok(mut slot) = slot.lock() {
-                                *slot = Some(());
+                    app.run_notice_task(move || {
+                        let result = remove_startup_item(&item);
+                        let mut tone = if result.is_ok() {
+                            ToastTone::Success
+                        } else {
+                            ToastTone::Error
+                        };
+                        let message = match result {
+                            Ok(()) => {
+                                if let Ok(mut slot) = slot.lock() {
+                                    *slot = Some(());
+                                }
+                                let s = velt_core::i18n::strings();
+                                if item.source == StartupSource::StartupFolder {
+                                    super::concat_str(
+                                        s.app.startup_recycled_prefix,
+                                        &item.name,
+                                        s.app.startup_recycled_suffix,
+                                    )
+                                } else {
+                                    super::concat_str(s.app.startup_deleted_prefix, &item.name, "")
+                                }
                             }
-                            let s = velt_core::i18n::strings();
-                            if item.source == StartupSource::StartupFolder {
-                                super::concat_str(
-                                    s.app.startup_recycled_prefix,
-                                    &item.name,
-                                    s.app.startup_recycled_suffix,
-                                )
-                            } else {
-                                super::concat_str(s.app.startup_deleted_prefix, &item.name, "")
+                            Err(CoreError::AccessDenied) => {
+                                let s = velt_core::i18n::strings();
+                                if relaunch_elevated_with_args(&takeover_args) {
+                                    tone = ToastTone::Info;
+                                    s.app.admin_requested_retry.to_string()
+                                } else {
+                                    s.app.admin_required_delete_startup.to_string()
+                                }
                             }
+                            Err(CoreError::Win32(1223)) => {
+                                tone = ToastTone::Info;
+                                velt_core::i18n::strings()
+                                    .app
+                                    .startup_delete_cancelled
+                                    .to_string()
+                            }
+                            Err(e) => super::fmt_err(
+                                velt_core::i18n::strings().errors.delete_startup_failed,
+                                &e,
+                            ),
+                        };
+                        if tone == ToastTone::Error {
+                            (tone, format!("{} · {message}", item.name))
+                        } else {
+                            (tone, message)
                         }
-                        Err(CoreError::AccessDenied) => {
-                            let s = velt_core::i18n::strings();
-                            if relaunch_elevated_with_args(&takeover_args) {
-                                s.app.admin_requested_retry.to_string()
-                            } else {
-                                s.app.admin_required_delete_startup.to_string()
-                            }
-                        }
-                        Err(CoreError::Win32(1223)) => velt_core::i18n::strings()
-                            .app
-                            .startup_delete_cancelled
-                            .to_string(),
-                        Err(e) => super::fmt_err(
-                            velt_core::i18n::strings().errors.delete_startup_failed,
-                            &e,
-                        ),
                     });
                 }
             } else if let Some(ui) = &mut app.ui {
@@ -226,33 +271,48 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                     false,
                 );
                 let slot = app.pending_services.clone();
-                app.run_task(move || match delete_service(&svc.name) {
-                    Ok(()) => {
-                        if let Ok(mut slot) = slot.lock() {
-                            *slot = Some(());
+                app.run_notice_task(move || {
+                    let result = delete_service(&svc.name);
+                    let mut tone = if result.is_ok() {
+                        ToastTone::Success
+                    } else {
+                        ToastTone::Error
+                    };
+                    let message = match result {
+                        Ok(()) => {
+                            if let Ok(mut slot) = slot.lock() {
+                                *slot = Some(());
+                            }
+                            super::concat_str(
+                                velt_core::i18n::strings().app.service_deleted_prefix,
+                                &svc.name,
+                                "",
+                            )
                         }
-                        super::concat_str(
-                            velt_core::i18n::strings().app.service_deleted_prefix,
-                            &svc.name,
-                            "",
-                        )
-                    }
-                    Err(CoreError::AccessDenied) if velt_core::is_elevated() => {
-                        velt_core::i18n::strings()
-                            .app
-                            .service_protected_or_no_perm
-                            .to_string()
-                    }
-                    Err(CoreError::AccessDenied) => {
-                        let s = velt_core::i18n::strings();
-                        if relaunch_elevated_with_args(&takeover_args) {
-                            s.app.admin_requested_retry.to_string()
-                        } else {
-                            s.app.admin_required_delete_service.to_string()
+                        Err(CoreError::AccessDenied) if velt_core::is_elevated() => {
+                            velt_core::i18n::strings()
+                                .app
+                                .service_protected_or_no_perm
+                                .to_string()
                         }
-                    }
-                    Err(e) => {
-                        super::fmt_err(velt_core::i18n::strings().errors.delete_service_failed, &e)
+                        Err(CoreError::AccessDenied) => {
+                            let s = velt_core::i18n::strings();
+                            if relaunch_elevated_with_args(&takeover_args) {
+                                tone = ToastTone::Info;
+                                s.app.admin_requested_retry.to_string()
+                            } else {
+                                s.app.admin_required_delete_service.to_string()
+                            }
+                        }
+                        Err(e) => super::fmt_err(
+                            velt_core::i18n::strings().errors.delete_service_failed,
+                            &e,
+                        ),
+                    };
+                    if tone == ToastTone::Error {
+                        (tone, format!("{} · {message}", svc.name))
+                    } else {
+                        (tone, message)
                     }
                 });
             } else if let Some(ui) = &mut app.ui {

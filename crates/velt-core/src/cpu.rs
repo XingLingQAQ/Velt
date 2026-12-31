@@ -757,6 +757,8 @@ pub enum CpuSource {
 /// Result of a single CPU telemetry sample.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct CpuSample {
+    /// The selected PDH counter missed this tick; percent is the previous reading, not a measurement.
+    pub held: bool,
     pub percent: Option<f32>,
     /// Time-basis total CPU utilization (`% Processor Time` or NT fallback), matching
     /// per-process and kernel CPU basis even when `percent` uses `% Processor Utility`.
@@ -810,6 +812,7 @@ impl CpuPdhState {
             self.last_valid_time_pct = time_percent;
             self.last_valid_source = source;
             return CpuSample {
+                held: false,
                 percent: Some(pct),
                 time_percent,
                 live_mhz,
@@ -831,6 +834,7 @@ impl CpuPdhState {
                 _ => time_pdh.or(self.last_valid_time_pct).or(nt_clamped),
             };
             return CpuSample {
+                held: true,
                 percent: Some(held),
                 time_percent,
                 live_mhz,
@@ -841,6 +845,7 @@ impl CpuPdhState {
 
         if let Some(nt) = nt_clamped {
             CpuSample {
+                held: false,
                 percent: Some(nt),
                 time_percent: Some(nt),
                 live_mhz,
@@ -849,6 +854,7 @@ impl CpuPdhState {
             }
         } else {
             CpuSample {
+                held: false,
                 percent: None,
                 time_percent: None,
                 live_mhz,
@@ -1687,6 +1693,7 @@ impl CpuCollector {
                 Some(pct) => {
                     let clamped = pct.clamp(0.0, 100.0);
                     CpuSample {
+                        held: false,
                         percent: Some(clamped),
                         time_percent: Some(clamped),
                         live_mhz: freq.mhz,
@@ -1695,6 +1702,7 @@ impl CpuCollector {
                     }
                 }
                 None => CpuSample {
+                    held: false,
                     percent: None,
                     time_percent: None,
                     live_mhz: freq.mhz,

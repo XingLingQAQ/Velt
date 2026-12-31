@@ -390,7 +390,12 @@ fn aggregate_representative_keeps_its_identity_and_metadata() {
     b.user = Arc::from("Other");
     b.session_id = 7;
     b.arch = "x86".into();
-    let rows = aggregate(&[a, b.clone()], &HashMap::new(), &[], &[]);
+    let rows = aggregate(
+        &[a, b.clone()],
+        &HashMap::new(),
+        &[],
+        &SystemSummary::default(),
+    );
     let row = &rows[0];
     assert_eq!((row.pid, row.create_time), (b.pid, b.create_time));
     assert_eq!(
@@ -838,6 +843,7 @@ fn gpu_pending_holds_history_without_zero_drop_and_disk_active_history_tracks_pc
     let mut s1 = snapshot(vec![]);
     s1.timestamp_ms = 1_000;
     s1.summary.gpu_pending = false;
+    s1.summary.gpu_name = "Test GPU".into();
     s1.summary.gpu_utilization_percent = 64.0;
     s1.summary.disk_active_available = true;
     s1.summary.disk_active_percent = 37.5;
@@ -853,7 +859,10 @@ fn gpu_pending_holds_history_without_zero_drop_and_disk_active_history_tracks_pc
     s2.summary.disk_active_available = true;
     s2.summary.disk_active_percent = 50.0;
     app.apply_snapshot(Arc::new(s2));
-    assert_eq!(app.gpu_history.to_vec(), vec![64.0]);
+    let history = app.gpu_history.to_vec();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0], 64.0);
+    assert!(history[1].is_nan());
     assert_eq!(app.disk_active_history.to_vec(), vec![37.5, 50.0]);
 }
 
@@ -2075,12 +2084,24 @@ fn grouped_gpu_uses_busiest_summed_device_engine_not_sum_of_pid_maxima() {
         sample(999, 1, 0, 0, 100.0),
     ];
     assert_eq!(
-        aggregate(&processes, &HashMap::new(), &engines, &[])[0].gpu_percent,
+        aggregate(
+            &processes,
+            &HashMap::new(),
+            &engines,
+            &SystemSummary::default()
+        )[0]
+        .gpu_percent,
         70.0
     );
     engines.push(sample(20, 1, 0, 0, 50.0));
     assert_eq!(
-        aggregate(&processes, &HashMap::new(), &engines, &[])[0].gpu_percent,
+        aggregate(
+            &processes,
+            &HashMap::new(),
+            &engines,
+            &SystemSummary::default()
+        )[0]
+        .gpu_percent,
         100.0
     );
 }
@@ -2307,7 +2328,13 @@ fn telemetry_pending_snapshot_does_not_push_fake_history_samples() {
     }));
     assert_eq!(app.cpu_history.len(), 1);
     assert_eq!(app.disk_history.len(), 1);
-    assert_eq!(app.gpu_history.len(), 1);
+    assert!(app.gpu_history.is_empty(), "no GPU available");
+    assert!(app.npu_history.is_empty());
+    let mut measured = app.latest.as_deref().unwrap().clone();
+    measured.timestamp_ms = 3000;
+    measured.summary.gpu_name = "Test GPU".into();
+    app.apply_snapshot(Arc::new(measured));
+    assert_eq!(app.gpu_history.to_vec(), [0.0]);
 }
 
 #[test]
@@ -3296,7 +3323,10 @@ fn aggregate_group_only_marks_all_members_pending_when_every_member_is_pending()
         &[existing.clone(), newly_spawned.clone()],
         &HashMap::new(),
         &[],
-        &pending,
+        &SystemSummary {
+            pid_rates_pending: pending,
+            ..Default::default()
+        },
     );
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].pid, newly_spawned.pid);
@@ -3315,10 +3345,43 @@ fn aggregate_group_only_marks_all_members_pending_when_every_member_is_pending()
         &[existing, newly_spawned],
         &HashMap::new(),
         &[],
-        &all_pending,
+        &SystemSummary {
+            pid_rates_pending: all_pending,
+            ..Default::default()
+        },
     );
     assert_eq!(rows_all_pending.len(), 1);
     assert!(rows_all_pending[0].all_members_pending);
+}
+
+#[test]
+fn missing_tick_breaks_rate_and_gauge_lines_even_after_a_short_recovery() {
+    let mut state = AppState::new();
+    for ms in [1000, 2000, 3000] {
+        let mut frame = (*network_snapshot(vec![nic(42, 0, 1 << 20, true)])).clone();
+        frame.timestamp_ms = ms;
+        frame.summary.gpu_name = "Test GPU".into();
+        frame.summary.gpu_utilization_percent = 42.0;
+        frame.summary.gpu_pending = ms == 2000;
+        frame.summary.disk_throughput_available = ms != 2000;
+        frame.summary.disk_total_bytes_per_sec = 0;
+        if ms == 2000 {
+            frame.summary.network_status = velt_core::SampleStatus::Unavailable;
+        }
+        state.apply_snapshot(Arc::new(frame));
+    }
+    for (ring, expected) in [
+        (&state.gpu_history, 42.0),
+        (&state.disk_history, 0.0),
+        (&state.net_all_history.tx, 1.0),
+        (&state.net_histories[&42].tx, 1.0),
+    ] {
+        let values = ring.to_vec();
+        assert_eq!(values.len(), 3);
+        assert_eq!(values[0], expected);
+        assert!(values[1].is_nan());
+        assert_eq!(values[2], expected);
+    }
 }
 
 #[test]
@@ -3349,8 +3412,13 @@ fn network_unavailable_preserves_history() {
     snap2.summary.network_status = velt_core::SampleStatus::Unavailable;
     snap2.summary.net_adapters = vec![adapter.clone()];
     state.apply_snapshot(Arc::new(snap2));
-    assert_eq!(state.net_histories.get(&42).map(|h| h.rx.len()), Some(1));
-    assert_eq!(state.net_all_history.rx.len(), 1);
+    for h in [&state.net_histories[&42], &state.net_all_history] {
+        let mut values = [0.0; 60];
+        let total = h.copy_total(&mut values);
+        assert_eq!(total.len(), 2);
+        assert_eq!(total[0], 3.0 / 1024.0);
+        assert!(total[1].is_nan());
+    }
 
     // Pending warmup frame for an existing adapter also retains its history.
     let mut snap3 = snapshot(vec![]);
@@ -3359,8 +3427,10 @@ fn network_unavailable_preserves_history() {
     snap3.summary.net_adapters = vec![adapter];
     snap3.summary.net_pending_luids = vec![42];
     state.apply_snapshot(Arc::new(snap3));
-    assert_eq!(state.net_histories.get(&42).map(|h| h.rx.len()), Some(1));
-    assert_eq!(state.net_all_history.rx.len(), 1);
+    for h in [&state.net_histories[&42], &state.net_all_history] {
+        assert_eq!(h.rx.len(), 3);
+        assert!(h.rx.latest().is_nan() && h.tx.latest().is_nan());
+    }
 
     // Confirmed removal on Ready prunes the adapter history.
     let mut snap4 = snapshot(vec![]);
@@ -3444,7 +3514,10 @@ fn disk_drive_letter_change_across_empty_frame_preserves_selection_and_history()
     snap_empty.summary.disks.clear();
     state.apply_snapshot(Arc::new(snap_empty));
     assert_eq!(state.selected_disk_instance.as_deref(), Some("1 D:"));
-    assert_eq!(state.disk_histories.get("1 D:").map(|h| h.len()), Some(1));
+    let values = state.disk_histories["1 D:"].to_vec();
+    assert_eq!(values.len(), 2);
+    assert_eq!(values[0], 2.0);
+    assert!(values[1].is_nan());
 
     // Drive letter E: mounted on same physical device_number 1 after the empty frame.
     let mut snap2 = snapshot(vec![]);
@@ -3466,6 +3539,7 @@ fn disk_drive_letter_change_across_empty_frame_preserves_selection_and_history()
     assert_eq!(state.selected_disk_instance.as_deref(), Some("1 D: E:"));
     assert!(!state.disk_histories.contains_key("1 D:"));
     // History spans t=1s, the 1s empty gap at t=2s, and t=3s.
+    assert!(state.disk_histories["1 D: E:"].to_vec()[1].is_nan());
     assert_eq!(
         state.disk_histories.get("1 D: E:").map(|h| h.len()),
         Some(3)
@@ -3514,4 +3588,155 @@ fn process_search_supports_glob_wildcards_without_changing_literal_search() {
     assert!(process_text_matches("Microsoft Edge", "edge", false));
     assert!(process_text_matches("Microsoft Edge", "*edge*", true));
     assert!(!process_text_matches("", "*", true));
+}
+
+#[test]
+fn transfer_scope_survives_grouping_export_and_watch_switches() {
+    use velt_core::ProcessIoSource::*;
+    let mut p = process(42, "worker.exe", 100, 1.0);
+    p.disk_bytes_per_sec = 9_227_966;
+    let mut other = process(43, "worker.exe", 200, 0.0);
+    other.disk_bytes_per_sec = 0;
+    let mut snap = snapshot(vec![p.clone(), other.clone()]);
+    snap.summary.disk_total_bytes_per_sec = 105_413;
+    snap.summary.process_io_source = ProcessTransfers;
+    snap.summary.pid_rates_pending.push((&other).into());
+    let mut app = AppState::new();
+    app.apply_snapshot(Arc::new(snap.clone()));
+    let row = &app.visible_rows()[0];
+    assert_eq!(
+        (row.io_source, row.disk_bytes_per_sec, row.io_pending),
+        (ProcessTransfers, 9_227_966, false)
+    );
+    assert!(format_process_row_detail(row).contains(ProcessTransfers.description()));
+    let cols = ProcessCsvColumns {
+        show_pid: true,
+        show_status: false,
+        show_gpu: false,
+        show_disk: true,
+        show_net: false,
+        show_threads: false,
+    };
+    let csv = app.process_csv(cols);
+    assert!(csv.contains(&format!("8.80 MB/s,{}", ProcessTransfers.description())));
+    assert!(csv.contains(&format!(",,{}", ProcessTransfers.description())));
+    let store = &mut app.process_watch;
+    store
+        .toggle_watch_with_summary("", &p.name, Some(&p), Some(&snap.summary), 1000)
+        .unwrap();
+    snap.summary.process_io_source = PhysicalDisk;
+    p.disk_bytes_per_sec = 0;
+    store.record_with_summary(&[p], Some(&snap.summary), 1001);
+    let restored = ProcessWatchStore::decode(&store.encode()).unwrap();
+    let run = &restored.programs[0].runs[0];
+    assert_eq!(run.samples[0].io_source, Some(ProcessTransfers));
+    assert_eq!(run.latest_io_source(), Some(PhysicalDisk));
+    assert_eq!(run.stats().peak_disk_bps, 0);
+}
+
+#[test]
+fn resume_applies_latest_once_and_respects_ctrl_freeze() {
+    let mut app = state(vec![]);
+    app.set_paused(true);
+    app.set_ctrl_frozen(true);
+    let mut frame = snapshot(vec![]);
+    frame.timestamp_ms = 2000;
+    frame.summary.total_cpu_percent = 61.0;
+    app.apply_snapshot(Arc::new(frame));
+    assert_eq!(app.live_cpu_history.latest(), 61.0);
+    assert_eq!(app.cpu_history.latest(), 25.0);
+    let rev = app.view_rev;
+    app.set_paused(false);
+    assert_eq!(app.view_rev, rev);
+    app.set_ctrl_frozen(false);
+    assert_eq!(app.view_rev, rev + 1);
+    assert_eq!(app.cpu_history.latest(), 61.0);
+    app.set_paused(false);
+    assert_eq!(app.view_rev, rev + 1);
+}
+
+#[test]
+fn tcp_errors_are_scoped_to_instances_and_zero_is_preserved() {
+    use velt_core::RateStatus::*;
+    let mut snap = snapshot(vec![
+        process(31, "a.exe", 128, 0.0),
+        process(32, "a.exe", 120, 0.0),
+    ]);
+    snap.summary.process_net_source = velt_core::ProcessNetSource::TcpOnly;
+    snap.summary.process_net_exceptions.insert(31, Unavailable);
+    snap.summary.process_net_access_denied = true;
+    let mut app = AppState::new();
+    app.apply_snapshot(Arc::new(snap));
+    assert_eq!(app.visible_rows()[0].net_status, Partial);
+    app.sort = SortColumn::Net;
+    for asc in [true, false] {
+        app.sort_asc = asc;
+        let rows = app.matching_process_instances();
+        assert_eq!(
+            (rows[0].pid, rows[0].net_status, rows[0].net_bps),
+            (32, Ready, 0)
+        );
+        assert_eq!(rows[1].net_status, Unavailable);
+    }
+    let csv = app.process_csv(ProcessCsvColumns {
+        show_pid: true,
+        show_net: true,
+        show_status: false,
+        show_disk: false,
+        show_gpu: false,
+        show_threads: false,
+    });
+    assert!(csv.contains(",,TCP (EStats),"));
+    assert!(csv.contains(",0.00 MB/s,TCP (EStats),"));
+}
+
+#[test]
+fn collector_failure_replaces_unread_data_and_recovers_without_zero_samples() {
+    let store = SharedSnapshot::new();
+    store.publish(snapshot(vec![]));
+    for _ in 0..3 {
+        store.publish_result(Err(CoreError::Win32(5)));
+        assert!(store.load().is_none());
+        assert!(matches!(store.take_event(),Some(CollectorEvent::Failed(e)) if e.contains('5')));
+    }
+    store.publish_result(Err(CoreError::NotFound));
+    store.publish(snapshot(vec![]));
+    assert_eq!(store.take().unwrap().summary.total_cpu_percent, 25.0);
+    assert!(store.take_event().is_none());
+}
+
+#[test]
+fn network_total_includes_pure_upload_and_preserves_gaps() {
+    let mut h = NetworkHistory::default();
+    let mut buf = [0.0; 60];
+    h.push(1000, 0, 3 << 20);
+    h.push(2000, 2 << 20, 0);
+    h.push(6000, 1 << 20, 2 << 20);
+    let t = h.copy_total(&mut buf);
+    assert_eq!(&t[..2], &[3.0, 2.0]);
+    assert_eq!(t.last(), Some(&3.0));
+    assert!(t[2..5].iter().all(|v| v.is_nan()));
+}
+
+#[test]
+fn gpu_idle_missing_and_new_instance_do_not_share_a_zero() {
+    use velt_core::RateStatus::*;
+    let a = process(9, "idle.exe", 40, 0.0);
+    let b = process(10, "other.exe", 40, 0.0);
+    let mut s = SystemSummary::default();
+    s.gpu_idle_pids.insert(9);
+    let idle = ProcessRow::from_snapshot(&a, &s);
+    let missing = ProcessRow::from_snapshot(&b, &s);
+    assert_eq!(idle.gpu_status, Ready);
+    assert_eq!(missing.gpu_status, Unavailable);
+    let mut buf = String::new();
+    assert_eq!(idle.gpu_status.format_percent(&mut buf, 0.0), "0.0%");
+    assert_eq!(missing.gpu_status.format_percent(&mut buf, 0.0), "—");
+    for asc in [true, false] {
+        let mut rows = [missing.clone(), idle.clone()];
+        sort_rows(&mut rows, SortColumn::Gpu, asc, false);
+        assert_eq!(rows[0].pid, 9);
+    }
+    s.pid_rates_pending.push((&a).into());
+    assert_eq!(s.gpu_status_for(&a), Pending);
 }

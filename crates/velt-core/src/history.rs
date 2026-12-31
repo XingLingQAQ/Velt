@@ -19,13 +19,17 @@ const VERSION_V2: u32 = 2;
 // V3 appends one validity byte after each otherwise identical V2 record.
 // Use V2 when all values are present, preserving legacy data byte for byte.
 const VERSION_V3: u32 = 3;
+// V4: one flag byte (network valid, disk valid, two CPU source bits, NIC selected)
+// and a little-endian adapter LUID. Older records lack source attribution.
+const VERSION_V4: u32 = 4;
+const RECORD_BYTES_V4: usize = RECORD_BYTES_V3 + 8;
 const RECORD_BYTES_V1: usize = 110;
 const RECORD_BYTES_V2: usize = 170;
 const RECORD_BYTES_V3: usize = RECORD_BYTES_V2 + 1;
 pub const HISTORY_SAMPLE_SECS: u64 = 60;
 pub const HISTORY_RETENTION_SECS: u64 = 30 * 24 * 3600;
 pub const MAX_HISTORY_ENTRIES: usize = (HISTORY_RETENTION_SECS / HISTORY_SAMPLE_SECS) as usize;
-const MAX_HISTORY_FILE_BYTES: u64 = 8 + MAX_HISTORY_ENTRIES as u64 * RECORD_BYTES_V3 as u64;
+const MAX_HISTORY_FILE_BYTES: u64 = 8 + MAX_HISTORY_ENTRIES as u64 * RECORD_BYTES_V4 as u64;
 
 /// Matches the one-decimal precision stored in history.bin.
 pub fn round_history_percent(value: f32) -> f32 {
@@ -46,7 +50,9 @@ pub struct HistoryPoint {
     pub timestamp_secs: u64,
     pub cpu_percent: f32,
     pub memory_percent: f32,
-    pub disk_kbps: u32,
+    pub disk_kbps: Option<u32>,
+    pub cpu_source: crate::CpuSource,
+    pub net_adapter_luid: Option<u64>,
     /// None marks a missing reading. Measured zero and the full u32 range remain valid.
     pub net_kbps: Option<u32>,
     pub top_processes: [TopProcessStat; 5],
@@ -334,7 +340,13 @@ impl HistoryStore {
     }
 
     pub(crate) fn encode(&self) -> Vec<u8> {
-        let (version, size) = if self.entries.iter().any(|e| e.net_kbps.is_none()) {
+        let (version, size) = if self.entries.iter().any(|e| {
+            e.disk_kbps.is_none()
+                || e.cpu_source != crate::CpuSource::Pending
+                || e.net_adapter_luid.is_some()
+        }) {
+            (VERSION_V4, RECORD_BYTES_V4)
+        } else if self.entries.iter().any(|e| e.net_kbps.is_none()) {
             (VERSION_V3, RECORD_BYTES_V3)
         } else {
             (VERSION_V2, RECORD_BYTES_V2)
@@ -348,7 +360,7 @@ impl HistoryStore {
             let mem_x10 = (e.memory_percent.clamp(0.0, 100.0) * 10.0).round() as u16;
             out.extend_from_slice(&cpu_x10.to_le_bytes());
             out.extend_from_slice(&mem_x10.to_le_bytes());
-            out.extend_from_slice(&e.disk_kbps.to_le_bytes());
+            out.extend_from_slice(&e.disk_kbps.unwrap_or_default().to_le_bytes());
             out.extend_from_slice(&e.net_kbps.unwrap_or_default().to_le_bytes());
             for tp in &e.top_processes {
                 let (nlen, nbuf) = truncate_utf8_23(&tp.name);
@@ -358,7 +370,21 @@ impl HistoryStore {
                 out.extend_from_slice(&p_cpu.to_le_bytes());
                 out.extend_from_slice(&tp.memory_mb.to_le_bytes());
             }
-            if version == VERSION_V3 {
+            if version == VERSION_V4 {
+                let cpu = match e.cpu_source {
+                    crate::CpuSource::Pending => 0,
+                    crate::CpuSource::PdhTime => 1,
+                    crate::CpuSource::PdhUtility => 2,
+                    crate::CpuSource::NtFallback => 3,
+                };
+                out.push(
+                    u8::from(e.net_kbps.is_some())
+                        | (u8::from(e.disk_kbps.is_some()) << 1)
+                        | (cpu << 2)
+                        | (u8::from(e.net_adapter_luid.is_some()) << 4),
+                );
+                out.extend_from_slice(&e.net_adapter_luid.unwrap_or_default().to_le_bytes());
+            } else if version == VERSION_V3 {
                 out.push(u8::from(e.net_kbps.is_some()));
             }
         }
@@ -381,6 +407,7 @@ impl HistoryStore {
             VERSION_V1 => (RECORD_BYTES_V1, 3usize),
             VERSION_V2 => (RECORD_BYTES_V2, 5usize),
             VERSION_V3 => (RECORD_BYTES_V3, 5usize),
+            VERSION_V4 => (RECORD_BYTES_V4, 5usize),
             _ => return Self::read_only(s.history_unsupported_version),
         };
         let max_bytes = 8 + MAX_HISTORY_ENTRIES as u64 * record_bytes as u64;
@@ -396,7 +423,7 @@ impl HistoryStore {
             entries: VecDeque::with_capacity(expected),
             load_issue: None,
         };
-        let mut chunk = [0u8; RECORD_BYTES_V3];
+        let mut chunk = [0u8; RECORD_BYTES_V4];
         let mut consumed = 8u64;
         'records: loop {
             match reader.read(&mut chunk[..1]) {
@@ -417,18 +444,33 @@ impl HistoryStore {
             let mem_x10 = u16::from_le_bytes([chunk[10], chunk[11]]);
             let disk_kbps = u32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]);
             let net_kbps = u32::from_le_bytes([chunk[16], chunk[17], chunk[18], chunk[19]]);
-            let net_kbps = if ver == VERSION_V3 {
-                match chunk[RECORD_BYTES_V2] {
-                    0 if net_kbps == 0 => None,
-                    1 => Some(net_kbps),
-                    _ => {
-                        store.load_issue = Some(s.history_invalid_net_flag);
-                        break;
-                    }
+            let flags = match ver {
+                VERSION_V4 => chunk[RECORD_BYTES_V2],
+                VERSION_V3 if chunk[RECORD_BYTES_V2] <= 1 => chunk[RECORD_BYTES_V2] | 2,
+                VERSION_V3 => {
+                    store.load_issue = Some(s.history_invalid_net_flag);
+                    break;
                 }
-            } else {
-                Some(net_kbps)
+                _ => 3,
             };
+            let luid = u64::from_le_bytes(chunk[RECORD_BYTES_V3..].try_into().unwrap_or_default());
+            if flags & !31 != 0
+                || (flags & 1 == 0 && net_kbps != 0)
+                || (flags & 2 == 0 && disk_kbps != 0)
+                || (flags & 16 == 0 && luid != 0)
+            {
+                store.load_issue = Some(s.history_invalid_net_flag);
+                break;
+            }
+            let cpu_source = match (flags >> 2) & 3 {
+                1 => crate::CpuSource::PdhTime,
+                2 => crate::CpuSource::PdhUtility,
+                3 => crate::CpuSource::NtFallback,
+                _ => crate::CpuSource::Pending,
+            };
+            let net_adapter_luid = (flags & 16 != 0).then_some(luid);
+            let disk_kbps = (flags & 2 != 0).then_some(disk_kbps);
+            let net_kbps = (flags & 1 != 0).then_some(net_kbps);
             let mut top_processes = [
                 TopProcessStat::default(),
                 TopProcessStat::default(),
@@ -467,6 +509,8 @@ impl HistoryStore {
                 cpu_percent: cpu_x10 as f32 / 10.0,
                 memory_percent: mem_x10 as f32 / 10.0,
                 disk_kbps,
+                cpu_source,
+                net_adapter_luid,
                 net_kbps,
                 top_processes,
             });
@@ -548,7 +592,9 @@ mod tests {
             timestamp_secs: ts,
             cpu_percent: cpu,
             memory_percent: mem,
-            disk_kbps: 1024,
+            disk_kbps: Some(1024),
+            cpu_source: Default::default(),
+            net_adapter_luid: None,
             net_kbps: Some(512),
             top_processes: [
                 TopProcessStat {
@@ -798,6 +844,32 @@ mod tests {
         let invalid = HistoryStore::decode(&bytes);
         assert_eq!(invalid.len(), 2);
         assert!(invalid.load_issue().is_some());
+    }
+
+    #[test]
+    fn history_v4_preserves_scope_and_independent_missing_measurements() {
+        let mut source = HistoryStore::new();
+        for (i, cpu) in [
+            crate::CpuSource::Pending,
+            crate::CpuSource::PdhTime,
+            crate::CpuSource::PdhUtility,
+            crate::CpuSource::NtFallback,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut p = sample_point(100 + i as u64, 50.0, 25.0);
+            p.cpu_source = cpu;
+            p.net_adapter_luid = (i > 1).then_some(u64::MAX);
+            p.disk_kbps = [Some(0), None, Some(u32::MAX), None][i];
+            p.net_kbps = [None, Some(0), Some(u32::MAX), None][i];
+            source.push(p);
+        }
+        let mut bytes = source.encode();
+        assert_eq!(bytes[4..8], VERSION_V4.to_le_bytes());
+        assert_eq!(HistoryStore::decode(&bytes).entries(), source.entries());
+        bytes[8 + RECORD_BYTES_V2] |= 32;
+        assert!(HistoryStore::decode(&bytes).load_issue().is_some());
     }
 
     #[test]

@@ -52,6 +52,30 @@ fn compact_performance_layout_and_all_resources_have_zero_allocation_frames()
                     assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
                     let full = ui.perf_chart_rect;
                     assert!(full.w > 0.0);
+                    if ui.uses_left_nav() {
+                        for compact in [false, true] {
+                            ui.set_perf_compact(compact);
+                            assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
+                            let graph = ui.perf_chart_rect;
+                            assert!(graph.w > 0.0 && graph.h > 0.0);
+                            assert_eq!(
+                                ui.double_click_at(
+                                    graph.x + graph.w * 0.5,
+                                    graph.y + graph.h * 0.5
+                                ),
+                                Some(DoubleClickAction::TogglePerfCompact)
+                            );
+                            assert!(
+                                ui.hit_regions
+                                    .iter()
+                                    .any(|r| r.action == UiAction::TogglePerfCompact)
+                            );
+                        }
+                        ui.set_perf_compact(false);
+                        ui.paint(hwnd, &state);
+                        assert_eq!(ui.perf_chart_rect.w, full.w);
+                        continue;
+                    }
                     assert!(
                         ui.hit_regions
                             .iter()
@@ -160,6 +184,14 @@ fn logical_processor_graphs_and_hover_have_zero_allocation_frames()
                     ui.set_perf_compact(compact);
                     assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
                     assert!(ui.cpu_grid_mode);
+                    if ui.uses_left_nav() {
+                        let r = ui.perf_chart_rect;
+                        assert!(r.w > 0.0 && r.h > 0.0);
+                        assert!(ui.update_hover(r.x + r.w * 0.5, r.y + r.h * 0.5));
+                        assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
+                        assert!(ui.update_hover(0.0, 0.0));
+                        continue;
+                    }
                     assert_eq!(ui.painter.chart_revision(count + 2), Some(state.view_rev));
                     let r = ui.perf_chart_rect;
                     assert!(ui.update_hover(r.x + 14.0, r.y + 32.0));

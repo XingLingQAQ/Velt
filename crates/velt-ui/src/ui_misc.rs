@@ -99,11 +99,6 @@ impl VeltUi {
         if self.perf_body_anim < 0.998 {
             return true;
         }
-        if self.startup_anim_initialized
-            && (self.anim_startup_ready - self.startup_ready_target).abs() > 1e-3
-        {
-            return true;
-        }
         if self
             .svc_tab_glider_x
             .is_some_and(|x| (x - self.svc_tab_glider_target.0).abs() > 0.3)
@@ -169,6 +164,16 @@ impl VeltUi {
         self.mem_btn_label_anim = 0.0;
         self.mem_hover_target = None;
         self.mem_cell_lit_target.fill(0);
+    }
+
+    /// Re-enable the controls without showing a successful completion or log entry.
+    pub fn cancel_memory_clean_animation(&mut self) {
+        self.mem_clean_phase = 0;
+        self.mem_clean_elapsed = 0.0;
+        self.mem_prev_used = None;
+        self.mem_clean_report_ready = false;
+        self.mem_btn_label_anim = 0.0;
+        self.mem_sweep_progress = 0.0;
     }
 
     pub fn finish_memory_clean_animation(&mut self, freed_bytes: u64) {
@@ -480,7 +485,7 @@ impl VeltUi {
         // History buckets represent seconds, not sampling ticks. A partial
         // history belongs at the right edge, not stretched across one minute.
         let denom = max_val.max(1e-3);
-        self.horizon_target.fill(0.0);
+        self.horizon_target.fill(f32::NAN);
         for (out, &value) in self
             .horizon_target
             .iter_mut()
@@ -490,6 +495,18 @@ impl VeltUi {
             if value.is_finite() {
                 *out = (value / denom).clamp(0.0, 1.0);
             }
+        }
+        // A gap is not an animation endpoint. Add/remove those points immediately,
+        // and animate only the values measured on both sides of the transition.
+        let mut changed = false;
+        for (cur, &target) in self.horizon_curr.iter_mut().zip(&self.horizon_target) {
+            if cur.is_finite() != target.is_finite() {
+                *cur = target;
+                changed = true;
+            }
+        }
+        if changed {
+            self.horizon_morph_rev = self.horizon_morph_rev.wrapping_add(1);
         }
         if !self.horizon_initialized {
             self.horizon_curr = self.horizon_target;

@@ -468,8 +468,21 @@ fn grouped_process_list_scroll_bounds_culling_and_height_consistency()
 
         let total_items = ui.cached_proc_items.len();
         assert_eq!(total_items, 83);
-        let stride = ui.row_height() + 1.0;
-        assert!((ui.list_scroll.content_h - (total_items as f32 * stride + 8.0)).abs() < 0.01);
+        let stride = if ui.uses_left_nav() {
+            36.0
+        } else {
+            ui.row_height() + 1.0
+        };
+        let side = ui.uses_left_nav();
+        let neutral = ui.is_neutral();
+        let height = |n: usize| {
+            if side {
+                (n - 3) as f32 * stride + if neutral { 3.0 * 34.0 } else { 3.0 * 40.0 }
+            } else {
+                n as f32 * stride + 8.0
+            }
+        };
+        assert!((ui.list_scroll.content_h - height(total_items)).abs() < 0.01);
 
         // Culling: only visible rows in the viewport emit rclick_regions, not all 80 processes.
         let visible_max = ((ui.list_scroll.viewport.h / stride).ceil() as usize) + 2;
@@ -496,7 +509,7 @@ fn grouped_process_list_scroll_bounds_culling_and_height_consistency()
         ui.paint(hwnd, &state);
         let collapsed_items = ui.cached_proc_items.len();
         assert!(collapsed_items < total_items);
-        assert!((ui.list_scroll.content_h - (collapsed_items as f32 * stride + 8.0)).abs() < 0.01);
+        assert!((ui.list_scroll.content_h - height(collapsed_items)).abs() < 0.01);
         let new_max = (ui.list_scroll.content_h - ui.list_scroll.viewport.h).max(0.0);
         assert!(ui.list_scroll.offset <= new_max + 0.01);
         Ok(())

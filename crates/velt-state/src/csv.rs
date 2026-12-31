@@ -63,7 +63,11 @@ fn format_bytes_mb(bytes: u64) -> String {
 
 fn format_rate_mb_s(bps: u64) -> String {
     let mut s = String::with_capacity(16);
-    velt_core::write_rate_mb_s(&mut s, bps);
+    if (1..5243).contains(&bps) {
+        velt_core::write_rate_unit(&mut s, bps, velt_core::ByteUnit::Legacy);
+    } else {
+        velt_core::write_rate_mb_s(&mut s, bps);
+    }
     s
 }
 
@@ -78,22 +82,27 @@ pub fn format_process_row_detail_with_unit(row: &ProcessRow, unit: velt_core::By
     let mut mem = String::with_capacity(16);
     velt_core::write_mem_unit(&mut mem, row.memory_bytes, unit);
     let mut disk = String::with_capacity(16);
-    velt_core::write_rate_unit(&mut disk, row.disk_bytes_per_sec, unit);
+    if row.io_pending {
+        disk.push_str(i18n.ui_performance.pending_sample);
+    } else {
+        velt_core::write_rate_unit(&mut disk, row.disk_bytes_per_sec, unit);
+    }
     let mut net = String::with_capacity(16);
-    velt_core::write_rate_unit(&mut net, row.net_bps, unit);
+    let net = row.net_status.format_rate(&mut net, row.net_bps, unit);
+    let mut gpu = String::new();
     format!(
-        "{}\tPID: {}\t{}: {}\tCPU: {:.1}%\tGPU: {:.1}%\t{}: {}\t{}: {}\t{}: {}\t{}: {}\t{}: {}",
+        "{}\tPID: {}\t{}: {}\tCPU: {:.1}%\tGPU: {}\t{}: {}\t{}: {}\t{}: {}\t{}: {}\t{}: {}",
         row.name,
         row.pid,
         s.csv_col_status,
         status,
         Fixed::new(row.cpu_percent),
-        Fixed::new(row.gpu_percent),
+        row.gpu_status.format_percent(&mut gpu, row.gpu_percent),
         s.csv_col_memory,
         mem,
-        s.csv_col_disk,
+        row.io_source.description(),
         disk,
-        s.csv_col_network,
+        row.net_source.description(),
         net,
         s.csv_col_threads,
         row.threads,
@@ -234,10 +243,13 @@ fn export_rows<'a>(rows: impl Iterator<Item = &'a ProcessRow>, cols: ProcessCsvC
     }
     headers.push(s.csv_col_memory);
     if cols.show_disk {
-        headers.push(s.csv_col_disk);
+        headers.push(velt_core::i18n::choose("读写速率", "I/O Rate"));
+        headers.push(velt_core::i18n::choose("读写来源", "I/O Source"));
     }
     if cols.show_net {
         headers.push(s.csv_col_network);
+        headers.push(velt_core::i18n::choose("网络来源", "Network source"));
+        headers.push(velt_core::i18n::choose("网络数据状态", "Network status"));
     }
     if cols.show_threads {
         headers.push(s.csv_col_threads);
@@ -260,15 +272,29 @@ fn export_rows<'a>(rows: impl Iterator<Item = &'a ProcessRow>, cols: ProcessCsvC
         fields.push(buf.clone());
         if cols.show_gpu {
             buf.clear();
-            let _ = write!(buf, "{:.1}%", Fixed::new(r.gpu_percent));
-            fields.push(buf.clone());
+            fields.push(
+                r.gpu_status
+                    .format_percent(&mut buf, r.gpu_percent)
+                    .to_owned(),
+            );
         }
         fields.push(format_bytes_mb(r.memory_bytes));
         if cols.show_disk {
-            fields.push(format_rate_mb_s(r.disk_bytes_per_sec));
+            fields.push(if r.io_pending {
+                String::new()
+            } else {
+                format_rate_mb_s(r.disk_bytes_per_sec)
+            });
+            fields.push(r.io_source.description().to_owned());
         }
         if cols.show_net {
-            fields.push(format_rate_mb_s(r.net_bps));
+            fields.push(if r.net_status.measured() {
+                format_rate_mb_s(r.net_bps)
+            } else {
+                String::new()
+            });
+            fields.push(r.net_source.description().to_owned());
+            fields.push(r.net_status.label().to_owned());
         }
         if cols.show_threads {
             fields.push(r.threads.to_string());

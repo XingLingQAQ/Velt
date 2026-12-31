@@ -11,7 +11,7 @@ use velt_core::{ServiceInfo, ServiceStartType, ServiceStatus};
 use velt_state::AppState;
 
 #[inline]
-fn service_is_missed(s: &ServiceInfo) -> bool {
+fn auto_stopped(s: &ServiceInfo) -> bool {
     matches!(
         s.start_type,
         ServiceStartType::Auto | ServiceStartType::AutoDelayed
@@ -41,7 +41,7 @@ impl VeltUi {
                     ServiceStatus::Stopped => stopped += 1,
                     _ => {}
                 }
-                if service_is_missed(s) {
+                if auto_stopped(s) {
                     missed += 1;
                 }
             }
@@ -54,7 +54,7 @@ impl VeltUi {
                 let pass_filter = match filter {
                     1 => s.status == ServiceStatus::Running,
                     2 => s.status == ServiceStatus::Stopped,
-                    3 => service_is_missed(s),
+                    3 => auto_stopped(s),
                     _ => true,
                 };
                 if pass_filter && velt_state::service_matches_query(s, &state.search_query) {
@@ -63,7 +63,7 @@ impl VeltUi {
             }
             // Pin needs-attention (missed auto-start) services to the top (Services.tsx)
             self.cached_svc_indices.sort_by_key(|&i| {
-                if service_is_missed(&self.services[i]) {
+                if auto_stopped(&self.services[i]) {
                     0u8
                 } else {
                     1u8
@@ -148,9 +148,9 @@ impl VeltUi {
                     cur_x += ge_w;
                 }
                 let miss_tail = if is_en {
-                    " should be but aren't"
+                    " set to auto but stopped"
                 } else {
-                    "该启动却没启动"
+                    "自动启动，当前已停止"
                 };
                 self.painter.draw_text(
                     miss_tail,
@@ -186,14 +186,14 @@ impl VeltUi {
                 (0, "All", total_svcs),
                 (1, "Running", running),
                 (2, "Stopped", stopped),
-                (3, "Needs attention", missed),
+                (3, "Auto · stopped", missed),
             ]
         } else {
             [
                 (0, "全部", total_svcs),
                 (1, "运行中", running),
                 (2, "已停止", stopped),
-                (3, "需留意", missed),
+                (3, "自动已停止", missed),
             ]
         };
 
@@ -293,7 +293,7 @@ impl VeltUi {
         let wide = content_w >= 960.0;
         let mark_w = 24.0;
         let act_w = 128.0;
-        let missed_label = velt_core::i18n::choose("应运行，已停止", "Expected to run · stopped");
+        let missed_label = velt_core::i18n::choose("自动 · 已停止", "Auto · stopped");
         let status_w = if compact {
             0.0
         } else {
@@ -328,9 +328,9 @@ impl VeltUi {
         if matching_indices.is_empty() {
             let empty_msg = if filter == 3 && state.search_query.trim().is_empty() {
                 if is_en {
-                    "Every service that should run is running."
+                    "No stopped auto-start services."
                 } else {
-                    "该启动的服务都已启动。"
+                    "没有已停止的自动启动服务。"
                 }
             } else if is_en {
                 "No matching services."
@@ -377,7 +377,7 @@ impl VeltUi {
                 };
                 let is_running = status == ServiceStatus::Running;
                 let is_stopped = status == ServiceStatus::Stopped;
-                let warn = is_stopped && service_is_missed(s);
+                let warn = is_stopped && auto_stopped(s);
                 let is_busy = matches!(
                     status,
                     ServiceStatus::StartPending | ServiceStatus::StopPending

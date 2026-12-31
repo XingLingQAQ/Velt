@@ -15,7 +15,9 @@ fn history_hover_and_toast_hold_only_repaint_changed_pixels() -> windows_core::R
             timestamp_secs: i,
             cpu_percent: 0.0,
             memory_percent: 0.0,
-            disk_kbps: 0,
+            disk_kbps: Some(0),
+            cpu_source: Default::default(),
+            net_adapter_luid: None,
             net_kbps: Some(0),
             top_processes: Default::default(),
         })
@@ -31,6 +33,11 @@ fn history_hover_and_toast_hold_only_repaint_changed_pixels() -> windows_core::R
     assert!(!ui.update_hover(101.0, 111.0));
     ui.nav_indicator_y = Some(ui.target_nav_indicator_y());
     ui.set_motion_enabled(true);
+    // Do not count an in-progress sidebar entrance as a repaint caused by the toast.
+    let start = Instant::now();
+    for i in 1..=30 {
+        ui.tick_animations_at(&state, start + std::time::Duration::from_millis(i * 40));
+    }
     ui.show_toast("保持显示");
     let deadline = ui.toast_clock.deadline.unwrap();
     assert_eq!(
@@ -54,7 +61,9 @@ fn history_series_are_reused_and_replaced_when_same_length_data_changes() -> win
         timestamp_secs: now_unix_secs(),
         cpu_percent: cpu,
         memory_percent: 42.0,
-        disk_kbps: 2048,
+        disk_kbps: Some(2048),
+        cpu_source: Default::default(),
+        net_adapter_luid: None,
         net_kbps: Some(1024),
         top_processes: Default::default(),
     };
@@ -314,7 +323,9 @@ fn history_zoom_heatmap_and_process_watch_modes_render_cleanly() -> windows_core
         timestamp_secs: now.saturating_sub(dt),
         cpu_percent: cpu,
         memory_percent: mem,
-        disk_kbps: 1024,
+        disk_kbps: Some(1024),
+        cpu_source: Default::default(),
+        net_adapter_luid: None,
         net_kbps: Some(512),
         top_processes: Default::default(),
     };
@@ -553,12 +564,26 @@ fn tab_rendering_rebuilds_only_active_data_after_switches_and_refreshes()
                 ui.paint(hwnd, &state);
                 assert!(!ui.hit_regions.is_empty());
                 assert_eq!(ui.proc_cache_key.is_some(), tab == ActiveTab::Processes);
-                assert_eq!(ui.port_cache_key.is_some(), tab == ActiveTab::Hunter);
+                assert_eq!(
+                    ui.port_cache_key.is_some(),
+                    tab == ActiveTab::Hunter && !ui.uses_left_nav()
+                );
+                #[cfg(any(feature = "theme-fluent", feature = "theme-neutral"))]
+                if ui.uses_left_nav() {
+                    assert_eq!(ui.fluent.port_rev.is_some(), tab == ActiveTab::Hunter);
+                }
                 if tab != ActiveTab::Processes {
                     assert_eq!(ui.cached_proc_items.capacity(), 0);
                 }
                 if tab == ActiveTab::Hunter {
-                    assert_eq!(ui.cached_ports, ui.hunter_filtered_port_indices(&state));
+                    let ports = &ui.cached_ports;
+                    #[cfg(any(feature = "theme-fluent", feature = "theme-neutral"))]
+                    let ports = if ui.uses_left_nav() {
+                        &ui.fluent.port_indices
+                    } else {
+                        ports
+                    };
+                    assert_eq!(*ports, ui.hunter_filtered_port_indices(&state));
                 }
             }
         }
@@ -835,6 +860,24 @@ fn nav_indicator_snaps_to_initial_tab_and_header_omits_ctrl_k_button()
         assert!(ui.nav_glider_x.is_none());
 
         ui.paint(hwnd, &state);
+        if ui.uses_left_nav() {
+            assert!(ui.nav_glider_x.is_none());
+            let service = ui
+                .hit_regions
+                .iter()
+                .find(|r| r.action == UiAction::SelectTab(ActiveTab::Services))
+                .unwrap()
+                .rect;
+            assert_eq!(
+                ui.hit_test(service.x + service.w / 2.0, service.y + service.h / 2.0),
+                UiAction::SelectTab(ActiveTab::Services)
+            );
+            ui.set_active_tab(ActiveTab::Services);
+            ui.paint(hwnd, &state);
+            assert!(ui.tick_animations(&state).0);
+            assert!(ui.nav_glider_x.is_none());
+            return Ok(());
+        }
         let proc_btn = ui
             .hit_regions
             .iter()

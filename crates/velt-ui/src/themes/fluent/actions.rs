@@ -50,8 +50,8 @@ impl VeltUi {
                 if !(self.is_fluent() || self.is_neutral()) {
                     return;
                 }
-                self.fluent.settings_cat =
-                    Some((*idx).min(crate::tabs::settings::SETTINGS_CATEGORY_COUNT - 1));
+                self.set_settings_category(*idx);
+                self.fluent.settings_cat = Some(self.settings_category);
                 self.fluent.settings_anim = 0.0;
                 self.fluent.settings_dir = 1.0;
                 self.settings_reveal_rules = false;

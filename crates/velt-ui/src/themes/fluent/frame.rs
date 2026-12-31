@@ -429,7 +429,6 @@ impl VeltUi {
         let _clip = self.painter.push_clip(pane);
         let item_x = pane.x + 4.0;
         let item_w = (pane.w - 8.0).max(4.0);
-        let item_h = 36.0;
         let gap = 4.0;
         let mut y = pane.y + 4.0;
 
@@ -477,9 +476,22 @@ impl VeltUi {
             (&plus, "Velt+", "Velt+"),
         ];
 
+        let separators = (groups.len() - 1) as f32;
+        let (grouped, item_h) = kit::nav_metrics(
+            pane.h - 8.0,
+            groups.iter().map(|g| g.0.len()).sum(),
+            if wide {
+                24.0 + separators * 32.0
+            } else {
+                separators * 25.0
+            },
+            36.0,
+            gap,
+        );
+        let indicator_offset = (item_h - 16.0) * 0.5;
         let mut active_y: Option<f32> = None;
         for (gi, (items, zh, eng)) in groups.iter().enumerate() {
-            if gi > 0 {
+            if grouped && gi > 0 {
                 if wide {
                     y += 8.0;
                 } else {
@@ -495,7 +507,7 @@ impl VeltUi {
                     y += 17.0;
                 }
             }
-            if wide {
+            if grouped && wide {
                 self.painter.draw_text(
                     if en { eng } else { zh },
                     Rect::new(item_x + 12.0, y, (item_w - 24.0).max(10.0), 20.0),
@@ -509,7 +521,7 @@ impl VeltUi {
                 let r = Rect::new(item_x, y, item_w, item_h);
                 self.draw_fluent_nav_item(r, tab, icon, label, wide, overlay);
                 if self.active_tab == tab {
-                    active_y = Some(y + 10.0);
+                    active_y = Some(y + indicator_offset);
                 }
                 y += item_h + gap;
             }
@@ -525,7 +537,7 @@ impl VeltUi {
             overlay,
         );
         if self.active_tab == ActiveTab::Settings {
-            active_y = Some(settings_r.y + 10.0);
+            active_y = Some(settings_r.y + indicator_offset);
         }
         if let Some(ty) = active_y {
             self.fluent.nav_ind_target = ty;

@@ -345,6 +345,27 @@ impl VeltUi {
 
         drop(clip);
         self.clip_regions_since(hit_start, dbl_start, rclick_start, viewport);
+        self.sync_settings_focus(input_start, viewport);
+    }
+
+    /// A scrolled-out editor must not consume input intended for the header.
+    pub(crate) fn sync_settings_focus(&mut self, input_start: usize, viewport: Rect) {
+        for r in &mut self.text_input_rects[input_start..] {
+            *r = r.intersect(viewport).unwrap_or_default();
+        }
+        for slot in [
+            InputSlot::RuleInput,
+            InputSlot::RuleMemory,
+            InputSlot::CustomAccent,
+            InputSlot::PlusWebhookUrl,
+            InputSlot::PlusRuleTarget,
+        ] {
+            let layout = &mut self.text_input_layouts[slot.index()];
+            layout.hit_rect = layout.hit_rect.intersect(viewport).unwrap_or_default();
+        }
+        self.permission_status_rect = self
+            .permission_status_rect
+            .and_then(|r| r.intersect(viewport));
         if self
             .permission_focus
             .as_ref()

@@ -163,7 +163,7 @@ pub(crate) fn device_name<'a>(
                 .map_or(tr("适配器已断开", "Adapter disconnected"), |a| {
                     a.name.as_str()
                 }),
-            None => tr("所有活动适配器", "All active adapters"),
+            None => velt_core::i18n::strings().ui_performance.net_all_active,
         }),
         PerfMetric::Gpu => state.active_gpu(summary).map(|g| g.name.as_str()),
         PerfMetric::Npu => state.active_npu(summary).map(|n| n.name.as_str()),
@@ -176,8 +176,15 @@ pub(crate) fn is_rate_chart(metric: PerfMetric) -> bool {
     matches!(metric, PerfMetric::Disk | PerfMetric::Network)
 }
 
-pub(crate) fn top_processes_title(metric: PerfMetric) -> &'static str {
-    if matches!(
+pub(crate) fn top_processes_title(state: &AppState, metric: PerfMetric) -> &'static str {
+    if metric == PerfMetric::Network
+        && state
+            .latest
+            .as_ref()
+            .is_some_and(|s| s.summary.process_net_source == velt_core::ProcessNetSource::TcpOnly)
+    {
+        tr("全机进程 · 仅可测 TCP", "System-wide · measured TCP only")
+    } else if matches!(
         metric,
         PerfMetric::Disk | PerfMetric::Network | PerfMetric::Gpu
     ) {
@@ -240,7 +247,7 @@ pub(crate) fn collect_series(state: &AppState, m: PerfMetric) -> Series {
         }
         PerfMetric::Network => {
             if let Some(h) = state.active_net_history() {
-                let v = h.rx.copy_values(&mut out.buf);
+                let v = h.copy_total(&mut out.buf);
                 out.len = v.len();
                 out.dashed_len = h.tx.copy_values(&mut out.dashed).len();
             }
@@ -269,7 +276,7 @@ pub(crate) fn series_revision(state: &AppState, metric: PerfMetric) -> u64 {
 pub(crate) fn chart_caption(metric: PerfMetric, has_secondary: bool) -> &'static str {
     match metric {
         PerfMetric::Network if has_secondary => {
-            tr("接收 / 发送（虚线）", "Receive / send (dashed)")
+            tr("收发合计 / 发送（虚线）", "Total / send (dashed)")
         }
         PerfMetric::Network => tr("网络速率", "Throughput"),
         PerfMetric::Disk => tr("吞吐量", "Throughput"),
@@ -278,7 +285,7 @@ pub(crate) fn chart_caption(metric: PerfMetric, has_secondary: bool) -> &'static
 }
 
 pub(crate) fn draw_chart_hover(
-    ui: &VeltUi,
+    ui: &mut VeltUi,
     viewport: Rect,
     graph: Rect,
     metric: PerfMetric,
@@ -286,21 +293,31 @@ pub(crate) fn draw_chart_hover(
     fmt_buf: &mut String,
 ) {
     use crate::themes::shared::graph::{draw_hover, sample_at};
+    if let Some(rect) = graph.intersect(viewport) {
+        ui.perf_chart_rect = rect;
+        ui.dbl_regions.push(crate::DoubleClickRegion {
+            rect,
+            action: crate::DoubleClickAction::TogglePerfCompact,
+        });
+    }
     let cursor = ui.hover_pos;
     if !viewport.contains(cursor.0, cursor.1) || ui.any_overlay_open() {
         return;
     }
     if let Some(sample) = sample_at(graph, cursor, series.values()) {
-        let mut label = kit::StackFmt::<40>::new();
+        let mut label = kit::StackFmt::<96>::new();
         let text = if is_rate_chart(metric) {
             let value = format_chart_rate(fmt_buf, sample.1, ui.byte_unit);
+            if metric == PerfMetric::Network {
+                let _ = write!(label, "{} ", tr("合计", "Total"));
+            }
             let _ = write!(label, "{value}");
             if let Some((_, tx)) = series
                 .secondary()
                 .and_then(|values| sample_at(graph, cursor, values))
             {
                 let tx = format_chart_rate(fmt_buf, tx, ui.byte_unit);
-                let _ = write!(label, " / {tx}");
+                let _ = write!(label, " / {} {tx}", tr("发送", "Send"));
             }
             label.as_str()
         } else {
@@ -787,7 +804,7 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
             let d2 = Rect::new(right_x + detail_two + 12.0, y.round(), detail_two, second_h);
             kit::card(ui, d2);
             ui.painter.draw_text(
-                top_processes_title(active),
+                top_processes_title(state, active),
                 Rect::new(d2.x + 20.0, d2.y + 16.0, d2.w - 40.0, 24.0),
                 BASE_SEMI,
                 TextAlign::Left,
@@ -810,7 +827,7 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect) {
         let d2 = Rect::new(right_x, (y + detail_h + 12.0).round(), detail_two, second_h);
         kit::card(ui, d2);
         ui.painter.draw_text(
-            top_processes_title(active),
+            top_processes_title(state, active),
             Rect::new(d2.x + 20.0, d2.y + 16.0, d2.w - 40.0, 24.0),
             BASE_SEMI,
             TextAlign::Left,
@@ -1217,10 +1234,22 @@ fn process_usage(p: &velt_core::ProcessSample, metric: PerfMetric) -> f64 {
     }
 }
 
-fn top_processes(processes: &[velt_core::ProcessSample], metric: PerfMetric) -> [usize; 5] {
+fn top_processes(
+    processes: &[velt_core::ProcessSample],
+    metric: PerfMetric,
+    summary: Option<&SystemSummary>,
+) -> [usize; 5] {
     let mut top = [usize::MAX; 5];
     let mut scores = [0.0; 5];
     for (i, p) in processes.iter().enumerate() {
+        if metric == PerfMetric::Network
+            && summary.is_some_and(|s| s.net_status_for(p.into()) != velt_core::RateStatus::Ready)
+        {
+            continue;
+        }
+        if metric == PerfMetric::Gpu && summary.is_some_and(|s| !s.gpu_status_for(p).measured()) {
+            continue;
+        }
         let v = process_usage(p, metric);
         if p.pid == 0 || !v.is_finite() || v <= 0.0 {
             continue;
@@ -1235,68 +1264,6 @@ fn top_processes(processes: &[velt_core::ProcessSample], metric: PerfMetric) -> 
     top
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn network_switch_uses_the_selected_adapter_before_the_next_snapshot() {
-        let mut state = AppState::default();
-        let adapter = |luid, rx, hardware| velt_core::NetworkAdapterSample {
-            luid,
-            name: format!("NIC {luid}"),
-            description: String::new(),
-            is_hardware: hardware,
-            is_default_egress: false,
-            rx_bytes_per_sec: rx,
-            tx_bytes_per_sec: 10,
-            link_speed_bps: 1_000_000_000,
-        };
-        let mut summary = SystemSummary {
-            telemetry_pending: false,
-            network_status: velt_core::SampleStatus::Ready,
-            net_adapters: vec![
-                adapter(1, 100, true),
-                adapter(2, 200, true),
-                adapter(3, 900, false),
-            ],
-            active_net_adapter_luid: None,
-            ..Default::default()
-        };
-        assert_eq!(
-            network_rates(&state, &summary),
-            Some((300, 20, 2_000_000_000))
-        );
-        state.select_net_adapter(Some(3));
-        assert_eq!(
-            network_rates(&state, &summary),
-            Some((900, 10, 1_000_000_000))
-        );
-        assert_eq!(
-            device_name(&state, &summary, PerfMetric::Network),
-            Some("NIC 3")
-        );
-        summary.net_pending_luids.push(3);
-        assert_eq!(network_rates(&state, &summary), None);
-        state.select_net_adapter(Some(4));
-        assert_eq!(network_rates(&state, &summary), None);
-    }
-
-    #[test]
-    fn disk_selection_does_not_fall_back_to_the_aggregate_series() {
-        let mut state = AppState::default();
-        state.disk_history.push(40.0);
-        let mut disk = velt_state::RingBuffer::new();
-        disk.push(7.0);
-        state.disk_histories.insert("Disk 1".into(), disk);
-        assert_eq!(collect_series(&state, PerfMetric::Disk).values(), &[40.0]);
-        state.select_disk(Some("Disk 1".into()));
-        assert_eq!(collect_series(&state, PerfMetric::Disk).values(), &[7.0]);
-        state.select_disk(Some("Disk 2".into()));
-        assert!(collect_series(&state, PerfMetric::Disk).values().is_empty());
-    }
-}
-
 pub(crate) fn draw_top_processes(
     ui: &mut VeltUi,
     state: &AppState,
@@ -1309,13 +1276,26 @@ pub(crate) fn draw_top_processes(
         .latest
         .as_ref()
         .map_or(&[][..], |s| s.processes.as_slice());
-    let top = top_processes(processes, m);
+    let no_physical_attribution = m == PerfMetric::Disk
+        && state.latest.as_ref().is_some_and(|s| {
+            s.summary.process_io_source != velt_core::ProcessIoSource::PhysicalDisk
+        });
+    let top = if no_physical_attribution {
+        [usize::MAX; 5]
+    } else {
+        top_processes(processes, m, state.latest.as_ref().map(|s| &s.summary))
+    };
     if top[0] == usize::MAX {
         ui.painter.draw_text(
             if m == PerfMetric::Npu {
                 tr(
                     "暂无按进程统计的 NPU 数据",
                     "NPU usage isn’t available by process",
+                )
+            } else if no_physical_attribution {
+                tr(
+                    "当前无法按进程归因磁盘读写",
+                    "Per-process disk activity unavailable",
                 )
             } else if state.latest.is_none() {
                 tr("等待采样…", "Waiting for a sample…")
@@ -1379,6 +1359,95 @@ pub(crate) fn draw_top_processes(
             TextAlign::Right,
             &t.text_1,
         );
-        ui.push_hit(row, UiAction::OpenProInspectorPid(p.pid));
+        ui.push_hit(row, UiAction::InspectInstance(p.pid, p.create_time));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn network_switch_uses_the_selected_adapter_before_the_next_snapshot() {
+        let mut state = AppState::default();
+        let adapter = |luid, rx, hardware| velt_core::NetworkAdapterSample {
+            luid,
+            name: format!("NIC {luid}"),
+            description: String::new(),
+            is_hardware: hardware,
+            is_default_egress: false,
+            rx_bytes_per_sec: rx,
+            tx_bytes_per_sec: 10,
+            link_speed_bps: 1_000_000_000,
+        };
+        let mut summary = SystemSummary {
+            telemetry_pending: false,
+            network_status: velt_core::SampleStatus::Ready,
+            net_adapters: vec![
+                adapter(1, 100, true),
+                adapter(2, 200, true),
+                adapter(3, 900, false),
+            ],
+            active_net_adapter_luid: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            network_rates(&state, &summary),
+            Some((300, 20, 2_000_000_000))
+        );
+        state.select_net_adapter(Some(3));
+        assert_eq!(
+            network_rates(&state, &summary),
+            Some((900, 10, 1_000_000_000))
+        );
+        assert_eq!(
+            device_name(&state, &summary, PerfMetric::Network),
+            Some("NIC 3")
+        );
+        summary.net_pending_luids.push(3);
+        assert_eq!(network_rates(&state, &summary), None);
+        state.select_net_adapter(Some(4));
+        assert_eq!(network_rates(&state, &summary), None);
+    }
+
+    #[test]
+    fn network_chart_includes_upload_and_keeps_the_selected_scope_and_gaps() {
+        let mut state = AppState::default();
+        let mut nic = velt_state::NetworkHistory::default();
+        for (rx, tx) in [(0.0, 3.0), (f32::NAN, f32::NAN), (2.0, 4.0)] {
+            nic.rx.push(rx);
+            nic.tx.push(tx);
+        }
+        state.net_histories.insert(8, nic);
+        state.net_all_history.rx.push(1.0);
+        state.net_all_history.tx.push(2.0);
+        assert_eq!(collect_series(&state, PerfMetric::Network).values(), &[3.0]);
+        state.select_net_adapter(Some(8));
+        let series = collect_series(&state, PerfMetric::Network);
+        assert_eq!(series.values()[0], 3.0);
+        assert!(series.values()[1].is_nan());
+        assert_eq!(series.values()[2], 6.0);
+        assert_eq!(series.secondary().unwrap()[2], 4.0);
+        assert!(series.max >= 6.0);
+        state.select_net_adapter(Some(9));
+        assert!(
+            collect_series(&state, PerfMetric::Network)
+                .values()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn disk_selection_does_not_fall_back_to_the_aggregate_series() {
+        let mut state = AppState::default();
+        state.disk_history.push(40.0);
+        let mut disk = velt_state::RingBuffer::new();
+        disk.push(7.0);
+        state.disk_histories.insert("Disk 1".into(), disk);
+        assert_eq!(collect_series(&state, PerfMetric::Disk).values(), &[40.0]);
+        state.select_disk(Some("Disk 1".into()));
+        assert_eq!(collect_series(&state, PerfMetric::Disk).values(), &[7.0]);
+        state.select_disk(Some("Disk 2".into()));
+        assert!(collect_series(&state, PerfMetric::Disk).values().is_empty());
     }
 }

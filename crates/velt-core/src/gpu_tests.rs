@@ -26,6 +26,9 @@ fn process_gpu_sums_contexts_per_engine_and_rejects_npu_luids() {
     accumulate_process_engine(&mut totals, &gpus, &inst, 30.0);
     inst.eng = 1;
     accumulate_process_engine(&mut totals, &gpus, &inst, 40.0);
+    inst.pid = 44;
+    accumulate_process_engine(&mut totals, &gpus, &inst, 0.0);
+    inst.pid = 42;
     inst.luid_low = 3;
     accumulate_process_engine(&mut totals, &gpus, &inst, 99.0);
     inst.pid = 43;
@@ -33,6 +36,7 @@ fn process_gpu_sums_contexts_per_engine_and_rejects_npu_luids() {
     let (per_pid, engines) = finish_process_engines(totals);
     assert_eq!(per_pid.get(&42), Some(&50.0));
     assert!(!per_pid.contains_key(&43));
+    assert_eq!(per_pid.get(&44), Some(&0.0));
     assert_eq!(engines.len(), 2);
     assert!(engines.iter().all(|e| e.luid == (1_u64 << 32) | 2));
 }

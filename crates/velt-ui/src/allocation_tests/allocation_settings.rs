@@ -108,8 +108,13 @@ fn settings_pages_reflow_and_scroll_without_allocating_or_overlapping()
                         let left = (viewport.x + (viewport.w - expected_width) * 0.5).floor();
                         let right = left + expected_width;
                         let bounds = ui.settings_row_bounds.borrow();
-                        assert!(!bounds.is_empty());
-                        assert!(bounds.iter().any(|row| row.x == left));
+                        let (left, right) = if ui.uses_left_nav() {
+                            (viewport.x, viewport.x + viewport.w)
+                        } else {
+                            assert!(!bounds.is_empty());
+                            assert!(bounds.iter().any(|row| row.x == left));
+                            (left, right)
+                        };
                         for row in bounds.iter() {
                             assert!(
                                 row.x >= left - 0.01 && row.x + row.w <= right + 0.01,
@@ -118,7 +123,10 @@ fn settings_pages_reflow_and_scroll_without_allocating_or_overlapping()
                             );
                         }
                         for hit in &ui.hit_regions {
-                            if hit.rect.y >= viewport.y {
+                            if hit.rect.y >= viewport.y
+                                && hit.rect.x >= viewport.x
+                                && hit.rect.x < viewport.x + viewport.w
+                            {
                                 assert!(hit.rect.y + hit.rect.h <= viewport.y + viewport.h + 0.01);
                             }
                         }
@@ -169,6 +177,16 @@ fn settings_trailing_controls_align_in_wide_and_stacked_rows()
                         continue;
                     }
                     let inset = match hit.action {
+                        UiAction::SetCloseBehavior(choice)
+                            if choice
+                                == if ui.is_fluent() {
+                                    CloseBehavior::Exit
+                                } else {
+                                    CloseBehavior::Ask
+                                } =>
+                        {
+                            18.5
+                        }
                         UiAction::SetFontScalePct(110)
                         | UiAction::SetRowDensity(2)
                         | UiAction::SetByteUnit(ByteUnit::DecimalSi)
@@ -181,7 +199,6 @@ fn settings_trailing_controls_align_in_wide_and_stacked_rows()
                         | UiAction::SetSampleInterval(2000)
                         | UiAction::SetCpuAlertThreshold(95)
                         | UiAction::SetMemAlertThreshold(90)
-                        | UiAction::SetCloseBehavior(CloseBehavior::Ask)
                         | UiAction::SetAutostartStrategy(2)
                         | UiAction::SetUpdateStrategy(2) => 18.5,
                         UiAction::ApplyCustomAccent
@@ -211,10 +228,35 @@ fn settings_trailing_controls_align_in_wide_and_stacked_rows()
                         | UiAction::CheckForUpdates => 16.0,
                         _ => continue,
                     };
+                    let inset = if ui.is_fluent() { 16.0 } else { inset };
+                    if ui.is_fluent() && hit.action == UiAction::ImportSettingsJson {
+                        // Import is the middle of a three-button row in Fluent.
+                        let adjacent = |action| {
+                            ui.hit_regions
+                                .iter()
+                                .find(|h| h.action == action)
+                                .unwrap()
+                                .rect
+                        };
+                        let export = adjacent(UiAction::ExportSettingsJson);
+                        let reset = adjacent(UiAction::ResetSettingsDefault);
+                        assert_eq!((export.y, reset.y), (hit.rect.y, hit.rect.y));
+                        assert_eq!(export.x + export.w + 8.0, hit.rect.x);
+                        assert_eq!(hit.rect.x + hit.rect.w + 8.0, reset.x);
+                        continue;
+                    }
                     let row = bounds
                         .iter()
-                        .find(|row| hit.rect.y >= row.y && hit.rect.y + hit.rect.h <= row.y + row.h)
-                        .expect("settings control inside a card");
+                        .filter(|row| {
+                            hit.rect.y >= row.y && hit.rect.y + hit.rect.h <= row.y + row.h
+                        })
+                        .min_by(|a, b| a.h.total_cmp(&b.h))
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "width {width} category {category}: {:?} at {:?} outside a card",
+                                hit.action, hit.rect
+                            )
+                        });
                     assert!(
                         (hit.rect.x + hit.rect.w - (row.x + row.w - inset)).abs() <= 1.5
                             || (hit.rect.x - (row.x + 16.0)).abs() <= 3.0,
@@ -495,7 +537,9 @@ fn heatmap_empty_cell_hover_and_anomalies_repaint_without_allocating()
                     timestamp_secs: now - (10 - i) * 60,
                     cpu_percent: 95.0,
                     memory_percent: 96.0,
-                    disk_kbps: 0,
+                    disk_kbps: Some(0),
+                    cpu_source: Default::default(),
+                    net_adapter_luid: None,
                     net_kbps: Some(0),
                     top_processes: Default::default(),
                 })
@@ -525,6 +569,13 @@ fn heatmap_empty_cell_hover_and_anomalies_repaint_without_allocating()
         ui.memory_overview.phys_total_bytes = 16 << 30;
         ui.memory_overview.phys_used_bytes = 10 << 30;
         ui.paint(hwnd, &state);
+        if ui.uses_left_nav() {
+            let r = ui.perf_chart_rect;
+            assert!(r.w > 0.0 && r.h > 0.0);
+            ui.update_hover(r.x + 5.0, r.y + 5.0);
+            assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
+            return Ok(());
+        }
         let r = ui.mem_comp_rect;
         assert!(ui.update_hover(r.x + 5.0, r.y + 5.0));
         assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
@@ -565,7 +616,14 @@ fn all_port_addresses_remain_cached_beyond_64_entries() -> Result<(), Box<dyn st
             ui.list_scroll.target = ui.list_scroll.offset;
             ui.paint(hwnd, &state);
         }
-        assert!(ui.port_addr_cache.len() > 64);
+        let cached = ui.port_addr_cache.len();
+        #[cfg(any(feature = "theme-fluent", feature = "theme-neutral"))]
+        let cached = if ui.uses_left_nav() {
+            ui.fluent.port_keys.iter().flatten().count()
+        } else {
+            cached
+        };
+        assert!(cached > 64);
         assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
         Ok(())
     })
@@ -588,6 +646,31 @@ fn horizontal_process_columns_translate_and_clip_headers_rows_and_dividers()
             ports: vec![],
         }));
         assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
+        if ui.uses_left_nav() {
+            assert_eq!(ui.process_hscroll.max_scroll(), 0.0);
+            for col in [
+                SortColumn::Memory,
+                SortColumn::Cpu,
+                SortColumn::Disk,
+                SortColumn::Net,
+            ] {
+                state.toggle_sort(col);
+                assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
+                let r = ui
+                    .hit_regions
+                    .iter()
+                    .rev()
+                    .find(|h| h.action == UiAction::SortBy(col))
+                    .unwrap()
+                    .rect;
+                assert!(r.x >= 0.0 && r.x + r.w <= 720.0 && r.y >= 0.0 && r.y + r.h <= 480.0);
+                assert_eq!(
+                    ui.hit_test(r.x + r.w / 2.0, r.y + r.h / 2.0),
+                    UiAction::SortBy(col)
+                );
+            }
+            return Ok(());
+        }
         let view = ui.process_hscroll.viewport;
         assert!(ui.process_hscroll.max_scroll() > 100.0);
         let name_x = ui
@@ -644,7 +727,9 @@ fn minimum_history_window_wraps_controls_and_top_five_and_clips_hits()
                     timestamp_secs: now - 60,
                     cpu_percent: 25.0,
                     memory_percent: 40.0,
-                    disk_kbps: 0,
+                    disk_kbps: Some(0),
+                    cpu_source: Default::default(),
+                    net_adapter_luid: None,
                     net_kbps: Some(0),
                     top_processes: Default::default(),
                 }]

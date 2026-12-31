@@ -58,7 +58,8 @@ pub struct SharedProgress {
 pub struct SetupUi {
     pub screen: Screen,
     pub install_dir: String,
-    pub path_focused: bool,
+    pub focus: Option<HitId>,
+    from_installer: bool,
     pub desktop_shortcut: bool,
     pub start_menu_shortcut: bool,
     pub autostart: bool,
@@ -93,7 +94,8 @@ impl SetupUi {
                 Screen::InstallConfig
             },
             install_dir,
-            path_focused: false,
+            focus: None,
+            from_installer: false,
             desktop_shortcut: true,
             start_menu_shortcut: true,
             autostart: false,
@@ -134,71 +136,111 @@ impl SetupUi {
         self.installed_detected = is_installed_at(&self.install_dir);
     }
 
+    // One ordered set for pointer and keyboard. A disabled or hidden action
+    // must never be activatable via a stale focus after a screen change.
+    fn controls(&self) -> impl DoubleEndedIterator<Item = (HitId, Rect)> + '_ {
+        use HitId::*;
+        use Screen::*;
+        [
+            PathBox,
+            BrowseBtn,
+            CheckDesktop,
+            CheckStartMenu,
+            CheckAutostart,
+            CheckTaskmgr,
+            CheckLaunch,
+            CheckDeleteData,
+            SecondaryBtn,
+            PrimaryBtn,
+            Minimize,
+            Close,
+        ]
+        .into_iter()
+        .filter_map(|hit| {
+            let r = match (self.screen, hit) {
+                (_, Minimize) => rect_minimize(),
+                (_, Close) if self.can_close() => rect_close(),
+                (InstallConfig, PathBox) => rect_path_box(),
+                (InstallConfig, BrowseBtn) => rect_browse_btn(),
+                (InstallConfig, CheckDesktop) => rect_check(0),
+                (InstallConfig, CheckStartMenu) => rect_check(1),
+                (InstallConfig, CheckAutostart) => rect_check(2),
+                (InstallConfig, CheckTaskmgr) => rect_check(3),
+                (InstallConfig, SecondaryBtn) if self.installed_detected => rect_footer_left(),
+                (InstallConfig, PrimaryBtn) if validate_install_dir(&self.install_dir).is_ok() => {
+                    rect_footer_primary()
+                }
+                (InstallDone, CheckLaunch) if self.error_text.is_none() => rect_launch_check(),
+                (UninstallConfirm, CheckDeleteData) => rect_delete_data_check(),
+                (UninstallConfirm, SecondaryBtn) => rect_footer_cancel(),
+                (InstallDone | UninstallConfirm | UninstallDone, PrimaryBtn) => {
+                    rect_footer_primary()
+                }
+                _ => return None,
+            };
+            Some((hit, r))
+        })
+    }
+
     pub fn hit_test(&self, x: f32, y: f32) -> Option<HitId> {
-        if rect_minimize().contains(x, y) {
-            return Some(HitId::Minimize);
+        self.controls()
+            .find_map(|(id, r)| r.contains(x, y).then_some(id))
+    }
+
+    fn next_focus(&self, reverse: bool) -> Option<HitId> {
+        let mut order = self.controls().map(|(id, _)| id);
+        let edge = || {
+            if reverse {
+                self.controls().next_back()
+            } else {
+                self.controls().next()
+            }
+            .map(|v| v.0)
+        };
+        let Some(current) = self.focus else {
+            return edge();
+        };
+        if reverse {
+            let mut rev = order.rev();
+            rev.find(|&id| id == current);
+            rev.next().or_else(edge)
+        } else {
+            order.find(|&id| id == current);
+            order.next().or_else(edge)
         }
-        if rect_close().contains(x, y) {
-            return Some(HitId::Close);
+    }
+
+    /// Same picker handoff as on_click. Repeated keydown must never cross a confirmation screen.
+    pub fn on_key(&mut self, hwnd: HWND, vk: u32, shift: bool, repeat: bool) -> bool {
+        use HitId::*;
+        if self.pressed.is_some() {
+            return false;
         }
-        match self.screen {
-            Screen::InstallConfig => {
-                if rect_path_box().contains(x, y) {
-                    return Some(HitId::PathBox);
-                }
-                if rect_browse_btn().contains(x, y) {
-                    return Some(HitId::BrowseBtn);
-                }
-                if rect_check(0).contains(x, y) {
-                    return Some(HitId::CheckDesktop);
-                }
-                if rect_check(1).contains(x, y) {
-                    return Some(HitId::CheckStartMenu);
-                }
-                if rect_check(2).contains(x, y) {
-                    return Some(HitId::CheckAutostart);
-                }
-                if rect_check(3).contains(x, y) {
-                    return Some(HitId::CheckTaskmgr);
-                }
-                if self.installed_detected && rect_footer_left().contains(x, y) {
-                    return Some(HitId::SecondaryBtn);
-                }
-                if validate_install_dir(&self.install_dir).is_ok()
-                    && rect_footer_primary().contains(x, y)
-                {
-                    return Some(HitId::PrimaryBtn);
-                }
-                None
+        match vk {
+            0x09 => {
+                self.focus = self.next_focus(shift);
+                false
             }
-            Screen::InstallDone => {
-                if self.error_text.is_none() && rect_launch_check().contains(x, y) {
-                    return Some(HitId::CheckLaunch);
+            0x1b if !repeat && self.can_close() => {
+                if self.screen == Screen::UninstallConfirm {
+                    self.on_click(hwnd, SecondaryBtn)
+                } else if self.focus == Some(PathBox) {
+                    self.focus = None;
+                    false
+                } else {
+                    self.on_click(hwnd, Close)
                 }
-                if rect_footer_primary().contains(x, y) {
-                    return Some(HitId::PrimaryBtn);
-                }
-                None
             }
-            Screen::UninstallConfirm => {
-                if rect_delete_data_check().contains(x, y) {
-                    return Some(HitId::CheckDeleteData);
+            0x0d | 0x20 if !repeat => {
+                let Some(hit) = self.focus else {
+                    return false;
+                };
+                if hit == PathBox || !self.controls().any(|(id, _)| id == hit) {
+                    return false;
                 }
-                if rect_footer_cancel().contains(x, y) {
-                    return Some(HitId::SecondaryBtn);
-                }
-                if rect_footer_primary().contains(x, y) {
-                    return Some(HitId::PrimaryBtn);
-                }
-                None
+                self.on_click(hwnd, hit)
             }
-            Screen::UninstallDone => {
-                if rect_footer_primary().contains(x, y) {
-                    return Some(HitId::PrimaryBtn);
-                }
-                None
-            }
-            Screen::InstallProgress | Screen::UninstallProgress => None,
+            _ => false,
         }
     }
 
@@ -207,7 +249,7 @@ impl SetupUi {
     }
 
     pub fn on_char(&mut self, ch: char) -> bool {
-        if self.screen != Screen::InstallConfig || !self.path_focused {
+        if self.screen != Screen::InstallConfig || self.focus != Some(HitId::PathBox) {
             return false;
         }
         if ch == '\x08' {
@@ -230,7 +272,7 @@ impl SetupUi {
 
     /// Returns whether the caller should open the folder picker after releasing UI borrows.
     pub fn on_click(&mut self, hwnd: HWND, hit: HitId) -> bool {
-        self.path_focused = hit == HitId::PathBox;
+        self.focus = Some(hit);
         match hit {
             HitId::Minimize => {
                 // SAFETY: Minimizes the installer window.
@@ -258,6 +300,14 @@ impl SetupUi {
             HitId::SecondaryBtn => match self.screen {
                 Screen::InstallConfig => {
                     self.screen = Screen::UninstallConfirm;
+                    self.focus = Some(HitId::SecondaryBtn);
+                    self.from_installer = true;
+                }
+                Screen::UninstallConfirm if self.from_installer => {
+                    self.screen = Screen::InstallConfig;
+                    self.focus = Some(HitId::PathBox);
+                    self.delete_user_data = false;
+                    self.from_installer = false;
                 }
                 Screen::UninstallConfirm => {
                     // SAFETY: Closes the uninstaller window on cancel.
@@ -307,6 +357,7 @@ impl SetupUi {
             autostart: self.autostart,
             replace_taskmgr: self.replace_taskmgr,
         };
+        self.focus = None;
         self.screen = Screen::InstallProgress;
         self.begin_worker(hwnd, move |progress| run_install(&opts, progress));
     }
@@ -316,6 +367,7 @@ impl SetupUi {
             install_dir: self.install_dir.clone(),
             delete_user_data: self.delete_user_data,
         };
+        self.focus = None;
         self.screen = Screen::UninstallProgress;
         self.begin_worker(hwnd, move |progress| run_uninstall(&opts, progress));
     }
@@ -437,6 +489,19 @@ impl SetupUi {
             Screen::UninstallDone => self.draw_uninstall_done(ctx),
         }
 
+        if let Some((id, r)) = self.controls().find(|(id, _)| Some(*id) == self.focus) {
+            let d = if matches!(id, HitId::Close | HitId::Minimize) {
+                -3.0
+            } else {
+                3.0
+            };
+            ctx.stroke_round_rect(
+                Rect::new(r.x - d, r.y - d, r.w + 2.0 * d, r.h + 2.0 * d),
+                8.0,
+                2.0,
+                PALETTE.accent,
+            );
+        }
         // Subtle outer frame border for crisp edges on light wallpapers.
         ctx.stroke_round_rect(
             Rect::new(0.5, 0.5, WIN_W - 1.0, WIN_H - 1.0),
@@ -544,7 +609,7 @@ impl SetupUi {
 
         let path_r = rect_path_box();
         ctx.fill_round_rect(path_r, 6.0, PALETTE.input_bg);
-        let path_border = if self.path_focused {
+        let path_border = if self.focus == Some(HitId::PathBox) {
             PALETTE.accent
         } else if self.hovered == Some(HitId::PathBox) {
             PALETTE.border_strong
@@ -554,7 +619,11 @@ impl SetupUi {
         ctx.stroke_round_rect(
             path_r,
             6.0,
-            if self.path_focused { 1.5 } else { 1.0 },
+            if self.focus == Some(HitId::PathBox) {
+                1.5
+            } else {
+                1.0
+            },
             path_border,
         );
         ctx.draw_text(
@@ -1006,6 +1075,67 @@ mod tests {
         ui.worker_failed("spawn".into());
         assert!(ui.can_close());
         assert_eq!(ui.error_text.as_deref(), Some("spawn"));
+    }
+
+    #[test]
+    fn keyboard_matches_visible_controls_and_skips_disabled_actions() {
+        let hwnd = HWND::default();
+        let mut ui = SetupUi::new(false, Some(String::new()));
+        for screen in [
+            Screen::InstallConfig,
+            Screen::InstallDone,
+            Screen::UninstallConfirm,
+            Screen::UninstallDone,
+            Screen::InstallProgress,
+            Screen::UninstallProgress,
+        ] {
+            ui.screen = screen;
+            ui.focus = None;
+            let order: Vec<_> = ui.controls().collect();
+            if screen == Screen::InstallConfig {
+                assert!(!order.iter().any(|v| v.0 == HitId::PrimaryBtn));
+            }
+            if !ui.can_close() {
+                assert_eq!(order.len(), 1);
+                assert_eq!(order[0].0, HitId::Minimize);
+            }
+            for (hit, r) in &order {
+                ui.on_key(hwnd, 9, false, false);
+                assert_eq!(ui.focus, Some(*hit));
+                assert_eq!(ui.hit_test(r.x + r.w * 0.5, r.y + r.h * 0.5), ui.focus);
+            }
+            ui.on_key(hwnd, 9, false, false);
+            assert_eq!(ui.focus, Some(order[0].0));
+            ui.on_key(hwnd, 9, true, false);
+            assert_eq!(ui.focus, Some(order.last().unwrap().0));
+        }
+    }
+    #[test]
+    fn path_enter_is_inert_and_uninstall_can_return_without_deleting() {
+        let hwnd = HWND::default();
+        let mut ui = SetupUi::new(false, Some(r"C:\Velt".into()));
+        ui.on_key(hwnd, 9, false, false);
+        ui.on_key(hwnd, 13, false, false);
+        assert_eq!(ui.screen, Screen::InstallConfig);
+        assert!(ui.on_char(' '));
+        assert!(ui.on_char('\x08'));
+        ui.on_key(hwnd, 9, false, false);
+        assert!(ui.on_key(hwnd, 13, false, false));
+        ui.on_key(hwnd, 9, false, false);
+        ui.on_key(hwnd, 32, false, false);
+        assert!(!ui.desktop_shortcut);
+        ui.installed_detected = true;
+        ui.focus = Some(HitId::SecondaryBtn);
+        ui.on_key(hwnd, 13, false, false);
+        ui.on_key(hwnd, 13, false, true);
+        assert_eq!(ui.screen, Screen::UninstallConfirm);
+        assert_eq!(ui.focus, Some(HitId::SecondaryBtn));
+        ui.on_key(hwnd, 9, true, false);
+        ui.on_key(hwnd, 32, false, false);
+        assert!(ui.delete_user_data);
+        ui.on_key(hwnd, 27, false, false);
+        assert_eq!(ui.screen, Screen::InstallConfig);
+        assert!(!ui.delete_user_data);
     }
 
     #[test]

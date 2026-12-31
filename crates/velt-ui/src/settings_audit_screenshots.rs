@@ -36,7 +36,7 @@ const WIDTH: u32 = 1440;
 const HEIGHT: u32 = 860;
 const GENERIC_WRITE_ACCESS: u32 = 0x4000_0000;
 
-struct ComGuard(bool);
+pub(crate) struct ComGuard(pub(crate) bool);
 
 impl Drop for ComGuard {
     fn drop(&mut self) {
@@ -66,6 +66,7 @@ fn build_realistic_state() -> AppState {
                 cpu_pending: false,
                 cpu_source: velt_core::CpuSource::PdhUtility,
                 gpu_pending: false,
+                process_io_source: velt_core::ProcessIoSource::PhysicalDisk,
                 net_pending_luids: Vec::new(),
                 total_cpu_percent: cpu,
                 cpu_time_percent: Some(cpu),
@@ -102,6 +103,9 @@ fn build_realistic_state() -> AppState {
                 }],
                 active_net_adapter_luid: None,
                 net_link_speed_bps: 2_500_000_000,
+                process_net_source: velt_core::ProcessNetSource::Etw,
+                process_net_status: velt_core::RateStatus::Ready,
+                process_net_exceptions: Default::default(),
                 process_net_access_denied: false,
                 process_net_pending: false,
                 process_count: 186,
@@ -131,6 +135,7 @@ fn build_realistic_state() -> AppState {
                     ..Default::default()
                 }],
                 gpu_process_engines: Vec::new(),
+                gpu_idle_pids: Default::default(),
                 npus: Vec::new(),
                 self_private_bytes: 28 * 1024 * 1024,
                 uptime_secs: 18_540,

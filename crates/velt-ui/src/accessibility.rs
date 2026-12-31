@@ -488,7 +488,9 @@ impl VeltUi {
                     .ui_accessibility
                     .hunter_port_query,
             ),
-            A::JumpSettingsSection(index) => tab(
+            A::JumpSettingsSection(index)
+            | A::NeutralSettingsCat(index)
+            | A::FluentSettingsCat(index) => tab(
                 format!("settings.section.{index}"),
                 tabs::settings::settings_categories().get(index).copied()?,
                 index == self.settings_category,

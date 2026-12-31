@@ -12,7 +12,14 @@ pub enum ToastTone {
 
 type ToastTarget = (velt_core::ProcessKey, velt_state::AnomalyKind);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadSource {
+    Collector,
+    Page,
+}
+
 pub(crate) struct PendingNotice {
+    source: Option<ReadSource>,
     message: String,
     details: Option<String>,
     target: Option<ToastTarget>,
@@ -32,6 +39,7 @@ impl VeltUi {
 
     pub fn show_toast_with_tone(&mut self, tone: ToastTone, msg: impl Into<String>) {
         self.show_notice(PendingNotice {
+            source: None,
             message: msg.into(),
             details: None,
             target: None,
@@ -41,7 +49,67 @@ impl VeltUi {
 
     /// Keeps a short error visible while retaining the complete diagnostic for details and copy.
     pub fn show_error_details(&mut self, summary: &str, diagnostics: impl std::fmt::Display) {
+        self.show_diagnostic(None, summary, diagnostics);
+    }
+
+    pub fn report_sample_failure(&mut self, reason: Arc<str>, detail: &str) {
+        self.sample_failure = Some(reason);
+        self.resolve_read_notice(ReadSource::Collector);
+        self.show_diagnostic(
+            Some(ReadSource::Collector),
+            velt_core::i18n::choose("采样失败 · F5 重试", "Sampling failed · F5 to retry"),
+            detail,
+        );
+    }
+
+    pub fn sample_recovered(&mut self) {
+        if self.sample_failure.take().is_some() {
+            self.resolve_read_notice(ReadSource::Collector);
+        }
+    }
+
+    pub fn report_page_failure(&mut self, error: impl std::fmt::Display) {
+        if !self.page_read_failed {
+            self.show_diagnostic(
+                Some(ReadSource::Page),
+                velt_core::i18n::strings().errors.read_page_failed,
+                error,
+            );
+        }
+        self.close_context_menu();
+        self.page_read_failed = true;
+    }
+
+    pub(crate) fn clear_page_failure(&mut self) {
+        if std::mem::take(&mut self.page_read_failed) {
+            self.resolve_read_notice(ReadSource::Page);
+        }
+    }
+
+    // Retire only the corresponding transient fault. Its diagnostic stays in history,
+    // even if another operation's error kept it queued until recovery.
+    fn resolve_read_notice(&mut self, source: ReadSource) {
+        if let Some(i) = self
+            .pending_alerts
+            .iter()
+            .position(|n| n.source == Some(source))
+            && let Some(notice) = self.pending_alerts.remove(i)
+        {
+            self.remember_message(notice.history_text());
+        }
+        if self.toast_source == Some(source) {
+            self.dismiss_error_toast();
+        }
+    }
+
+    fn show_diagnostic(
+        &mut self,
+        source: Option<ReadSource>,
+        summary: &str,
+        diagnostics: impl std::fmt::Display,
+    ) {
         self.show_notice(PendingNotice {
+            source,
             message: summary.into(),
             details: Some(format!("{summary}\n\n{diagnostics}")),
             target: None,
@@ -86,6 +154,7 @@ impl VeltUi {
             self.enqueue_notice(
                 0,
                 PendingNotice {
+                    source: self.toast_source,
                     message: alert,
                     details,
                     target,
@@ -104,6 +173,7 @@ impl VeltUi {
         self.remember_message(notice.history_text());
         self.toast_tone = notice.tone;
         self.toast_is_alert = queued && notice.tone != ToastTone::Error;
+        self.toast_source = notice.source;
         self.toast_target = notice.target;
         self.status_toast = Some(notice.message);
         self.toast_details = notice.details;
@@ -156,6 +226,7 @@ impl VeltUi {
         self.enqueue_notice(
             self.pending_alerts.len(),
             PendingNotice {
+                source: None,
                 message,
                 details: None,
                 target: None,
@@ -182,6 +253,7 @@ impl VeltUi {
         target: Option<(velt_core::ProcessKey, velt_state::AnomalyKind)>,
     ) {
         let notice = PendingNotice {
+            source: None,
             message,
             details: None,
             target,
@@ -220,6 +292,7 @@ impl VeltUi {
     }
 
     pub fn clear_toast(&mut self) {
+        self.toast_source = None;
         self.toast_target = None;
         self.toast_is_alert = false;
         self.toast_tone = ToastTone::Info;
@@ -388,6 +461,10 @@ impl VeltUi {
         self.metric_order_drag = None;
         self.metric_order_card = None;
         self.settings_category = idx.min(tabs::settings::SETTINGS_CATEGORY_COUNT - 1);
+        #[cfg(feature = "theme-fluent")]
+        if self.is_fluent() {
+            self.fluent.settings_cat = Some(self.settings_category);
+        }
         self.clear_text_focus();
         self.settings_reveal_rules = false;
         self.settings_search.clear();
@@ -823,8 +900,17 @@ impl VeltUi {
                     .flatten(),
             )
         };
-        let changed = (!self.any_overlay_open()
-            && self.cpu_grid.hit(old_pos.0, old_pos.1) != self.cpu_grid.hit(x, y))
+        // The sidebar chart draws its own sample tooltip, not a clickable region.
+        let chart_changed = self.uses_left_nav()
+            && self.active_tab == ActiveTab::Performance
+            && self.active_metric != PerfMetric::History
+            && !self.any_overlay_open()
+            && old_pos != (x, y)
+            && (self.perf_chart_rect.contains(x, y)
+                || self.perf_chart_rect.contains(old_pos.0, old_pos.1));
+        let changed = chart_changed
+            || (!self.any_overlay_open()
+                && self.cpu_grid.hit(old_pos.0, old_pos.1) != self.cpu_grid.hit(x, y))
             || visual_hover(old_pos) != visual_hover((x, y))
             || submenu_changed
             || title_tooltip_changed
