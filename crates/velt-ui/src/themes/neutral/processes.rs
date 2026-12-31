@@ -348,7 +348,7 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
     let inner_w = (area.w - 48.0).max(80.0);
     let inner_y = content_y;
     let inner_bottom = area.y + area.h - 16.0;
-    let side = inner_w >= 840.0;
+    let side = inner_w >= 840.0 && inner_bottom - inner_y >= 440.0;
     // Only reserve the side inspector column while the details inspector is
     // actually open and the content area is wide enough for a clean split.
     let aside_w = if side && show_drawer {

@@ -116,24 +116,57 @@ pub(crate) fn parse_env_block(units: &[u16]) -> Vec<(String, String)> {
     vars
 }
 
+/// The current directory is mutable process state, not the image's parent directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkingDirectory {
+    Path(String),
+    AccessDenied,
+    UnsupportedArchitecture,
+    Unavailable,
+}
+
+/// Query only the directory of the selected instance, never its environment block.
+pub fn inspect_working_directory(key: crate::ProcessKey) -> WorkingDirectory {
+    let Ok(created) = i64::try_from(key.create_time) else {
+        return WorkingDirectory::Unavailable;
+    };
+    if created == 0 {
+        return WorkingDirectory::Unavailable;
+    }
+    match query_working_directory(key.pid, Some(created)) {
+        Ok(value) => value,
+        Err(CoreError::AccessDenied) => WorkingDirectory::AccessDenied,
+        Err(_) => WorkingDirectory::Unavailable,
+    }
+}
+
 pub(crate) fn read_process_cwd(pid: u32) -> Option<String> {
+    match query_working_directory(pid, None).ok()? {
+        WorkingDirectory::Path(path) => Some(path),
+        _ => None,
+    }
+}
+
+fn query_working_directory(pid: u32, created: Option<i64>) -> Result<WorkingDirectory, CoreError> {
     if pid <= 4 {
-        return None;
+        return Err(CoreError::AccessDenied);
     }
     // SAFETY: OpenProcess requests query + vm_read to inspect PEB CurrentDirectory.
     let raw_handle =
-        unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid) }.ok()?;
+        unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid) }
+            .map_err(win32_error)?;
     // SAFETY: raw_handle is a newly opened process handle.
     let owned = unsafe { OwnedHandle::from_raw_handle(raw_handle.0) };
     let handle = HANDLE(owned.as_raw_handle());
+    crate::process::verify_process_create_time(handle, created)?;
 
     let mut proc_machine = IMAGE_FILE_MACHINE::default();
     let mut native_machine = IMAGE_FILE_MACHINE::default();
     // SAFETY: handle is a live process handle and output pointers are valid stack locals.
-    if unsafe { IsWow64Process2(handle, &mut proc_machine, Some(&mut native_machine)) }.is_ok()
-        && proc_machine != IMAGE_FILE_MACHINE_UNKNOWN
-    {
-        return None;
+    unsafe { IsWow64Process2(handle, &mut proc_machine, Some(&mut native_machine)) }
+        .map_err(win32_error)?;
+    if proc_machine != IMAGE_FILE_MACHINE_UNKNOWN || size_of::<usize>() != 8 {
+        return Ok(WorkingDirectory::UnsupportedArchitecture);
     }
 
     let mut pbi = ProcessBasicInformation::default();
@@ -148,16 +181,25 @@ pub(crate) fn read_process_cwd(pid: u32) -> Option<String> {
             &mut ret_len,
         )
     };
-    if nt::process_status(status).is_err() || pbi.peb_base_address == 0 {
-        return None;
+    nt::process_status(status)?;
+    if pbi.peb_base_address == 0 {
+        return Err(CoreError::NotFound);
     }
-    let params_ptr = read_remote_usize(handle, pbi.peb_base_address + 0x20).ok()?;
-    if params_ptr == 0 {
-        return None;
+    let params = read_remote_usize(
+        handle,
+        pbi.peb_base_address
+            .checked_add(0x20)
+            .ok_or(CoreError::NotFound)?,
+    )?;
+    if params == 0 {
+        return Err(CoreError::NotFound);
     }
-    let cwd = read_remote_unicode_string(handle, params_ptr + 0x38).ok()?;
-    let trimmed = cwd.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    let path =
+        read_remote_unicode_string(handle, params.checked_add(0x38).ok_or(CoreError::NotFound)?)?;
+    if path.is_empty() {
+        return Ok(WorkingDirectory::Unavailable);
+    }
+    Ok(WorkingDirectory::Path(path))
 }
 
 pub fn inspect_process_env(pid: u32) -> Result<ProcessEnvInfo, CoreError> {

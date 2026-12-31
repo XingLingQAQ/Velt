@@ -812,6 +812,7 @@ pub struct VeltUi {
     pub detail_notice: Option<&'static str>,
     pub handles_notice: Option<&'static str>,
     pub selected_env: Option<ProcessEnvInfo>,
+    pub selected_working_directory: Option<(velt_core::ProcessKey, velt_core::WorkingDirectory)>,
     pub selected_trust: Option<(u32, TrustReport)>,
     #[cfg(feature = "plus")]
     pub plus: PlusUiState,

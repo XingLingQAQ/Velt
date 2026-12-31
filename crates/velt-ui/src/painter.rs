@@ -2646,6 +2646,26 @@ impl Painter {
         Ok(layout)
     }
 
+    /// Measure with the same rounded width, font and wrapping as the inspector.
+    pub(crate) fn path_text_height(&self, text: &str, width: f32) -> f32 {
+        let Ok(layout) = self.text_layout(
+            text,
+            FontStyle::SmallMonoWrap,
+            width.round(),
+            65536.0,
+            TextAlign::Left,
+        ) else {
+            return 20.0;
+        };
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        // SAFETY: the cached DirectWrite layout is live and metrics is writable.
+        if unsafe { layout.GetMetrics(&mut metrics) }.is_ok() {
+            metrics.height.ceil().max(16.0)
+        } else {
+            20.0
+        }
+    }
+
     #[inline(never)]
     pub fn measure_text_width(&self, text: &str, style: FontStyle) -> f32 {
         if text.is_empty() {

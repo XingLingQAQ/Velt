@@ -80,7 +80,7 @@ pub use memory::{
     query_memory_overview, save_clean_history, write_freed_bytes,
 };
 pub use net::flush_dns_cache;
-pub use peb::{ProcessEnvInfo, inspect_process_env};
+pub use peb::{ProcessEnvInfo, WorkingDirectory, inspect_process_env, inspect_working_directory};
 pub use persistence::atomic_write_file;
 pub use ports::{ListeningPort, PortProtocol, disconnect_tcp_port_connections};
 pub use process::{

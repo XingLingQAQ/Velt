@@ -270,12 +270,28 @@ impl VeltUi {
 
         let kpi_h = process_stage_height(self.height) + process_horizon_height(self.height);
         let kpi_r = Rect::new(r.x, r.y + banner_h, r.w, kpi_h);
-        self.draw_kpi_strip(kpi_r, state);
+        // On a short screen the fixed inspector controls can consume the entire
+        // table height. Fold the charts with the drawer, keeping the live headline.
+        let short = r.h - banner_h - kpi_h - SUBBAR_H < 344.0;
+        let visible_kpi_h = if short && self.drawer_progress > 0.0 {
+            (kpi_h - (kpi_h - 54.0) * self.drawer_progress.clamp(0.0, 1.0)).round()
+        } else {
+            kpi_h
+        };
+        if visible_kpi_h < kpi_h {
+            let visible = Rect::new(kpi_r.x, kpi_r.y, kpi_r.w, visible_kpi_h);
+            let checkpoint = self.table_hit_checkpoint();
+            let _clip = self.painter.push_clip(visible);
+            self.draw_kpi_strip(visible, state);
+            self.clip_regions_since(checkpoint.0, checkpoint.1, checkpoint.2, visible);
+        } else {
+            self.draw_kpi_strip(kpi_r, state);
+        }
 
         let anim_drawer_w = (self.drawer_width * self.drawer_progress).round();
         let list_w = (r.w - anim_drawer_w).max(200.0);
 
-        let sub_r = Rect::new(r.x, kpi_r.y + kpi_r.h, r.w, SUBBAR_H);
+        let sub_r = Rect::new(r.x, kpi_r.y + visible_kpi_h, r.w, SUBBAR_H);
         self.draw_process_subbar(sub_r, state);
 
         let work_y = sub_r.y + sub_r.h;
@@ -607,9 +623,9 @@ impl VeltUi {
             self.kpi_key = Some((state.view_rev, self.byte_unit));
         }
         let stage_h = process_stage_height(self.height);
-        let horizon_h = r.h - stage_h;
+        let horizon_h = process_horizon_height(self.height);
         self.painter.fill_vertical_gradient(r, &t.sky_top, &t.sky);
-        self.metric_stage_rect = Rect::new(r.x, r.y, r.w, stage_h);
+        self.metric_stage_rect = Rect::new(r.x, r.y, r.w, stage_h.min(r.h));
 
         // 2. Dynamic Editorial Headline ("Top CPU process right now: [Top Process]") + right-aligned ProcessMeta.
         let pad_x = if r.w < 760.0 { 16.0 } else { 32.0 };
@@ -942,6 +958,9 @@ impl VeltUi {
             self.push_hit(live_r, UiAction::TogglePause);
         }
 
+        if self.metric_stage_rect.h <= 54.0 {
+            return;
+        }
         // 3. Copy 60-sample history ring buffers onto the stack (zero heap allocation).
         let mut cpu_hist_buf = [0.0f32; 60];
         let mut mem_hist_buf = [0.0f32; 60];
@@ -3746,6 +3765,40 @@ impl VeltUi {
             .draw_drawer_scrollbar(&self.painter, self.theme, list_r, content_h);
     }
 
+    pub(crate) fn inspector_paths<'a>(
+        &'a self,
+        pid: u32,
+        created: i64,
+        image_path: &'a str,
+    ) -> [(&'static str, &'a str, Option<UiAction>); 2] {
+        use velt_core::WorkingDirectory;
+        let sp = &velt_core::i18n::strings().ui_processes;
+        // Match VeltApp::process_exe_path. Neither the image nor its parent is a CWD fallback.
+        let exe = self
+            .selected_detail
+            .as_ref()
+            .filter(|d| d.pid == pid && !d.exe_path.is_empty())
+            .map_or(image_path, |d| d.exe_path.as_str());
+        let (cwd, action) =
+            match self.working_directory_for(velt_core::ProcessKey::new(pid, created)) {
+                Some(WorkingDirectory::Path(path)) if !path.is_empty() => (
+                    path.as_str(),
+                    Some(UiAction::CopyWorkingDirectory(pid, created)),
+                ),
+                Some(WorkingDirectory::AccessDenied) => (sp.cwd_denied, None),
+                Some(WorkingDirectory::UnsupportedArchitecture) => (sp.cwd_unsupported, None),
+                _ => (sp.cwd_unavailable, None),
+            };
+        [
+            (sp.kv_working_directory, cwd, action),
+            (
+                sp.kv_exe_path,
+                if exe.is_empty() { "—" } else { exe },
+                (!exe.is_empty()).then_some(UiAction::CopyInspectorPath(pid, created)),
+            ),
+        ]
+    }
+
     #[inline(never)]
     pub(crate) fn draw_drawer_overview(&mut self, r: Rect, state: &AppState, row: &ProcessRow) {
         let mut label_buf = std::mem::take(&mut self.label_buf);
@@ -3779,7 +3832,31 @@ impl VeltUi {
             .sum::<f32>()
             + if pending_rates { 24.0 } else { 0.0 };
         let cw = (r.w - 16.0).max(80.0);
-        let content_h = 260.0 + leak_card_h;
+        let stacked = velt_core::i18n::is_en() && cw < 360.0 * self.font_scale_pct as f32 / 100.0;
+        let row_h = if stacked { 46.0 } else { 28.0 };
+        let line_h = if stacked { 21.0 } else { row_h };
+        let value_dy = if stacked { 20.0 } else { 0.0 };
+        let rows = if row.webview_host_name.is_empty() {
+            7.0
+        } else {
+            8.0
+        };
+        let path_layout = self
+            .inspector_paths(row.pid, row.create_time, &row.exe_path)
+            .map(|(label, value, action)| {
+                let label_width = self
+                    .painter
+                    .measure_text_width(label, FontStyle::Small)
+                    .ceil()
+                    + 12.0;
+                let available = cw - label_width - if action.is_some() { 28.0 } else { 0.0 };
+                if self.painter.measure_text_width(value, FontStyle::SmallMono) <= available - 2.0 {
+                    (label_width, 28.0)
+                } else {
+                    (0.0, 30.0 + self.painter.path_text_height(value, cw))
+                }
+            });
+        let content_h = rows * row_h + path_layout[0].1 + path_layout[1].1 + 44.0 + leak_card_h;
         self.drawer_scroll.viewport = r;
         self.drawer_scroll.content_h = content_h;
         self.clamp_drawer_scroll(r.h, content_h);
@@ -3907,29 +3984,105 @@ impl VeltUi {
             y += 180.0;
         }
 
+        // Keep the project directory near the top. Short paths fit in one row;
+        // long ones use the full drawer width and scroll with the rest of the details.
+        let mut buttons = [None, None];
+        for (idx, (label, value, action)) in self
+            .inspector_paths(row.pid, row.create_time, &row.exe_path)
+            .into_iter()
+            .enumerate()
+        {
+            let (left, height) = path_layout[idx];
+            let wrapped = left == 0.0;
+            let copy = Rect::new(r.x + cw - 24.0, y, 24.0, 24.0);
+            let value_w = cw
+                - left
+                - if action.is_some() && !wrapped {
+                    28.0
+                } else {
+                    0.0
+                };
+            self.painter.draw_text(
+                label,
+                Rect::new(r.x, y, cw - 28.0, 24.0),
+                FontStyle::Small,
+                TextAlign::Left,
+                &t.text_3,
+            );
+            let color = if action.is_some() { t.text_1 } else { t.text_3 };
+            if wrapped {
+                self.painter.draw_text(
+                    value,
+                    Rect::new(r.x, y + 23.0, cw, height - 28.0),
+                    FontStyle::SmallMonoWrap,
+                    TextAlign::Left,
+                    &color,
+                );
+            } else {
+                self.painter.draw_text(
+                    value,
+                    Rect::new(r.x + left, y, value_w, 24.0),
+                    FontStyle::SmallMono,
+                    TextAlign::Right,
+                    &color,
+                );
+            }
+            if let Some(action) = action {
+                let hover =
+                    !self.any_overlay_open() && copy.contains(self.hover_pos.0, self.hover_pos.1);
+                if hover {
+                    self.painter
+                        .fill_rounded_rect(copy, 5.0, &fade_color(t.ink, 0.06));
+                }
+                self.painter.draw_ui_glyph(
+                    UiGlyph::Copy,
+                    Rect::new(copy.x + 6.0, copy.y + 6.0, 12.0, 12.0),
+                    if hover { t.text_1 } else { t.text_2 },
+                );
+                buttons[idx] = Some((copy, action));
+            }
+            y += height;
+        }
+        for (rect, action) in buttons.into_iter().flatten() {
+            self.push_hit(rect, action);
+        }
+        self.painter
+            .draw_line(r.x, y + 2.0, r.x + cw, y + 2.0, 1.0, &t.border);
+        y += 10.0;
+
         // Clean borderless <dl> key-value rows matching Inspector.tsx (label left, value right)
-        let row_h = 28.0;
-        let lbl_w = 108.0;
-        let val_x = r.x + lbl_w;
-        let val_w = (cw - lbl_w).max(60.0);
+        let lbl_w = if stacked {
+            cw
+        } else if velt_core::i18n::is_en() {
+            156.0
+        } else {
+            108.0
+        };
+        let offset = if stacked { 0.0 } else { lbl_w };
+        let val_x = r.x + offset;
+        let val_w = (cw - offset).max(60.0);
         let draw_dl =
             |painter: &crate::painter::Painter, y_pos: f32, label: &str, val: &str, mono: bool| {
                 painter.draw_text(
                     label,
-                    Rect::new(r.x, y_pos, lbl_w, row_h),
+                    Rect::new(r.x, y_pos, lbl_w, line_h),
                     FontStyle::Small,
                     TextAlign::Left,
                     &t.text_3,
                 );
                 painter.draw_text(
                     val,
-                    Rect::new(val_x, y_pos, val_w, row_h),
+                    Rect::new(val_x, y_pos + value_dy, val_w, line_h),
                     if mono {
                         FontStyle::SmallMono
                     } else {
                         FontStyle::Small
                     },
-                    TextAlign::Right,
+                    if stacked {
+                        TextAlign::Left
+                    } else {
+                        TextAlign::Right
+                    },
                     &t.text_1,
                 );
             };
@@ -4016,44 +4169,6 @@ impl VeltUi {
             );
             y += row_h;
         }
-
-        // Inline borderless file path row + copy button (zero gray box!)
-        let exe_text = if !row.exe_path.is_empty() {
-            row.exe_path.as_ref()
-        } else {
-            self.selected_detail
-                .as_ref()
-                .filter(|d| d.pid == row.pid && !d.command_line.is_empty())
-                .map_or("—", |d| d.command_line.as_str())
-        };
-        self.painter.draw_text(
-            sp.kv_exe_path,
-            Rect::new(r.x, y, lbl_w, row_h),
-            FontStyle::Small,
-            TextAlign::Left,
-            &t.text_3,
-        );
-        let copy_r = Rect::new(r.x + cw - 22.0, y + 4.0, 22.0, 20.0);
-        let copy_hov =
-            !self.any_overlay_open() && copy_r.contains(self.hover_pos.0, self.hover_pos.1);
-        if copy_hov {
-            self.painter
-                .fill_rounded_rect(copy_r, 5.0, &fade_color(t.ink, 0.06));
-        }
-        self.painter.draw_ui_glyph(
-            UiGlyph::Copy,
-            Rect::new(copy_r.x + 5.0, copy_r.y + 4.0, 12.0, 12.0),
-            if copy_hov { t.text_1 } else { t.text_3 },
-        );
-        self.painter.draw_text(
-            exe_text,
-            Rect::new(val_x, y, (val_w - 26.0).max(40.0), row_h),
-            FontStyle::SmallMono,
-            TextAlign::Right,
-            &t.text_2,
-        );
-        self.push_hit(copy_r, UiAction::CopyCommandLine);
-        y += row_h + 4.0;
 
         // Clean signature status line matching Inspector.tsx footer
         let trust_ref = self

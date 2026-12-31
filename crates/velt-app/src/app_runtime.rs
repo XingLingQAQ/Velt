@@ -340,6 +340,7 @@ impl VeltApp {
             if ui.drawer_open && ui.active_tab == ActiveTab::Processes {
                 ui.selected_detail = None;
                 ui.selected_env = None;
+                ui.selected_working_directory = None;
                 ui.selected_threads.clear();
                 ui.selected_handles.clear();
                 ui.selected_modules.clear();
@@ -367,6 +368,7 @@ impl VeltApp {
             ui.detail_loading = self.detail_worker.is_some();
             ui.selected_detail = None;
             ui.selected_env = None;
+            ui.selected_working_directory = None;
             ui.selected_threads.clear();
             ui.selected_handles.clear();
             ui.selected_modules.clear();
@@ -442,6 +444,7 @@ impl VeltApp {
                 ui.detail_loading = false;
                 ui.selected_detail = None;
                 ui.selected_env = None;
+                ui.selected_working_directory = None;
                 ui.selected_threads.clear();
                 ui.selected_handles.clear();
                 ui.selected_modules.clear();

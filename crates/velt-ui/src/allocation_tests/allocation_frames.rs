@@ -99,7 +99,14 @@ fn warmed_frames_do_not_allocate_rust_heap_storage() -> Result<(), Box<dyn std::
         let pid = std::process::id();
         state.select_process(pid);
         ui.selected_detail = Some(velt_core::inspect_process(pid)?);
-        ui.selected_env = Some(velt_core::inspect_process_env(pid)?);
+        let (pid, created) = state.selected_process.unwrap();
+        ui.selected_working_directory = Some((
+            velt_core::ProcessKey::new(pid, created),
+            velt_core::WorkingDirectory::Path(
+                r"D:\Workspaces\客户 项目\development\web\packages\dashboard\frontend".into(),
+            ),
+        ));
+        ui.drawer_open = true;
         ui.selected_threads = velt_core::inspect_process_threads(pid)?;
         ui.selected_modules = velt_core::inspect_process_modules(pid)?;
         ui.selected_handles = velt_core::inspect_process_handles(pid, &[])?;

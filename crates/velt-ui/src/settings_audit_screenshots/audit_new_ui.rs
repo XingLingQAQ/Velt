@@ -385,6 +385,13 @@ fn render_new_ui_audit_screenshots() -> Result<(), Box<dyn std::error::Error>> {
             ui.drawer_open = true;
             ui.drawer_progress = 1.0;
             ui.selected_row_index = Some(0);
+            let (pid, created) = state.selected_process.unwrap();
+            ui.selected_working_directory = Some((
+                velt_core::ProcessKey::new(pid, created),
+                velt_core::WorkingDirectory::Path(
+                    r"D:\Projects\设计工具\workspace\packages\desktop\camofox-browser".into(),
+                ),
+            ));
         }
         ui.startups = vec![
             velt_core::StartupItem {
@@ -442,7 +449,7 @@ fn render_new_ui_audit_screenshots() -> Result<(), Box<dyn std::error::Error>> {
             crate::theme::Theme::light()
         };
         render_frame_to_png_sized(&wic, &mut ui, &state, 1440, 860, &out_dir.join(name))?;
-        if !dark && !cpu_grid && !name.contains("hover") {
+        if open_inspector || (!dark && !cpu_grid && !name.contains("hover")) {
             use velt_core::i18n::{Language, ResolvedLang, current_lang, set_current_lang};
             let lang = current_lang();
             set_current_lang(ResolvedLang::EnUs);

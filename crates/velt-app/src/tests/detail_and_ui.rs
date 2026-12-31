@@ -24,7 +24,7 @@ fn isolated_detail_slow_handles_survive_fast_main_and_errors_clear_old_data()
                 exited: false,
                 issue: fail.then_some(ReadIssue::Temporary),
                 detail: (!fail).then(|| synthetic_detail(pid)),
-                env: None,
+                working_directory: None,
                 threads: vec![],
                 modules: vec![],
                 #[cfg(feature = "plus")]
@@ -151,7 +151,7 @@ fn detail_refresh_keeps_visible_data_and_does_not_queue_behind_slow_queries()
                 exited: false,
                 issue: None,
                 detail: Some(detail.clone()),
-                env: None,
+                working_directory: None,
                 threads: Vec::new(),
                 modules: Vec::new(),
                 #[cfg(feature = "plus")]
@@ -1429,5 +1429,56 @@ fn sampling_failure_retains_last_good_snapshot_until_recovery() -> windows::core
     assert!(!ui.has_error_toast());
     assert!(app.last_sample_success.is_some());
     assert_ne!(app.state.view_rev, revision);
+    Ok(())
+}
+
+#[test]
+fn working_directory_reaches_the_overview_from_the_real_detail_worker()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (mut app, window) = input_window()?;
+    let pid = std::process::id();
+    let mut snap = velt_core::SystemCollector::new_fast()?.collect_fast_initial()?;
+    snap.processes.retain(|p| p.pid == pid);
+    let created = snap.processes[0].create_time;
+    app.state.apply_snapshot(Arc::new(snap));
+    app.state.select_process_instance(pid, created);
+    app.state.drawer_tab = DrawerTab::Overview;
+    app.ui.as_mut().unwrap().drawer_open = true;
+    let (tx, rx) = mpsc::channel();
+    app.detail_worker = Some(QueryWorker::start(DetailData::query, move || {
+        let _ = tx.send(());
+    })?);
+    app.refresh_selected_detail();
+    rx.recv_timeout(Duration::from_secs(8))?;
+    app.on_snapshot_ready(window.0);
+    let ui = app.ui.as_ref().unwrap();
+    let key = velt_core::ProcessKey::new(pid, created);
+    let Some(velt_core::WorkingDirectory::Path(path)) = ui.working_directory_for(key) else {
+        panic!("missing directory: {:?}", ui.selected_working_directory)
+    };
+    assert_eq!(
+        std::fs::canonicalize(path)?,
+        std::fs::canonicalize(std::env::current_dir()?)?
+    );
+    assert!(ui.selected_env.is_none());
+    assert!(ui.selected_detail.is_some());
+    app.state.drawer_tab = DrawerTab::Scheduling;
+    app.refresh_selected_detail();
+    assert!(
+        app.ui
+            .as_ref()
+            .unwrap()
+            .selected_working_directory
+            .is_none()
+    );
+    rx.recv_timeout(Duration::from_secs(8))?;
+    app.on_snapshot_ready(window.0);
+    assert!(
+        app.ui
+            .as_ref()
+            .unwrap()
+            .selected_working_directory
+            .is_none()
+    );
     Ok(())
 }

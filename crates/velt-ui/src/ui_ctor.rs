@@ -69,6 +69,7 @@ impl VeltUi {
             detail_notice: None,
             handles_notice: None,
             selected_env: None,
+            selected_working_directory: None,
             selected_trust: None,
             #[cfg(feature = "plus")]
             plus: PlusUiState::default(),

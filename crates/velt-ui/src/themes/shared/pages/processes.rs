@@ -429,7 +429,7 @@ pub(crate) fn draw(ui: &mut VeltUi, state: &AppState, area: Rect, items: &[Proce
         (area.y + area.h - 16.0 - content_top - banner_h).max(60.0),
     );
 
-    let side = inner.w >= 840.0;
+    let side = inner.w >= 840.0 && inner.h >= 330.0;
     let drawer_w = 356.0_f32.min((inner.w * 0.42).max(320.0));
     let list_w = if show_drawer && side {
         (inner.w - drawer_w - 12.0).max(260.0)

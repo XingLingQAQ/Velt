@@ -1313,6 +1313,7 @@ impl WindowHandler for VeltApp {
                     handled = true;
                 } else if ui.drawer_open {
                     ui.drawer_open = false;
+                    ui.selected_working_directory = None;
                     self.detail_request = None;
                     handled = true;
                 } else if ui.perf_compact() {
@@ -2027,6 +2028,7 @@ impl WindowHandler for VeltApp {
                     self.detail_request = None;
                     ui.selected_detail = None;
                     ui.selected_env = None;
+                    ui.selected_working_directory = None;
                     ui.selected_threads.clear();
                     ui.selected_handles.clear();
                     ui.selected_modules.clear();
@@ -2039,7 +2041,13 @@ impl WindowHandler for VeltApp {
                     ui.show_toast(s.app.detail_target_exited_toast);
                 } else {
                     ui.selected_detail = result.detail;
-                    ui.selected_env = result.env;
+                    ui.selected_env = None;
+                    ui.selected_working_directory = result.working_directory.map(|directory| {
+                        (
+                            velt_core::ProcessKey::new(result.pid, result.create_time),
+                            directory,
+                        )
+                    });
                     ui.selected_threads = result.threads;
                     ui.selected_modules = result.modules;
                     #[cfg(feature = "plus")]
@@ -2090,6 +2098,7 @@ impl WindowHandler for VeltApp {
                     ui.detail_loading = false;
                     ui.selected_detail = None;
                     ui.selected_env = None;
+                    ui.selected_working_directory = None;
                     ui.selected_threads.clear();
                     ui.selected_handles.clear();
                     ui.selected_modules.clear();

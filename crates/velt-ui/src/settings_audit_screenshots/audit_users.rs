@@ -1097,6 +1097,14 @@ fn render_user_session_audit_screenshots() -> Result<(), Box<dyn std::error::Err
             );
             assert_eq!(ui.process_filter_counts(&state).1[0], 20);
             ui.drawer_open = true;
+            let (pid, created) = state.selected_process.unwrap();
+            let key = velt_core::ProcessKey::new(pid, created);
+            ui.selected_working_directory = Some((
+                key,
+                velt_core::WorkingDirectory::Path(
+                    r"D:\Projects\设计工具\workspace\packages\desktop\camofox-browser".into(),
+                ),
+            ));
             save(&mut ui, &state, 1240, 780, "processes-side-details")?;
             let viewport = ui.list_scroll.viewport;
             let panel = ui.drawer_panel_rect;
@@ -1131,6 +1139,13 @@ fn render_user_session_audit_screenshots() -> Result<(), Box<dyn std::error::Err
                 ui.hit_test(panel.x - 12.0, panel.y + 20.0),
                 UiAction::CloseDrawer
             );
+            save(&mut ui, &state, 720, 480, "processes-short-details")?;
+            let action = UiAction::CopyWorkingDirectory(pid, created);
+            let copy = ui.hit_regions.iter().find(|h| h.action == action).unwrap();
+            assert_eq!(ui.hit_test(copy.rect.x + 12.0, copy.rect.y + 12.0), action);
+            ui.selected_working_directory = Some((key, velt_core::WorkingDirectory::AccessDenied));
+            save(&mut ui, &state, 720, 480, "processes-directory-denied")?;
+            assert!(!ui.hit_regions.iter().any(|h| h.action == action));
             ui.drawer_open = false;
             save(&mut ui, &state, 720, 560, "processes-narrow")?;
             let intersects = |a: crate::painter::Rect, b: crate::painter::Rect| {

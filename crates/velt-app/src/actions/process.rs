@@ -844,6 +844,42 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 }
             }
         }
+        UiAction::CopyInspectorPath(pid, created)
+        | UiAction::CopyWorkingDirectory(pid, created) => {
+            let identity = (pid, created);
+            if app.state.selected_process != Some(identity)
+                || app.state.drawer_tab != velt_state::DrawerTab::Overview
+                || !app.state.is_process_live(identity)
+                || !app.ui.as_ref().is_some_and(|ui| {
+                    ui.drawer_open && ui.active_tab == velt_ui::ActiveTab::Processes
+                })
+            {
+                return Some(DispatchFlow::Continue);
+            }
+            // Never substitute the command line or resolve a recycled PID asynchronously.
+            let s = velt_core::i18n::strings();
+            let (path, success) = if matches!(action, UiAction::CopyWorkingDirectory(..)) {
+                let key = velt_core::ProcessKey::new(pid, created);
+                let Some(velt_core::WorkingDirectory::Path(path)) =
+                    app.ui.as_ref().and_then(|ui| ui.working_directory_for(key))
+                else {
+                    return Some(DispatchFlow::Continue);
+                };
+                (path.clone(), s.app.copied_working_directory)
+            } else {
+                (app.process_exe_path(pid), s.app.copied_process_path)
+            };
+            let msg = if path.is_empty() {
+                s.app.exe_path_unavailable
+            } else if app.write_input_clipboard(hwnd, &path) {
+                success
+            } else {
+                s.common.copy_failed
+            };
+            if let Some(ui) = &mut app.ui {
+                ui.show_toast(msg);
+            }
+        }
         UiAction::CopyCommandLine => {
             let text = app
                 .ui

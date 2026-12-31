@@ -137,6 +137,8 @@ pub(crate) fn dispatch(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Disp
         | UiAction::SetMemoryPrioritySelected(..)
         | UiAction::ToggleCoreAffinity(..)
         | UiAction::SetAffinityPreset(..)
+        | UiAction::CopyInspectorPath(..)
+        | UiAction::CopyWorkingDirectory(..)
         | UiAction::CopyCommandLine
         | UiAction::EndProcessPid(..)
         | UiAction::KillProcessTreePid(..)

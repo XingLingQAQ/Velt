@@ -874,13 +874,86 @@ struct DetailData {
     exited: bool,
     issue: Option<ReadIssue>,
     detail: Option<velt_core::ProcessDetail>,
-    env: Option<velt_core::ProcessEnvInfo>,
+    working_directory: Option<velt_core::WorkingDirectory>,
     threads: Vec<velt_core::ThreadInfo>,
     modules: Vec<velt_core::ModuleInfo>,
     #[cfg(feature = "plus")]
     protection: Option<velt_core::plus::ProcessProtectionInfo>,
     #[cfg(feature = "plus")]
     privileges: Vec<velt_core::plus::ProcessPrivilegeInfo>,
+}
+
+impl DetailData {
+    fn query((pid, create_time, tab, page): (u32, i64, DrawerTab, u64)) -> Self {
+        let expected_create_time = (create_time > 0).then_some(create_time);
+        let detail_res = inspect_process_for_instance(pid, expected_create_time);
+        let mut exited = matches!(detail_res, Err(CoreError::NotFound));
+        let issue = detail_res.as_ref().err().map(ReadIssue::from_error);
+        let detail = detail_res.ok();
+        let mut result = DetailData {
+            pid,
+            create_time,
+            tab,
+            page,
+            exited,
+            issue,
+            detail,
+            working_directory: None,
+            threads: Vec::new(),
+            modules: Vec::new(),
+            #[cfg(feature = "plus")]
+            protection: None,
+            #[cfg(feature = "plus")]
+            privileges: Vec::new(),
+        };
+        if !exited {
+            #[cfg(feature = "plus")]
+            let expected_ct_u64 = expected_create_time.map(|ct| ct as u64);
+            #[cfg(feature = "plus")]
+            {
+                result.protection =
+                    actions::plus::query_process_protection_prefer_service(pid, expected_ct_u64);
+            }
+            match tab {
+                DrawerTab::Overview => {
+                    // This optional field needs more rights than basic process details.
+                    // A denial must not hide the executable or block future detail refreshes.
+                    result.working_directory = Some(match result.issue {
+                        Some(ReadIssue::Denied) => velt_core::WorkingDirectory::AccessDenied,
+                        Some(ReadIssue::Temporary) => velt_core::WorkingDirectory::Unavailable,
+                        None => velt_core::inspect_working_directory(velt_core::ProcessKey::new(
+                            pid,
+                            create_time,
+                        )),
+                    });
+                }
+                #[cfg(feature = "plus")]
+                DrawerTab::Privileges => {
+                    result.privileges =
+                        actions::plus::list_process_privileges_prefer_service(pid, expected_ct_u64);
+                }
+                #[cfg(not(feature = "plus"))]
+                DrawerTab::Privileges => {}
+                DrawerTab::Scheduling => {}
+                DrawerTab::Modules => {
+                    match inspect_process_modules_for_instance(pid, expected_create_time) {
+                        Ok(modules) => result.modules = modules,
+                        Err(CoreError::NotFound) => exited = true,
+                        Err(error) => result.issue = Some(ReadIssue::from_error(&error)),
+                    }
+                }
+                DrawerTab::ThreadsHandles => {
+                    match inspect_process_threads_for_instance(pid, expected_create_time) {
+                        Ok(threads) => result.threads = threads,
+                        Err(CoreError::NotFound) => exited = true,
+                        Err(error) => result.issue = Some(ReadIssue::from_error(&error)),
+                    }
+                }
+            }
+            result.exited = exited;
+        }
+        result
+    }
 }
 
 struct SettingsWrite {
@@ -1474,75 +1547,8 @@ impl VeltApp {
             move || post_snapshot_ready(raw_hwnd),
         )
         .ok();
-        self.detail_worker = QueryWorker::start(
-            |(pid, create_time, tab, page)| {
-                let expected_create_time = (create_time > 0).then_some(create_time);
-                let detail_res = inspect_process_for_instance(pid, expected_create_time);
-                let mut exited = matches!(detail_res, Err(CoreError::NotFound));
-                let issue = detail_res.as_ref().err().map(ReadIssue::from_error);
-                let detail = detail_res.ok();
-                let mut result = DetailData {
-                    pid,
-                    create_time,
-                    tab,
-                    page,
-                    exited,
-                    issue,
-                    detail,
-                    env: None,
-                    threads: Vec::new(),
-                    modules: Vec::new(),
-                    #[cfg(feature = "plus")]
-                    protection: None,
-                    #[cfg(feature = "plus")]
-                    privileges: Vec::new(),
-                };
-                if !exited {
-                    #[cfg(feature = "plus")]
-                    let expected_ct_u64 = expected_create_time.map(|ct| ct as u64);
-                    #[cfg(feature = "plus")]
-                    {
-                        result.protection = actions::plus::query_process_protection_prefer_service(
-                            pid,
-                            expected_ct_u64,
-                        );
-                    }
-                    match tab {
-                        #[cfg(feature = "plus")]
-                        DrawerTab::Overview => {}
-                        #[cfg(feature = "plus")]
-                        DrawerTab::Privileges => {
-                            result.privileges =
-                                actions::plus::list_process_privileges_prefer_service(
-                                    pid,
-                                    expected_ct_u64,
-                                );
-                        }
-                        #[cfg(not(feature = "plus"))]
-                        DrawerTab::Overview | DrawerTab::Privileges => {}
-                        DrawerTab::Scheduling => {}
-                        DrawerTab::Modules => {
-                            match inspect_process_modules_for_instance(pid, expected_create_time) {
-                                Ok(modules) => result.modules = modules,
-                                Err(CoreError::NotFound) => exited = true,
-                                Err(error) => result.issue = Some(ReadIssue::from_error(&error)),
-                            }
-                        }
-                        DrawerTab::ThreadsHandles => {
-                            match inspect_process_threads_for_instance(pid, expected_create_time) {
-                                Ok(threads) => result.threads = threads,
-                                Err(CoreError::NotFound) => exited = true,
-                                Err(error) => result.issue = Some(ReadIssue::from_error(&error)),
-                            }
-                        }
-                    }
-                    result.exited = exited;
-                }
-                result
-            },
-            move || post_snapshot_ready(raw_hwnd),
-        )
-        .ok();
+        self.detail_worker =
+            QueryWorker::start(DetailData::query, move || post_snapshot_ready(raw_hwnd)).ok();
         self.handles_worker = QueryWorker::start(
             |(pid, create_time, page)| {
                 let expected_create_time = (create_time > 0).then_some(create_time);

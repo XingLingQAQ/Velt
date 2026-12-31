@@ -370,6 +370,29 @@ impl VeltUi {
                 },
                 f == state.filter,
             ),
+            A::CopyWorkingDirectory(pid, created) | A::CopyInspectorPath(pid, created) => {
+                let sample = state
+                    .latest
+                    .as_ref()?
+                    .processes
+                    .iter()
+                    .find(|p| (p.pid, p.create_time) == (pid, created))?;
+                let (_, value, _) = self
+                    .inspector_paths(pid, created, &sample.exe_path)
+                    .into_iter()
+                    .find(|(_, _, copy)| copy.as_ref() == Some(action))?;
+                let sp = &velt_core::i18n::strings().ui_processes;
+                let mut n = if matches!(action, A::CopyWorkingDirectory(..)) {
+                    button(
+                        "inspector.copy_working_directory",
+                        sp.copy_working_directory,
+                    )
+                } else {
+                    button("inspector.copy_executable", sp.ctx_copy_path)
+                };
+                n.value = Some(value.to_owned());
+                n
+            }
             A::TogglePause => toggle(
                 "sampling.pause",
                 velt_core::i18n::strings().ui_accessibility.toggle_pause,

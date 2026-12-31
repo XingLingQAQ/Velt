@@ -378,7 +378,7 @@ fn isolated_accessibility_virtual_rows_follow_pid_and_creation_time() -> Result<
         read_total_bytes: 0,
         write_total_bytes: 0,
         create_time: pid as i64 * 10,
-        exe_path: Arc::from(""),
+        exe_path: Arc::from(r"C:\Runtime\node.exe"),
         file_description: Arc::from(""),
         window_title: String::new(),
         subprocess_role: None,
@@ -418,7 +418,34 @@ fn isolated_accessibility_virtual_rows_follow_pid_and_creation_time() -> Result<
         Rect::new(90., 100., 650., 34.),
         A::SelectProcess(1011, 10110),
     );
+    let cwd = r"D:\Projects\示例";
+    ui.selected_working_directory = Some((
+        velt_core::ProcessKey::new(1011, 10110),
+        velt_core::WorkingDirectory::Path(cwd.into()),
+    ));
+    ui.push_hit(
+        Rect::new(800., 120., 24., 24.),
+        A::CopyWorkingDirectory(1011, 10110),
+    );
+    ui.push_hit(
+        Rect::new(800., 158., 24., 24.),
+        A::CopyInspectorPath(1011, 10110),
+    );
     let tree = ui.accessible_tree(&state, layout(), true);
+    assert_eq!(
+        tree.node("inspector.copy_working_directory")
+            .unwrap()
+            .value
+            .as_deref(),
+        Some(cwd)
+    );
+    assert_eq!(
+        tree.node("inspector.copy_executable")
+            .unwrap()
+            .value
+            .as_deref(),
+        Some(r"C:\Runtime\node.exe")
+    );
     let selected = tree.focus().unwrap();
     assert_eq!(selected.id, "process.1011.10110");
     assert_eq!(selected.selected, Some(true));
@@ -443,7 +470,13 @@ fn isolated_accessibility_virtual_rows_follow_pid_and_creation_time() -> Result<
         Rect::new(90., 128., 650., 34.),
         A::SelectProcess(1011, 10119),
     );
-    *feed.data.write().unwrap() = Arc::new(ui.accessible_tree(&state, layout(), true));
+    ui.push_hit(
+        Rect::new(800., 120., 24., 24.),
+        A::CopyWorkingDirectory(1011, 10110),
+    );
+    let next = ui.accessible_tree(&state, layout(), true);
+    assert!(next.node("inspector.copy_working_directory").is_none());
+    *feed.data.write().unwrap() = Arc::new(next);
     // SAFETY: p is a valid COM pointer whose old process creation_time is no longer present.
     let stale_rect = unsafe { p.BoundingRectangle() };
     assert!(stale_rect.is_err());

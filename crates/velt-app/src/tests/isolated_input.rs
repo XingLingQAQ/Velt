@@ -432,6 +432,78 @@ fn isolated_input_palette_never_runs_a_suggestion_or_picks_a_port_owner()
 }
 
 #[test]
+fn working_directory_copy_never_substitutes_an_executable_or_a_reused_pid()
+-> windows::core::Result<()> {
+    let (mut app, window) = input_window()?;
+    app.input_probe.as_mut().unwrap().clipboard_writable = true;
+    app.state.select_process(1001);
+    let ui = app.ui.as_mut().unwrap();
+    ui.set_active_tab(ActiveTab::Processes);
+    ui.drawer_open = true;
+    ui.selected_detail = Some(synthetic_detail(1001));
+    let key = velt_core::ProcessKey::new(1001, 100);
+    let path = r"D:\Projects\示例 项目\client\node-app";
+    ui.selected_working_directory = Some((key, velt_core::WorkingDirectory::Path(path.into())));
+    let copy = UiAction::CopyWorkingDirectory(1001, 100);
+    actions::dispatch(&mut app, window.0, &copy);
+    assert_eq!(
+        app.input_probe.as_ref().unwrap().clipboard.as_deref(),
+        Some(path)
+    );
+    app.input_probe.as_mut().unwrap().clipboard = None;
+    actions::dispatch(
+        &mut app,
+        window.0,
+        &UiAction::CopyWorkingDirectory(1001, 99),
+    );
+    app.state.select_process(1002);
+    actions::dispatch(&mut app, window.0, &copy);
+    app.state.select_process(1001);
+    app.ui.as_mut().unwrap().selected_working_directory =
+        Some((key, velt_core::WorkingDirectory::AccessDenied));
+    actions::dispatch(&mut app, window.0, &copy);
+    assert!(app.input_probe.as_ref().unwrap().clipboard.is_none());
+    Ok(())
+}
+
+#[test]
+fn inspector_copies_only_the_displayed_executable_for_the_visible_instance()
+-> windows::core::Result<()> {
+    let (mut app, window) = input_window()?;
+    let hwnd = window.0;
+    app.input_probe.as_mut().unwrap().clipboard_writable = true;
+    app.state.mode = ViewMode::Pro;
+    app.state.select_process(1001);
+    let ui = app.ui.as_mut().unwrap();
+    ui.set_active_tab(ActiveTab::Processes);
+    ui.drawer_open = true;
+    let mut detail = synthetic_detail(1001);
+    let path = r"C:\Program Files\Example\node.exe";
+    detail.exe_path = path.into();
+    detail.command_line = format!(r#""{path}" script.js --profile demo"#);
+    ui.selected_detail = Some(detail);
+    let action = UiAction::CopyInspectorPath(1001, 100);
+    actions::dispatch(&mut app, hwnd, &action);
+    assert_eq!(
+        app.input_probe.as_ref().unwrap().clipboard.as_deref(),
+        Some(path)
+    );
+
+    app.input_probe.as_mut().unwrap().clipboard = None;
+    actions::dispatch(&mut app, hwnd, &UiAction::CopyInspectorPath(1001, 99));
+    assert!(app.input_probe.as_ref().unwrap().clipboard.is_none());
+    app.state.select_process(1002);
+    actions::dispatch(&mut app, hwnd, &action);
+    assert!(app.input_probe.as_ref().unwrap().clipboard.is_none());
+    app.state.select_process(1001);
+    let ui = app.ui.as_mut().unwrap();
+    ui.selected_detail.as_mut().unwrap().exe_path.clear();
+    actions::dispatch(&mut app, hwnd, &action);
+    assert!(app.input_probe.as_ref().unwrap().clipboard.is_none());
+    Ok(())
+}
+
+#[test]
 fn isolated_input_overlay_navigation_and_message_copy_are_scoped() -> windows::core::Result<()> {
     let (mut app, window) = input_window()?;
     let hwnd = window.0;

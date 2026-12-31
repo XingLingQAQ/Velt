@@ -366,12 +366,16 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         UiAction::CloseDrawer => {
             if let Some(ui) = &mut app.ui {
                 ui.drawer_open = false;
+                ui.selected_working_directory = None;
             }
             app.detail_request = None;
         }
         UiAction::ToggleDrawer => {
             let opened = if let Some(ui) = &mut app.ui {
                 ui.drawer_open = !ui.drawer_open;
+                if !ui.drawer_open {
+                    ui.selected_working_directory = None;
+                }
                 ui.drawer_open
             } else {
                 false

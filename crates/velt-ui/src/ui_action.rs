@@ -73,6 +73,8 @@ pub enum UiAction {
     ToggleCoreAffinity(usize),
     SetAffinityPreset(AffinityPreset),
     CopyCommandLine,
+    CopyInspectorPath(u32, i64),
+    CopyWorkingDirectory(u32, i64),
     OpenProInspectorPid(u32),
     InspectInstance(u32, i64),
     OpenProcessMenu(u32, i64),

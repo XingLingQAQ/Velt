@@ -112,6 +112,96 @@ fn drawer_close_button_and_tree_expand_work_while_inspector_open()
             UiAction::CloseDrawer
         );
 
+        assert!(
+            !ui.hit_regions
+                .iter()
+                .any(|r| matches!(r.action, UiAction::CopyInspectorPath(..)))
+        );
+        let mut with_path = state.latest.as_deref().unwrap().clone();
+        with_path.timestamp_ms += 1000;
+        with_path.processes[0].exe_path = Arc::from(r"C:\Apps\worker.exe");
+        state.apply_snapshot(Arc::new(with_path));
+        ui.resize(1200, 1280, 96);
+        ui.paint(hwnd, &state);
+        let copy = ui
+            .hit_regions
+            .iter()
+            .find(|r| r.action == UiAction::CopyInspectorPath(100, 100))
+            .expect("copy the visible executable, not its command line")
+            .rect;
+        assert_eq!(
+            ui.hit_test(copy.x + copy.w / 2.0, copy.y + copy.h / 2.0),
+            UiAction::CopyInspectorPath(100, 100)
+        );
+        let key = velt_core::ProcessKey::new(100, 100);
+        let path = r"D:\Workspace\项目\very-long-directory-name\packages\web\app";
+        let original_h = ui.drawer_scroll.content_h;
+        ui.selected_working_directory = Some((key, velt_core::WorkingDirectory::Path(path.into())));
+        ui.paint(hwnd, &state);
+        assert!(ui.drawer_scroll.content_h > original_h);
+        let cwd = ui
+            .hit_regions
+            .iter()
+            .find(|h| h.action == UiAction::CopyWorkingDirectory(100, 100))
+            .expect("working directory copy button")
+            .rect;
+        assert_eq!(
+            ui.hit_test(cwd.x + cwd.w / 2.0, cwd.y + cwd.h / 2.0),
+            UiAction::CopyWorkingDirectory(100, 100)
+        );
+        for (width, height) in [(720, 480), (1200, 480)] {
+            ui.resize(width, height, 96);
+            ui.paint(hwnd, &state);
+            assert!(
+                ui.drawer_scroll.viewport.h >= 80.0,
+                "{width}x{height}: {:?}",
+                ui.drawer_scroll.viewport
+            );
+            let cwd = ui
+                .hit_regions
+                .iter()
+                .find(|h| h.action == UiAction::CopyWorkingDirectory(100, 100))
+                .expect("directory must be visible even on short screens")
+                .rect;
+            assert_eq!(
+                ui.hit_test(cwd.x + 12.0, cwd.y + 12.0),
+                UiAction::CopyWorkingDirectory(100, 100)
+            );
+            assert!(ui.scroll_at(cwd.x + 12.0, cwd.y + 12.0, -1.0, 3));
+            ui.drawer_scroll.offset = ui.drawer_scroll.target;
+            ui.paint(hwnd, &state);
+            assert!(
+                !ui.hit_regions
+                    .iter()
+                    .any(|r| matches!(r.action, UiAction::CopyWorkingDirectory(..)))
+            );
+            ui.reset_drawer_scroll();
+        }
+        ui.resize(1200, 1280, 96);
+        ui.selected_working_directory = Some((
+            velt_core::ProcessKey::new(100, 99),
+            velt_core::WorkingDirectory::Path(path.into()),
+        ));
+        ui.paint(hwnd, &state);
+        assert!(
+            !ui.hit_regions
+                .iter()
+                .any(|r| matches!(r.action, UiAction::CopyWorkingDirectory(..)))
+        );
+        ui.selected_working_directory = Some((key, velt_core::WorkingDirectory::AccessDenied));
+        ui.paint(hwnd, &state);
+        assert!(
+            !ui.hit_regions
+                .iter()
+                .any(|r| matches!(r.action, UiAction::CopyWorkingDirectory(..)))
+        );
+        assert!(
+            ui.hit_regions
+                .iter()
+                .any(|r| matches!(r.action, UiAction::CopyInspectorPath(..)))
+        );
+        ui.resize(1200, 760, 96);
+
         // Neutral exposes its own View menu, the other shells use the column popover.
         #[cfg(feature = "theme-neutral")]
         if ui.is_neutral() {

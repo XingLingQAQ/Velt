@@ -38,8 +38,13 @@ struct TestChild(Child);
 
 impl TestChild {
     fn spawn() -> Result<Self, Box<dyn std::error::Error>> {
+        Self::spawn_in(Path::new("."))
+    }
+
+    fn spawn_in(directory: &Path) -> Result<Self, Box<dyn std::error::Error>> {
         let mut child = Self(
             Command::new(std::env::current_exe()?)
+                .current_dir(directory)
                 .args(["--exact", "process::tests::controlled_child", "--nocapture"])
                 .arg("--skip")
                 .arg("unused-filter".repeat(64))
@@ -615,6 +620,57 @@ fn suspend_thread_refuses_zero_and_current_thread() {
         Err(CoreError::AccessDenied)
     ));
     assert!(matches!(resume_thread(0), Err(CoreError::AccessDenied)));
+}
+
+#[test]
+fn working_directory_distinguishes_same_image_and_rejects_stale_instances()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::{ProcessKey, WorkingDirectory, inspect_working_directory};
+    let parent = std::env::temp_dir();
+    let other = parent.join(format!("Velt 项目 49-{}", std::process::id()));
+    std::fs::create_dir(&other)?;
+    let a = TestChild::spawn_in(&parent)?;
+    let b = TestChild::spawn_in(&other)?;
+    let key = |child: &TestChild| -> Result<ProcessKey, CoreError> {
+        let created = process_create_time_from_handle(HANDLE(child.0.as_raw_handle()))?;
+        Ok(ProcessKey::new(child.pid(), created))
+    };
+    let ka = key(&a)?;
+    let kb = key(&b)?;
+    assert_eq!(
+        inspect_process(ka.pid)?.exe_path,
+        inspect_process(kb.pid)?.exe_path
+    );
+    let result_a = inspect_working_directory(ka);
+    let result_b = inspect_working_directory(kb);
+    let stale = ProcessKey {
+        create_time: kb.create_time + 1,
+        ..kb
+    };
+    assert_eq!(
+        inspect_working_directory(stale),
+        WorkingDirectory::Unavailable
+    );
+    assert_eq!(
+        inspect_working_directory(ProcessKey::new(ka.pid, 0)),
+        WorkingDirectory::Unavailable
+    );
+    assert_eq!(
+        inspect_working_directory(ProcessKey::new(4, 1)),
+        WorkingDirectory::AccessDenied
+    );
+    drop(b);
+    for (result, expected) in [(result_a, &parent), (result_b, &other)] {
+        let WorkingDirectory::Path(actual) = result else {
+            panic!("unexpected working directory: {result:?}")
+        };
+        assert_eq!(
+            std::fs::canonicalize(actual)?,
+            std::fs::canonicalize(expected)?
+        );
+    }
+    std::fs::remove_dir(other)?;
+    Ok(())
 }
 
 #[test]

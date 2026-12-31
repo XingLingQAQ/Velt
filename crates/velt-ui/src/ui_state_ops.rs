@@ -3,6 +3,16 @@
 use super::*;
 
 impl VeltUi {
+    pub fn working_directory_for(
+        &self,
+        key: velt_core::ProcessKey,
+    ) -> Option<&velt_core::WorkingDirectory> {
+        self.selected_working_directory
+            .as_ref()
+            .filter(|(owner, _)| *owner == key)
+            .map(|(_, value)| value)
+    }
+
     /// Startup, settings import and column reset share a single visibility model.
     pub fn apply_process_columns(&mut self, settings: &velt_core::VeltSettings) {
         self.show_col_status = settings.proc_col_status;
@@ -199,6 +209,7 @@ impl VeltUi {
             self.proc_cache_key = None;
             self.selected_detail = None;
             self.selected_env = None;
+            self.selected_working_directory = None;
             self.selected_trust = None;
             self.selected_threads = Vec::new();
             self.selected_handles = Vec::new();
