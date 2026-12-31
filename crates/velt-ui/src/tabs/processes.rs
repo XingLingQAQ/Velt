@@ -2,7 +2,7 @@
 
 use std::fmt::Write;
 
-use super::metrics::{Reading, metric_cell};
+use super::metrics::{Reading, TableReading, metric_cell};
 use crate::components::widgets;
 use crate::painter::{FontStyle, Rect, TextAlign, UiGlyph};
 use crate::theme::ThemeMode;
@@ -628,9 +628,9 @@ impl VeltUi {
         self.metric_stage_rect = Rect::new(r.x, r.y, r.w, stage_h.min(r.h));
 
         // 2. Dynamic Editorial Headline ("Top CPU process right now: [Top Process]") + right-aligned ProcessMeta.
-        let pad_x = if r.w < 760.0 { 16.0 } else { 32.0 };
+        let pad_x = super::paper_gutter(r.w);
         let is_en = velt_core::i18n::is_en();
-        // Keep the top hero card synchronized with the active table sort metric
+        // Keep the top reading synchronized with the active table sort metric
         // (including immediately after switching themes or on initial load).
         if let Some(sort_hero) = match state.sort {
             SortColumn::Cpu => Some(0),
@@ -704,6 +704,8 @@ impl VeltUi {
                 &t.text_1,
             );
         } else if let Some((top_name, top_pid, created, _)) = top_proc {
+            self.headline_swap
+                .update((top_pid, created), self.motion_enabled);
             let lead_zh = match hero_idx {
                 0 => "此刻最占 CPU 的是 ",
                 1 => "此刻占内存最多的是 ",
@@ -988,20 +990,12 @@ impl VeltUi {
             r.w - 2.0 * inset,
             card_h,
         );
+        if !self.motion_enabled {
+            self.metric_glider_index = Some(hero_idx as f32);
+        }
         let glider = *self.metric_glider_index.get_or_insert(hero_idx as f32);
         let active = metric_cell(strip, metrics.len(), glider);
-        if t.mode == ThemeMode::Light {
-            self.painter.draw_shadow_rounded_rect(active, 12.0, 0.22);
-        }
-        self.painter.fill_rounded_rect(
-            active,
-            12.0,
-            &if t.mode == ThemeMode::Light {
-                fade_color(t.raised, 0.84)
-            } else {
-                fade_color(t.ink, 0.10)
-            },
-        );
+        self.draw_metric_rule(active);
         let labels = std::mem::take(&mut self.kpi_text);
         for (i, &(label, metric, key, history, floor)) in metrics.iter().enumerate() {
             let cell = metric_cell(strip, metrics.len(), i as f32);
@@ -1011,7 +1005,7 @@ impl VeltUi {
                 && cell.contains(self.hover_pos.0, self.hover_pos.1);
             if hover && !selected {
                 self.painter
-                    .fill_rounded_rect(cell, 12.0, &fade_color(t.ink, 0.045));
+                    .fill_rounded_rect(cell, 8.0, &fade_color(t.ink, 0.045));
             }
             let (value, detail) = &labels[key];
             self.draw_reading(
@@ -1208,7 +1202,8 @@ impl VeltUi {
             (ProcessFilter::System, sp.filter_system, sys_cnt),
             (ProcessFilter::HighUsage, sp.filter_high, high_cnt),
         ];
-        let x = r.x + if r.w < 760.0 { 8.0 } else { 20.0 };
+        let pad = if r.w < 760.0 { 14.0 } else { 20.0 };
+        let x = r.x + super::paper_gutter(r.w) - pad * 0.5;
         let show_counts = has_snap && r.w >= if is_en { 800.0 } else { 680.0 };
         let mut labels_buf = [0u8; 192];
         let mut label_spans = [(0usize, 0usize); 5];
@@ -1232,12 +1227,12 @@ impl VeltUi {
         };
         let tab_items: [_; 5] = std::array::from_fn(|i| {
             let label = tab_label(i, filters[i].1);
-            let pad = if r.w < 760.0 { 14.0 } else { 22.0 };
+
             widgets::UnderlineTabItem {
                 label,
                 width: self
                     .painter
-                    .measure_text_width(label, FontStyle::BodyMedium)
+                    .measure_text_width(label, FontStyle::Body)
                     .ceil()
                     + pad,
                 active: !state.leak_filter_only && state.filter == filters[i].0,
@@ -1253,9 +1248,9 @@ impl VeltUi {
             r.y,
             r.h - 1.0,
             widgets::UnderlineTabsStyle {
-                gap: 4.0,
+                gap: 0.0,
                 hover_radius: 0.0,
-                active_font: FontStyle::BodyMedium,
+                active_font: FontStyle::Body,
                 inactive_font: FontStyle::Body,
                 hover_brighten: true,
                 inactive_muted: false,
@@ -1264,17 +1259,17 @@ impl VeltUi {
             &mut |i| Some(UiAction::SetFilter(filters[i].0)),
         )
         .map_or((x + 8.0, 32.0), |(tx, tw)| {
-            (tx + 8.0, (tw - 16.0).max(12.0))
+            (tx + pad * 0.5, (tw - pad).max(12.0))
         });
 
         let leak_count = state.leak_alerts().len();
-        let tabs_end_x = x + tab_items.iter().map(|item| item.width + 4.0).sum::<f32>();
+        let tabs_end_x = x + tab_items.iter().map(|item| item.width).sum::<f32>();
         let ctrl_y = (r.y + (r.h - 26.0) * 0.5).round();
         let mut left_tabs_right = tabs_end_x;
         if leak_count > 0 || state.leak_filter_only {
             let anom_w = self
                 .painter
-                .measure_text_width(sp.btn_anomaly, FontStyle::BodyMedium)
+                .measure_text_width(sp.btn_anomaly, FontStyle::Body)
                 + if show_counts { 42.0 } else { 14.0 };
             if tabs_end_x + anom_w <= r.x + r.w - 104.0 {
                 let anom_r = Rect::new(tabs_end_x, r.y, anom_w, r.h - 1.0);
@@ -1291,7 +1286,7 @@ impl VeltUi {
                     anom_lbl,
                     anom_r,
                     if state.leak_filter_only {
-                        FontStyle::BodyMedium
+                        FontStyle::Body
                     } else {
                         FontStyle::Small
                     },
@@ -1306,15 +1301,18 @@ impl VeltUi {
         }
 
         self.filter_underline_target = target_ul;
+        if !self.motion_enabled {
+            self.filter_underline_x = Some(target_ul.0);
+            self.filter_underline_w = Some(target_ul.1);
+        }
         let ul_x = *self.filter_underline_x.get_or_insert(target_ul.0);
         let ul_w = *self.filter_underline_w.get_or_insert(target_ul.1);
-        self.painter.fill_rounded_rect(
-            Rect::new(ul_x.round(), r.y + r.h - 2.5, ul_w.round(), 2.0),
-            1.0,
+        self.painter.fill_rect(
+            Rect::new(ul_x.round(), (r.y + r.h).round() - 2.0, ul_w.round(), 2.0),
             &if state.leak_filter_only {
                 t.amber
             } else {
-                t.accent
+                t.ink
             },
         );
 
@@ -1371,7 +1369,6 @@ impl VeltUi {
                 grouped,
                 each,
                 normal,
-                if normal { 0.0 } else { 1.0 },
                 UiAction::SetMode(ViewMode::Normal),
                 UiAction::SetMode(ViewMode::Pro),
             );
@@ -1541,48 +1538,6 @@ impl VeltUi {
             cols.port,
         );
 
-        // Active sort column vertical tint band spanning from header down through rows (Processes.tsx `tint`).
-        let tint_col_rect = {
-            let mut tx = hdr_r.x + name_w + pid_w;
-            if self.show_col_status {
-                tx += status_w;
-            }
-            let cpu_x = tx;
-            tx += cpu_w;
-            let gpu_x = tx;
-            if self.show_col_gpu {
-                tx += gpu_w;
-            }
-            let mem_x = tx;
-            tx += mem_w;
-            let disk_x = tx;
-            if self.show_col_disk {
-                tx += disk_w;
-            }
-            let net_x = tx;
-            match state.sort {
-                SortColumn::Cpu => Some((cpu_x, cpu_w)),
-                SortColumn::Gpu if self.show_col_gpu => Some((gpu_x, gpu_w)),
-                SortColumn::Memory => Some((mem_x, mem_w)),
-                SortColumn::Disk if self.show_col_disk => Some((disk_x, disk_w)),
-                SortColumn::Net if self.show_col_net => Some((net_x, net_w)),
-                SortColumn::Threads if self.show_col_threads => Some((net_x + net_w, thr_w)),
-                _ => None,
-            }
-        };
-        if let Some((tx, tw)) = tint_col_rect {
-            let tint_a = if t.mode == ThemeMode::Dark {
-                0.048
-            } else {
-                0.036
-            };
-            self.painter.fill_rounded_rect(
-                Rect::new(tx.round(), hdr_r.y, tw.round(), (r.h - 2.0).max(1.0)),
-                10.0,
-                &fade_color(t.ink, tint_a),
-            );
-        }
-
         // Stack-formatted live totals for the two-line metric column headers (totals embedded in headers).
         let mut tot_bufs = [[0u8; 20]; 5];
         let mut tot_lens = [0usize; 5];
@@ -1716,12 +1671,15 @@ impl VeltUi {
         {
             let tot = std::str::from_utf8(&tot_bufs[0][..tot_lens[0]]).unwrap_or("—");
             let active = state.sort == SortColumn::Cpu;
-            self.painter.draw_text(
-                tot,
+            TableReading {
+                lead: active,
+                ..Default::default()
+            }
+            .draw(
+                &self.painter,
+                &t,
                 Rect::new(cx, hdr_r.y + 2.0, cpu_w, tot_total_h),
-                FontStyle::BodyMedium,
-                TextAlign::Center,
-                &if active { t.text_1 } else { t.text_2 },
+                tot,
             );
             self.push_hit(
                 Rect::new(cx, hdr_r.y, cpu_w, tot_total_h),
@@ -1733,8 +1691,8 @@ impl VeltUi {
             SortColumn::Cpu,
             "CPU",
             Rect::new(cx, tot_lbl_y, cpu_w, tot_lbl_h),
-            FontStyle::Small,
-            TextAlign::Center,
+            FontStyle::PaperCaption,
+            TextAlign::Right,
             true,
             true,
         );
@@ -1751,12 +1709,15 @@ impl VeltUi {
             {
                 let tot = std::str::from_utf8(&tot_bufs[1][..tot_lens[1]]).unwrap_or("—");
                 let active = state.sort == SortColumn::Gpu;
-                self.painter.draw_text(
-                    tot,
+                TableReading {
+                    lead: active,
+                    ..Default::default()
+                }
+                .draw(
+                    &self.painter,
+                    &t,
                     Rect::new(cx, hdr_r.y + 2.0, gpu_w, tot_total_h),
-                    FontStyle::BodyMedium,
-                    TextAlign::Center,
-                    &if active { t.text_1 } else { t.text_2 },
+                    tot,
                 );
                 self.push_hit(
                     Rect::new(cx, hdr_r.y, gpu_w, tot_total_h),
@@ -1768,8 +1729,8 @@ impl VeltUi {
                 SortColumn::Gpu,
                 "GPU",
                 Rect::new(cx, tot_lbl_y, gpu_w, tot_lbl_h),
-                FontStyle::Small,
-                TextAlign::Center,
+                FontStyle::PaperCaption,
+                TextAlign::Right,
                 true,
                 true,
             );
@@ -1786,12 +1747,15 @@ impl VeltUi {
         {
             let tot = std::str::from_utf8(&tot_bufs[2][..tot_lens[2]]).unwrap_or("—");
             let active = state.sort == SortColumn::Memory;
-            self.painter.draw_text(
-                tot,
+            TableReading {
+                lead: active,
+                ..Default::default()
+            }
+            .draw(
+                &self.painter,
+                &t,
                 Rect::new(cx, hdr_r.y + 2.0, mem_w, tot_total_h),
-                FontStyle::BodyMedium,
-                TextAlign::Center,
-                &if active { t.text_1 } else { t.text_2 },
+                tot,
             );
             self.push_hit(
                 Rect::new(cx, hdr_r.y, mem_w, tot_total_h),
@@ -1805,8 +1769,8 @@ impl VeltUi {
             SortColumn::Memory,
             sp.col_memory,
             Rect::new(cx, tot_lbl_y, mem_w, tot_lbl_h),
-            FontStyle::Small,
-            TextAlign::Center,
+            FontStyle::PaperCaption,
+            TextAlign::Right,
             true,
             mem_has_right,
         );
@@ -1823,12 +1787,15 @@ impl VeltUi {
             {
                 let tot = std::str::from_utf8(&tot_bufs[3][..tot_lens[3]]).unwrap_or("—");
                 let active = state.sort == SortColumn::Disk;
-                self.painter.draw_text(
-                    tot,
+                TableReading {
+                    lead: active,
+                    ..Default::default()
+                }
+                .draw(
+                    &self.painter,
+                    &t,
                     Rect::new(cx, hdr_r.y + 2.0, disk_w, tot_total_h),
-                    FontStyle::BodyMedium,
-                    TextAlign::Center,
-                    &if active { t.text_1 } else { t.text_2 },
+                    tot,
                 );
                 self.push_hit(
                     Rect::new(cx, hdr_r.y, disk_w, tot_total_h),
@@ -1847,8 +1814,8 @@ impl VeltUi {
                     })
                     .label(),
                 Rect::new(cx, tot_lbl_y, disk_w, tot_lbl_h),
-                FontStyle::Small,
-                TextAlign::Center,
+                FontStyle::PaperCaption,
+                TextAlign::Right,
                 true,
                 disk_has_right,
             );
@@ -1866,12 +1833,15 @@ impl VeltUi {
             {
                 let tot = std::str::from_utf8(&tot_bufs[4][..tot_lens[4]]).unwrap_or("—");
                 let active = state.sort == SortColumn::Net;
-                self.painter.draw_text(
-                    tot,
+                TableReading {
+                    lead: active,
+                    ..Default::default()
+                }
+                .draw(
+                    &self.painter,
+                    &t,
                     Rect::new(cx, hdr_r.y + 2.0, net_w, tot_total_h),
-                    FontStyle::BodyMedium,
-                    TextAlign::Center,
-                    &if active { t.text_1 } else { t.text_2 },
+                    tot,
                 );
                 self.push_hit(
                     Rect::new(cx, hdr_r.y, net_w, tot_total_h),
@@ -1888,8 +1858,8 @@ impl VeltUi {
                     .map_or(Default::default(), |s| s.summary.process_net_source)
                     .label(),
                 Rect::new(cx, tot_lbl_y, net_w, tot_lbl_h),
-                FontStyle::Small,
-                TextAlign::Center,
+                FontStyle::PaperCaption,
+                TextAlign::Right,
                 true,
                 net_has_right,
             );
@@ -1963,15 +1933,15 @@ impl VeltUi {
                 cx += spec.width;
             }
         }
-        let hdr_bot_y = (r.y + PROC_COLHDR_H).round() - 0.5;
-        self.painter.draw_line(
-            hdr_r.x,
-            hdr_bot_y,
-            hdr_r.x + hdr_r.w,
-            hdr_bot_y,
-            1.0,
-            &t.border,
-        );
+        let hdr_bot_y = r.y + PROC_COLHDR_H;
+        let divider = |y: f32, alpha: f32| {
+            (
+                Rect::new(hdr_r.x + 12.0, y.round() - 1.0, hdr_r.w - 24.0, 1.0),
+                fade_color(t.ink, if t.high_contrast { 1.0 } else { alpha }),
+            )
+        };
+        let (line, color) = divider(hdr_bot_y, 0.22);
+        self.painter.fill_rect(line, &color);
         let hdr_title_start = self.context_titles.len();
         self.context_titles.push_str(sp.ctx_title_columns);
         self.rclick_regions.push(RClickRegion {
@@ -1994,45 +1964,62 @@ impl VeltUi {
         self.list_scroll.content_h = items.len() as f32 * stride + 8.0 + extent;
         self.clamp_list_scroll(list_h, self.list_scroll.content_h);
 
-        // Find #1 Peak row index per metric column (non-child rows, zero heap allocation).
-        let (mut pk_cpu, mut pk_gpu, mut pk_mem, mut pk_dsk, mut pk_net) = (
-            (usize::MAX, 0.05_f64),
-            (usize::MAX, 0.1_f64),
-            (usize::MAX, 1024.0 * 1024.0_f64),
-            (usize::MAX, 1024.0_f64),
-            (usize::MAX, 1024.0_f64),
-        );
-        for (idx, it) in items.iter().enumerate() {
-            if it.category_header.is_some() || it.is_group_child {
-                continue;
-            }
-            let rw = &it.row;
-            if rw.cpu_percent as f64 > pk_cpu.1 {
-                pk_cpu = (idx, rw.cpu_percent as f64);
-            }
-            if rw.gpu_percent as f64 > pk_gpu.1 {
-                pk_gpu = (idx, rw.gpu_percent as f64);
-            }
-            if rw.memory_bytes as f64 > pk_mem.1 {
-                pk_mem = (idx, rw.memory_bytes as f64);
-            }
-            if rw.disk_bytes_per_sec as f64 > pk_dsk.1 {
-                pk_dsk = (idx, rw.disk_bytes_per_sec as f64);
-            }
-            if rw.net_bps as f64 > pk_net.1 {
-                pk_net = (idx, rw.net_bps as f64);
-            }
-        }
-        let ink_load = |intensity: f32| -> D2D1_COLOR_F {
-            let l = intensity.clamp(0.0, 1.0);
-            D2D1_COLOR_F {
-                r: t.text_3.r + (t.text_1.r - t.text_3.r) * l,
-                g: t.text_3.g + (t.text_1.g - t.text_3.g) * l,
-                b: t.text_3.b + (t.text_1.b - t.text_3.b) * l,
-                a: t.text_3.a + (t.text_1.a - t.text_3.a) * l,
-            }
+        let rates_pending = |item: &ProcessListItem| {
+            let row = &item.row;
+            state.latest.as_ref().is_some_and(|s| {
+                s.summary.telemetry_pending
+                    || if item.has_children {
+                        row.all_members_pending
+                    } else {
+                        s.summary
+                            .pid_rates_pending
+                            .contains(&velt_core::ProcessKey::new(row.pid, row.create_time))
+                    }
+            })
         };
 
+        // Use the actual row, not its paint index: collapsing groups interleave
+        // outgoing children in the display iterator but not the data slice.
+        let amounts = |item: &ProcessListItem, pending: bool| {
+            if item.is_group_child
+                || item.lifecycle == LifecycleState::Exited
+                || item.category_header.is_some()
+            {
+                return [0.0; 5];
+            }
+            let row = &item.row;
+            [
+                if !pending && row.cpu_percent >= 0.05 {
+                    row.cpu_percent as f64
+                } else {
+                    0.0
+                },
+                if row.gpu_status.measured() {
+                    row.gpu_percent as f64
+                } else {
+                    0.0
+                },
+                row.memory_bytes as f64,
+                if row.io_pending {
+                    0.0
+                } else {
+                    row.disk_bytes_per_sec as f64
+                },
+                if row.net_status.measured() {
+                    row.net_bps as f64
+                } else {
+                    0.0
+                },
+            ]
+        };
+        let mut peaks = [(None, 0.0); 5];
+        for item in items {
+            for (peak, value) in peaks.iter_mut().zip(amounts(item, rates_pending(item))) {
+                if value > peak.1 {
+                    *peak = (Some(item), value);
+                }
+            }
+        }
         self.start_process_table_frame(
             self.list_scroll.viewport,
             self.list_scroll.offset,
@@ -2083,7 +2070,7 @@ impl VeltUi {
                     && rr.contains(self.hover_pos.0, self.hover_pos.1);
                 self.push_hit(rr, UiAction::ToggleCategory(header.category));
                 if hovered {
-                    self.painter.fill_rounded_rect(rr, 8.0, &t.hover);
+                    self.painter.fill_rounded_rect(rr, 6.0, &t.hover);
                 }
                 let cat_chev_t = frame.chevron.unwrap_or(f32::from(!header.collapsed));
                 widgets::draw_chevron_t(
@@ -2103,15 +2090,10 @@ impl VeltUi {
                     TextAlign::Left,
                     &t.text_2,
                 );
-                let line_y = (rr.y + rr.h).round() - 0.5;
-                self.painter.draw_line(
-                    rr.x + 10.0,
-                    line_y,
-                    rr.x + rr.w - 10.0,
-                    line_y,
-                    1.0,
-                    &t.border,
-                );
+                if !hovered {
+                    let (line, color) = divider(rr.y + rr.h, t.border.a);
+                    self.painter.fill_rect(line, &color);
+                }
                 continue;
             }
             let row = &item.row;
@@ -2130,14 +2112,14 @@ impl VeltUi {
                 && rr.contains(self.hover_pos.0, self.hover_pos.1);
 
             if selected {
-                self.painter.fill_rounded_rect(rr, 8.0, &t.selected);
+                self.painter.fill_rounded_rect(rr, 6.0, &t.selected);
                 if ctx_selected {
                     self.draw_row_accent(rr);
                 }
             } else if item.lifecycle == LifecycleState::New {
                 self.painter.fill_rounded_rect(
                     rr,
-                    8.0,
+                    6.0,
                     &D2D1_COLOR_F {
                         r: 0.09,
                         g: 0.64,
@@ -2148,7 +2130,7 @@ impl VeltUi {
             } else if item.lifecycle == LifecycleState::Exited {
                 self.painter.fill_rounded_rect(
                     rr,
-                    8.0,
+                    6.0,
                     &D2D1_COLOR_F {
                         r: 0.86,
                         g: 0.15,
@@ -2157,11 +2139,11 @@ impl VeltUi {
                     },
                 );
             } else if hovered {
-                self.painter.fill_rounded_rect(rr, 8.0, &t.hover);
+                self.painter.fill_rounded_rect(rr, 6.0, &t.hover);
             } else if item.is_group_child {
                 self.painter.fill_rounded_rect(
                     rr,
-                    8.0,
+                    6.0,
                     &fade_color(
                         t.ink,
                         if t.mode == ThemeMode::Dark {
@@ -2173,6 +2155,10 @@ impl VeltUi {
                 );
             }
 
+            if !selected && !hovered && item.lifecycle == LifecycleState::Normal {
+                let (line, color) = divider(rr.y + rr.h, t.border.a * 0.55);
+                self.painter.fill_rect(line, &color);
+            }
             let indent = if item.is_group_child {
                 22.0
             } else if state.tree_view {
@@ -2297,10 +2283,8 @@ impl VeltUi {
                 self.painter
                     .draw_text(label, br, FontStyle::SmallMono, TextAlign::Center, &col);
             }
-            let primary_style = if selected {
-                FontStyle::BodyMedium
-            } else if item.is_group_child {
-                FontStyle::Small
+            let primary_style = if item.is_group_child {
+                FontStyle::PaperCaption
             } else {
                 FontStyle::Body
             };
@@ -2541,16 +2525,22 @@ impl VeltUi {
                 }
                 vx += status_w;
             }
-            let row_rates_pending = state.latest.as_ref().is_some_and(|s| {
-                s.summary.telemetry_pending
-                    || if item.has_children {
-                        row.all_members_pending
-                    } else {
-                        s.summary
-                            .pid_rates_pending
-                            .contains(&velt_core::ProcessKey::new(row.pid, row.create_time))
-                    }
-            });
+            let row_rates_pending = rates_pending(item);
+            let values = amounts(item, row_rates_pending);
+            let paint_metric = |index: usize, col, text: &str, x, width| {
+                let (winner, best) = peaks[index];
+                let share = if best > 0.0 {
+                    (values[index] / best) as f32
+                } else {
+                    0.0
+                };
+                TableReading {
+                    lead: state.sort == col,
+                    peak: winner.is_some_and(|first| std::ptr::eq(first, item)),
+                    share,
+                }
+                .draw(&self.painter, &t, Rect::new(x, rr.y, width, rr.h), text);
+            };
             let cpu_quiet = !row_rates_pending && row.cpu_percent < 0.05;
             let cpu_txt = if row_rates_pending {
                 sperf.pending_sample
@@ -2562,99 +2552,37 @@ impl VeltUi {
                     format_args!("{:.1}%", Fixed::new(row.cpu_percent)),
                 )
             };
-            let cpu_col = if row_rates_pending || cpu_quiet {
-                t.text_3
-            } else if offset_i == pk_cpu.0 {
-                t.accent
-            } else {
-                ink_load((row.cpu_percent / 18.0).clamp(0.15, 1.0))
-            };
-            self.painter.draw_text(
-                cpu_txt,
-                Rect::new(vx, rr.y, cpu_w, rr.h),
-                FontStyle::Mono,
-                TextAlign::Center,
-                &cpu_col,
-            );
+            paint_metric(0, SortColumn::Cpu, cpu_txt, vx, cpu_w);
             vx += cpu_w;
             if self.show_col_gpu {
-                let gpu_quiet = row.gpu_percent < 0.1;
                 let gpu_txt = row
                     .gpu_status
                     .format_percent(&mut self.fmt_buf, row.gpu_percent);
-                let gpu_col = if gpu_quiet {
-                    t.text_3
-                } else if offset_i == pk_gpu.0 {
-                    t.accent
-                } else {
-                    ink_load((row.gpu_percent / 20.0).clamp(0.15, 1.0))
-                };
-                self.painter.draw_text(
-                    gpu_txt,
-                    Rect::new(vx, rr.y, gpu_w, rr.h),
-                    FontStyle::Mono,
-                    TextAlign::Center,
-                    &gpu_col,
-                );
+                paint_metric(1, SortColumn::Gpu, gpu_txt, vx, gpu_w);
                 vx += gpu_w;
             }
-            let mem_col = if offset_i == pk_mem.0 {
-                t.accent
-            } else {
-                let mem_mb = row.memory_bytes as f32 / (1024.0 * 1024.0);
-                ink_load((mem_mb / 1200.0).clamp(0.12, 1.0))
-            };
-            self.painter.draw_text(
+            paint_metric(
+                2,
+                SortColumn::Memory,
                 format_mem_unit_into(&mut self.fmt_buf, row.memory_bytes, self.byte_unit),
-                Rect::new(vx, rr.y, mem_w, rr.h),
-                FontStyle::Mono,
-                TextAlign::Center,
-                &mem_col,
+                vx,
+                mem_w,
             );
             vx += mem_w;
             if self.show_col_disk {
-                let dsk_quiet = row.disk_bytes_per_sec == 0;
                 let dsk_txt = if row.io_pending {
                     sperf.pending_sample
                 } else {
                     format_rate_unit_into(&mut self.fmt_buf, row.disk_bytes_per_sec, self.byte_unit)
                 };
-                let dsk_col = if row.io_pending || dsk_quiet {
-                    t.text_3
-                } else if offset_i == pk_dsk.0 {
-                    t.accent
-                } else {
-                    let mb_s = row.disk_bytes_per_sec as f32 / (1024.0 * 1024.0);
-                    ink_load((mb_s / 8.0).clamp(0.18, 1.0))
-                };
-                self.painter.draw_text(
-                    dsk_txt,
-                    Rect::new(vx, rr.y, disk_w, rr.h),
-                    FontStyle::Mono,
-                    TextAlign::Center,
-                    &dsk_col,
-                );
+                paint_metric(3, SortColumn::Disk, dsk_txt, vx, disk_w);
                 vx += disk_w;
             }
             if self.show_col_net {
                 let net_txt =
                     row.net_status
                         .format_rate(&mut self.fmt_buf, row.net_bps, self.byte_unit);
-                let net_col = if !row.net_status.measured() || row.net_bps == 0 {
-                    t.text_3
-                } else if offset_i == pk_net.0 {
-                    t.accent
-                } else {
-                    let mb_s = row.net_bps as f32 / (1024.0 * 1024.0);
-                    ink_load((mb_s / 4.0).clamp(0.18, 1.0))
-                };
-                self.painter.draw_text(
-                    net_txt,
-                    Rect::new(vx, rr.y, net_w, rr.h),
-                    FontStyle::Mono,
-                    TextAlign::Center,
-                    &net_col,
-                );
+                paint_metric(4, SortColumn::Net, net_txt, vx, net_w);
                 vx += net_w;
             }
             if self.show_col_threads {
@@ -3511,6 +3439,8 @@ impl VeltUi {
         };
         let tab_w = (r.w - 24.0) / drawer_tab_count as f32;
         let is_en = velt_core::i18n::is_en();
+        let paper_tabs = !self.uses_left_nav();
+        let tabs_interactive = paper_tabs && !self.any_overlay_open();
         let mod_label = if self.selected_modules.is_empty() {
             sp.tab_modules
         } else {
@@ -3556,11 +3486,22 @@ impl VeltUi {
                 active: state.drawer_tab == DrawerTab::Privileges,
             };
         }
+        let tab_font = if paper_tabs
+            && drawer_tabs[..drawer_tab_count].iter().all(|tab| {
+                self.painter
+                    .measure_text_width(tab.label, FontStyle::PaperCaption)
+                    + 4.0
+                    <= tab.width
+            }) {
+            FontStyle::PaperCaption
+        } else {
+            FontStyle::Small
+        };
         widgets::draw_underline_tabs(
             &self.painter,
             &t,
             self.hover_pos,
-            false,
+            tabs_interactive,
             &mut self.hit_regions,
             r.x + 12.0,
             tabs_y,
@@ -3568,9 +3509,9 @@ impl VeltUi {
             widgets::UnderlineTabsStyle {
                 gap: 0.0,
                 hover_radius: 0.0,
-                active_font: FontStyle::Small,
-                inactive_font: FontStyle::Small,
-                hover_brighten: false,
+                active_font: tab_font,
+                inactive_font: tab_font,
+                hover_brighten: true,
                 inactive_muted: true,
             },
             &drawer_tabs[..drawer_tab_count],
@@ -3584,15 +3525,30 @@ impl VeltUi {
                 }))
             },
         );
-        // Sliding drawer tab indicator
-        let ind_x = r.x + 12.0 + self.dtab_indicator_x * tab_w + 6.0;
-        let ind_y = (tabs_y + tabs_h - 1.5).round();
-        self.painter
-            .draw_line(ind_x, ind_y, ind_x + tab_w - 12.0, ind_y, 2.0, &t.ink);
-
         let body_y = (tabs_y + tabs_h).round() + 0.5;
         self.painter
             .draw_line(r.x, body_y, r.x + r.w, body_y, 1.0, &t.border);
+        let selected = drawer_tabs[..drawer_tab_count]
+            .iter()
+            .position(|tab| tab.active);
+        let indicator = self.segment_position(&UiAction::SetDrawerTab(state.drawer_tab), selected);
+        let tab_x = r.x + 12.0 + indicator.unwrap_or_default() * tab_w;
+        if paper_tabs {
+            // Paper's indicator sits flush on the bottom divider.
+            self.painter.fill_rect(
+                Rect::new(
+                    (tab_x + 10.0).round(),
+                    body_y - 1.5,
+                    (tab_w - 20.0).round().max(1.0),
+                    2.0,
+                ),
+                &t.ink,
+            );
+        } else {
+            let y = (tabs_y + tabs_h - 1.5).round();
+            self.painter
+                .draw_line(tab_x + 6.0, y, tab_x + tab_w - 6.0, y, 2.0, &t.ink);
+        }
 
         let body_r = Rect::new(
             px,
@@ -4321,52 +4277,18 @@ impl VeltUi {
         y += 22.0;
 
         let p_seg = Rect::new(r.x, y, cw, 26.0);
-        let prio_items = [
-            widgets::SegmentItem {
-                label: sp.prio_idle,
-                active: cur_prio == Some(PriorityClass::Idle),
-                width: None,
-            },
-            widgets::SegmentItem {
-                label: sp.prio_below_normal,
-                active: cur_prio == Some(PriorityClass::BelowNormal),
-                width: None,
-            },
-            widgets::SegmentItem {
-                label: sp.prio_normal,
-                active: cur_prio == Some(PriorityClass::Normal),
-                width: None,
-            },
-            widgets::SegmentItem {
-                label: sp.prio_above_normal,
-                active: cur_prio == Some(PriorityClass::AboveNormal),
-                width: None,
-            },
-            widgets::SegmentItem {
-                label: sp.prio_high,
-                active: cur_prio == Some(PriorityClass::High),
-                width: None,
-            },
+        let priorities = [
+            (sp.prio_idle, PriorityClass::Idle),
+            (sp.prio_below_normal, PriorityClass::BelowNormal),
+            (sp.prio_normal, PriorityClass::Normal),
+            (sp.prio_above_normal, PriorityClass::AboveNormal),
+            (sp.prio_high, PriorityClass::High),
         ];
-        widgets::draw_segmented_control(
-            &self.painter,
-            &t,
-            self.hover_pos,
-            false,
-            &mut self.hit_regions,
+        self.draw_paper_segments(
             p_seg,
-            &prio_items,
-            widgets::SegmentStyle::Compact,
-            FontStyle::Small,
-            &mut |i| {
-                UiAction::SetPrioritySelected(match i {
-                    0 => PriorityClass::Idle,
-                    1 => PriorityClass::BelowNormal,
-                    2 => PriorityClass::Normal,
-                    3 => PriorityClass::AboveNormal,
-                    _ => PriorityClass::High,
-                })
-            },
+            &priorities
+                .map(|(name, p)| (name, cur_prio == Some(p), UiAction::SetPrioritySelected(p))),
+            !self.any_overlay_open(),
         );
         y += 40.0;
 
@@ -4392,46 +4314,22 @@ impl VeltUi {
         y += 22.0;
 
         let io_seg = Rect::new(r.x, y, cw, 26.0);
-        let io_items = [
-            widgets::SegmentItem {
-                label: sp.io_very_low,
-                active: cur_io == Some(IoPriority::VeryLow),
-                width: None,
-            },
-            widgets::SegmentItem {
-                label: sp.prio_idle,
-                active: cur_io == Some(IoPriority::Low),
-                width: None,
-            },
-            widgets::SegmentItem {
-                label: sp.prio_normal,
-                active: cur_io == Some(IoPriority::Normal),
-                width: None,
-            },
-            widgets::SegmentItem {
-                label: sp.prio_high,
-                active: cur_io == Some(IoPriority::High),
-                width: None,
-            },
+        let io = [
+            IoPriority::VeryLow,
+            IoPriority::Low,
+            IoPriority::Normal,
+            IoPriority::High,
         ];
-        widgets::draw_segmented_control(
-            &self.painter,
-            &t,
-            self.hover_pos,
-            false,
-            &mut self.hit_regions,
+        self.draw_paper_segments(
             io_seg,
-            &io_items,
-            widgets::SegmentStyle::Compact,
-            FontStyle::Small,
-            &mut |i| {
-                UiAction::SetIoPrioritySelected(match i {
-                    0 => IoPriority::VeryLow,
-                    1 => IoPriority::Low,
-                    2 => IoPriority::Normal,
-                    _ => IoPriority::High,
-                })
-            },
+            &io.map(|p| {
+                (
+                    p.label(),
+                    cur_io == Some(p),
+                    UiAction::SetIoPrioritySelected(p),
+                )
+            }),
+            !self.any_overlay_open(),
         );
         y += 40.0;
 
@@ -4465,44 +4363,17 @@ impl VeltUi {
         y += 22.0;
 
         let mp_seg = Rect::new(r.x, y, cw, 26.0);
-        let mp_items = [
-            widgets::SegmentItem {
-                label: "1",
-                active: cur_mp == Some(1),
-                width: None,
-            },
-            widgets::SegmentItem {
-                label: "2",
-                active: cur_mp == Some(2),
-                width: None,
-            },
-            widgets::SegmentItem {
-                label: "3",
-                active: cur_mp == Some(3),
-                width: None,
-            },
-            widgets::SegmentItem {
-                label: "4",
-                active: cur_mp == Some(4),
-                width: None,
-            },
-            widgets::SegmentItem {
-                label: "5",
-                active: cur_mp == Some(5),
-                width: None,
-            },
-        ];
-        widgets::draw_segmented_control(
-            &self.painter,
-            &t,
-            self.hover_pos,
-            false,
-            &mut self.hit_regions,
+        let memory = [("1", 1), ("2", 2), ("3", 3), ("4", 4), ("5", 5)];
+        self.draw_paper_segments(
             mp_seg,
-            &mp_items,
-            widgets::SegmentStyle::Compact,
-            FontStyle::SmallMono,
-            &mut |i| UiAction::SetMemoryPrioritySelected((i + 1) as u32),
+            &memory.map(|(name, p)| {
+                (
+                    name,
+                    cur_mp == Some(p),
+                    UiAction::SetMemoryPrioritySelected(p),
+                )
+            }),
+            !self.any_overlay_open(),
         );
         y += 40.0;
 

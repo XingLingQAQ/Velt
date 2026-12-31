@@ -8,6 +8,28 @@ use windows::Win32::Foundation::HWND;
 use super::DispatchFlow;
 use crate::VeltApp;
 
+fn selected_targets(
+    mut targets: MemoryCleanTargets,
+    action: &UiAction,
+) -> Option<MemoryCleanTargets> {
+    let flag = match *action {
+        UiAction::ApplyMemPreset(preset) => {
+            return MemoryCleanTargets::PRESETS
+                .get(usize::from(preset))
+                .copied();
+        }
+        UiAction::ToggleMemTarget(0) => &mut targets.working_sets,
+        UiAction::ToggleMemTarget(1) if !targets.standby_list => &mut targets.low_priority_standby,
+        UiAction::ToggleMemTarget(2) => &mut targets.standby_list,
+        UiAction::ToggleMemTarget(3) => &mut targets.system_file_cache,
+        UiAction::ToggleMemTarget(4) => &mut targets.modified_page_list,
+        UiAction::ToggleMemTarget(5) => &mut targets.combine_pages,
+        _ => return None,
+    };
+    *flag = !*flag;
+    Some(targets)
+}
+
 pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option<DispatchFlow> {
     if let UiAction::StopWatchProgram(key) = action {
         if app.state.process_watch.stop_watch_by_key(key) {
@@ -31,42 +53,22 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         return Some(DispatchFlow::Continue);
     }
     match *action {
-        UiAction::ToggleMemTarget(idx) => {
-            if let Some(ui) = &mut app.ui {
-                match idx {
-                    0 => ui.mem_targets.working_sets = !ui.mem_targets.working_sets,
-                    1 => {
-                        ui.mem_targets.low_priority_standby = !ui.mem_targets.low_priority_standby;
-                    }
-                    2 => ui.mem_targets.standby_list = !ui.mem_targets.standby_list,
-                    3 => ui.mem_targets.system_file_cache = !ui.mem_targets.system_file_cache,
-                    4 => ui.mem_targets.modified_page_list = !ui.mem_targets.modified_page_list,
-                    5 => ui.mem_targets.combine_pages = !ui.mem_targets.combine_pages,
-                    _ => {}
-                }
-                let mut st = app.pill_shared.borrow_mut();
-                st.settings.mem_clean_targets = ui.mem_targets;
-                st.save_settings();
-            }
-        }
-        UiAction::ApplyMemPreset(preset) => {
-            let targets = match preset {
-                1 => MemoryCleanTargets::deep(),
-                2 => MemoryCleanTargets {
-                    working_sets: true,
-                    low_priority_standby: false,
-                    standby_list: false,
-                    system_file_cache: false,
-                    modified_page_list: false,
-                    combine_pages: false,
-                },
-                _ => MemoryCleanTargets::gentle(),
+        UiAction::ToggleMemTarget(_) | UiAction::ApplyMemPreset(_) => {
+            let mut st = app.pill_shared.borrow_mut();
+            let previous = st.settings.mem_clean_targets;
+            let Some(targets) = selected_targets(previous, action) else {
+                return Some(DispatchFlow::Continue);
             };
+            // No target means the schedule is paused. Resume with a full interval,
+            // never immediately clean the first box the user checks after a pause.
+            if previous.is_empty()
+                && !targets.is_empty()
+                && st.settings.auto_clean_interval_mins.is_some()
             {
-                let mut st = app.pill_shared.borrow_mut();
-                st.settings.mem_clean_targets = targets;
-                st.save_settings();
+                app.last_interval_clean = Some(std::time::Instant::now());
             }
+            st.settings.mem_clean_targets = targets;
+            st.save_settings();
             if let Some(ui) = &mut app.ui {
                 ui.mem_targets = targets;
             }
@@ -229,4 +231,65 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         _ => return None,
     }
     Some(DispatchFlow::Continue)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restoring_empty_schedule_waits_for_a_new_interval() {
+        // No window, worker or settings directory: only exercise action dispatch.
+        let mut app = VeltApp::new_with_data_dir(None, None, None, None);
+        let old = std::time::Instant::now() - std::time::Duration::from_secs(3601);
+        app.last_interval_clean = Some(old);
+        {
+            let mut st = app.pill_shared.borrow_mut();
+            st.settings.auto_clean_interval_mins = Some(60);
+            st.settings.mem_clean_targets = MemoryCleanTargets::PRESETS[2];
+        }
+        handle(&mut app, HWND::default(), &UiAction::ToggleMemTarget(0));
+        assert!(
+            app.pill_shared
+                .borrow()
+                .settings
+                .mem_clean_targets
+                .is_empty()
+        );
+        let resumed = std::time::Instant::now();
+        handle(&mut app, HWND::default(), &UiAction::ApplyMemPreset(0));
+        let start = app.last_interval_clean.unwrap();
+        assert!(start >= resumed);
+        handle(&mut app, HWND::default(), &UiAction::ToggleMemTarget(3));
+        assert_eq!(app.last_interval_clean, Some(start));
+        assert!(app.pending_clean.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn memory_commands_select_exact_targets_without_running_cleanup() {
+        let gentle = MemoryCleanTargets::gentle();
+        let select = |i| selected_targets(gentle, &UiAction::ApplyMemPreset(i));
+        assert_eq!(select(0), Some(gentle));
+        assert_eq!(select(1), Some(MemoryCleanTargets::deep()));
+        let ws = select(2).unwrap();
+        assert!(
+            ws.working_sets
+                && MemoryCleanTargets {
+                    working_sets: false,
+                    ..ws
+                }
+                .is_empty()
+        );
+        assert_eq!(select(3), None);
+        let toggle = |targets, i| selected_targets(targets, &UiAction::ToggleMemTarget(i));
+        let full = toggle(gentle, 2).unwrap();
+        assert!(full.standby_list && full.low_priority_standby);
+        assert_eq!(toggle(full, 1), None);
+        assert_eq!(toggle(full, 2), Some(gentle));
+        assert_eq!(toggle(gentle, 6), None);
+        assert!(toggle(ws, 0).unwrap().is_empty());
+        assert!(toggle(gentle, 3).unwrap().system_file_cache);
+        assert!(toggle(gentle, 4).unwrap().modified_page_list);
+        assert!(!toggle(gentle, 5).unwrap().combine_pages);
+    }
 }

@@ -32,17 +32,17 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_REGULAR,
-    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_HIT_TEST_METRICS, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
-    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
-    DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
-    IDWriteTextLayout,
+    DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_MEDIUM,
+    DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_HIT_TEST_METRICS,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
+    DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory,
+    IDWriteTextFormat, IDWriteTextLayout, IDWriteTextLayout1,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
-use windows_core::{BOOL, PCWSTR, w};
+use windows_core::{BOOL, Interface, PCWSTR, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,6 +128,13 @@ pub enum FontStyle {
     Headline,
     HeroFigure,
     SubFigure,
+    PaperBrand,
+    PaperEdition,
+    PaperCaption,
+    PaperValue,
+    PaperStrong,
+    PaperReading,
+    PaperReadingStrong,
     // Fluent / WinUI 3 type scale (14/12 body sizes, 28 page title, 20 section).
     FluentTitle,
     FluentSection,
@@ -142,6 +149,10 @@ pub enum FontStyle {
     NeutralSmMed,
     NeutralSmSemi,
 }
+
+// Width caches are indexed by the discriminant, including styles belonging
+// to another edition when a Plus window changes style.
+const FONT_STYLE_COUNT: usize = FontStyle::NeutralSmSemi as usize + 1;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Rect {
@@ -420,8 +431,8 @@ pub struct Painter {
     round_style: Option<ID2D1StrokeStyle>,
     bitmap_cache: HashMap<String, Option<ID2D1Bitmap>>,
     bitmap_order: VecDeque<String>,
-    text_width_cache: RefCell<[HashMap<String, f32>; 22]>,
-    text_width_order: RefCell<[VecDeque<String>; 22]>,
+    text_width_cache: RefCell<[HashMap<String, f32>; FONT_STYLE_COUNT]>,
+    text_width_order: RefCell<[VecDeque<String>; FONT_STYLE_COUNT]>,
     text_layout_cache: RefCell<TextLayoutCache>,
     vector_icons: RefCell<HashMap<VectorIconKey, IconBitmap>>,
     vector_icon_order: RefCell<VecDeque<VectorIconKey>>,
@@ -448,6 +459,13 @@ pub struct Painter {
     fmt_headline: IDWriteTextFormat,
     fmt_hero_figure: IDWriteTextFormat,
     fmt_sub_figure: IDWriteTextFormat,
+    fmt_paper_brand: IDWriteTextFormat,
+    fmt_paper_edition: IDWriteTextFormat,
+    fmt_paper_caption: IDWriteTextFormat,
+    fmt_paper_value: IDWriteTextFormat,
+    fmt_paper_strong: IDWriteTextFormat,
+    fmt_paper_reading: IDWriteTextFormat,
+    fmt_paper_reading_strong: IDWriteTextFormat,
     fmt_fluent_title: IDWriteTextFormat,
     fmt_fluent_section: IDWriteTextFormat,
     fmt_fluent_base: IDWriteTextFormat,
@@ -473,6 +491,13 @@ struct TextFormats {
     headline: IDWriteTextFormat,
     hero_figure: IDWriteTextFormat,
     sub_figure: IDWriteTextFormat,
+    paper_brand: IDWriteTextFormat,
+    paper_edition: IDWriteTextFormat,
+    paper_caption: IDWriteTextFormat,
+    paper_value: IDWriteTextFormat,
+    paper_strong: IDWriteTextFormat,
+    paper_reading: IDWriteTextFormat,
+    paper_reading_strong: IDWriteTextFormat,
     fluent_title: IDWriteTextFormat,
     fluent_section: IDWriteTextFormat,
     fluent_base: IDWriteTextFormat,
@@ -560,6 +585,30 @@ pub(crate) fn horizon_plot(rect: Rect) -> Rect {
     Rect::new(rect.x, rect.y + pad_top, curve_w, usable_h)
 }
 
+// Resolve the Paper wordmark's two native families once per format rebuild.
+// A missing family passed straight to DirectWrite can select a different default.
+fn paper_wordmark_font(dwrite: &IDWriteFactory) -> PCWSTR {
+    let preferred = w!("Segoe UI Variable Text");
+    let mut collection = None;
+    let mut index = 0;
+    let mut found = BOOL(0);
+    // SAFETY: the factory is live; the family is static and all outputs are local.
+    unsafe {
+        if dwrite
+            .GetSystemFontCollection(&mut collection, false)
+            .is_ok()
+            && let Some(fonts) = collection
+            && fonts
+                .FindFamilyName(preferred, &mut index, &mut found)
+                .is_ok()
+            && found.as_bool()
+        {
+            return preferred;
+        }
+    }
+    w!("Segoe UI")
+}
+
 fn build_formats(
     dwrite: &IDWriteFactory,
     lang: ResolvedLang,
@@ -572,6 +621,7 @@ fn build_formats(
     let locale = encode_wide_stack(meta.dwrite_locale, &mut locale_buf);
     let mono_font = w!("Cascadia Mono");
     let s = (scale_pct as f32) / 100.0;
+    let wordmark = paper_wordmark_font(dwrite);
     Ok(TextFormats {
         body: make_format(
             dwrite,
@@ -659,6 +709,62 @@ fn build_formats(
             locale,
             DWRITE_FONT_WEIGHT_MEDIUM,
             17.5 * s,
+            false,
+        )?,
+        paper_brand: make_format(
+            dwrite,
+            wordmark,
+            locale,
+            DWRITE_FONT_WEIGHT_BOLD,
+            17.0 * s,
+            false,
+        )?,
+        paper_edition: make_format(
+            dwrite,
+            wordmark,
+            locale,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            10.4 * s,
+            false,
+        )?,
+        paper_caption: make_format(
+            dwrite,
+            w!("Segoe UI"),
+            locale,
+            DWRITE_FONT_WEIGHT_REGULAR,
+            12.0 * s,
+            false,
+        )?,
+        paper_value: make_format(
+            dwrite,
+            w!("Segoe UI"),
+            locale,
+            DWRITE_FONT_WEIGHT_REGULAR,
+            13.0 * s,
+            false,
+        )?,
+        paper_strong: make_format(
+            dwrite,
+            w!("Segoe UI"),
+            locale,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            13.0 * s,
+            false,
+        )?,
+        paper_reading_strong: make_format(
+            dwrite,
+            w!("Segoe UI"),
+            locale,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            22.0 * s,
+            false,
+        )?,
+        paper_reading: make_format(
+            dwrite,
+            w!("Segoe UI"),
+            locale,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            22.0 * s,
             false,
         )?,
         fluent_title: make_format(
@@ -849,6 +955,13 @@ impl Painter {
                 fmt_headline: fmts.headline,
                 fmt_hero_figure: fmts.hero_figure,
                 fmt_sub_figure: fmts.sub_figure,
+                fmt_paper_brand: fmts.paper_brand,
+                fmt_paper_edition: fmts.paper_edition,
+                fmt_paper_caption: fmts.paper_caption,
+                fmt_paper_value: fmts.paper_value,
+                fmt_paper_strong: fmts.paper_strong,
+                fmt_paper_reading: fmts.paper_reading,
+                fmt_paper_reading_strong: fmts.paper_reading_strong,
                 fmt_fluent_title: fmts.fluent_title,
                 fmt_fluent_section: fmts.fluent_section,
                 fmt_fluent_base: fmts.fluent_base,
@@ -887,6 +1000,13 @@ impl Painter {
             self.fmt_headline = fmts.headline;
             self.fmt_hero_figure = fmts.hero_figure;
             self.fmt_sub_figure = fmts.sub_figure;
+            self.fmt_paper_brand = fmts.paper_brand;
+            self.fmt_paper_edition = fmts.paper_edition;
+            self.fmt_paper_caption = fmts.paper_caption;
+            self.fmt_paper_value = fmts.paper_value;
+            self.fmt_paper_strong = fmts.paper_strong;
+            self.fmt_paper_reading = fmts.paper_reading;
+            self.fmt_paper_reading_strong = fmts.paper_reading_strong;
             self.fmt_fluent_title = fmts.fluent_title;
             self.fmt_fluent_section = fmts.fluent_section;
             self.fmt_fluent_base = fmts.fluent_base;
@@ -1509,17 +1629,30 @@ impl Painter {
                     let asink = area.Open()?;
                     let lsink = line.Open()?;
 
+                    // The sheet is one continuous background. Only the telemetry stroke
+                    // breaks at missing seconds; gaps get no stroke, halo or live dot.
+                    let mut previous: Option<Vector2> = None;
                     for run in measured_segments(values) {
                         let p0 = pt(run.start);
                         let last = run.end - 1;
-                        asink.BeginFigure(
-                            Vector2 {
-                                X: p0.X,
-                                Y: rect.y + rect.h + 1.0,
-                            },
-                            D2D1_FIGURE_BEGIN_FILLED,
-                        );
-                        asink.AddLine(p0);
+                        if let Some(end) = previous {
+                            let mid = (end.X + p0.X) * 0.5;
+                            asink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                                point1: Vector2 { X: mid, Y: end.Y },
+                                point2: Vector2 { X: mid, Y: p0.Y },
+                                point3: p0,
+                            });
+                        } else {
+                            asink.BeginFigure(
+                                Vector2 {
+                                    X: rect.x,
+                                    Y: rect.y + rect.h + 1.,
+                                },
+                                D2D1_FIGURE_BEGIN_FILLED,
+                            );
+                            asink.AddLine(Vector2 { X: rect.x, Y: p0.Y });
+                            asink.AddLine(p0);
+                        }
                         lsink.BeginFigure(p0, D2D1_FIGURE_BEGIN_HOLLOW);
 
                         // Smooth Catmull-Rom -> Cubic Bezier segments (tension 0.18).
@@ -1549,15 +1682,17 @@ impl Painter {
                             lsink.AddBezier(&seg);
                         }
 
-                        let end = pt(last);
-                        let right = if run.end == n { rect.x + rect.w } else { end.X };
+                        previous = Some(pt(last));
+                        lsink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    }
+                    if let Some(end) = previous {
+                        let right = rect.x + rect.w;
                         asink.AddLine(Vector2 { X: right, Y: end.Y });
                         asink.AddLine(Vector2 {
                             X: right,
-                            Y: rect.y + rect.h + 1.0,
+                            Y: rect.y + rect.h + 1.,
                         });
                         asink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                        lsink.EndFigure(D2D1_FIGURE_END_OPEN);
                     }
                     asink.Close()?;
                     lsink.Close()?;
@@ -1693,6 +1828,28 @@ impl Painter {
                 );
             }
         }
+    }
+
+    /// The animated mark scales a rounded bar vertically, including its end caps.
+    /// Pixel-snapping both edges here makes small changes jump two pixels at once.
+    pub(crate) fn fill_meter_bar(&self, rect: Rect, scale_y: f32, color: &D2D1_COLOR_F) {
+        let Some((target, brush)) = self.set_color(color) else {
+            return;
+        };
+        self.set_aa_mode(target, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        let inset = rect.h * (1. - scale_y) * 0.5;
+        let bar = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: rect.x,
+                right: rect.x + rect.w,
+                top: rect.y + inset,
+                bottom: rect.y + rect.h - inset,
+            },
+            radiusX: rect.w * 0.5,
+            radiusY: rect.w * 0.5 * scale_y,
+        };
+        // SAFETY: target and brush are live for this frame; the bar is stack-local.
+        unsafe { target.FillRoundedRectangle(&bar, brush) };
     }
 
     #[inline(never)]
@@ -2616,6 +2773,13 @@ impl Painter {
             FontStyle::Headline => &self.fmt_headline,
             FontStyle::HeroFigure => &self.fmt_hero_figure,
             FontStyle::SubFigure => &self.fmt_sub_figure,
+            FontStyle::PaperBrand => &self.fmt_paper_brand,
+            FontStyle::PaperEdition => &self.fmt_paper_edition,
+            FontStyle::PaperCaption => &self.fmt_paper_caption,
+            FontStyle::PaperValue => &self.fmt_paper_value,
+            FontStyle::PaperStrong => &self.fmt_paper_strong,
+            FontStyle::PaperReading => &self.fmt_paper_reading,
+            FontStyle::PaperReadingStrong => &self.fmt_paper_reading_strong,
             FontStyle::FluentTitle => &self.fmt_fluent_title,
             FontStyle::FluentSection => &self.fmt_fluent_section,
             FontStyle::FluentBase => &self.fmt_fluent_base,
@@ -2640,6 +2804,17 @@ impl Painter {
         let layout = unsafe {
             let layout = self.dwrite.CreateTextLayout(&wide, fmt, width, height)?;
             layout.SetTextAlignment(dwrite_align)?;
+            // Apply tracking-tight (-0.025em) before measuring as well as drawing.
+            if style == FontStyle::PaperBrand
+                && let Ok(brand) = layout.cast::<IDWriteTextLayout1>()
+            {
+                let range = DWRITE_TEXT_RANGE {
+                    startPosition: 0,
+                    length: wide.len() as u32,
+                };
+                brand.SetPairKerning(true, range)?;
+                brand.SetCharacterSpacing(0., -0.025 * fmt.GetFontSize(), 0., range)?;
+            }
             layout
         };
         cache.insert(layout.clone());

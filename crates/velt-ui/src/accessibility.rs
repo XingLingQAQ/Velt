@@ -350,6 +350,65 @@ impl VeltUi {
         };
         let button = |id: &str, name: &str| Node::new(id, name, UIA_ButtonControlTypeId, rect);
         let mut n = match *action {
+            A::ApplyMemPreset(index) => {
+                let m = &velt_core::i18n::strings().ui_memory;
+                let names = [m.preset_gentle, m.preset_deep, m.preset_ws_only];
+                tab(
+                    format!("memory.preset.{index}"),
+                    names.get(usize::from(index))?,
+                    self.mem_targets.preset_index() == Some(usize::from(index)),
+                )
+            }
+            A::ToggleMemTarget(index) => {
+                let m = &velt_core::i18n::strings().ui_memory;
+                let t = self.mem_targets;
+                let (name, checked) = *[
+                    (m.target_ws_title, t.working_sets),
+                    (m.target_low_standby_title, t.low_priority_standby),
+                    (m.target_full_standby_title, t.standby_list),
+                    (m.target_file_cache_title, t.system_file_cache),
+                    (m.target_modified_title, t.modified_page_list),
+                    (m.target_combine_title, t.combine_pages),
+                ]
+                .get(index)?;
+                toggle(&format!("memory.target.{index}"), name, checked)
+            }
+            A::CleanMemoryCustom => button(
+                "memory.clean",
+                velt_core::i18n::choose("清理所选项目", "Clean selected items"),
+            ),
+            A::SetAutoCleanThreshold(value) => {
+                let m = &velt_core::i18n::strings().ui_memory;
+                let label = match value {
+                    Some(n) => format!("{} · {n}%", m.auto_threshold_title),
+                    None => format!("{} · {}", m.auto_threshold_title, m.opt_off),
+                };
+                tab(
+                    format!("memory.threshold.{}", value.unwrap_or_default()),
+                    &label,
+                    self.auto_clean_mem_threshold == value,
+                )
+            }
+            A::SetAutoCleanInterval(value) => {
+                let m = &velt_core::i18n::strings().ui_memory;
+                let selected = self.auto_clean_interval_mins == value;
+                let name = match value {
+                    Some(15) => m.opt_15m,
+                    Some(30) => m.opt_30m,
+                    Some(60) => m.opt_60m,
+                    None => m.opt_off,
+                    _ => return None,
+                };
+                let mut label = format!("{} · {name}", m.auto_interval_title);
+                if selected && value.is_some() && self.mem_targets.is_empty() {
+                    label.push_str(velt_core::i18n::choose(" · 已暂停", " · Paused"));
+                }
+                tab(
+                    format!("memory.interval.{}", value.unwrap_or_default()),
+                    &label,
+                    selected,
+                )
+            }
             A::SetMode(mode) => tab(
                 format!("mode.{mode:?}"),
                 if mode == ViewMode::Normal {
@@ -955,29 +1014,31 @@ impl VeltUi {
                 );
             }
         } else if self.palette_open {
-            if let Some(pair) = self
-                .hit_regions
-                .windows(2)
-                .rev()
-                .find(|h| h[0].action == A::ClosePalette && h[1].action == A::None)
-            {
-                let r = pair[1].rect;
+            let input = self.text_input_layouts[super::InputSlot::Palette.index()].hit_rect;
+            if input.w > 0. {
                 add(
                     "palette.input",
                     a11y.palette_input,
                     UIA_EditControlTypeId,
-                    Rect::new(r.x + 14., r.y + 14., r.w - 28., 36.),
+                    input,
                     true,
                     None,
                     None,
                 );
             }
             let list = self.palette_suggestions(state);
-            for (i, (label, _, _)) in list.iter().enumerate() {
+            for (i, (label, desc, cmd)) in list.iter().enumerate() {
                 if let Some(r) = hit(&A::ExecutePaletteIdx(i)) {
                     let mut n = Node::new(
                         format!("suggest.{i}"),
-                        label,
+                        if cmd.starts_with("pid ") {
+                            format!(
+                                "{label} · {desc} · {}",
+                                velt_core::i18n::strings().ui_nav.palette_inspect_desc
+                            )
+                        } else {
+                            format!("{desc} · {label}")
+                        },
                         UIA_ListItemControlTypeId,
                         layout.rect(r),
                     );

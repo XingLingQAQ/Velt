@@ -881,8 +881,7 @@ fn nav_indicator_snaps_to_initial_tab_and_header_omits_ctrl_k_button()
         let proc_btn = ui
             .hit_regions
             .iter()
-            .filter(|r| r.action == UiAction::SelectTab(ActiveTab::Processes))
-            .nth(1)
+            .find(|r| r.action == UiAction::SelectTab(ActiveTab::Processes))
             .expect("Processes topbar tab");
         assert_eq!(ui.nav_glider_x, Some(proc_btn.rect.x));
         assert_eq!(ui.nav_glider_w, Some(proc_btn.rect.w));

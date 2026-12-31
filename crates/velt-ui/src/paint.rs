@@ -178,7 +178,16 @@ impl VeltUi {
         self.drawer_scroll.content_h = 0.0;
         self.switch_anim_gen = self.switch_anim_gen.wrapping_add(1);
 
-        let (_sidebar_r, header_r, body_r) = self.compute_shell_layout();
+        let (_sidebar_r, mut header_r, mut body_r) = self.compute_shell_layout();
+        // The caption controls stay on the first line. Give navigation its own
+        // line before the brand or search field would need to be truncated.
+        let stacked =
+            !self.perf_compact && self.width < if velt_core::i18n::is_en() { 960. } else { 840. };
+        if stacked {
+            header_r.h += 40.;
+            body_r.y += 40.;
+            body_r.h = (body_r.h - 40.).max(1.);
+        }
         self.header_rect = header_r;
         self.metric_stage_rect = Rect::default();
 
@@ -195,17 +204,14 @@ impl VeltUi {
         self.draw_header(header_r, state);
 
         let tab_fading = self.tab_fade < 0.999;
-        let tab_t = 1.0 - (1.0 - self.tab_fade.clamp(0.0, 1.0)).powi(2);
+        let tab_t = motion::Ease::paper(self.tab_fade);
         let (_tab_clip, tab_body) = if tab_fading {
-            let slide_y = ((1.0 - tab_t) * 8.0).round();
+            let slide_y = ((1.0 - tab_t) * 12.0).round();
+            self.painter
+                .fill_rect(Rect::new(body_r.x, body_r.y, body_r.w, slide_y), &t.sky_top);
             (
                 Some(self.painter.push_clip(body_r)),
-                Rect::new(
-                    body_r.x,
-                    body_r.y + slide_y,
-                    body_r.w,
-                    (body_r.h - slide_y).max(1.0),
-                ),
+                Rect::new(body_r.x, body_r.y + slide_y, body_r.w, body_r.h),
             )
         } else {
             (None, body_r)
@@ -239,7 +245,7 @@ impl VeltUi {
             }
         }
         if tab_fading {
-            let veil_a = ((1.0 - tab_t) * 0.45).clamp(0.0, 0.45);
+            let veil_a = (1.0 - tab_t) * 0.86;
             if veil_a > 0.01 {
                 self.painter
                     .fill_rect(body_r, &fade_color(t.surface, veil_a));

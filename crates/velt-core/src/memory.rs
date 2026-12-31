@@ -104,6 +104,26 @@ impl MemoryCleanTargets {
         }
     }
 
+    /// Shared zero-based order for the cleanup buttons and their commands.
+    pub const PRESETS: [Self; 3] = [
+        Self::gentle(),
+        Self::deep(),
+        Self {
+            low_priority_standby: false,
+            combine_pages: false,
+            ..Self::gentle()
+        },
+    ];
+
+    pub fn preset_index(mut self) -> Option<usize> {
+        // Purging all standby pages subsumes low priority. Keep the user's
+        // independent low-priority choice for when full standby is turned off.
+        if self.standby_list {
+            self.low_priority_standby = false;
+        }
+        Self::PRESETS.iter().position(|&preset| preset == self)
+    }
+
     pub const fn from_mode(mode: MemoryCleanMode) -> Self {
         match mode {
             MemoryCleanMode::Gentle => Self::gentle(),
@@ -862,6 +882,27 @@ mod tests {
         assert!(g.working_sets && g.low_priority_standby && g.combine_pages);
         assert!(!g.standby_list && !g.system_file_cache && !g.modified_page_list);
         let d = MemoryCleanTargets::deep();
+        let [gentle, deep, working_sets] = MemoryCleanTargets::PRESETS;
+        assert_eq!((gentle, deep), (g, d));
+        assert!(!deep.low_priority_standby);
+        assert_eq!(
+            MemoryCleanTargets {
+                low_priority_standby: true,
+                ..deep
+            }
+            .preset_index(),
+            Some(1)
+        );
+        assert!(working_sets.working_sets);
+        let none = MemoryCleanTargets {
+            working_sets: false,
+            ..working_sets
+        };
+        assert!(none.is_empty());
+        assert_eq!(none.preset_index(), None);
+        for (index, targets) in MemoryCleanTargets::PRESETS.into_iter().enumerate() {
+            assert_eq!(targets.preset_index(), Some(index));
+        }
         assert!(
             d.working_sets
                 && d.standby_list

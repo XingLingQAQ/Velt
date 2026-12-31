@@ -592,3 +592,34 @@ fn isolated_input_copies_the_active_error_details_above_onboarding() -> windows:
     );
     Ok(())
 }
+
+#[test]
+fn palette_templates_stay_editable_and_reopening_resets_the_query() -> windows::core::Result<()> {
+    let (mut app, window) = input_window()?;
+    let hwnd = window.0;
+    key(&mut app, hwnd, b'K' as u16, true);
+    for text in [
+        "lock ",
+        "svc restart ",
+        "svc STOP ",
+        "eco ",
+        "trim ",
+        "kill :",
+        "kill :70000",
+    ] {
+        app.ui.as_mut().unwrap().palette_input = text.into();
+        key(&mut app, hwnd, 0x0D, false);
+        let ui = app.ui.as_ref().unwrap();
+        assert!(ui.palette_open);
+        assert_eq!(ui.palette_input, text);
+    }
+    key(&mut app, hwnd, 0x1b, false);
+    assert!(!app.ui.as_ref().unwrap().palette_open);
+    key(&mut app, hwnd, b'K' as u16, true);
+    assert!(app.ui.as_ref().unwrap().palette_input.is_empty());
+    key(&mut app, hwnd, 0x28, false);
+    key(&mut app, hwnd, 0x09, false);
+    assert_eq!(app.ui.as_ref().unwrap().palette_input, "lock ");
+    assert!(app.input_probe.as_ref().unwrap().commands.is_empty());
+    Ok(())
+}

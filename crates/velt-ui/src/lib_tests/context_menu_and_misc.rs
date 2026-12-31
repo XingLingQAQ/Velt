@@ -504,7 +504,14 @@ fn port_group_keys_and_palette_use_unicode_lowercase() -> Result<(), Box<dyn std
     let snap = velt_core::SystemSnapshot {
         timestamp_ms: 1_000,
         summary: velt_core::SystemSummary::default(),
-        processes: vec![proc_sample],
+        processes: (0..45)
+            .map(|n| velt_core::ProcessSample {
+                pid: 600 + n,
+                name: "other.exe".into(),
+                ..proc_sample.clone()
+            })
+            .chain(std::iter::once(proc_sample.clone()))
+            .collect(),
         ports: vec![velt_core::ListeningPort {
             protocol: velt_core::PortProtocol::Tcp,
             local_addr: "127.0.0.1".to_owned(),

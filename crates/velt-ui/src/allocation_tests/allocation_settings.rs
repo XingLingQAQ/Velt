@@ -104,15 +104,35 @@ fn settings_pages_reflow_and_scroll_without_allocating_or_overlapping()
                             }
                         }
                         let viewport = ui.list_scroll.viewport;
-                        let expected_width = (viewport.w - 48.0).clamp(260.0, 820.0);
-                        let left = (viewport.x + (viewport.w - expected_width) * 0.5).floor();
-                        let right = left + expected_width;
                         let bounds = ui.settings_row_bounds.borrow();
                         let (left, right) = if ui.uses_left_nav() {
                             (viewport.x, viewport.x + viewport.w)
                         } else {
-                            assert!(!bounds.is_empty());
-                            assert!(bounds.iter().any(|row| row.x == left));
+                            // Independent expected edges at the compact, rail and capped widths.
+                            let (left, right) = match width {
+                                720 => (16.0, 704.0),
+                                992 => (268.0, 960.0),
+                                1240 => (376.0, 1144.0),
+                                _ => unreachable!(),
+                            };
+                            for i in 0..tabs::settings::SETTINGS_CATEGORY_COUNT {
+                                let action = UiAction::JumpSettingsSection(i);
+                                let tab = ui
+                                    .hit_regions
+                                    .iter()
+                                    .find(|h| h.action == action)
+                                    .unwrap()
+                                    .rect;
+                                assert!(tab.intersect(viewport).is_none());
+                                assert_eq!(
+                                    ui.hit_test(tab.x + tab.w * 0.5, tab.y + tab.h * 0.5),
+                                    action
+                                );
+                            }
+                            assert!(
+                                bounds.iter().any(|row| row.x == left),
+                                "{width}: expected left {left}, got {bounds:?}"
+                            );
                             (left, right)
                         };
                         for row in bounds.iter() {

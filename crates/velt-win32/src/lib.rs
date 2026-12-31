@@ -2414,6 +2414,13 @@ pub fn run_window<H: WindowHandler>(config: WindowConfig, handler: H) -> windows
     Ok(())
 }
 
+// Suppress only repeated activations. Navigation keys and ordinary typing
+// (including an unmodified K) must continue receiving key repeats.
+fn repeated_activation(vk: usize, modifiers: u8, flags: isize) -> bool {
+    flags & (1 << 30) != 0
+        && (matches!(vk, 13 | 32) || (vk == b'K' as usize && modifiers & HotkeyConfig::CTRL != 0))
+}
+
 unsafe extern "system" fn wnd_proc<H: WindowHandler>(
     hwnd: HWND,
     msg: u32,
@@ -2852,10 +2859,10 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             // Ignore repeated activation while preserving WM_CHAR text input
             // and native Alt shortcuts. Bit 30 is the previous key state.
-            if msg == WM_KEYDOWN && matches!(wparam.0, 13 | 32) && lparam.0 & (1 << 30) != 0 {
+            let modifiers = key_modifiers();
+            if msg == WM_KEYDOWN && repeated_activation(wparam.0, modifiers, lparam.0) {
                 return LRESULT(0);
             }
-            let modifiers = key_modifiers();
             let mut consumed = false;
             state.with_handler(hwnd, |handler| {
                 consumed = handler.on_shortcut_key(hwnd, wparam.0 as u16, modifiers);

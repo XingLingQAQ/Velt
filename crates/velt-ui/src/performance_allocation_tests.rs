@@ -115,7 +115,9 @@ fn compact_performance_layout_and_all_resources_have_zero_allocation_frames()
                     assert_eq!(header.x, 0.0);
                     assert_eq!(body.x, 0.0);
                     assert_eq!(body.w, ui.width);
-                    assert_eq!(compact.x, 26.0);
+                    let gutter = if logical_w < 760.0 { 16.0 } else { 32.0 };
+                    assert_eq!(compact.x, gutter);
+                    assert_eq!(compact.x + compact.w, ui.width - gutter);
                     assert!(compact.w >= full.w);
                     assert!(compact.h > full.h);
                     assert_eq!(compact.y + compact.h, ui.height - 20.0);

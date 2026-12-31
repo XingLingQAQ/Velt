@@ -11,7 +11,11 @@ impl VeltUi {
     pub(crate) fn set_motion_enabled(&mut self, enabled: bool) {
         self.motion_enabled = enabled;
         if !enabled {
+            self.palette_glider = Default::default();
+            self.palette_progress = if self.palette_open { 1. } else { 0. };
             self.tab_fade = 1.0;
+            self.settings_enter = 1.;
+            self.paper_mark.settle();
             self.menu_progress = if self.context_menu.open { 1.0 } else { 0.0 };
             self.service_start_marks.clear();
             self.memory_scroll_width = None;
@@ -41,10 +45,42 @@ impl VeltUi {
     /// horizon-morph, startup-timeline, or performance-bar animation that needs
     /// the 60fps animation timer running.
     pub fn has_pending_animation(&self) -> bool {
+        if self.motion_enabled
+            && (self.palette_glider.pending()
+                || self.palette_progress != if self.palette_open { 1. } else { 0. })
+        {
+            return true;
+        }
         if self.service_progress_animating() {
             return true;
         }
-        if self.tab_fade < 0.999
+        // Targets are determined during paint, after the input event. Wake the
+        // timer even when no scroll, rolling number or live graph is active.
+        if self.motion_enabled && !self.uses_left_nav() && !self.perf_compact {
+            let moving = |x: Option<f32>, w: Option<f32>, target: (f32, f32)| {
+                x.is_some_and(|v| v != target.0) || w.is_some_and(|v| v != target.1)
+            };
+            if self.paper_mark.pending()
+                || moving(self.nav_glider_x, self.nav_glider_w, self.nav_glider_target)
+                || moving(
+                    self.filter_underline_x,
+                    self.filter_underline_w,
+                    self.filter_underline_target,
+                )
+                || moving(
+                    self.perf_glider_x,
+                    self.perf_glider_w,
+                    self.perf_glider_target,
+                )
+                || self.settings_enter < 1.
+                || self
+                    .settings_glider_index
+                    .is_some_and(|v| v != self.settings_category as f32)
+            {
+                return true;
+            }
+        }
+        if self.tab_fade < 1.
             || !self.service_start_marks.is_empty()
             || self.process_motion.is_active()
         {
@@ -93,7 +129,7 @@ impl VeltUi {
         {
             return true;
         }
-        if self.headline_swap.is_animating() {
+        if self.headline_swap.progress < 1. {
             return true;
         }
         if self.perf_body_anim < 0.998 {
@@ -108,37 +144,14 @@ impl VeltUi {
         {
             return true;
         }
-        if self.mem_clean_phase == 2
-            || self.mem_clean_phase == 1 && (self.motion_enabled || self.mem_clean_report_ready)
-            || self.mem_btn_label_anim < 0.998
-            || self.mem_log_enter_anim < 0.998
+        if self
+            .segments
+            .values()
+            .any(|s| s.last_frame == self.switch_anim_gen && s.pending())
+            || self.cleaning.pending()
             || self.users_motion.is_active()
             || self.proc_expand_anim.is_some()
             || self.port_expand_anim.is_some()
-        {
-            return true;
-        }
-        let dim_target = if self.mem_hover_target.is_some() && self.mem_clean_phase == 0 {
-            1.0
-        } else {
-            0.0
-        };
-        if (self.mem_hover_dim - dim_target).abs() > 2e-3 {
-            return true;
-        }
-        if self
-            .mem_cell_lit
-            .iter()
-            .zip(self.mem_cell_lit_target.iter())
-            .any(|(&c, &t)| {
-                (c - if self.mem_clean_phase == 0 {
-                    t as f32
-                } else {
-                    0.0
-                })
-                .abs()
-                    > 2e-3
-            })
         {
             return true;
         }
@@ -155,39 +168,32 @@ impl VeltUi {
     }
 
     pub fn start_memory_clean_animation(&mut self) {
-        self.mem_prev_used = Some(self.memory_used_cells());
-        self.mem_clean_phase = 1;
-        self.mem_clean_elapsed = 0.0;
-        self.mem_sweep_progress = 0.0;
-        self.mem_clean_report_ready = false;
-        self.mem_clean_done_freed = 0;
-        self.mem_btn_label_anim = 0.0;
-        self.mem_hover_target = None;
-        self.mem_cell_lit_target.fill(0);
+        self.cleaning.start(
+            Instant::now(),
+            self.memory_used_cells(),
+            self.motion_enabled,
+        );
     }
 
-    /// Re-enable the controls without showing a successful completion or log entry.
+    /// Re-enable controls without a success message or history entry.
     pub fn cancel_memory_clean_animation(&mut self) {
-        self.mem_clean_phase = 0;
-        self.mem_clean_elapsed = 0.0;
-        self.mem_prev_used = None;
-        self.mem_clean_report_ready = false;
-        self.mem_btn_label_anim = 0.0;
-        self.mem_sweep_progress = 0.0;
+        self.cleaning.cancel(Instant::now(), self.motion_enabled);
     }
 
     pub fn finish_memory_clean_animation(&mut self, freed_bytes: u64) {
-        self.mem_clean_report_ready = true;
-        self.mem_clean_done_freed = freed_bytes;
-        self.mem_log_enter_anim = 0.0;
-        if self.mem_clean_phase == 0 {
-            self.mem_clean_phase = 1;
-            self.mem_clean_elapsed = 0.0;
-            self.mem_sweep_progress = 0.0;
-            self.mem_btn_label_anim = 0.0;
-            self.mem_hover_target = None;
-            self.mem_cell_lit_target.fill(0);
-        }
+        self.cleaning.finish(
+            Instant::now(),
+            self.memory_used_cells(),
+            freed_bytes,
+            self.motion_enabled,
+        );
+    }
+
+    #[inline]
+    pub(crate) fn frame_time(&self) -> Instant {
+        // Input can arrive long after the last tick; injected frame clocks can be ahead.
+        let now = Instant::now();
+        self.last_tick.map_or(now, |t| t.max(now))
     }
 
     #[inline]
@@ -351,6 +357,8 @@ impl VeltUi {
             fig.step(1.0);
         }
         let cur_vals = fig.cur;
+        let from_vals = fig.from;
+        let target_vals = fig.target;
         let char_count = text.chars().count().min(16);
 
         let digit_w = self.painter.measure_text_width("0", style).max(5.5);
@@ -371,13 +379,16 @@ impl VeltUi {
         };
         let band_h: f32 = match style {
             FontStyle::HeroFigure => 34.0,
+            FontStyle::PaperReading | FontStyle::PaperReadingStrong => 28.0,
             FontStyle::Headline => 26.0,
             FontStyle::SubFigure | FontStyle::KpiValue => 22.0,
             _ => 16.0,
         };
         let clip_h = band_h.min(rect.h).max(12.0);
         let clip_y = rect.y + (rect.h - clip_h) * 0.5;
-        let step = clip_h * 1.15;
+        // A short lift keeps the incoming reading legible even halfway through
+        // a refresh. Never scroll through digits which were not sampled.
+        let step = clip_h * 0.28;
         let mut cx = start_x;
         for (i, (bidx, ch)) in text.char_indices().enumerate() {
             if cx >= rect.x + rect.w + 2.0 {
@@ -385,9 +396,13 @@ impl VeltUi {
             }
             if ch.is_ascii_digit() && i < char_count {
                 let r = char_count - 1 - i;
-                let val = cur_vals[r].clamp(0.0, 9.0);
-                let d0 = (val.floor() as usize).min(9);
-                let frac = (val - d0 as f32).clamp(0.0, 1.0);
+                let d0 = from_vals[r] as usize;
+                let d1 = target_vals[r] as usize;
+                let frac = if d0 == d1 {
+                    1.
+                } else {
+                    ((cur_vals[r] - from_vals[r]) / (target_vals[r] - from_vals[r])).clamp(0., 1.)
+                };
                 if frac < 0.004 {
                     self.painter.draw_text(
                         DIGITS[d0],
@@ -397,7 +412,6 @@ impl VeltUi {
                         color,
                     );
                 } else if frac > 0.996 {
-                    let d1 = (d0 + 1).min(9);
                     self.painter.draw_text(
                         DIGITS[d1],
                         Rect::new(cx, rect.y, digit_w + 1.0, rect.h),
@@ -406,23 +420,20 @@ impl VeltUi {
                         color,
                     );
                 } else {
-                    let d1 = (d0 + 1).min(9);
                     let _clip =
                         self.painter
                             .push_clip(Rect::new(cx - 1.0, clip_y, digit_w + 2.0, clip_h));
+                    let (digit, offset) = if frac < 0.32 {
+                        (d0, -frac / 0.32)
+                    } else {
+                        (d1, (1. - frac) / 0.68)
+                    };
                     self.painter.draw_text(
-                        DIGITS[d0],
-                        Rect::new(cx, rect.y - frac * step, digit_w + 1.0, rect.h),
+                        DIGITS[digit],
+                        Rect::new(cx, rect.y + offset * step, digit_w + 1.0, rect.h),
                         style,
                         TextAlign::Center,
-                        &fade_color(*color, 1.0 - frac * 0.55),
-                    );
-                    self.painter.draw_text(
-                        DIGITS[d1],
-                        Rect::new(cx, rect.y + (1.0 - frac) * step, digit_w + 1.0, rect.h),
-                        style,
-                        TextAlign::Center,
-                        &fade_color(*color, 0.45 + frac * 0.55),
+                        &fade_color(*color, 1. - offset.abs() * 0.5),
                     );
                 }
                 cx += digit_w;
@@ -449,35 +460,22 @@ impl VeltUi {
         style: FontStyle,
         color: &D2D1_COLOR_F,
     ) {
-        self.headline_swap.update(text);
         let prog = self.headline_swap.progress;
-        let prev_len = self.headline_swap.prev_len as usize;
-        let prev_buf = self.headline_swap.prev;
-        if prog >= 0.998 || prev_len == 0 {
+        if !self.motion_enabled || prog >= 1. {
             self.painter
                 .draw_text(text, rect, style, TextAlign::Left, color);
             return;
         }
-        let ease = 1.0 - (1.0 - prog.clamp(0.0, 1.0)).powi(3);
-        let slide = rect.h * 0.50;
-        let _clip = self
-            .painter
-            .push_clip(Rect::new(rect.x, rect.y - 2.0, rect.w, rect.h + 4.0));
-        if let Ok(prev_str) = std::str::from_utf8(&prev_buf[..prev_len]) {
-            self.painter.draw_text(
-                prev_str,
-                Rect::new(rect.x, rect.y - slide * ease, rect.w, rect.h),
-                style,
-                TextAlign::Left,
-                &fade_color(*color, 1.0 - ease),
-            );
-        }
+        // The new hit region belongs to the new instance from the very first frame.
+        // Never put the outgoing process's name over the incoming process's action.
+        let _clip = self.painter.push_clip(rect);
+        let offset = 1. - motion::Ease::paper(prog);
         self.painter.draw_text(
             text,
-            Rect::new(rect.x, rect.y + slide * (1.0 - ease), rect.w, rect.h),
+            Rect::new(rect.x, rect.y + offset * 8., rect.w, rect.h),
             style,
             TextAlign::Left,
-            &fade_color(*color, ease),
+            &fade_color(*color, 1. - offset.abs() * 0.75),
         );
     }
 
@@ -575,133 +573,235 @@ impl VeltUi {
         )
     }
 
-    pub fn palette_suggestions(&self, state: &AppState) -> Arc<[(String, String, String)]> {
-        let mut cache = self.palette_cache.borrow_mut();
-        if cache.0 == state.view_rev && cache.1 == self.palette_input && cache.3 == self.is_elevated
+    /// A template is not a process search or a complete command. Keep editing
+    /// on Enter, matching the instruction shown below the suggestions.
+    fn palette_argument_hint(&self) -> Option<&'static str> {
+        use velt_core::i18n::choose;
+        let mut words = self
+            .palette_input
+            .trim_start()
+            .splitn(2, char::is_whitespace);
+        let head = words.next()?;
+        let rest = words.next()?.trim();
+        if head.eq_ignore_ascii_case("kill") {
+            if !rest
+                .strip_prefix(':')
+                .is_some_and(|s| s.parse::<u16>().is_ok())
+            {
+                return Some(choose(
+                    "输入端口号，例如 kill :8080",
+                    "Enter a port, e.g. kill :8080",
+                ));
+            }
+        } else if head.eq_ignore_ascii_case("lock") && rest.trim_matches('"').is_empty() {
+            return Some(choose("输入要查询的文件路径", "Enter a file path"));
+        } else if (head.eq_ignore_ascii_case("eco") || head.eq_ignore_ascii_case("trim"))
+            && rest.is_empty()
         {
-            return cache.2.clone();
+            return Some(choose("输入进程名或 PID", "Enter a process name or PID"));
+        } else if head.eq_ignore_ascii_case("svc")
+            && ["restart", "start", "stop"]
+                .iter()
+                .any(|op| rest.eq_ignore_ascii_case(op))
+        {
+            return Some(choose(
+                "输入服务名称，例如 Spooler",
+                "Enter a service name, e.g. Spooler",
+            ));
+        }
+        None
+    }
+
+    fn enter_for_input(&self, has_results: bool) -> PaletteEnter {
+        use velt_core::{PaletteCommand as Cmd, i18n::choose, parse_palette_command};
+        if let Some(hint) = self.palette_argument_hint() {
+            return PaletteEnter::Incomplete(hint);
+        }
+        let input = self.palette_input.trim();
+        let hint = match parse_palette_command(input) {
+            Cmd::Empty => return PaletteEnter::Idle,
+            Cmd::KillPort(_) => choose(
+                "按 Enter 查看端口占用，不会结束进程",
+                "Press Enter to view port owners without stopping them",
+            ),
+            Cmd::FindLock(_) => choose(
+                "按 Enter 查找占用文件的进程",
+                "Press Enter to find processes using this file",
+            ),
+            Cmd::ServiceControl { .. } | Cmd::EcoMode(_) | Cmd::TrimMemory(_) => choose(
+                "核对目标后，按 Enter 提交命令",
+                "Check the target, then press Enter to submit",
+            ),
+            Cmd::FuzzyJump(_)
+                if has_results
+                    && !input.contains(char::is_whitespace)
+                    && !input.starts_with(':') =>
+            {
+                return PaletteEnter::Fill;
+            }
+            Cmd::FuzzyJump(q) => {
+                let lower = q.to_ascii_lowercase();
+                if lower
+                    .strip_prefix("pid ")
+                    .is_some_and(|v| v.trim().parse::<u32>().is_ok())
+                {
+                    choose(
+                        "按 Enter 查看进程详情",
+                        "Press Enter to inspect the process",
+                    )
+                } else if lower.starts_with("tab ") || has_results {
+                    choose("按 Enter 提交输入", "Press Enter to submit")
+                } else {
+                    choose(
+                        "没有匹配的建议，按 Enter 在进程列表中搜索",
+                        "No suggestions. Press Enter to search the process list",
+                    )
+                }
+            }
+            _ => choose("按 Enter 提交命令", "Press Enter to submit the command"),
+        };
+        PaletteEnter::Submit(hint)
+    }
+
+    pub fn palette_enter(&self, state: &AppState) -> PaletteEnter {
+        self.palette_suggestions(state);
+        self.palette_cache.borrow().enter
+    }
+
+    pub fn palette_suggestions(&self, state: &AppState) -> Arc<[(String, String, String)]> {
+        use velt_core::i18n::choose;
+        let mut cache = self.palette_cache.borrow_mut();
+        // The default commands do not depend on the live process stream.
+        let revision = if self.palette_input.trim().is_empty() {
+            0
+        } else {
+            state.view_rev
+        };
+        if cache.revision == Some(revision)
+            && cache.input == self.palette_input
+            && cache.elevated == self.is_elevated
+        {
+            return cache.rows.clone();
         }
         let q = velt_core::to_lowercase_unicode(self.palette_input.trim());
         let i18n = velt_core::i18n::strings();
         let snav = &i18n.ui_nav;
-        let mut items = vec![
+        let items = [
+            (snav.palette_kill_cmd, snav.palette_kill_desc, "kill :"),
             (
-                snav.palette_kill_cmd.to_owned(),
-                snav.palette_kill_desc.to_owned(),
-                "kill :".to_owned(),
+                choose("lock <路径>", "lock <path>"),
+                snav.palette_lock_desc,
+                "lock ",
             ),
             (
-                "lock <path>".to_owned(),
-                snav.palette_lock_desc.to_owned(),
-                "lock ".to_owned(),
+                choose("svc restart <服务名>", "svc restart <name>"),
+                snav.palette_svc_desc,
+                "svc restart ",
             ),
             (
-                "svc restart <name>".to_owned(),
-                snav.palette_svc_desc.to_owned(),
-                "svc restart ".to_owned(),
+                choose("eco <PID 或进程名>", "eco <pid|name>"),
+                snav.palette_eco_desc,
+                "eco ",
             ),
             (
-                "eco <pid|name>".to_owned(),
-                snav.palette_eco_desc.to_owned(),
-                "eco ".to_owned(),
+                choose("trim <PID 或进程名>", "trim <pid|name>"),
+                snav.palette_trim_desc,
+                "trim ",
+            ),
+            ("clean mem", snav.palette_clean_gentle_desc, "clean mem"),
+            (
+                "clean mem deep",
+                snav.palette_clean_deep_desc,
+                "clean mem deep",
+            ),
+            ("flush dns", snav.palette_dns_desc, "flush dns"),
+            ("theme dark", snav.palette_theme_dark_desc, "theme dark"),
+            ("theme light", snav.palette_theme_light_desc, "theme light"),
+            ("run", snav.palette_run_desc, "run"),
+            (
+                "restart explorer",
+                snav.palette_restart_explorer_desc,
+                "restart explorer",
+            ),
+            ("elevate", i18n.ui_settings.elevate_label, "elevate"),
+            (
+                snav.palette_tab_proc_cmd,
+                snav.palette_tab_proc_desc,
+                "tab processes",
             ),
             (
-                "trim <pid|name>".to_owned(),
-                snav.palette_trim_desc.to_owned(),
-                "trim ".to_owned(),
+                snav.palette_tab_perf_cmd,
+                snav.palette_tab_perf_desc,
+                "tab performance",
             ),
             (
-                "clean mem".to_owned(),
-                snav.palette_clean_gentle_desc.to_owned(),
-                "clean mem".to_owned(),
+                snav.palette_tab_svc_cmd,
+                snav.palette_tab_svc_desc,
+                "tab services",
             ),
             (
-                "clean mem deep".to_owned(),
-                snav.palette_clean_deep_desc.to_owned(),
-                "clean mem deep".to_owned(),
+                snav.palette_tab_users_cmd,
+                snav.palette_tab_users_desc,
+                "tab users",
             ),
             (
-                "flush dns".to_owned(),
-                snav.palette_dns_desc.to_owned(),
-                "flush dns".to_owned(),
+                snav.palette_tab_settings_cmd,
+                snav.palette_tab_settings_desc,
+                "tab settings",
             ),
             (
-                "theme dark".to_owned(),
-                snav.palette_theme_dark_desc.to_owned(),
-                "theme dark".to_owned(),
+                "tab startup",
+                choose("打开启动应用", "Open Startup apps"),
+                "tab startup",
             ),
             (
-                "theme light".to_owned(),
-                snav.palette_theme_light_desc.to_owned(),
-                "theme light".to_owned(),
-            ),
-            (
-                "run".to_owned(),
-                snav.palette_run_desc.to_owned(),
-                "run".to_owned(),
-            ),
-            (
-                "restart explorer".to_owned(),
-                snav.palette_restart_explorer_desc.to_owned(),
-                "restart explorer".to_owned(),
-            ),
-            (
-                "elevate".to_owned(),
-                i18n.ui_settings.elevate_label.to_owned(),
-                "elevate".to_owned(),
-            ),
-            (
-                snav.palette_tab_proc_cmd.to_owned(),
-                snav.palette_tab_proc_desc.to_owned(),
-                "tab processes".to_owned(),
-            ),
-            (
-                snav.palette_tab_perf_cmd.to_owned(),
-                snav.palette_tab_perf_desc.to_owned(),
-                "tab performance".to_owned(),
-            ),
-            (
-                snav.palette_tab_svc_cmd.to_owned(),
-                snav.palette_tab_svc_desc.to_owned(),
-                "tab services".to_owned(),
-            ),
-            (
-                snav.palette_tab_users_cmd.to_owned(),
-                snav.palette_tab_users_desc.to_owned(),
-                "tab users".to_owned(),
-            ),
-            (
-                snav.palette_tab_settings_cmd.to_owned(),
-                snav.palette_tab_settings_desc.to_owned(),
-                "tab settings".to_owned(),
+                "tab hunter",
+                choose("打开占用与端口", "Open Locks & ports"),
+                "tab hunter",
             ),
         ];
-        if let Some(snap) = &state.latest {
-            for p in snap.processes.iter().take(40) {
-                if p.pid > 4 {
-                    items.push((
-                        format!("{} (PID {})", p.name, p.pid),
-                        snav.palette_inspect_desc.to_owned(),
-                        format!("pid {}", p.pid),
-                    ));
+        let matches = |text: &str| {
+            if q.is_empty() {
+                return true;
+            }
+            if text.is_ascii() {
+                text.as_bytes()
+                    .windows(q.len())
+                    .any(|s| s.eq_ignore_ascii_case(q.as_bytes()))
+            } else {
+                velt_core::to_lowercase_unicode(text).contains(&q)
+            }
+        };
+        let mut suggestions = items
+            .into_iter()
+            .filter(|(_, _, cmd)| !self.is_elevated || *cmd != "elevate")
+            .filter(|(label, desc, cmd)| matches(cmd) || matches(label) || matches(desc))
+            .take(8)
+            .map(|(a, b, c)| (a.to_owned(), b.to_owned(), c.to_owned()))
+            .collect::<Vec<_>>();
+        // Limit the results, not the set of searchable processes. Reuse a scratch
+        // buffer so an unsuccessful ASCII search doesn't allocate once per PID.
+        if !q.is_empty()
+            && suggestions.len() < 8
+            && let Some(snap) = &state.latest
+        {
+            let mut cmd = String::with_capacity(16);
+            for p in snap.processes.iter().filter(|p| p.pid > 4) {
+                cmd.clear();
+                let _ = write!(cmd, "pid {}", p.pid);
+                if cmd.contains(&q) || matches(&p.name) {
+                    suggestions.push((p.name.clone(), format!("PID {}", p.pid), cmd.clone()));
+                    if suggestions.len() == 8 {
+                        break;
+                    }
                 }
             }
         }
-        let suggestions = items
-            .into_iter()
-            .filter(|(_, _, cmd)| !self.is_elevated || cmd != "elevate")
-            .filter(|(lbl, desc, cmd)| {
-                q.is_empty()
-                    || velt_core::to_lowercase_unicode(lbl).contains(&q)
-                    || velt_core::to_lowercase_unicode(desc).contains(&q)
-                    || velt_core::to_lowercase_unicode(cmd).contains(&q)
-            })
-            .take(8)
-            .collect::<Vec<_>>();
-        cache.0 = state.view_rev;
-        cache.1.clone_from(&self.palette_input);
-        cache.2 = suggestions.into();
-        cache.3 = self.is_elevated;
-        cache.2.clone()
+        cache.revision = Some(revision);
+        cache.input.clone_from(&self.palette_input);
+        cache.enter = self.enter_for_input(!suggestions.is_empty());
+        cache.rows = suggestions.into();
+        cache.elevated = self.is_elevated;
+        cache.rows.clone()
     }
 }

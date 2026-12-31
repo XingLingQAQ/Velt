@@ -280,7 +280,6 @@ impl VeltUi {
             velt_core::i18n::strings().ui_history.win_24h,
             velt_core::i18n::strings().ui_history.win_7d,
             !self.history_window_7d,
-            self.history_seg_x,
             UiAction::SetHistoryWindow7d(false),
             UiAction::SetHistoryWindow7d(true),
         );
@@ -464,46 +463,22 @@ impl VeltUi {
             m_track_w,
             22.0,
         );
-        let metric_seg_items = [
-            widgets::SegmentItem {
-                label: "CPU",
-                active: self.history_metric == HistoryMetric::Cpu,
-                width: Some(m_w),
-            },
-            widgets::SegmentItem {
-                label: his.tab_memory,
-                active: self.history_metric == HistoryMetric::Memory,
-                width: Some(m_w),
-            },
-            widgets::SegmentItem {
-                label: his.tab_disk,
-                active: self.history_metric == HistoryMetric::Disk,
-                width: Some(m_w),
-            },
-            widgets::SegmentItem {
-                label: his.tab_network,
-                active: self.history_metric == HistoryMetric::Network,
-                width: Some(m_w),
-            },
+        let metrics = [
+            ("CPU", HistoryMetric::Cpu),
+            (his.tab_memory, HistoryMetric::Memory),
+            (his.tab_disk, HistoryMetric::Disk),
+            (his.tab_network, HistoryMetric::Network),
         ];
-        widgets::draw_segmented_control(
-            &self.painter,
-            &t,
-            self.hover_pos,
-            !overlay_open,
-            &mut self.hit_regions,
+        self.draw_paper_segments(
             m_track_r,
-            &metric_seg_items,
-            widgets::SegmentStyle::Bordered,
-            FontStyle::Small,
-            &mut |i| {
-                UiAction::SetHistoryMetric(match i {
-                    0 => HistoryMetric::Cpu,
-                    1 => HistoryMetric::Memory,
-                    2 => HistoryMetric::Disk,
-                    _ => HistoryMetric::Network,
-                })
-            },
+            &metrics.map(|(name, metric)| {
+                (
+                    name,
+                    self.history_metric == metric,
+                    UiAction::SetHistoryMetric(metric),
+                )
+            }),
+            !overlay_open,
         );
 
         let plot_r = Rect::new(

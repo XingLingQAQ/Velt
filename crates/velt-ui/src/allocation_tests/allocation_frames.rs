@@ -128,6 +128,7 @@ fn warmed_frames_do_not_allocate_rust_heap_storage() -> Result<(), Box<dyn std::
             assert_eq!(allocations, 0, "{tab:?} steady drawer frame");
         }
         ui.palette_open = true;
+        ui.palette_progress = 1.;
         ui.palette_input = "velt".into();
         ui.paint(hwnd, &state);
         ui.paint(hwnd, &state);

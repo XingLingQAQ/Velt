@@ -79,9 +79,10 @@ impl VeltUi {
         let missed = self.cached_svc_missed;
 
         // ── 1. Sky Headline (`Headline.tsx` `ServicesLine`) ──
+        let pad_x = super::paper_gutter(r.w);
         let body = self.draw_page_header(r, "", "", "");
         {
-            let hx = r.x + 28.0;
+            let hx = r.x + pad_x;
             let hy = r.y + 12.0;
             let hh = 32.0;
             label_buf.clear();
@@ -163,9 +164,14 @@ impl VeltUi {
         }
 
         // Subtle right-aligned Export CSV button in header row
-        let csv_w = if is_en { 96.0 } else { 88.0 };
+        let csv_w = (self
+            .painter
+            .measure_text_width(svs.btn_export_csv, FontStyle::Small)
+            .ceil()
+            + 36.0)
+            .max(88.0);
         self.draw_page_header_actions(
-            r.x + r.w - 26.0,
+            r.x + r.w - pad_x,
             r.y + 14.0,
             28.0,
             None,
@@ -174,7 +180,6 @@ impl VeltUi {
         );
 
         // ── 2. Sticky Filter Tabs (`Services.tsx` `<Tabs>`) ──
-        let pad_x = 26.0;
         let content_x = body.x + pad_x;
         let content_w = (body.w - pad_x * 2.0).max(160.0);
         let tab_bar_h = 40.0;
@@ -197,23 +202,19 @@ impl VeltUi {
             ]
         };
 
-        let mut tx = content_x - 8.0;
+        let mut tx = content_x - 10.0;
         let mut target_gx = content_x;
         let mut target_gw = 48.0;
         for (idx, lbl, count) in tabs {
             let active = filter == idx;
-            let style = if active {
-                FontStyle::BodyMedium
-            } else {
-                FontStyle::Body
-            };
+            let style = FontStyle::Body;
             let lbl_w = self.painter.measure_text_width(lbl, style);
             label_buf.clear();
             let _ = write!(label_buf, "{count}");
             let cnt_w = self
                 .painter
-                .measure_text_width(&label_buf, FontStyle::SmallMono);
-            let tab_w = (lbl_w + 5.0 + cnt_w + 18.0).ceil();
+                .measure_text_width(&label_buf, FontStyle::PaperCaption);
+            let tab_w = (lbl_w + 5.0 + cnt_w + 20.0).ceil();
             let tab_r = Rect::new(tx, tab_bar_y + 4.0, tab_w, 32.0);
             let hov = allow_hover && tab_r.contains(self.hover_pos.0, self.hover_pos.1);
 
@@ -221,7 +222,7 @@ impl VeltUi {
             let cnt_col = if active { t.text_2 } else { t.text_3 };
             self.painter.draw_text(
                 lbl,
-                Rect::new(tab_r.x + 9.0, tab_r.y, lbl_w + 2.0, tab_r.h),
+                Rect::new(tab_r.x + 10.0, tab_r.y, lbl_w + 2.0, tab_r.h),
                 style,
                 TextAlign::Left,
                 &fg,
@@ -229,12 +230,12 @@ impl VeltUi {
             self.painter.draw_text(
                 &label_buf,
                 Rect::new(
-                    tab_r.x + 9.0 + lbl_w + 5.0,
+                    tab_r.x + 10.0 + lbl_w + 5.0,
                     tab_r.y + 1.0,
                     cnt_w + 4.0,
                     tab_r.h,
                 ),
-                FontStyle::SmallMono,
+                FontStyle::PaperCaption,
                 TextAlign::Left,
                 &cnt_col,
             );
@@ -244,10 +245,10 @@ impl VeltUi {
                 UiAction::SetServiceFilter(idx),
             );
             if active {
-                target_gx = tab_r.x + 9.0;
+                target_gx = tab_r.x + 10.0;
                 target_gw = lbl_w + 5.0 + cnt_w;
             }
-            tx += tab_w + 4.0;
+            tx += tab_w;
         }
 
         // Bottom hairline under filter tabs
@@ -265,14 +266,13 @@ impl VeltUi {
         self.svc_tab_glider_target = (target_gx, target_gw);
         let gx = *self.svc_tab_glider_x.get_or_insert(target_gx);
         let gw = *self.svc_tab_glider_w.get_or_insert(target_gw);
-        self.painter.fill_rounded_rect(
+        self.painter.fill_rect(
             Rect::new(
                 gx.round(),
                 tab_bar_y + tab_bar_h - 2.0,
                 gw.round().max(12.0),
                 2.0,
             ),
-            1.0,
             &t.ink,
         );
 
@@ -367,7 +367,7 @@ impl VeltUi {
                 let is_ctx = self.is_context_service(&s.name);
                 let hovered = allow_hover && rr.contains(self.hover_pos.0, self.hover_pos.1);
                 if hovered || is_ctx {
-                    self.painter.fill_rounded_rect(rr, 8.0, &t.hover);
+                    self.painter.fill_rounded_rect(rr, 6.0, &t.hover);
                 }
 
                 let status = if self.service_start_pending(&s.name) {

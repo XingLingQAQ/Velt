@@ -2,11 +2,11 @@
 
 use std::fmt::Write;
 
-use crate::components::widgets;
+use crate::memory_motion::{self, COLS, Phase, ROWS};
 use crate::painter::{FontStyle, Rect, TextAlign};
 use crate::theme::ThemeMode;
 use crate::*;
-use velt_core::{MemoryCleanTargets, format_unix_local_into};
+use velt_core::format_unix_local_into;
 use velt_state::AppState;
 
 impl VeltUi {
@@ -14,9 +14,7 @@ impl VeltUi {
     // The field partitions only the complementary used and available values.
     pub(crate) fn memory_used_cells(&self) -> usize {
         let ov = self.memory_overview;
-        let used = ov.phys_used_bytes.min(ov.phys_total_bytes);
-        (used as f64 * self.mem_cell_lit.len() as f64 / ov.phys_total_bytes.max(1) as f64).round()
-            as usize
+        memory_motion::used_cells(ov.phys_used_bytes, ov.phys_total_bytes)
     }
 
     #[inline(never)]
@@ -29,68 +27,82 @@ impl VeltUi {
         let allow_hover = !self.any_overlay_open() && !self.col_menu_open;
 
         let ov = self.memory_overview;
+        let measured = ov.phys_total_bytes > 0;
         // ── 1. Sky Headline (`Headline.tsx` `MemoryLine`) ──
+        let pad_x = super::paper_gutter(r.w);
         let body = self.draw_page_header(r, "", "", "");
         {
-            let hx = r.x + 28.0;
+            let hx = r.x + pad_x;
             let hy = r.y + 12.0;
             let hh = 32.0;
             let mut cur_x = hx;
 
-            if !is_en {
-                let pre = "已用 ";
-                let pw_txt = self.painter.measure_text_width(pre, FontStyle::Headline);
+            if !measured {
+                let wait = velt_core::i18n::choose("等待内存数据…", "Waiting for memory data…");
                 self.painter.draw_text(
-                    pre,
-                    Rect::new(cur_x, hy, pw_txt + 4.0, hh),
+                    wait,
+                    Rect::new(hx, hy, r.w - 2. * pad_x, hh),
+                    FontStyle::Headline,
+                    TextAlign::Left,
+                    &t.text_1,
+                );
+                cur_x += self.painter.measure_text_width(wait, FontStyle::Headline);
+            } else {
+                if !is_en {
+                    let pre = "已用 ";
+                    let pw_txt = self.painter.measure_text_width(pre, FontStyle::Headline);
+                    self.painter.draw_text(
+                        pre,
+                        Rect::new(cur_x, hy, pw_txt + 4.0, hh),
+                        FontStyle::Headline,
+                        TextAlign::Left,
+                        &t.text_2,
+                    );
+                    cur_x += pw_txt;
+                }
+                text.clear();
+                write_mem_unit(&mut text, ov.phys_used_bytes, self.byte_unit);
+                let n1_w = self.draw_rolling_text(
+                    6,
+                    &text,
+                    Rect::new(cur_x, hy, 140.0, hh),
+                    FontStyle::Headline,
+                    TextAlign::Left,
+                    &t.text_1,
+                );
+                cur_x += n1_w;
+
+                let mid = if is_en {
+                    " in use · Available: "
+                } else {
+                    "，可用 "
+                };
+                let mid_w = self.painter.measure_text_width(mid, FontStyle::Headline);
+                self.painter.draw_text(
+                    mid,
+                    Rect::new(cur_x, hy, mid_w + 4.0, hh),
                     FontStyle::Headline,
                     TextAlign::Left,
                     &t.text_2,
                 );
-                cur_x += pw_txt;
+                cur_x += mid_w;
+
+                text.clear();
+                write_mem_unit(
+                    &mut text,
+                    ov.phys_total_bytes.saturating_sub(ov.phys_used_bytes),
+                    self.byte_unit,
+                );
+                let n2_w = self.draw_rolling_text(
+                    7,
+                    &text,
+                    Rect::new(cur_x, hy, (r.w - cur_x - 22.0).max(120.0), hh),
+                    FontStyle::Headline,
+                    TextAlign::Left,
+                    &t.text_1,
+                );
+                cur_x += n2_w;
             }
-            text.clear();
-            write_mem_unit(&mut text, ov.phys_used_bytes, self.byte_unit);
-            let n1_w = self.draw_rolling_text(
-                6,
-                &text,
-                Rect::new(cur_x, hy, 140.0, hh),
-                FontStyle::Headline,
-                TextAlign::Left,
-                &t.text_1,
-            );
-            cur_x += n1_w;
-
-            let mid = if is_en {
-                " in use · Available: "
-            } else {
-                "，可用 "
-            };
-            let mid_w = self.painter.measure_text_width(mid, FontStyle::Headline);
-            self.painter.draw_text(
-                mid,
-                Rect::new(cur_x, hy, mid_w + 4.0, hh),
-                FontStyle::Headline,
-                TextAlign::Left,
-                &t.text_2,
-            );
-            cur_x += mid_w;
-
-            text.clear();
-            write_mem_unit(
-                &mut text,
-                ov.phys_total_bytes.saturating_sub(ov.phys_used_bytes),
-                self.byte_unit,
-            );
-            let n2_w = self.draw_rolling_text(
-                7,
-                &text,
-                Rect::new(cur_x, hy, (r.w - cur_x - 22.0).max(120.0), hh),
-                FontStyle::Headline,
-                TextAlign::Left,
-                &t.text_1,
-            );
-            cur_x += n2_w;
 
             if let Some(hotkey) = self.memory_clean_hotkey {
                 text.clear();
@@ -117,15 +129,19 @@ impl VeltUi {
 
         self.list_scroll.viewport = body;
 
-        let pw = (body.w - 56.0)
+        let pw = (body.w - 2.0 * pad_x)
             .clamp(560.0, 1280.0)
             .min(body.w - 32.0)
             .max(280.0);
         let px = (body.x + (body.w - pw) * 0.5).floor();
-        let two_col = pw >= if is_en { 1000.0 } else { 900.0 };
-        let col_gap = 48.0_f32;
+        // Keep the field alongside the command even at 720 DIP. On short windows
+        // the field travels with the viewport until the controls have scrolled out.
+        let two_col = pw >= 650.;
+        let compact = pw < if is_en { 1000. } else { 900. };
+        let split_bottom = two_col && !compact;
+        let col_gap = if compact { 28. } else { 48. };
         let left_w = if two_col {
-            ((pw - col_gap) * 0.57).floor()
+            ((pw - col_gap) * if compact { 0.48 } else { 0.57 }).floor()
         } else {
             pw
         };
@@ -136,19 +152,17 @@ impl VeltUi {
         };
 
         // Memory Field natural height (32 x 14 square cells)
-        let cols: usize = 32;
-        let rows: usize = 14;
-        let gap = 3.0_f32;
+        let cols = COLS;
+        let rows = ROWS;
+        let gap = if compact { 2. } else { 3. };
         let cell_sz = ((left_w - gap * (cols - 1) as f32) / cols as f32).clamp(6.0, 22.0);
         let grid_w = cell_sz * cols as f32 + gap * (cols - 1) as f32;
-        let cell_h = if two_col {
-            cell_sz
-        } else {
-            cell_sz.min((body.h * 0.024).clamp(6.0, 12.0))
-        };
+        let cell_h = cell_sz;
         let grid_h = cell_h * rows as f32 + gap * (rows - 1) as f32;
 
-        let left_section_h = grid_h + 22.0 + 52.0;
+        let wrap_legend = left_w < 530.;
+        let legend_extra = if wrap_legend { 54. } else { 0. };
+        let left_section_h = grid_h + 90. + legend_extra;
         let row_h = 46.0_f32;
         let row_gap = 4.0_f32;
         let right_base_h = 34.0 + 6.0 * (row_h + row_gap) + 14.0 + 46.0;
@@ -166,7 +180,7 @@ impl VeltUi {
         let auto_h: f32 = 26.0 + 56.0 + 56.0;
         let log_rows = self.mem_clean_logs.len().clamp(1, 6);
         let log_h = 26.0 + (log_rows as f32 * 44.0).max(52.0);
-        let bottom_block_h = if two_col {
+        let bottom_block_h = if split_bottom {
             auto_h.max(log_h)
         } else {
             auto_h + 28.0 + log_h
@@ -202,107 +216,207 @@ impl VeltUi {
         };
 
         let used = self.memory_used_cells();
-        let previous = self.mem_prev_used.unwrap_or(used);
+        let now = self.frame_time();
+        if measured {
+            self.cleaning.observe(now, used, self.motion_enabled);
+        }
+        let phase = self.cleaning.phase;
         let gx0 = px + (left_w - grid_w) * 0.5;
-        let gy0 = top_y;
+        let gy0 = if two_col {
+            top_y
+                + self
+                    .list_scroll
+                    .offset
+                    .clamp(0., (right_base_h - left_section_h).max(0.))
+        } else {
+            top_y
+        };
         let rad = (cell_h * 0.22).clamp(1.6, 4.0);
-
         let c_active = fade_color(t.ink, 0.80);
         let c_free = fade_color(t.ink, if is_dark { 0.08 } else { 0.055 });
-        // Cobalt Blue `--peak` ONLY on the sweep scanline (`Memory.tsx` `bg-peak`)
-        let c_sweep = t.accent;
-        let phase = self.mem_clean_phase;
-        let sweeping = phase == 1;
-        let elapsed = self.mem_clean_elapsed;
-        let scan_t = (elapsed / 1.12).clamp(0.0, 1.0);
-        let scan_alpha = if !sweeping || elapsed >= 1.16 {
-            0.0
-        } else if scan_t < 0.06 {
-            scan_t / 0.06
-        } else if scan_t > 0.92 {
-            ((1.0 - scan_t) / 0.08).clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
-        let sweep_col = scan_t * (cols as f32);
         let leg_y = gy0 + grid_h + 20.0;
-        let leg_col_w = (left_w / 5.35).floor();
-        let active_hover = if phase == 0 && allow_hover {
-            (0..2).find(|&i| {
-                Rect::new(px + i as f32 * leg_col_w, leg_y, leg_col_w - 5.0, 42.0)
-                    .contains(self.hover_pos.0, self.hover_pos.1)
+        let legend_rect = |idx: usize| {
+            if wrap_legend {
+                let (row, col, width) = match idx {
+                    0 | 1 => (0, idx, left_w * 0.5),
+                    4 => (1, 2, left_w * 0.3),
+                    _ => (1, idx - 2, left_w * 0.3),
+                };
+                let x = px + col as f32 * width;
+                Rect::new(
+                    x,
+                    leg_y + row as f32 * 54.,
+                    if idx == 4 {
+                        px + left_w - x
+                    } else {
+                        width - 5.
+                    },
+                    42.,
+                )
+            } else {
+                let w = (left_w / 5.35).floor();
+                let x = px + idx as f32 * w + if idx >= 2 { 8. } else { 0. };
+                Rect::new(
+                    x,
+                    leg_y,
+                    if idx == 4 { px + left_w - x } else { w - 5. },
+                    42.,
+                )
+            }
+        };
+        let allow_hover = allow_hover && body.contains(self.hover_pos.0, self.hover_pos.1);
+        let targets = [
+            (
+                0usize,
+                if is_en {
+                    "Working sets"
+                } else {
+                    "进程工作集"
+                },
+                if is_en {
+                    "Trim idle pages from running apps"
+                } else {
+                    "收回进程暂时不用的内存页"
+                },
+                false,
+                self.mem_targets.working_sets,
+            ),
+            (
+                1,
+                if is_en {
+                    "Low-priority standby"
+                } else {
+                    "低优先级备用列表"
+                },
+                if is_en {
+                    "Drop rarely used cached pages"
+                } else {
+                    "释放很少用到的缓存页"
+                },
+                false,
+                self.mem_targets.low_priority_standby,
+            ),
+            (
+                5,
+                if is_en {
+                    "Combine pages"
+                } else {
+                    "合并重复页"
+                },
+                if is_en {
+                    "Keep one copy of identical pages"
+                } else {
+                    "相同的只读页只保留一份"
+                },
+                false,
+                self.mem_targets.combine_pages,
+            ),
+            (
+                2,
+                if is_en {
+                    "Entire standby list"
+                } else {
+                    "全部备用列表"
+                },
+                if is_en {
+                    "Clear standby cache; apps may reopen slower"
+                } else {
+                    "清空备用缓存，重新打开应用可能变慢"
+                },
+                true,
+                self.mem_targets.standby_list,
+            ),
+            (
+                3,
+                if is_en {
+                    "System file cache"
+                } else {
+                    "系统文件缓存"
+                },
+                if is_en {
+                    "Trim the system file cache"
+                } else {
+                    "收缩系统文件缓存的工作集"
+                },
+                true,
+                self.mem_targets.system_file_cache,
+            ),
+            (
+                4,
+                if is_en {
+                    "Modified pages"
+                } else {
+                    "已修改的页"
+                },
+                if is_en {
+                    "Write modified pages to disk"
+                } else {
+                    "将已修改的内存页写入磁盘"
+                },
+                true,
+                self.mem_targets.modified_page_list,
+            ),
+        ];
+
+        let row_rect = |i: usize| {
+            Rect::new(
+                rx - 8.,
+                right_top_y + 34. + i as f32 * (row_h + row_gap),
+                right_w + 16.,
+                row_h,
+            )
+        };
+        let contains = |r: Rect| r.contains(self.hover_pos.0, self.hover_pos.1);
+        let target_row = (0..targets.len()).find(|&i| allow_hover && contains(row_rect(i)));
+        // Highlight the related counter, never a speculative number of reclaimable pages.
+        // Standby belongs to available memory. System cache is an overlapping counter.
+        let group = if !measured || phase != Phase::Idle || !allow_hover {
+            None
+        } else if let Some(row) = target_row {
+            Some(match targets[row].0 {
+                1 | 2 => 1,
+                3 => 2,
+                _ => 0,
             })
         } else {
-            None
+            [0, 1, 3].iter().position(|&i| contains(legend_rect(i)))
         };
-        self.mem_hover_target = active_hover;
-        let color_for_cut = |index, cut| if index < cut { c_active } else { c_free };
-        let dim_t = self.mem_hover_dim;
-        for col_i in 0..cols {
-            let cx = gx0 + col_i as f32 * (cell_sz + gap);
-            // Column-staggered 420ms wave transition (`Memory.tsx`: delay = col * 30ms)
-            let col_u = if sweeping {
-                ((elapsed - col_i as f32 * 0.030) / 0.42).clamp(0.0, 1.0)
-            } else {
-                1.0
-            };
-            let col_eased = 1.0 - (1.0 - col_u).powf(2.4);
-
-            for row_i in 0..rows {
-                let cy = gy0 + row_i as f32 * (cell_h + gap);
-                let col_idx = col_i * rows + row_i;
-                let base_col = color_for_cut(col_idx, used);
-                let is_lit_now = active_hover == Some(usize::from(col_idx >= used));
-                self.mem_cell_lit_target[col_idx] = u8::from(is_lit_now);
-
-                let mut shrink = 0.0_f32;
-                let final_col = if sweeping {
-                    let prev_col = color_for_cut(col_idx, previous);
-                    let mut col = lerp_color(prev_col, base_col, col_eased);
-                    // Subtle elastic release pulse on cells as the wave sweeps across them
-                    let dist = (col_i as f32 - sweep_col).abs();
-                    if dist < 2.6 && scan_alpha > 0.01 {
-                        let glow = (1.0 - dist / 2.6).powi(2) * 0.55 * scan_alpha;
-                        col = lerp_color(col, c_sweep, glow);
-                        shrink = cell_sz * 0.05 * (1.0 - dist / 2.6) * scan_alpha;
-                    }
-                    col
-                } else {
-                    let lit_t = self.mem_cell_lit[col_idx];
-                    if dim_t > 0.001 || lit_t > 0.001 {
-                        shrink = cell_sz * 0.07 * lit_t;
-                        let non_lit_alpha = (1.0 - dim_t * (1.0 - lit_t) * 0.85).clamp(0.15, 1.0);
-                        let dimmed = fade_color(base_col, non_lit_alpha);
-                        lerp_color(dimmed, t.ink, lit_t)
-                    } else {
-                        base_col
-                    }
-                };
-                let cell_r = if shrink > 0.05 {
-                    Rect::new(
-                        cx + shrink,
-                        cy + shrink,
-                        (cell_sz - shrink * 2.0).max(2.0),
-                        (cell_h - shrink * 2.0).max(2.0),
-                    )
-                } else {
-                    Rect::new(cx, cy, cell_sz, cell_h)
-                };
-                self.painter.fill_rounded_rect(cell_r, rad, &final_col);
+        self.cleaning.highlight(now, group, self.motion_enabled);
+        let [in_use, available, cache] = self.cleaning.hover;
+        if measured {
+            for col_i in 0..cols {
+                let cx = gx0 + col_i as f32 * (cell_sz + gap);
+                for row_i in 0..rows {
+                    let cy = gy0 + row_i as f32 * (cell_h + gap);
+                    let occ = self.cleaning.occupancy(col_i * rows + row_i);
+                    let lit = available + (in_use - available) * occ;
+                    let dim = in_use + available - lit;
+                    let base = lerp_color(c_free, c_active, occ);
+                    let color = fade_color(lerp_color(base, t.ink, lit), 1. - 0.85 * dim);
+                    let dx = cell_sz * 0.07 * lit;
+                    let dy = cell_h * 0.07 * lit;
+                    let cell = Rect::new(cx + dx, cy + dy, cell_sz - 2. * dx, cell_h - 2. * dy);
+                    self.painter.fill_rounded_rect(cell, rad, &color);
+                }
             }
-        }
-        if scan_alpha > 0.005 {
-            let line_x = (gx0 + scan_t * grid_w).round();
-            let halo = fade_color(c_sweep, 0.16 * scan_alpha);
-            self.painter.fill_rounded_rect(
-                Rect::new(line_x - 5.0, gy0 - 6.0, 10.0, grid_h + 12.0),
-                5.0,
-                &halo,
+        } else {
+            self.painter
+                .fill_rounded_rect(Rect::new(gx0, gy0, grid_w, grid_h), 10., &t.track);
+            self.painter.draw_text(
+                "—",
+                Rect::new(gx0, gy0, grid_w, grid_h),
+                FontStyle::SubFigure,
+                TextAlign::Center,
+                &t.text_3,
             );
+        }
+        let (scan_t, scan_alpha) = self.cleaning.scan();
+        if scan_alpha > 0. {
+            let line_x = gx0 + scan_t * grid_w;
             self.painter.fill_rounded_rect(
                 Rect::new(line_x - 1.0, gy0 - 8.0, 2.0, grid_h + 16.0),
                 1.0,
-                &fade_color(c_sweep, scan_alpha),
+                &fade_color(t.accent, scan_alpha),
             );
         }
 
@@ -339,12 +453,21 @@ impl VeltUi {
             ),
         ];
         for (idx, (lbl, bytes, swatch)) in leg_items.into_iter().enumerate() {
-            let lx = px + idx as f32 * leg_col_w + if idx >= 2 { 8.0 } else { 0.0 };
-            let w = if idx == 4 {
-                px + left_w - lx
-            } else {
-                leg_col_w - 5.0
+            let leg = legend_rect(idx);
+            let (lx, leg_y, w) = (leg.x, leg.y, leg.w);
+            let emphasis = match idx {
+                0 => in_use,
+                1 => available,
+                3 => cache,
+                _ => 0.,
             };
+            if emphasis > 0. {
+                self.painter.fill_rounded_rect(
+                    Rect::new(lx - 5., leg_y - 3., w + 4., 48.),
+                    6.,
+                    &fade_color(t.ink, 0.07 * emphasis),
+                );
+            }
             let mut label_x = lx;
             if let Some(color) = swatch {
                 let sw_r = Rect::new(lx, leg_y + 3.0, 10.0, 10.0);
@@ -354,7 +477,7 @@ impl VeltUi {
                         .stroke_rounded_rect(sw_r, 2.5, 1.0, &fade_color(t.ink, 0.16));
                 }
                 label_x += 15.0;
-            } else if idx == 2 {
+            } else if idx == 2 && !wrap_legend {
                 self.painter.draw_line(
                     lx - 8.5,
                     leg_y + 2.0,
@@ -372,8 +495,14 @@ impl VeltUi {
                 &t.text_3,
             );
             text.clear();
-            write_mem_unit(&mut text, bytes, self.byte_unit);
-            if idx == 4 && ov.commit_limit_bytes > 0 {
+            // GlobalMemoryStatusEx fallback only supplies physical totals;
+            // no commit limit means the detailed performance query failed.
+            if measured && (idx < 2 || ov.commit_limit_bytes != 0) {
+                write_mem_unit(&mut text, bytes, self.byte_unit);
+            } else {
+                text.push('—');
+            }
+            if measured && idx == 4 && ov.commit_limit_bytes > 0 && w >= 145. {
                 let _ = write!(text, " ({:.0}%)", Fixed::new(commit_pct));
             }
             let style = if self.painter.measure_text_width(&text, FontStyle::SubFigure) + 2.0 <= w {
@@ -381,7 +510,8 @@ impl VeltUi {
             } else {
                 FontStyle::BodyMedium
             };
-            self.painter.draw_text(
+            self.draw_rolling_text(
+                idx,
                 &text,
                 Rect::new(lx, leg_y + 18.0, w, 24.0),
                 style,
@@ -390,25 +520,27 @@ impl VeltUi {
             );
         }
 
+        if group.is_some() && target_row.is_some() {
+            self.painter.draw_text(
+                velt_core::i18n::choose(
+                    "高亮表示关联指标，并非预计释放量",
+                    "Related counter, not an estimate.",
+                ),
+                Rect::new(px, leg_y + legend_extra + 48., left_w, 18.),
+                FontStyle::Small,
+                TextAlign::Left,
+                &t.text_3,
+            );
+        }
+
         // ── 3. RIGHT COLUMN: What to Clean + Presets + Borderless Checklist + Full-Width Ink Button ──
         let mut ry = right_top_y;
 
-        let gentle_on = self.mem_targets == MemoryCleanTargets::gentle();
-        let deep_on = self.mem_targets == MemoryCleanTargets::deep();
-        let ws_only = self.mem_targets
-            == MemoryCleanTargets {
-                working_sets: true,
-                low_priority_standby: false,
-                standby_list: false,
-                system_file_cache: false,
-                modified_page_list: false,
-                combine_pages: false,
-            };
-
-        let preset_w = if is_en { 72.0 } else { 60.0 };
+        let preset = self.mem_targets.preset_index();
+        let preset_w = if is_en { 78. } else { 60. };
         let preset_total_w = preset_w * 3.0 + 8.0;
         self.painter.draw_text(
-            ms.section_targets,
+            if is_en { "Targets" } else { "清理什么" },
             Rect::new(
                 rx,
                 ry + 2.0,
@@ -420,102 +552,80 @@ impl VeltUi {
             &t.text_1,
         );
         let preset_x = rx + right_w - preset_total_w;
-        for (p_idx, (lbl, on)) in [
-            (ms.preset_gentle, gentle_on),
-            (ms.preset_deep, deep_on),
-            (ms.preset_ws_only, ws_only),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let pr = Rect::new(
-                preset_x + p_idx as f32 * (preset_w + 4.0),
-                ry,
-                preset_w,
-                24.0,
-            );
-            widgets::draw_filter_pill(
-                &self.painter,
-                &t,
-                self.hover_pos,
-                allow_hover,
-                &mut self.hit_regions,
-                pr,
-                lbl,
-                on,
-                widgets::FilterPillStyle::InkCapsule,
-                FontStyle::Small,
-                UiAction::ApplyMemPreset(p_idx as u8),
-            );
-        }
+        self.draw_paper_segments(
+            Rect::new(preset_x, ry, preset_total_w, 28.),
+            &[
+                (
+                    if is_en { "Gentle" } else { "温和" },
+                    preset == Some(0),
+                    UiAction::ApplyMemPreset(0),
+                ),
+                (
+                    if is_en { "Deep" } else { "深度" },
+                    preset == Some(1),
+                    UiAction::ApplyMemPreset(1),
+                ),
+                (
+                    if is_en {
+                        "Working sets"
+                    } else {
+                        "仅工作集"
+                    },
+                    preset == Some(2),
+                    UiAction::ApplyMemPreset(2),
+                ),
+            ],
+            allow_hover,
+        );
         ry += 34.0;
 
-        let targets = [
-            (
-                0usize,
-                ms.target_ws_title,
-                ms.target_ws_desc,
-                false,
-                self.mem_targets.working_sets,
-            ),
-            (
-                1,
-                ms.target_low_standby_title,
-                ms.target_low_standby_desc,
-                false,
-                self.mem_targets.low_priority_standby,
-            ),
-            (
-                5,
-                ms.target_combine_title,
-                ms.target_combine_desc,
-                false,
-                self.mem_targets.combine_pages,
-            ),
-            (
-                2,
-                ms.target_full_standby_title,
-                ms.target_full_standby_desc,
-                true,
-                self.mem_targets.standby_list,
-            ),
-            (
-                3,
-                ms.target_file_cache_title,
-                ms.target_file_cache_desc,
-                true,
-                self.mem_targets.system_file_cache,
-            ),
-            (
-                4,
-                ms.target_modified_title,
-                ms.target_modified_desc,
-                true,
-                self.mem_targets.modified_page_list,
-            ),
-        ];
-
         let strong_lbl = if is_en { "Strong" } else { "强力" };
-        for (idx, name, desc, is_power, checked) in targets {
-            let cr = Rect::new(rx - 8.0, ry, right_w + 16.0, row_h);
-            let hovered = allow_hover && cr.contains(self.hover_pos.0, self.hover_pos.1);
+        for (row, (idx, name, desc, is_power, checked)) in targets.into_iter().enumerate() {
+            let cr = row_rect(row);
+            let covered = idx == 1 && self.mem_targets.standby_list;
+            let hovered = !covered && target_row == Some(row);
             if hovered {
                 self.painter.fill_rounded_rect(cr, 8.0, &t.hover);
             }
 
             let box_r = Rect::new(rx + 2.0, ry + 15.0, 16.0, 16.0);
-            widgets::draw_checkbox(
-                &self.painter,
-                &t,
+            let action = UiAction::ToggleMemTarget(idx);
+            let p = self.switch_position(&action, checked || covered);
+            let alpha = if covered { 0.5 } else { 1. };
+            let ink = fade_color(t.ink, p * alpha);
+            self.painter.fill_rounded_rect(box_r, 4., &ink);
+            self.painter.stroke_rounded_rect(
                 box_r,
-                checked,
-                hovered,
-                true,
-                t.subtle,
-                1.0,
+                4.,
+                1.3,
+                &fade_color(
+                    t.ink,
+                    if hovered {
+                        1.
+                    } else {
+                        (0.28 + 0.72 * p) * alpha
+                    },
+                ),
             );
+            if p > 0. {
+                let cx = box_r.x + 8.;
+                let cy = box_r.y + 8.;
+                let a = (p / 0.35).min(1.);
+                self.painter
+                    .draw_line(cx - 4., cy, cx - 4. + 3. * a, cy + 3. * a, 1.7, &t.ink_inv);
+                if p > 0.35 {
+                    let b = (p - 0.35) / 0.65;
+                    self.painter.draw_line(
+                        cx - 1.,
+                        cy + 3.,
+                        cx - 1. + 5.5 * b,
+                        cy + 3. - 6. * b,
+                        1.7,
+                        &t.ink_inv,
+                    );
+                }
+            }
 
-            let covered = idx == 1 && self.mem_targets.standby_list;
             text.clear();
             if covered {
                 text.push_str(velt_core::i18n::choose("已包含", "Included"));
@@ -564,7 +674,9 @@ impl VeltUi {
                 TextAlign::Left,
                 &t.text_3,
             );
-            self.push_hit(cr, UiAction::ToggleMemTarget(idx));
+            if !covered {
+                self.push_hit(cr, action);
+            }
             ry += row_h + row_gap;
         }
 
@@ -572,10 +684,20 @@ impl VeltUi {
         ry += 12.0;
         let btn_r = Rect::new(rx, ry, right_w, 46.0);
         let any_target = !self.mem_targets.is_empty();
-        let can_click = any_target && phase == 0;
+        let can_click = any_target && phase == Phase::Idle;
         let bhov = allow_hover && can_click && btn_r.contains(self.hover_pos.0, self.hover_pos.1);
-        let btn_bg = if !any_target {
-            fade_color(t.ink, 0.35)
+        let hit_button = btn_r;
+        let press = self.switch_position(&UiAction::CleanMemoryCustom, bhov && self.mouse_down);
+        let inset = 0.0075 * press;
+        let btn_r = Rect::new(
+            btn_r.x + btn_r.w * inset,
+            btn_r.y + btn_r.h * inset,
+            btn_r.w * (1. - 2. * inset),
+            btn_r.h * (1. - 2. * inset),
+        );
+        let disabled = !any_target && phase == Phase::Idle;
+        let btn_bg = if disabled {
+            t.track
         } else if bhov {
             fade_color(t.ink, 0.88)
         } else {
@@ -584,83 +706,61 @@ impl VeltUi {
         self.painter.fill_rounded_rect(btn_r, 12.0, &btn_bg);
         {
             let _btn_clip = self.painter.push_clip(btn_r);
-            if phase == 1 {
-                let prog = (elapsed / 1.30).clamp(0.0, 1.0);
-                let sheen_w = (btn_r.w * prog).clamp(0.0, btn_r.w);
-                self.painter.fill_rounded_rect(
-                    Rect::new(btn_r.x, btn_r.y, sheen_w, btn_r.h),
-                    12.0,
-                    &fade_color(t.ink_inv, 0.18),
-                );
-            }
-            let lbl_anim = self.mem_btn_label_anim.clamp(0.0, 1.0);
-            let lbl_dy = (1.0 - lbl_anim) * 10.0;
-            let lbl_col = fade_color(t.ink_inv, lbl_anim);
-            let lbl_r = Rect::new(btn_r.x, btn_r.y + lbl_dy, btn_r.w, btn_r.h);
-
-            text.clear();
-            if phase == 1 {
-                text.push_str(if is_en { "Cleaning" } else { "正在清理" });
-                self.painter.draw_text(
-                    &text,
-                    lbl_r,
-                    FontStyle::BodyMedium,
-                    TextAlign::Center,
-                    &lbl_col,
-                );
-            } else if phase == 2 {
-                if self.mem_clean_done_freed > 0 {
-                    text.push_str(if is_en {
-                        "Net decrease: "
-                    } else {
-                        "占用净减少 "
-                    });
-                    write_mem_unit(&mut text, self.mem_clean_done_freed, self.byte_unit);
-                } else {
-                    text.push_str(ms.trimmed_label);
-                }
-                let tw = self
-                    .painter
-                    .measure_text_width(&text, FontStyle::BodyMedium);
-                let total_w = 18.0 + tw;
-                let sx = btn_r.x + (btn_r.w - total_w) * 0.5;
-                self.draw_checkmark(sx + 6.0, lbl_r.y + lbl_r.h * 0.5, &lbl_col);
-                self.painter.draw_text(
-                    &text,
-                    Rect::new(sx + 18.0, lbl_r.y, tw + 6.0, lbl_r.h),
-                    FontStyle::BodyMedium,
-                    TextAlign::Left,
-                    &lbl_col,
-                );
-            } else if !any_target {
-                text.push_str(if is_en {
-                    "Pick something to clean"
-                } else {
-                    "先选择要清理的内容"
-                });
-                self.painter.draw_text(
-                    &text,
-                    lbl_r,
-                    FontStyle::BodyMedium,
-                    TextAlign::Center,
-                    &lbl_col,
-                );
-            } else {
-                text.push_str(velt_core::i18n::choose(
-                    "清理所选项目",
-                    "Clean selected items",
+            if phase == Phase::Running && self.cleaning.sheen() > 0. {
+                let _reveal = self.painter.push_clip(Rect::new(
+                    btn_r.x,
+                    btn_r.y,
+                    btn_r.w * self.cleaning.sheen(),
+                    btn_r.h,
                 ));
-                self.painter.draw_text(
-                    &text,
-                    lbl_r,
-                    FontStyle::BodyMedium,
-                    TextAlign::Center,
-                    &lbl_col,
-                );
+                self.painter
+                    .fill_rounded_rect(btn_r, 12., &fade_color(t.ink_inv, 0.18));
+            }
+            let p = self.cleaning.label();
+            // Leave enough space for ascenders and descenders on both moving baselines.
+            let travel = 18.;
+            for (state, opacity, dy) in [
+                (self.cleaning.previous, 1. - p, -travel * p),
+                (phase, p, travel * (1. - p)),
+            ] {
+                if opacity <= 0. {
+                    continue;
+                }
+                let color = fade_color(if disabled { t.text_2 } else { t.ink_inv }, opacity);
+                let mut r = Rect::new(btn_r.x, btn_r.y + dy, btn_r.w, btn_r.h);
+                text.clear();
+                match state {
+                    Phase::Running => {
+                        text.push_str(velt_core::i18n::choose("正在清理", "Cleaning"))
+                    }
+                    Phase::Done => {
+                        if self.cleaning.freed > 0 {
+                            text.push_str(velt_core::i18n::choose("占用净减少 ", "Net decrease: "));
+                            write_mem_unit(&mut text, self.cleaning.freed, self.byte_unit);
+                        } else {
+                            text.push_str(ms.trimmed_label);
+                        }
+                        let tw = self
+                            .painter
+                            .measure_text_width(&text, FontStyle::BodyMedium);
+                        self.draw_checkmark(r.x + (r.w - tw) * 0.5 - 6., r.y + r.h * 0.5, &color);
+                        r.x += 9.;
+                    }
+                    Phase::Idle if !any_target => text.push_str(velt_core::i18n::choose(
+                        "先选择要清理的内容",
+                        "Pick something to clean",
+                    )),
+                    Phase::Idle => text.push_str(velt_core::i18n::choose(
+                        "清理所选项目",
+                        "Clean selected items",
+                    )),
+                }
+                self.painter
+                    .draw_text(&text, r, FontStyle::BodyMedium, TextAlign::Center, &color);
             }
         }
         if can_click {
-            self.push_hit(btn_r, UiAction::CleanMemoryCustom);
+            self.push_hit(hit_button, UiAction::CleanMemoryCustom);
         }
 
         // ── 4. BOTTOM TWO-COLUMN SECTION: Auto-Clean (left) & Recent History (right) ──
@@ -673,6 +773,7 @@ impl VeltUi {
             body,
         );
         let bottom_top = top_y + top_block_h + 40.0;
+        let left_w = if split_bottom { left_w } else { pw };
         let mut ay = bottom_top;
 
         self.painter.draw_text(
@@ -711,23 +812,17 @@ impl VeltUi {
             TextAlign::Left,
             &t.text_3,
         );
-        let mut tbx = px + left_w - tb_total;
-        for (val, lbl) in thresh_opts {
-            widgets::draw_filter_pill(
-                &self.painter,
-                &t,
-                self.hover_pos,
-                allow_hover,
-                &mut self.hit_regions,
-                Rect::new(tbx, ay + 14.0, tb_w, 26.0),
-                lbl,
-                self.auto_clean_mem_threshold == val,
-                widgets::FilterPillStyle::InkCapsule,
-                FontStyle::Small,
-                UiAction::SetAutoCleanThreshold(val),
-            );
-            tbx += tb_w + tb_gap;
-        }
+        self.draw_paper_segments(
+            Rect::new(px + left_w - tb_total, ay + 14., tb_total, 28.),
+            &thresh_opts.map(|(v, label)| {
+                (
+                    label,
+                    self.auto_clean_mem_threshold == v,
+                    UiAction::SetAutoCleanThreshold(v),
+                )
+            }),
+            allow_hover,
+        );
         ay += 56.0;
         self.painter
             .draw_line(px, ay + 0.5, px + left_w, ay + 0.5, 1.0, &t.border);
@@ -749,37 +844,35 @@ impl VeltUi {
             &t.text_1,
         );
         self.painter.draw_text(
-            ms.auto_interval_desc,
+            if !any_target && self.auto_clean_interval_mins.is_some() {
+                velt_core::i18n::choose("已暂停 · 请先选择清理项目", "Paused · Select items first")
+            } else {
+                ms.auto_interval_desc
+            },
             Rect::new(px, ay + 29.0, (left_w - ib_total - 12.0).max(80.0), 16.0),
             FontStyle::Small,
             TextAlign::Left,
             &t.text_3,
         );
-        let mut ibx = px + left_w - ib_total;
-        for (val, lbl) in int_opts {
-            widgets::draw_filter_pill(
-                &self.painter,
-                &t,
-                self.hover_pos,
-                allow_hover,
-                &mut self.hit_regions,
-                Rect::new(ibx, ay + 14.0, ib_w, 26.0),
-                lbl,
-                self.auto_clean_interval_mins == val,
-                widgets::FilterPillStyle::InkCapsule,
-                FontStyle::Small,
-                UiAction::SetAutoCleanInterval(val),
-            );
-            ibx += ib_w + tb_gap;
-        }
+        self.draw_paper_segments(
+            Rect::new(px + left_w - ib_total, ay + 14., ib_total, 28.),
+            &int_opts.map(|(v, label)| {
+                (
+                    label,
+                    self.auto_clean_interval_mins == v,
+                    UiAction::SetAutoCleanInterval(v),
+                )
+            }),
+            allow_hover,
+        );
         ay += 56.0;
         self.painter
             .draw_line(px, ay + 0.5, px + left_w, ay + 0.5, 1.0, &t.border);
 
         // Recent Clean Logs (`Memory.tsx` right bottom column)
-        let log_x = if two_col { rx } else { px };
-        let log_w = if two_col { right_w } else { pw };
-        let mut ly = if two_col { bottom_top } else { ay + 28.0 };
+        let log_x = if split_bottom { rx } else { px };
+        let log_w = if split_bottom { right_w } else { pw };
+        let mut ly = if split_bottom { bottom_top } else { ay + 28.0 };
 
         self.painter.draw_text(
             ms.section_recent,
@@ -823,7 +916,7 @@ impl VeltUi {
         } else {
             for (row_idx, entry) in self.mem_clean_logs.iter().take(6).enumerate() {
                 let enter_t = if row_idx == 0 {
-                    self.mem_log_enter_anim.clamp(0.0, 1.0)
+                    self.cleaning.log_progress
                 } else {
                     1.0
                 };
@@ -844,14 +937,14 @@ impl VeltUi {
                     .measure_text_width(short_time, FontStyle::SmallMono);
                 self.painter.draw_text(
                     short_time,
-                    Rect::new(log_x, row_y, time_w + 4.0, cur_row_h),
+                    Rect::new(log_x, row_y, time_w + 4.0, 44.0),
                     FontStyle::SmallMono,
                     TextAlign::Left,
                     &c_primary,
                 );
                 self.painter.draw_text(
                     entry.trigger,
-                    Rect::new(log_x + time_w + 10.0, row_y, 72.0, cur_row_h),
+                    Rect::new(log_x + time_w + 10.0, row_y, 72.0, 44.0),
                     FontStyle::Small,
                     TextAlign::Left,
                     &c_muted,
@@ -865,7 +958,7 @@ impl VeltUi {
                 );
                 self.painter.draw_text(
                     &text,
-                    Rect::new(pct_x, row_y, 82.0, cur_row_h),
+                    Rect::new(pct_x, row_y, 82.0, 44.0),
                     FontStyle::SmallMono,
                     TextAlign::Right,
                     &c_muted,
@@ -879,7 +972,7 @@ impl VeltUi {
                 }
                 self.painter.draw_text(
                     &text,
-                    Rect::new(log_x + log_w - freed_w, row_y, freed_w, cur_row_h),
+                    Rect::new(log_x + log_w - freed_w, row_y, freed_w, 44.0),
                     FontStyle::SmallMono,
                     TextAlign::Right,
                     &c_primary,

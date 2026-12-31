@@ -212,6 +212,7 @@ impl VeltUi {
         });
 
         // ── 1. Sky Headline (`Headline.tsx` `PortsLine`) ──
+        let pad_x = super::paper_gutter(r.w);
         let body = self.draw_page_header(r, "", "", "");
         let status = state
             .latest
@@ -238,13 +239,13 @@ impl VeltUi {
             };
             self.painter.draw_text(
                 caption,
-                Rect::new(r.x + 28.0, r.y + 12.0, r.w - 56.0, 32.0),
+                Rect::new(r.x + pad_x, r.y + 12.0, r.w - 2.0 * pad_x, 32.0),
                 FontStyle::Headline,
                 TextAlign::Left,
                 &t.text_1,
             );
         } else {
-            let hx = r.x + 28.0;
+            let hx = r.x + pad_x;
             let hy = r.y + 12.0;
             let hh = 32.0;
             label_buf.clear();
@@ -316,7 +317,6 @@ impl VeltUi {
         }
 
         // ── 2. Top Mode Tabs (`Ports.tsx` `<Tabs>`: Listening ports | File locks) ──
-        let pad_x = 26.0;
         let px = body.x + pad_x;
         let pw = (body.w - pad_x * 2.0).max(200.0);
         let tab_bar_y = body.y;
@@ -333,45 +333,45 @@ impl VeltUi {
                 (HunterMode::File, "文件占用"),
             ]
         };
-        let mut tx = px - 8.0;
-        let mut active_ul_x = px;
-        let mut active_ul_w = 60.0;
-        for (mode, lbl) in mode_tabs {
+        let mut tx = px - 10.0;
+        let mut underline = [(0., 0.); 2];
+        for (i, (mode, lbl)) in mode_tabs.into_iter().enumerate() {
             let active = self.hunter_mode == mode;
-            let style = if active {
-                FontStyle::BodyMedium
-            } else {
-                FontStyle::Body
-            };
+            let style = FontStyle::Body;
             let lw = self.painter.measure_text_width(lbl, style);
-            let tr = Rect::new(tx, tab_bar_y + 3.0, (lw + 18.0).ceil(), 32.0);
+            let tr = Rect::new(tx, tab_bar_y + 3.0, (lw + 20.0).ceil(), 32.0);
             let hov = allow_hover && tr.contains(self.hover_pos.0, self.hover_pos.1);
             let fg = if active || hov { t.text_1 } else { t.text_2 };
             self.painter.draw_text(
                 lbl,
-                Rect::new(tr.x + 9.0, tr.y, lw + 4.0, tr.h),
+                Rect::new(tr.x + 10.0, tr.y, lw + 4.0, tr.h),
                 style,
                 TextAlign::Left,
                 &fg,
             );
             widgets::push_hit(&mut self.hit_regions, tr, UiAction::SetHunterMode(mode));
-            if active {
-                active_ul_x = tr.x + 9.0;
-                active_ul_w = lw;
-            }
-            tx += tr.w + 6.0;
+            underline[i] = (tr.x + 10., lw);
+            tx += tr.w;
         }
+        let mode = self
+            .segment_position(
+                &UiAction::SetHunterMode(self.hunter_mode),
+                Some(usize::from(self.hunter_mode == HunterMode::File)),
+            )
+            .unwrap_or_default();
+        let [(x0, w0), (x1, w1)] = underline;
+        let active_ul_x = x0 + (x1 - x0) * mode;
+        let active_ul_w = w0 + (w1 - w0) * mode;
         let tab_line_y = (tab_bar_y + tab_bar_h - 0.5).floor() + 0.5;
         self.painter
             .draw_line(px, tab_line_y, px + pw, tab_line_y, 1.0, &t.border);
-        self.painter.fill_rounded_rect(
+        self.painter.fill_rect(
             Rect::new(
                 active_ul_x.round(),
                 tab_bar_y + tab_bar_h - 2.0,
                 active_ul_w.round().max(24.0),
                 2.0,
             ),
-            1.0,
             &t.ink,
         );
 
@@ -611,7 +611,7 @@ impl VeltUi {
                     let rr = Rect::new(drop_x - 8.0, y, drop_w + 16.0, row_h);
                     let hovered = allow_hover && rr.contains(self.hover_pos.0, self.hover_pos.1);
                     if hovered || self.is_context_pid(row.pid) {
-                        self.painter.fill_rounded_rect(rr, 8.0, &t.hover);
+                        self.painter.fill_rounded_rect(rr, 6.0, &t.hover);
                     }
                     let row_sep_y = (y + row_h - 0.5).floor() + 0.5;
                     self.painter.draw_line(
@@ -911,15 +911,19 @@ impl VeltUi {
                         .ceil()
                         + 16.0
                 };
-                let filter_width: f32 = protocols
+                let proto_width = protocols
                     .iter()
-                    .map(|(_, label)| pill_width(label) + 4.0)
-                    .sum::<f32>()
-                    + states
-                        .iter()
-                        .map(|(_, label)| pill_width(label) + 4.0)
-                        .sum::<f32>()
-                    + 4.0;
+                    .map(|(_, label)| pill_width(label))
+                    .fold(0., f32::max)
+                    * protocols.len() as f32
+                    + 4.;
+                let state_width = states
+                    .iter()
+                    .map(|(_, label)| pill_width(label))
+                    .fold(0., f32::max)
+                    * states.len() as f32
+                    + 4.;
+                let filter_width = proto_width + state_width + 8.;
                 let action_width = csv_w + dns_w + grp_w + 12.0;
                 let actions_y = if filter_width + action_width + 12.0 > pw {
                     filter_y + bar_h + 6.0
@@ -974,45 +978,28 @@ impl VeltUi {
                     widgets::push_hit(&mut self.hit_regions, br, act);
                 }
 
-                // Left-aligned pure-ink protocol + state filter pills
-                let mut fx = px;
-                for (pf, lbl) in protocols {
-                    let pw_pill = pill_width(lbl);
-                    let pr = Rect::new(fx, filter_y + 2.0, pw_pill, 24.0);
-                    widgets::draw_filter_pill(
-                        &self.painter,
-                        &t,
-                        self.hover_pos,
-                        allow_hover,
-                        &mut self.hit_regions,
-                        pr,
-                        lbl,
-                        self.port_proto_filter == pf,
-                        widgets::FilterPillStyle::InkCapsule,
-                        FontStyle::Small,
-                        UiAction::SetPortProtoFilter(pf),
-                    );
-                    fx += pw_pill + 4.0;
-                }
-                fx += 8.0;
-                for (sf, lbl) in states {
-                    let sw_pill = pill_width(lbl);
-                    let sr = Rect::new(fx, filter_y + 2.0, sw_pill, 24.0);
-                    widgets::draw_filter_pill(
-                        &self.painter,
-                        &t,
-                        self.hover_pos,
-                        allow_hover,
-                        &mut self.hit_regions,
-                        sr,
-                        lbl,
-                        self.port_state_filter == sf,
-                        widgets::FilterPillStyle::InkCapsule,
-                        FontStyle::Small,
-                        UiAction::SetPortStateFilter(sf),
-                    );
-                    fx += sw_pill + 4.0;
-                }
+                self.draw_paper_segments(
+                    Rect::new(px, filter_y, proto_width, bar_h),
+                    &protocols.map(|(v, label)| {
+                        (
+                            label,
+                            self.port_proto_filter == v,
+                            UiAction::SetPortProtoFilter(v),
+                        )
+                    }),
+                    allow_hover,
+                );
+                self.draw_paper_segments(
+                    Rect::new(px + proto_width + 8., filter_y, state_width, bar_h),
+                    &states.map(|(v, label)| {
+                        (
+                            label,
+                            self.port_state_filter == v,
+                            UiAction::SetPortStateFilter(v),
+                        )
+                    }),
+                    allow_hover,
+                );
 
                 // Hairline divider above port list (`border-t border-line`)
                 let list_top = actions_y + bar_h + 10.0;
@@ -1139,7 +1126,7 @@ impl VeltUi {
                         let hovered =
                             allow_hover && rr.contains(self.hover_pos.0, self.hover_pos.1);
                         if hovered {
-                            self.painter.fill_rounded_rect(rr, 8.0, &t.hover);
+                            self.painter.fill_rounded_rect(rr, 6.0, &t.hover);
                         }
                         let chev_t = row_frame.chevron.unwrap_or(f32::from(*expanded));
                         widgets::draw_chevron_t(
@@ -1191,7 +1178,7 @@ impl VeltUi {
                     let is_ctx = self.is_context_hunter_port(p);
                     let hovered = allow_hover && rr.contains(self.hover_pos.0, self.hover_pos.1);
                     if hovered || is_ctx {
-                        self.painter.fill_rounded_rect(rr, 8.0, &t.hover);
+                        self.painter.fill_rounded_rect(rr, 6.0, &t.hover);
                     }
 
                     let mut vx = px;

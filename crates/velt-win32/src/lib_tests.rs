@@ -826,3 +826,14 @@ fn tray_icon_high_cpu_tracks_configured_threshold() {
     assert!(tray_icon_high_cpu(90.0));
     set_tray_cpu_alert_threshold(prev);
 }
+
+#[test]
+fn palette_shortcut_ignores_repeats_but_keeps_text_and_arrows() {
+    let k = b'K' as usize;
+    let repeat = 1 << 30;
+    assert!(!repeated_activation(k, HotkeyConfig::CTRL, 1));
+    assert!(repeated_activation(k, HotkeyConfig::CTRL, repeat));
+    assert!(!repeated_activation(k, 0, repeat));
+    assert!(!repeated_activation(0x28, 0, repeat));
+    assert!(repeated_activation(13, 0, repeat));
+}

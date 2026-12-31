@@ -460,7 +460,15 @@ impl VeltUi {
         self.hotkey_recording = false;
         self.metric_order_drag = None;
         self.metric_order_card = None;
-        self.settings_category = idx.min(tabs::settings::SETTINGS_CATEGORY_COUNT - 1);
+        let next = idx.min(tabs::settings::SETTINGS_CATEGORY_COUNT - 1);
+        if self.active_tab == ActiveTab::Settings
+            && !self.uses_left_nav()
+            && self.motion_enabled
+            && (self.settings_category != next || !self.settings_search.is_empty())
+        {
+            self.settings_enter = 0.;
+        }
+        self.settings_category = next;
         #[cfg(feature = "theme-fluent")]
         if self.is_fluent() {
             self.fluent.settings_cat = Some(self.settings_category);
@@ -505,7 +513,13 @@ impl VeltUi {
     }
 
     pub fn trigger_tab_fade(&mut self) {
-        self.tab_fade = if self.motion_enabled { 0.25 } else { 1.0 };
+        self.tab_fade = if !self.motion_enabled {
+            1.0
+        } else if self.uses_left_nav() {
+            0.25
+        } else {
+            0.0
+        };
     }
 
     pub(crate) fn is_process_hover_sort_paused(&self) -> bool {
@@ -863,6 +877,14 @@ impl VeltUi {
             }
         }
         let action = self.hit_test(x, y);
+        let mut palette_changed = false;
+        if self.palette_open
+            && old_pos != (x, y)
+            && let UiAction::ExecutePaletteIdx(index) = action
+        {
+            palette_changed = self.palette_selected != index;
+            self.palette_selected = index;
+        }
         let title_tooltip_changed = self.update_title_tooltip_at(Instant::now());
         let row_idx = if self.any_overlay_open() {
             None
@@ -908,7 +930,8 @@ impl VeltUi {
             && old_pos != (x, y)
             && (self.perf_chart_rect.contains(x, y)
                 || self.perf_chart_rect.contains(old_pos.0, old_pos.1));
-        let changed = chart_changed
+        let changed = palette_changed
+            || chart_changed
             || (!self.any_overlay_open()
                 && self.cpu_grid.hit(old_pos.0, old_pos.1) != self.cpu_grid.hit(x, y))
             || visual_hover(old_pos) != visual_hover((x, y))

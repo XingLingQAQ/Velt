@@ -249,8 +249,8 @@ crates/velt-ui/src/
 
 ### 9.4 原版应用图标
 
-- `brand_icon.rs` 通过 `include_str!("../../../assets/velt-icon.svg")` 嵌入原始 SVG，启动后首次使用栅格化为 128×128 RGBA（保留原版渐变、陶瓷底、虚线圈、光晕与蓝/黑四柱）；`Painter::draw_velt_logo` 走 Direct2D 位图缓存，三主题左上角品牌区共用（Paper 顶栏、Fluent 标题栏、Neutral 侧栏）。
-- 该路径不引入 `resvg`/`usvg` 等外部依赖，也不回退为各主题手绘四柱。
+- Fluent 标题栏和 Neutral 侧栏通过 `Painter::draw_velt_logo` 共用 Direct2D 位图缓存。`brand_icon.rs` 嵌入 `assets/velt-icon.svg`，首次使用时栅格化为 128×128 RGBA，不引入 `resvg` 或 `usvg`。
+- Paper 顶栏由 `draw_paper_wordmark` 绘制。图标、名称和版本标签属于窗口拖动区，不注册点击动作或绘制悬停底色。`PaperMark` 只在收到新采样时推进四柱波峰，按当前帧柱高平滑交接强调色。波峰是品牌动效，不代表资源占用排名；实际数据以指标卡和表格为准。
 
 ### 9.5 其他组件的边界现状
 

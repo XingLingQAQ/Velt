@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::Arc;
 
+use super::metrics::TableReading;
 use super::user_tree::{TreeDimensions, UserTreeMotion, layout_rows};
 use crate::components::widgets;
 use crate::painter::{FontStyle, Rect, TextAlign};
@@ -11,27 +12,6 @@ use crate::theme::ThemeMode;
 use crate::*;
 use velt_core::{SessionState, SystemSummary};
 use velt_state::{AppState, UserSessionRow};
-
-fn split_num_unit(s: &str) -> (&str, &str) {
-    let bytes = s.as_bytes();
-    let mut end = 0usize;
-    let mut has_digit = false;
-    while end < bytes.len() {
-        let b = bytes[end];
-        if b.is_ascii_digit() {
-            has_digit = true;
-            end += 1;
-        } else if (b == b'.' || b == b',') && has_digit {
-            end += 1;
-        } else {
-            break;
-        }
-    }
-    if !has_digit {
-        return (s, "");
-    }
-    (&s[..end], s[end..].trim_start())
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UserMetric {
@@ -162,29 +142,20 @@ struct PaperMetrics<'a> {
 }
 
 impl PaperMetrics<'_> {
-    fn draw_row(self, ui: &mut VeltUi, y: f32, h: f32, data: UserMetrics, active: bool) {
+    fn draw_row(self, ui: &mut VeltUi, y: f32, h: f32, data: UserMetrics, own_session: bool) {
         let t = ui.theme;
         for (i, metric) in self.columns.iter().enumerate() {
             let (value, quiet) =
                 metric.format_row(&mut ui.fmt_buf, data, self.summary, ui.byte_unit);
-            let color = if quiet {
-                t.text_3
-            } else if active {
-                t.accent
-            } else {
-                t.text_2
-            };
-            ui.painter.draw_text(
+            TableReading {
+                peak: own_session && !quiet,
+                ..Default::default()
+            }
+            .draw(
+                &ui.painter,
+                &t,
+                Rect::new(self.x + i as f32 * self.cell_width, y, self.cell_width, h),
                 value,
-                Rect::new(
-                    self.x + i as f32 * self.cell_width,
-                    y,
-                    self.cell_width - 8.0,
-                    h,
-                ),
-                FontStyle::Mono,
-                TextAlign::Right,
-                &color,
             );
         }
     }
@@ -532,14 +503,15 @@ impl VeltUi {
             .filter(|u| u.state == SessionState::Active)
             .count();
         let body = self.draw_page_header(r, "", "", "");
+        let pad_x = super::paper_gutter(r.w);
         let filter_w = (r.w * 0.44).min(320.0);
-        let filter = Rect::new(r.x + r.w - 28.0 - filter_w, r.y + 12.0, filter_w, 32.0);
-        let title_w = (filter.x - r.x - 44.0).max(1.0);
+        let filter = Rect::new(r.x + r.w - pad_x - filter_w, r.y + 12.0, filter_w, 32.0);
+        let title_w = (filter.x - r.x - pad_x - 16.0).max(1.0);
         let title_clip = self
             .painter
-            .push_clip(Rect::new(r.x + 28.0, r.y + 12.0, title_w, 32.0));
+            .push_clip(Rect::new(r.x + pad_x, r.y + 12.0, title_w, 32.0));
         if self.session_read_state == SessionReadState::Ready {
-            let hx = r.x + 28.0;
+            let hx = r.x + pad_x;
             let hy = r.y + 12.0;
             let hh = 32.0;
             label_buf.clear();
@@ -604,7 +576,7 @@ impl VeltUi {
         } else {
             self.painter.draw_text(
                 velt_core::i18n::choose("用户会话", "User sessions"),
-                Rect::new(r.x + 28.0, r.y + 12.0, title_w, 32.0),
+                Rect::new(r.x + pad_x, r.y + 12.0, title_w, 32.0),
                 FontStyle::Headline,
                 TextAlign::Left,
                 &t.text_1,
@@ -613,15 +585,16 @@ impl VeltUi {
         drop(title_clip);
         self.draw_users_filter(filter, &state.search_query);
 
-        // ── 2. Column Header with Rolling System Totals (`Users.tsx` lines 54–62) ──
-        let pad_x = 26.0;
+        // ── 2. Column Header with System Totals (`Users.tsx` lines 54–62) ──
         let content_x = body.x + pad_x;
         let content_w = (body.w - pad_x * 2.0).max(160.0);
         let scale = self.painter.font_scale().max(1.0);
         let wide_action_w = if is_en { 168.0 * scale } else { 132.0 * scale };
         let cell_width = (104.0 * scale).ceil();
         let name_width = 246.0 * scale;
-        let compact = content_w < name_width + 2.0 * cell_width + wide_action_w;
+        // Leave breathing room before destructive actions. In a narrow window
+        // prefer the session menu and retain both CPU and memory columns.
+        let compact = content_w < name_width + 2.0 * cell_width + wide_action_w + 16.0;
         let act_w = if compact { 42.0 } else { wide_action_w };
         let columns = metric_columns(content_w - act_w, cell_width, name_width);
         let user_w = (content_w - columns.len() as f32 * cell_width - act_w).max(0.0);
@@ -650,34 +623,20 @@ impl VeltUi {
         for (i, metric) in columns.iter().enumerate() {
             metric.format_total(&mut label_buf, metrics.summary, self.byte_unit);
             let x = metrics.x + i as f32 * cell_width;
-            let right = x + cell_width - 8.0;
-            let (number, unit) = split_num_unit(&label_buf);
-            let unit_w = if unit.is_empty() {
-                0.0
-            } else {
-                self.painter.measure_text_width(unit, FontStyle::Small) + 3.0
-            };
-            self.draw_rolling_text(
-                7 + *metric as usize,
-                number,
-                Rect::new(x, hdr_y + 2.0, (right - unit_w - x).max(1.0), 26.0),
-                FontStyle::SubFigure,
-                TextAlign::Right,
-                &t.text_1,
-            );
-            if unit_w > 0.0 {
-                self.painter.draw_text(
-                    unit,
-                    Rect::new(right - unit_w + 2.0, hdr_y + 7.0, unit_w, 18.0),
-                    FontStyle::Small,
-                    TextAlign::Right,
-                    &t.text_2,
-                );
+            TableReading {
+                peak: true,
+                ..Default::default()
             }
+            .draw(
+                &self.painter,
+                &t,
+                Rect::new(x, hdr_y + 2.0, cell_width, 26.0),
+                &label_buf,
+            );
             self.painter.draw_text(
                 metric.label(metrics.summary),
-                Rect::new(x, hdr_y + hdr_h - 20.0, cell_width - 8.0, 17.0),
-                FontStyle::Small,
+                Rect::new(x, hdr_y + hdr_h - 20.0, cell_width - 12.0, 17.0),
+                FontStyle::PaperCaption,
                 TextAlign::Right,
                 &t.text_3,
             );
@@ -689,7 +648,7 @@ impl VeltUi {
             content_x + content_w,
             hdr_line_y,
             1.0,
-            &t.border,
+            &fade_color(t.ink, if t.high_contrast { 1.0 } else { 0.22 }),
         );
 
         // ── 3. Variable-Height Virtualized Session & Process List (zero heap alloc) ──
@@ -779,7 +738,7 @@ impl VeltUi {
                 {
                     self.painter.fill_rounded_rect(
                         Rect::new(content_x - 10.0, top, content_w + 20.0, bottom - top),
-                        14.0,
+                        8.0,
                         &fade_color(expanded_bg, g.chevron),
                     );
                 }
@@ -811,20 +770,19 @@ impl VeltUi {
                     let Some(u) = rows.get(*idx) else {
                         continue;
                     };
-                    let is_active = u.state == SessionState::Active;
                     let is_own = self.own_session_id == Some(u.session_id);
                     let is_ctx = self.is_context_session(u.session_id);
                     if !*expanded && (is_ctx || hovered) {
                         self.painter.fill_rounded_rect(
                             rr,
-                            12.0,
+                            8.0,
                             &fade_color(t.ink, if is_ctx { 0.05 } else { 0.025 }),
                         );
                     } else if *expanded && hovered {
                         self.painter
-                            .fill_rounded_rect(rr, 12.0, &fade_color(t.ink, 0.02));
+                            .fill_rounded_rect(rr, 8.0, &fade_color(t.ink, 0.02));
                     }
-                    if !*expanded {
+                    if !*expanded && !hovered && !is_ctx {
                         let sep_y = (ry + row_h).round() - 0.5;
                         self.painter.draw_line(
                             content_x,
@@ -1004,7 +962,7 @@ impl VeltUi {
                                 rates_pending: u.all_rates_pending,
                             },
                         },
-                        is_active,
+                        is_own,
                     );
 
                     // Keep the management actions visible without losing metrics on narrow windows.

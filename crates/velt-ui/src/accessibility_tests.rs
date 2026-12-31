@@ -38,6 +38,59 @@ fn read_string(p: &IRawElementProviderSimple, id: UIA_PROPERTY_ID) -> Result<Str
 }
 
 #[test]
+fn memory_controls_report_preset_targets_and_independent_schedules() -> Result<()> {
+    let state = AppState::new();
+    let mut ui = VeltUi::new(96)?;
+    ui.resize(1280, 800, 96);
+    ui.set_active_tab(ActiveTab::MemoryCleaner);
+    ui.mem_targets = velt_core::MemoryCleanTargets::deep();
+    ui.auto_clean_mem_threshold = Some(85);
+    for (i, action) in [
+        A::ApplyMemPreset(0),
+        A::ApplyMemPreset(1),
+        A::ApplyMemPreset(2),
+        A::ToggleMemTarget(2),
+        A::ToggleMemTarget(5),
+        A::CleanMemoryCustom,
+        A::SetAutoCleanThreshold(None),
+        A::SetAutoCleanThreshold(Some(85)),
+        A::SetAutoCleanInterval(None),
+        A::SetAutoCleanInterval(Some(30)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        ui.push_hit(Rect::new(96., 80. + i as f32 * 32., 200., 28.), action);
+    }
+    let tree = ui.accessible_tree(&state, layout(), true);
+    for id in [
+        "memory.preset.1",
+        "memory.threshold.85",
+        "memory.interval.0",
+    ] {
+        assert_eq!(tree.node(id).unwrap().selected, Some(true));
+    }
+    for id in [
+        "memory.preset.0",
+        "memory.preset.2",
+        "memory.threshold.0",
+        "memory.interval.30",
+    ] {
+        assert_eq!(tree.node(id).unwrap().selected, Some(false));
+    }
+    assert_eq!(tree.node("memory.target.2").unwrap().checked, Some(true));
+    assert_eq!(tree.node("memory.target.5").unwrap().checked, Some(true));
+    assert!(tree.node("memory.target.1").is_none());
+    assert!(!tree.node("memory.clean").unwrap().keyboard_stop);
+    ui.mem_targets = velt_core::MemoryCleanTargets::PRESETS[2];
+    let next = ui.accessible_tree(&state, layout(), true);
+    assert_eq!(next.node("memory.target.2").unwrap().checked, Some(false));
+    assert_eq!(next.node("memory.target.5").unwrap().checked, Some(false));
+    assert_eq!(next.new_selection(&tree).unwrap().id, "memory.preset.2");
+    Ok(())
+}
+
+#[test]
 fn isolated_accessibility_tabs_announce_changes_not_frame_refreshes() -> Result<()> {
     let mut state = AppState::new();
     let mut ui = VeltUi::new(96)?;

@@ -963,13 +963,19 @@ fn settings_runtime_permissions_geometry_and_sidebar_footer()
                 ui.sidebar_nav_rects.len(),
                 if cfg!(feature = "plus") { 9 } else { 8 }
             );
-            let mut right_edge = 0.0_f32;
+            let stacked = w < if velt_core::i18n::is_en() { 960 } else { 840 };
+            let mut edges = [0.0_f32; 2];
             for &(tab, btn, _) in &ui.sidebar_nav_rects {
-                assert!(
-                    btn.x >= right_edge - 0.5 && btn.y >= 0.0 && btn.y + btn.h <= crate::HEADER_H
-                );
+                let second = stacked && tab != ActiveTab::Settings;
+                let (top, bottom) = if second {
+                    (crate::HEADER_H, crate::HEADER_H + 40.)
+                } else {
+                    (0., crate::HEADER_H)
+                };
+                let right_edge = &mut edges[usize::from(second)];
+                assert!(btn.x >= *right_edge - 0.5 && btn.y >= top && btn.y + btn.h <= bottom);
                 assert_eq!(hit(btn), A::SelectTab(tab));
-                right_edge = btn.x + btn.w;
+                *right_edge = btn.x + btn.w;
             }
             assert!(ui.list_scroll.viewport.x >= crate::SIDEBAR_W);
         }

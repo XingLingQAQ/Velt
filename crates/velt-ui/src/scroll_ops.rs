@@ -559,6 +559,9 @@ impl VeltUi {
         };
         let text_rect = if align == TextAlign::Left {
             Rect::new(rect.x + 12.0, rect.y, (rect.w - 12.0).max(20.0), rect.h)
+        } else if align == TextAlign::Right {
+            let inset = crate::tabs::metric_inset(rect.w);
+            Rect::new(rect.x, rect.y, rect.w - inset, rect.h)
         } else {
             rect
         };
@@ -567,18 +570,19 @@ impl VeltUi {
             let arrow = if state.sort_asc { "▴" } else { "▾" };
             let mut fmt_buf = std::mem::take(&mut self.fmt_buf);
             let text = format_text(&mut fmt_buf, format_args!("{label} {arrow}"));
-            self.painter
-                .draw_text(text, text_rect, style, align, &text_color);
+            if align == TextAlign::Right
+                && self.painter.measure_text_width(text, style).ceil() > text_rect.w
+            {
+                self.painter.draw_fitted_text(text, rect, text_color);
+            } else {
+                self.painter
+                    .draw_text(text, text_rect, style, align, &text_color);
+            }
             self.fmt_buf = fmt_buf;
-            let bar_w = (hit_rect.w - 12.0).clamp(14.0, 28.0);
-            let bar_x = match align {
-                TextAlign::Left => rect.x + 12.0,
-                _ => (rect.x + (rect.w - bar_w) * 0.5).round(),
-            };
-            self.painter.fill_rect(
-                Rect::new(bar_x, rect.y + rect.h - 2.0, bar_w, 1.5),
-                &t.focus,
-            );
+        } else if align == TextAlign::Right
+            && self.painter.measure_text_width(label, style).ceil() > text_rect.w
+        {
+            self.painter.draw_fitted_text(label, rect, text_color);
         } else {
             self.painter
                 .draw_text(label, text_rect, style, align, &text_color);

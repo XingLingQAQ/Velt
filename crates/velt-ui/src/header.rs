@@ -350,6 +350,76 @@ impl VeltUi {
         }
     }
 
+    fn draw_paper_wordmark(&mut self, r: Rect, state: &AppState) -> Rect {
+        let t = self.theme;
+        // The Paper wordmark is part of the draggable caption, not a navigation button.
+        let logo_x = r.x + if r.w >= 960.0 { 32.0 } else { 16.0 };
+        let cy = r.y + r.h * 0.5;
+        self.paper_mark.update(
+            state
+                .live_snapshot()
+                .map(|snap| (snap.timestamp_ms, &snap.summary)),
+            self.motion_enabled,
+            self.frame_time(),
+        );
+        let (name, edition) = if edition_is_plus() {
+            ("Velt+", "PLUS")
+        } else {
+            ("Velt", "LITE")
+        };
+        // Titlebar.tsx: 20 DIP mark, 8 gap, wordmark, 4 end padding + 6 gap.
+        // Only the glyphs/pill track the text-size preference; the caption rail is fixed.
+        let scale = self.painter.font_scale();
+        let name_w = self.painter.measure_text_width(name, FontStyle::PaperBrand);
+        let label = Rect::new(logo_x + 28., cy - 12., name_w.ceil() + 1., 24.);
+        let badge_w = self
+            .painter
+            .measure_text_width(edition, FontStyle::PaperEdition)
+            + 12. * scale;
+        let badge_h = 14.4 * scale;
+        let badge = Rect::new(label.x + name_w + 10., cy - badge_h / 2., badge_w, badge_h);
+        let brand_r = Rect::new(logo_x, cy - 16., badge.x + badge.w - logo_x, 32.);
+        for (i, (height, accent)) in self.paper_mark.bars().enumerate() {
+            let bar = Rect::new(logo_x + 1.4 + 4.8 * i as f32, cy - 9.4, 2.8, 18.8);
+            self.painter
+                .fill_meter_bar(bar, height, &lerp_color(t.ink, t.accent, accent));
+        }
+        self.painter.draw_text(
+            name,
+            label,
+            FontStyle::PaperBrand,
+            TextAlign::Left,
+            &t.text_1,
+        );
+        // The native edition is fixed at build time; this badge is not an edition switch.
+        let (fill, ink) = if edition_is_plus() {
+            (fade_color(t.accent, 0.14), t.accent)
+        } else {
+            (
+                fade_color(
+                    t.ink,
+                    if t.mode == ThemeMode::Dark {
+                        0.10
+                    } else {
+                        0.09
+                    },
+                ),
+                t.text_3,
+            )
+        };
+        self.painter.fill_rounded_rect(badge, 6. * scale, &fill);
+        self.painter.draw_text(
+            edition,
+            Rect::new(badge.x, cy - 12., badge.w, 24.),
+            FontStyle::PaperEdition,
+            TextAlign::Center,
+            &ink,
+        );
+        #[cfg(test)]
+        self.header_control_rects.push(brand_r);
+        brand_r
+    }
+
     #[inline(never)]
     pub(crate) fn draw_header(&mut self, r: Rect, state: &AppState) {
         let t = self.theme;
@@ -376,39 +446,12 @@ impl VeltUi {
             return;
         }
 
+        let stacked = r.h > HEADER_H;
+        let r = Rect::new(r.x, r.y, r.w, HEADER_H);
         let ctrl_h = 28.0;
         let ctrl_y = (r.y + (r.h - ctrl_h) * 0.5).round();
 
-        // 1. Left: Official Velt application icon + wordmark (clickable -> Processes).
-        let logo_x = r.x + if r.w >= 960.0 { 32.0 } else { 14.0 };
-        let mark_size = 20.0_f32;
-        let mark_cy = r.y + r.h * 0.5;
-        self.painter.draw_velt_logo(Rect::new(
-            logo_x,
-            (mark_cy - mark_size * 0.5).round(),
-            mark_size,
-            mark_size,
-        ));
-        let show_wordmark = r.w >= 820.0;
-        let plus = edition_is_plus();
-        let brand_w = if show_wordmark {
-            if plus { 78.0 } else { 68.0 }
-        } else {
-            28.0
-        };
-        let brand_r = Rect::new(logo_x - 2.0, ctrl_y, brand_w, ctrl_h);
-        if show_wordmark {
-            self.painter.draw_text(
-                if plus { "Velt+" } else { "Velt" },
-                Rect::new(logo_x + 26.0, r.y, if plus { 54.0 } else { 44.0 }, r.h),
-                FontStyle::SubFigure,
-                TextAlign::Left,
-                &t.text_1,
-            );
-        }
-        self.push_hit(brand_r, UiAction::SelectTab(ActiveTab::Processes));
-        #[cfg(test)]
-        self.header_control_rects.push(brand_r);
+        let brand_r = self.draw_paper_wordmark(r, state);
 
         // 2. Right cluster matching Titlebar.tsx: [Search] [+] [Crosshair] | [Moon/Sun] [Gear] | [Pin - □ ×]
         let cap_w = 44.0 * 4.0;
@@ -489,9 +532,22 @@ impl VeltUi {
         let primary_tab_count = 7usize;
         let primary_tabs = &primary_tabs[..primary_tab_count];
 
-        let nav_start_x = (brand_r.x + brand_r.w + 8.0).round();
+        let nav_start_x = if stacked {
+            12.
+        } else {
+            (brand_r.x + brand_r.w + 18.0).round()
+        };
+        let nav_y = if stacked {
+            r.y + HEADER_H + 2.
+        } else {
+            ctrl_y - 2.
+        };
         let min_search_reserve = if r.w >= 600.0 { 164.0 } else { 0.0 };
-        let nav_max_right = (right_tools_left - 8.0 - min_search_reserve).max(nav_start_x);
+        let nav_max_right = if stacked {
+            r.w - 12.
+        } else {
+            (right_tools_left - 8.0 - min_search_reserve).max(nav_start_x)
+        };
         let nav_avail = (nav_max_right - nav_start_x).max(0.0);
 
         let mut tab_rects = [Rect::default(); 8];
@@ -505,7 +561,7 @@ impl VeltUi {
                 .measure_text_width(label, FontStyle::BodyMedium)
                 .ceil();
             let w = (tw + tab_pad_x * 2.0).max(34.0);
-            tab_rects[i] = Rect::new(cursor_x, ctrl_y - 2.0, w, ctrl_h + 4.0);
+            tab_rects[i] = Rect::new(cursor_x, nav_y, w, ctrl_h + 4.0);
             cursor_x += w + tab_gap;
             text_total_w = cursor_x - nav_start_x - tab_gap;
         }
@@ -518,7 +574,7 @@ impl VeltUi {
                 .clamp(20.0, 28.0);
             cursor_x = nav_start_x;
             for tr in &mut tab_rects {
-                *tr = Rect::new(cursor_x.round(), ctrl_y, icon_w, ctrl_h);
+                *tr = Rect::new(cursor_x.round(), nav_y + 2., icon_w, ctrl_h);
                 cursor_x += icon_w + icon_gap;
             }
         }
@@ -530,6 +586,10 @@ impl VeltUi {
         {
             let target = tab_rects[active_idx];
             self.nav_glider_target = (target.x, target.w);
+            if !self.motion_enabled {
+                self.nav_glider_x = Some(target.x);
+                self.nav_glider_w = Some(target.w);
+            }
             let gx = *self.nav_glider_x.get_or_insert(target.x);
             let gw = *self.nav_glider_w.get_or_insert(target.w);
             let glider_r = Rect::new(gx.round(), target.y, gw.round(), target.h);
@@ -794,12 +854,16 @@ impl VeltUi {
         self.draw_window_controls(r);
 
         // 5. Adaptive Search Pill + LivePulse in remaining gap between Nav Strip and Right Tools.
-        let mut gap_left = nav_end_x + 10.0;
+        let mut gap_left = if stacked {
+            brand_r.x + brand_r.w + 12.
+        } else {
+            nav_end_x + 10.0
+        };
         let gap_right = right_tools_left - 8.0;
         let gap_avail = (gap_right - gap_left).max(0.0);
 
         // Optional LivePulse pill on non-Processes pages when plenty of space exists.
-        if self.active_tab != ActiveTab::Processes && gap_avail >= 260.0 {
+        if self.active_tab != ActiveTab::Processes && r.w >= 1240. && gap_avail >= 260.0 {
             let stat_w = 104.0;
             let stat_r = Rect::new(gap_left, ctrl_y, stat_w, ctrl_h);
             let stat_hov =
@@ -818,7 +882,7 @@ impl VeltUi {
             let dot_c = if state.paused { t.amber } else { t.accent };
             self.painter
                 .fill_circle(stat_r.x + 10.0, stat_r.y + stat_r.h * 0.5, 3.0, &dot_c);
-            let stat_text = if let Some(snap) = &state.latest {
+            let stat_text = if let Some(snap) = state.live_snapshot() {
                 let s = &snap.summary;
                 if let Some(cpu) = s.cpu_rate() {
                     format_text(

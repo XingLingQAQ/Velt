@@ -199,6 +199,7 @@ impl VeltUi {
         self.drawer_scroll.reset();
         self.perf_nav_scroll.reset();
         self.tab_fade = 1.0;
+        self.settings_enter = 1.;
         #[cfg(any(feature = "theme-fluent", feature = "theme-neutral"))]
         {
             self.page_motion = None;
@@ -243,12 +244,12 @@ impl VeltUi {
     // These offsets are measured in DIPs. After reflow they belong to the old
     // layout; only selection changes within the same layout should animate.
     pub(crate) fn reset_strip_geometry(&mut self) {
+        self.gliders = Default::default();
         self.nav_glider_x = None;
         self.nav_glider_w = None;
         self.perf_glider_x = None;
         self.perf_glider_w = None;
-        self.settings_glider_x = None;
-        self.settings_glider_w = None;
+        self.settings_glider_index = None;
         self.svc_tab_glider_x = None;
         self.svc_tab_glider_w = None;
         self.filter_underline_x = None;
@@ -276,7 +277,7 @@ impl VeltUi {
         self.reset_strip_geometry();
         self.perf_text_key = None;
         self.kpi_key = None;
-        self.palette_cache.borrow_mut().0 = u64::MAX;
+        self.palette_cache.borrow_mut().revision = None;
         self.painter.set_language(resolved);
     }
 }

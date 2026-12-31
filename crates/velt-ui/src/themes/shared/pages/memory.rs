@@ -6,7 +6,7 @@ use crate::components::scroll::SCROLL_GUTTER;
 use crate::painter::{Rect, TextAlign};
 use crate::themes::shared::kit::{self, BASE, BASE_SEMI, Icon, SECTION, SMALL, tr};
 use crate::{UiAction, VeltUi, format_mem_unit_into};
-use velt_core::{MemoryCleanTargets, format_unix_local_into};
+use velt_core::format_unix_local_into;
 
 pub(crate) fn draw(ui: &mut VeltUi, area: Rect) {
     let hit_start = ui.hit_regions.len();
@@ -17,7 +17,7 @@ pub(crate) fn draw(ui: &mut VeltUi, area: Rect) {
     let total = ov.phys_total_bytes.max(1);
     let used = ov.phys_used_bytes.min(total);
     let used_pct = used as f32 / total as f32 * 100.0;
-    let busy = ui.mem_clean_phase == 1;
+    let busy = ui.cleaning.busy();
 
     let mut hotkey_note = kit::StackFmt::<48>::new();
     let note = if let Some(hotkey) = ui.memory_clean_hotkey {
@@ -226,7 +226,7 @@ pub(crate) fn draw(ui: &mut VeltUi, area: Rect) {
     let left_x = content_x;
     let left_y = y;
     if left_y + left_h > viewport.y - 2.0 && left_y < viewport.y + viewport.h + 2.0 {
-        // Heading + preset dropdown (cycles Gentle -> Deep -> Working set only).
+        // Preset order matches MemoryCleanTargets::PRESETS. Custom targets have no thumb.
         let heading_r = Rect::new(left_x, left_y, col_w, 28.0);
         ui.painter.draw_text(
             tr("清理内容", "What to clean"),
@@ -235,18 +235,6 @@ pub(crate) fn draw(ui: &mut VeltUi, area: Rect) {
             TextAlign::Left,
             &t.text_1,
         );
-        let gentle = ui.mem_targets == MemoryCleanTargets::gentle();
-        let deep = ui.mem_targets == MemoryCleanTargets::deep();
-        let ws_only = ui.mem_targets
-            == MemoryCleanTargets {
-                working_sets: true,
-                low_priority_standby: false,
-                standby_list: false,
-                system_file_cache: false,
-                modified_page_list: false,
-                combine_pages: false,
-            };
-        let preset_idx = [gentle, deep, ws_only].iter().position(|&v| v).unwrap_or(3);
         let p_opts = [
             tr("温和", "Gentle"),
             tr("深度", "Deep"),
@@ -258,8 +246,8 @@ pub(crate) fn draw(ui: &mut VeltUi, area: Rect) {
             heading_r.x + heading_r.w - seg_w,
             heading_r.y - 2.0,
             &p_opts,
-            preset_idx,
-            |i| UiAction::ApplyMemPreset((i + 1) as u8),
+            ui.mem_targets.preset_index().unwrap_or(p_opts.len()),
+            |i| UiAction::ApplyMemPreset(i as u8),
         );
         let mut ty = left_y + 32.0;
         let rows: [(usize, &str, &str, bool, bool); 6] = [
@@ -328,13 +316,18 @@ pub(crate) fn draw(ui: &mut VeltUi, area: Rect) {
             let rr = Rect::new(left_x, ty.round(), col_w, row_h);
             if rr.y + rr.h > viewport.y - 2.0 && rr.y < viewport.y + viewport.h + 2.0 {
                 kit::card(ui, rr);
-                if kit::hovered(ui, rr) {
+                let covered = idx == 1 && ui.mem_targets.standby_list;
+                if !covered && kit::hovered(ui, rr) {
                     ui.painter.fill_rect(
                         Rect::new(rr.x + 1.0, rr.y + 1.0, rr.w - 2.0, rr.h - 2.0),
                         &kit::alpha(t.hover, t.hover.a),
                     );
                 }
-                kit::checkbox(ui, Rect::new(rr.x + 16.0, rr.y + 19.0, 18.0, 18.0), on);
+                kit::checkbox(
+                    ui,
+                    Rect::new(rr.x + 16.0, rr.y + 19.0, 18.0, 18.0),
+                    on || covered,
+                );
                 ui.painter.draw_text(
                     name,
                     Rect::new(rr.x + 46.0, rr.y + 8.0, (rr.w - 160.0).max(80.0), 20.0),
@@ -361,7 +354,6 @@ pub(crate) fn draw(ui: &mut VeltUi, area: Rect) {
                     TextAlign::Left,
                     &t.text_2,
                 );
-                let covered = idx == 1 && ui.mem_targets.standby_list;
                 if covered {
                     ui.painter.draw_text(
                         tr("已包含", "Included"),
@@ -370,8 +362,9 @@ pub(crate) fn draw(ui: &mut VeltUi, area: Rect) {
                         TextAlign::Right,
                         &t.text_2,
                     );
+                } else {
+                    ui.push_hit(rr, UiAction::ToggleMemTarget(idx));
                 }
-                ui.push_hit(rr, UiAction::ToggleMemTarget(idx));
             }
             ty += row_h + target_gap;
         }
@@ -475,7 +468,11 @@ pub(crate) fn draw(ui: &mut VeltUi, area: Rect) {
             &t.text_1,
         );
         ui.painter.draw_text(
-            tr("按勾选的内容清理", "Uses the selected items"),
+            if ui.mem_targets.is_empty() && ui.auto_clean_interval_mins.is_some() {
+                tr("已暂停 · 请先选择清理项目", "Paused · Select items first")
+            } else {
+                tr("按勾选的内容清理", "Uses the selected items")
+            },
             Rect::new(
                 r2.x + 16.0,
                 r2.y + 34.0,

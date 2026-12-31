@@ -6,131 +6,293 @@ use super::*;
 impl VeltUi {
     #[inline(never)]
     pub(crate) fn draw_command_palette(&mut self, state: &AppState) {
+        use velt_core::i18n::choose;
         let t = self.theme;
-        let alpha = if self.palette_open && self.palette_progress <= 0.01 {
-            1.0
+        let open = self.palette_open;
+        let alpha = if self.motion_enabled {
+            self.palette_progress.clamp(0., 1.)
+        } else if open {
+            1.
         } else {
-            self.palette_progress.clamp(0.0, 1.0)
+            0.
         };
-        let overlay = D2D1_COLOR_F {
-            r: 0.06,
-            g: 0.09,
-            b: 0.16,
-            a: 0.28 * alpha,
-        };
-        self.painter
-            .fill_rect(Rect::new(0.0, 0.0, self.width, self.height), &overlay);
-        self.push_hit(
-            Rect::new(0.0, 0.0, self.width, self.height),
-            UiAction::ClosePalette,
-        );
-
-        let suggestions = self.palette_suggestions(state);
-        let pw = (self.width - 80.0)
-            .clamp(560.0, 660.0)
-            .min(self.width - 24.0)
-            .max(320.0);
-        let hint_h = 28.0;
-        let ph = 64.0 + (suggestions.len().max(1) as f32) * 34.0 + 8.0 + hint_h;
-        let slide_y = ((1.0 - alpha) * 10.0).round();
-        let card = Rect::new(((self.width - pw) * 0.5).round(), 88.0 - slide_y, pw, ph);
-
-        self.painter.draw_shadow_rounded_rect(card, 12.0, alpha);
-        self.painter
-            .fill_rounded_rect(card, 12.0, &fade_color(t.surface, alpha));
-        self.painter
-            .stroke_rounded_rect(card, 12.0, 1.0, &fade_color(t.border_strong, alpha));
-        self.push_hit(card, UiAction::None);
-
-        let snav = &velt_core::i18n::strings().ui_nav;
-        let inp = Rect::new(card.x + 14.0, card.y + 14.0, pw - 28.0, 36.0);
-        let has_palette_input = !self.palette_input.is_empty();
-        let palette_txt = std::mem::take(&mut self.palette_input);
-        self.draw_text_input(TextInputSpec {
-            rect: inp,
-            input: InputSlot::Palette,
-            text: &palette_txt,
-            placeholder: snav.palette_placeholder,
-            font: FontStyle::SmallMono,
-            radius: 8.0,
-            bg: t.subtle,
-            border: t.border_strong,
-            pad_left: 12.0,
-            pad_right: if has_palette_input { 36.0 } else { 58.0 },
-            focused: true,
-            alpha: 1.0,
-            focus_action: None,
-            clear_action: has_palette_input.then_some((
-                UiAction::ClearPaletteInput,
-                widgets::CloseBtnStyle::Ghost,
-                true,
-            )),
-        });
-        self.palette_input = palette_txt;
-        if !has_palette_input {
-            self.painter.draw_text(
-                "Esc",
-                Rect::new(inp.x + inp.w - 46.0, inp.y, 36.0, inp.h),
-                FontStyle::SmallMono,
-                TextAlign::Right,
-                &t.text_3,
-            );
+        if !open && alpha == 0. {
+            return;
         }
 
-        let mut sy = card.y + 60.0;
-        let sel = self
-            .palette_selected
-            .min(suggestions.len().saturating_sub(1));
-        for (idx, (lbl, desc, _)) in suggestions.iter().enumerate() {
-            let sr = Rect::new(card.x + 10.0, sy, pw - 20.0, 32.0);
-            let hovered = sr.contains(self.hover_pos.0, self.hover_pos.1);
-            let pressed = hovered && self.mouse_down;
-            let active = idx == sel;
-            if pressed || active {
-                self.painter.fill_rounded_rect(sr, 7.0, &t.selected);
-            } else if hovered {
-                self.painter.fill_rounded_rect(sr, 7.0, &t.hover);
-            }
-            let lbl_w = (sr.w * 0.52).round();
+        let suggestions = self.palette_suggestions(state);
+        let snav = &velt_core::i18n::strings().ui_nav;
+        let header_h = 54.;
+        let section_h = 30.;
+        let footer_h = 38.;
+        let chrome = header_h + section_h + 8. + footer_h;
+        let row_h = ((self.height - chrome - 44.) / 8.).floor().clamp(30., 42.);
+        let w = (self.width - 40.).clamp(1., 600.);
+        // Anchor to the unfiltered list, not its current number of matches.
+        let top = (self.height * 0.135)
+            .min((self.height - chrome - 8. * row_h) * 0.5)
+            .max(8.);
+        let card = Rect::new(
+            ((self.width - w) * 0.5).round(),
+            (top - (1. - alpha) * 6.).round(),
+            w,
+            chrome + row_h * suggestions.len().max(1) as f32,
+        );
+        let screen = Rect::new(0., 0., self.width, self.height);
+        let veil = if t.mode == ThemeMode::Dark {
+            0.42
+        } else {
+            0.16
+        };
+        self.painter.fill_rect(
+            screen,
+            &D2D1_COLOR_F {
+                r: 0.035,
+                g: 0.05,
+                b: 0.09,
+                a: veil * alpha,
+            },
+        );
+        // Fade the composed card once. Fading each primitive independently leaves
+        // opaque text and exposes the shadow through the surface on transition.
+        let _layer = self.painter.push_opacity(
+            Rect::new(card.x - 8., card.y - 8., w + 16., card.h + 18.),
+            alpha,
+        );
+        self.painter.draw_shadow_rounded_rect(card, 15., 1.);
+        self.painter.fill_rounded_rect(card, 15., &t.surface);
+        self.painter
+            .stroke_rounded_rect(card, 15., 1., &t.border_strong);
+        if open {
+            self.push_hit(screen, UiAction::ClosePalette);
+            self.push_hit(card, UiAction::None);
+            self.palette_selected = self
+                .palette_selected
+                .min(suggestions.len().saturating_sub(1));
+        }
+        let cy = card.y + header_h * 0.5;
+        let cx = card.x + 26.;
+        self.painter.stroke_circle(cx, cy - 1., 6., 1.6, &t.text_2);
+        self.painter
+            .draw_line(cx + 4.5, cy + 3.5, cx + 9., cy + 8., 1.7, &t.text_2);
+        let empty = self.palette_input.is_empty();
+        let right = card.x + w;
+        let input = Rect::new(
+            card.x + 10.,
+            card.y + 5.,
+            w - if empty { 78. } else { 108. },
+            header_h - 10.,
+        );
+        let text = Rect::new(input.x + 36., input.y, (input.w - 38.).max(1.), input.h);
+        if open {
+            self.register_text_input_layout(InputSlot::Palette, input, text, FontStyle::Body);
+            self.text_input_rects.push(input);
+        }
+        if empty {
             self.painter.draw_text(
-                lbl,
-                Rect::new(sr.x + 12.0, sr.y, lbl_w, sr.h),
-                FontStyle::SmallMono,
+                snav.palette_placeholder,
+                Rect::new(text.x + 5., text.y, text.w - 5., text.h),
+                FontStyle::Body,
+                TextAlign::Left,
+                &t.text_2,
+            );
+        } else {
+            let clear = Rect::new(right - 94., cy - 12., 24., 24.);
+            if open {
+                widgets::draw_close_icon_btn(
+                    &self.painter,
+                    &t,
+                    self.hover_pos,
+                    self.mouse_down,
+                    true,
+                    &mut self.hit_regions,
+                    clear,
+                    widgets::CloseBtnStyle::Ghost,
+                    UiAction::ClearPaletteInput,
+                );
+            } else {
+                self.painter.draw_text(
+                    "×",
+                    clear,
+                    FontStyle::BodyMedium,
+                    TextAlign::Center,
+                    &t.text_3,
+                );
+            }
+        }
+        self.draw_input_text(
+            InputSlot::Palette,
+            &self.palette_input,
+            "",
+            text,
+            FontStyle::Body,
+            open,
+            1.,
+        );
+        self.draw_palette_key("Esc", right - 56., cy);
+        if open {
+            self.push_hit(
+                Rect::new(right - 60., cy - 14., 46., 28.),
+                UiAction::ClosePalette,
+            );
+        }
+        let footer = card.y + card.h - footer_h;
+        for y in [card.y + header_h, footer] {
+            self.painter
+                .draw_line(card.x + 1., y + 0.5, right - 1., y + 0.5, 1., &t.border);
+        }
+        let section = if self.palette_input.trim().is_empty() {
+            choose("常用命令", "Quick commands")
+        } else if suggestions.is_empty() {
+            choose("当前输入", "Current input")
+        } else if suggestions
+            .iter()
+            .all(|(_, _, cmd)| cmd.starts_with("pid "))
+        {
+            choose("进程", "Processes")
+        } else {
+            choose("匹配结果", "Matches")
+        };
+        self.painter.draw_text(
+            section,
+            Rect::new(card.x + 20., card.y + header_h + 2., w - 40., section_h),
+            FontStyle::Small,
+            TextAlign::Left,
+            &t.text_2,
+        );
+        let y = card.y + header_h + section_h;
+        let selected = (!suggestions.is_empty()).then_some(self.palette_selected);
+        let glide = self.motion_enabled && alpha > 0.;
+        if let Some(index) = self.palette_glider.select(selected, glide) {
+            self.painter.fill_rounded_rect(
+                Rect::new(card.x + 8., (y + row_h * index).round(), w - 16., row_h),
+                8.,
+                &t.selected,
+            );
+        }
+        for (idx, (label, desc, cmd)) in suggestions.iter().enumerate() {
+            let r = Rect::new(card.x + 8., y + row_h * idx as f32, w - 16., row_h);
+            let active = idx == self.palette_selected;
+            let mid = (r.y + r.h * 0.5).round();
+            if active {
+                self.draw_palette_key("Tab", right - 58., mid);
+            }
+            self.draw_palette_icon(
+                cmd,
+                Rect::new(r.x + 12., mid - 9., 18., 18.),
+                if active { t.text_1 } else { t.text_2 },
+            );
+            let (title, note) = if cmd.starts_with("pid ") {
+                (label, desc)
+            } else {
+                (desc, label)
+            };
+            let note_font = if cmd.starts_with("pid ") {
+                FontStyle::Small
+            } else {
+                FontStyle::SmallMono
+            };
+            let note_w = self
+                .painter
+                .measure_text_width(note, note_font)
+                .ceil()
+                .min(r.w * 0.4)
+                + 4.;
+            let note_x = right - 68. - note_w;
+            self.painter.draw_text(
+                title,
+                Rect::new(r.x + 42., r.y, (note_x - r.x - 52.).max(1.), r.h),
+                FontStyle::BodyMedium,
                 TextAlign::Left,
                 &t.text_1,
             );
             self.painter.draw_text(
-                desc,
-                Rect::new(sr.x + lbl_w + 8.0, sr.y, sr.w - lbl_w - 20.0, sr.h),
-                FontStyle::Small,
+                note,
+                Rect::new(note_x, r.y, note_w, r.h),
+                note_font,
                 TextAlign::Right,
-                &if hovered || active {
-                    t.text_2
-                } else {
-                    t.text_3
-                },
+                &t.text_2,
             );
-            self.push_hit(sr, UiAction::ExecutePaletteIdx(idx));
-            sy += 34.0;
+            if open {
+                self.push_hit(r, UiAction::ExecutePaletteIdx(idx));
+            }
         }
-
-        let hint_y = card.y + card.h - hint_h;
-        let div_y = hint_y.round() + 0.5;
-        self.painter.draw_line(
-            card.x + 12.0,
-            div_y,
-            card.x + card.w - 12.0,
-            div_y,
-            1.0,
-            &t.border,
-        );
+        let enter = self.palette_cache.borrow().enter;
+        let hint = if suggestions.is_empty() {
+            let message = match enter {
+                PaletteEnter::Submit(hint) | PaletteEnter::Incomplete(hint) => hint,
+                _ => snav.palette_placeholder,
+            };
+            self.painter.draw_text(
+                message,
+                Rect::new(card.x + 20., y, w - 40., row_h),
+                FontStyle::BodyMedium,
+                TextAlign::Left,
+                &t.text_1,
+            );
+            choose("Esc  关闭", "Esc  Close")
+        } else {
+            match enter {
+                PaletteEnter::Incomplete(hint) => hint,
+                PaletteEnter::Fill => choose(
+                    "↑↓  选择     Tab、Enter 或点击填入     Esc  关闭",
+                    "↑↓  Select     Tab, Enter or click to fill in     Esc  Close",
+                ),
+                PaletteEnter::Idle => choose(
+                    "↑↓  选择     Tab 或点击填入     Esc  关闭",
+                    "↑↓  Select     Tab or click to fill in     Esc  Close",
+                ),
+                PaletteEnter::Submit(_) => snav.palette_footer_hint,
+            }
+        };
         self.painter.draw_text(
-            snav.palette_footer_hint,
-            Rect::new(card.x + 14.0, hint_y, card.w - 28.0, hint_h),
+            hint,
+            Rect::new(card.x + 20., footer, w - 40., footer_h),
             FontStyle::Small,
             TextAlign::Left,
-            &t.text_3,
+            &t.text_2,
         );
+    }
+
+    fn draw_palette_key(&self, label: &str, x: f32, cy: f32) {
+        let r = Rect::new(x, cy - 10., 38., 20.);
+        self.painter.fill_rounded_rect(r, 5., &self.theme.subtle);
+        self.painter
+            .stroke_rounded_rect(r, 5., 1., &self.theme.border_strong);
+        self.painter.draw_text(
+            label,
+            r,
+            FontStyle::SmallMono,
+            TextAlign::Center,
+            &self.theme.text_2,
+        );
+    }
+
+    fn draw_palette_icon(&self, cmd: &str, r: Rect, ink: D2D1_COLOR_F) {
+        use crate::painter::{SidebarIcon as Icon, UiGlyph as Glyph};
+        let glyph = match cmd {
+            "kill :" | "tab hunter" => return self.painter.draw_sidebar_icon(Icon::Hunter, r, ink),
+            "lock " => Glyph::Folder,
+            "svc restart " | "tab services" => {
+                return self.painter.draw_sidebar_icon(Icon::Services, r, ink);
+            }
+            "eco " => Glyph::Leaf,
+            "trim " => Glyph::Scissors,
+            "clean mem" => return self.painter.draw_sidebar_icon(Icon::MemoryCleaner, r, ink),
+            "clean mem deep" => Glyph::Activity,
+            "flush dns" | "restart explorer" => Glyph::Restart,
+            "run" => Glyph::Play,
+            "elevate" => Glyph::ShieldCheck,
+            "tab processes" => return self.painter.draw_sidebar_icon(Icon::Processes, r, ink),
+            "tab performance" => return self.painter.draw_sidebar_icon(Icon::Performance, r, ink),
+            "tab startup" => return self.painter.draw_sidebar_icon(Icon::Startup, r, ink),
+            "tab users" => return self.painter.draw_sidebar_icon(Icon::Users, r, ink),
+            "tab settings" | "theme dark" | "theme light" => {
+                return self.painter.draw_sidebar_icon(Icon::Settings, r, ink);
+            }
+            _ => Glyph::Eye,
+        };
+        self.painter.draw_ui_glyph(glyph, r, ink);
     }
 
     #[inline(never)]

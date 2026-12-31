@@ -6,6 +6,30 @@ use super::*;
 use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
 
 #[test]
+fn widths_survive_paper_to_sidebar_style_changes() -> windows_core::Result<()> {
+    let mut painter = Painter::new(96, 100)?;
+    for scale in [100, 110, 95] {
+        painter.set_font_scale(scale);
+        for style in [
+            FontStyle::PaperBrand,
+            FontStyle::PaperEdition,
+            FontStyle::PaperCaption,
+            FontStyle::PaperValue,
+            FontStyle::PaperStrong,
+            FontStyle::PaperReading,
+            FontStyle::PaperReadingStrong,
+            FontStyle::FluentSmallMed,
+            FontStyle::NeutralSmSemi,
+        ] {
+            let w = painter.measure_text_width("12.34", style);
+            assert!(w > 0.0);
+            assert_eq!(w, painter.measure_text_width("12.34", style));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn set_language_rebuilds_formats_and_clears_caches() -> windows_core::Result<()> {
     let mut painter = Painter::new(96, 100)?;
     let initial = painter.language();

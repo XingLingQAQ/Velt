@@ -19,6 +19,7 @@ mod context_menu;
 mod dialogs;
 mod header;
 mod input_host;
+mod memory_motion;
 mod motion;
 mod onboarding;
 mod overlay_navigation;
@@ -752,7 +753,25 @@ pub(crate) struct RClickRegion {
 pub(crate) type SelectedPrivileges = (u32, i64, Vec<(Arc<str>, bool)>);
 pub(crate) type MetricCards = ([(PerfMetric, &'static str, String, String); 7], usize);
 pub(crate) type MetricText = (String, String, f32, [(&'static str, String); 4]);
-pub(crate) type PaletteCache = RefCell<(u64, String, Arc<[(String, String, String)]>, bool)>;
+/// The footer and the keyboard handler share this decision. A highlighted
+/// example is never an implicit request to run a command.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub enum PaletteEnter {
+    #[default]
+    Idle,
+    Incomplete(&'static str),
+    Fill,
+    Submit(&'static str),
+}
+
+#[derive(Default)]
+pub(crate) struct PaletteCache {
+    revision: Option<u64>,
+    input: String,
+    elevated: bool,
+    rows: Arc<[(String, String, String)]>,
+    enter: PaletteEnter,
+}
 
 /// Top-level Direct2D UI controller managing tabs, hit-testing, scroll state, and overlays.
 pub struct VeltUi {
@@ -760,7 +779,8 @@ pub struct VeltUi {
     pub(crate) perf_cards: Option<MetricCards>,
     pub(crate) process_time_key: Option<(i64, u64)>,
     pub(crate) process_time_text: String,
-    pub(crate) palette_cache: PaletteCache,
+    pub(crate) palette_cache: RefCell<PaletteCache>,
+    pub(crate) palette_glider: motion::Selection,
     pub(crate) perf_text: Option<MetricText>,
     pub(crate) kpi_key: Option<(u64, ByteUnit)>,
     pub(crate) kpi_text: [(String, String); 5],
@@ -1105,15 +1125,16 @@ pub struct VeltUi {
     toast_is_alert: bool,
     toast_tone: ToastTone,
     pub(crate) nav_indicator_y: Option<f32>,
+    pub(crate) paper_mark: motion::PaperMark,
+    pub(crate) gliders: motion::Gliders,
+    pub(crate) settings_enter: f32,
     pub(crate) nav_glider_x: Option<f32>,
     pub(crate) nav_glider_w: Option<f32>,
     pub(crate) nav_glider_target: (f32, f32),
     pub(crate) perf_glider_x: Option<f32>,
     pub(crate) perf_glider_w: Option<f32>,
     pub(crate) perf_glider_target: (f32, f32),
-    pub(crate) settings_glider_x: Option<f32>,
-    pub(crate) settings_glider_w: Option<f32>,
-    pub(crate) settings_glider_target: (f32, f32),
+    pub(crate) settings_glider_index: Option<f32>,
     pub(crate) hero_metric_idx: usize,
     pub(crate) metric_glider_index: Option<f32>,
     pub(crate) horizon_curr: [f32; 60],
@@ -1121,32 +1142,14 @@ pub struct VeltUi {
     pub(crate) horizon_initialized: bool,
     pub(crate) horizon_morph_rev: u64,
     pub(crate) rolling_figs: [RollingNumber; 12],
-    pub(crate) headline_swap: SwapText,
-    pub(crate) mem_sweep_progress: f32,
-    pub(crate) mem_clean_phase: u8,
-    pub(crate) mem_clean_elapsed: f32,
-    pub(crate) mem_clean_report_ready: bool,
-    pub(crate) mem_clean_done_freed: u64,
-    pub(crate) mem_prev_used: Option<usize>,
-    pub(crate) mem_btn_label_anim: f32,
-    pub(crate) mem_log_enter_anim: f32,
-    pub(crate) mem_hover_dim: f32,
-    pub(crate) mem_hover_target: Option<usize>,
-    pub(crate) mem_cell_lit: [f32; 448],
-    pub(crate) mem_cell_lit_target: [u8; 448],
+    pub(crate) headline_swap: HeadlineSwap,
+    pub(crate) cleaning: memory_motion::MemoryMotion,
     pub(crate) proc_expand_anim: Option<table_disclosure::ProcessDisclosure>,
     pub(crate) port_expand_anim: Option<table_disclosure::PortDisclosure>,
     pub(crate) metric_stage_rect: Rect,
-    pub(crate) dtab_indicator_x: f32,
-    pub(crate) hunter_seg_x: f32,
-    pub(crate) cpu_seg_x: f32,
-    pub(crate) mem_seg_x: f32,
-    pub(crate) history_seg_x: f32,
     pub(crate) filter_underline_x: Option<f32>,
     pub(crate) filter_underline_w: Option<f32>,
     pub(crate) filter_underline_target: (f32, f32),
-    pub(crate) settings_anchor_x: Option<f32>,
-    pub(crate) settings_anchor_target: f32,
     pub(crate) anim_mem_comp: [f32; 3],
     pub(crate) mem_comp_targets: [f32; 3],
     pub(crate) mem_comp_initialized: bool,
@@ -1164,6 +1167,7 @@ pub struct VeltUi {
     pub(crate) heatmap_cells: Vec<Rect>,
     pub(crate) switch_anims: HashMap<u64, SwitchAnimState>,
     pub(crate) switch_anim_gen: u64,
+    pub(crate) segments: HashMap<std::mem::Discriminant<UiAction>, motion::Selection>,
     pub(crate) tab_fade: f32,
     pub(crate) last_tick: Option<Instant>,
     pub(crate) motion_enabled: bool,
@@ -1175,6 +1179,8 @@ pub struct VeltUi {
 pub(crate) struct RollingNumber {
     /// Right-aligned per-character current odometer positions (0.0..=9.0).
     pub cur: [f32; 16],
+    /// Only the previous and next sampled glyphs take part in the transition.
+    pub from: [f32; 16],
     /// Right-aligned per-character target odometer positions (0.0..=9.0).
     pub target: [f32; 16],
     /// Whether slot `r` (counted from right) currently holds an ASCII digit.
@@ -1186,6 +1192,7 @@ impl Default for RollingNumber {
     fn default() -> Self {
         Self {
             cur: [0.0; 16],
+            from: [0.0; 16],
             target: [0.0; 16],
             is_digit: [false; 16],
             initialized: false,
@@ -1204,9 +1211,12 @@ impl RollingNumber {
                 let d = (ch as u8 - b'0') as f32;
                 next_is_digit[r] = true;
                 if !self.initialized || !self.is_digit[r] {
+                    self.from[r] = d;
                     self.cur[r] = d;
                     self.target[r] = d;
-                } else {
+                } else if self.target[r] != d {
+                    self.from[r] = self.target[r];
+                    self.cur[r] = self.from[r];
                     self.target[r] = d;
                 }
             }
@@ -1245,52 +1255,28 @@ impl RollingNumber {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct SwapText {
-    pub prev: [u8; 64],
-    pub curr: [u8; 64],
-    pub prev_len: u8,
-    pub curr_len: u8,
+pub(crate) struct HeadlineSwap {
+    pub instance: Option<(u32, i64)>,
     pub progress: f32,
 }
-
-impl Default for SwapText {
+impl Default for HeadlineSwap {
     fn default() -> Self {
         Self {
-            prev: [0; 64],
-            curr: [0; 64],
-            prev_len: 0,
-            curr_len: 0,
-            progress: 1.0,
+            instance: None,
+            progress: 1.,
         }
     }
 }
-
-impl SwapText {
-    pub(crate) fn update(&mut self, text: &str) {
-        let mut len = text.len().min(64);
-        while len > 0 && !text.is_char_boundary(len) {
-            len -= 1;
+impl HeadlineSwap {
+    fn update(&mut self, instance: (u32, i64), animate: bool) {
+        if self.instance != Some(instance) {
+            self.progress = if animate && self.instance.is_some() {
+                0.
+            } else {
+                1.
+            };
+            self.instance = Some(instance);
         }
-        let bytes = &text.as_bytes()[..len];
-        if self.curr_len as usize == len && &self.curr[..len] == bytes {
-            return;
-        }
-        if self.curr_len == 0 {
-            self.curr[..len].copy_from_slice(bytes);
-            self.curr_len = len as u8;
-            self.progress = 1.0;
-            return;
-        }
-        self.prev = self.curr;
-        self.prev_len = self.curr_len;
-        self.curr = [0; 64];
-        self.curr[..len].copy_from_slice(bytes);
-        self.curr_len = len as u8;
-        self.progress = 0.0;
-    }
-
-    pub(crate) fn is_animating(&self) -> bool {
-        self.progress < 0.998 && self.prev_len > 0
     }
 }
 
@@ -1307,7 +1293,7 @@ fn switch_anim_key(action: &UiAction) -> u64 {
     std::mem::discriminant(action).hash(&mut hasher);
     match action {
         UiAction::ToggleStartup(id) => id.hash(&mut hasher),
-        UiAction::ToggleRule(idx) => idx.hash(&mut hasher),
+        UiAction::ToggleRule(idx) | UiAction::ToggleMemTarget(idx) => idx.hash(&mut hasher),
         _ => {}
     }
     hasher.finish()
@@ -1465,7 +1451,7 @@ impl VeltUi {
     }
 
     pub fn is_drag_region(&self, x: f32, y: f32) -> bool {
-        if self.run_modal_open || self.context_menu.open {
+        if self.palette_open || self.run_modal_open || self.context_menu.open {
             return false;
         }
         if !self.header_rect.contains(x, y) && !(x < SIDEBAR_W && y < HEADER_H) {
@@ -1537,16 +1523,22 @@ impl VeltUi {
         let key = switch_anim_key(action);
         let target = if on { 1.0 } else { 0.0 };
         let anim_gen = self.switch_anim_gen;
-        let now = Instant::now();
-        let ease = motion::Ease::for_style(self.theme.style());
+        let now = self.frame_time();
+        let (ease, ms) = if matches!(action, UiAction::ToggleMemTarget(_)) {
+            (motion::Ease::SWEEP, 220)
+        } else {
+            (motion::Ease::for_style(self.theme.style()), 160)
+        };
         let duration = if self.motion_enabled {
-            std::time::Duration::from_millis(160)
+            std::time::Duration::from_millis(ms)
         } else {
             std::time::Duration::ZERO
         };
         if let Some(entry) = self.switch_anims.get_mut(&key) {
             entry.tween.retarget(target, now, duration, ease);
-            if !self.motion_enabled {
+            // A reappearing row has no visible predecessor. Never replay a
+            // toggle that changed while its page (or scrolled row) was hidden.
+            if !self.motion_enabled || anim_gen.wrapping_sub(entry.last_gen) > 1 {
                 entry.tween.finish();
             }
             entry.last_gen = anim_gen;
@@ -1571,7 +1563,7 @@ impl VeltUi {
         }
     }
 
-    pub(crate) fn draw_pill_switch(&mut self, sw_r: Rect, on: bool, action: UiAction) {
+    pub(crate) fn draw_pill_switch(&mut self, sw_r: Rect, on: bool, action: UiAction) -> f32 {
         let pos = self.switch_position(&action, on);
         widgets::draw_pill_switch(
             &self.painter,
@@ -1581,6 +1573,7 @@ impl VeltUi {
             pos,
             action,
         );
+        pos
     }
 
     pub(crate) fn draw_mini_badge(&self, rect: Rect, text: &str) {
@@ -1689,6 +1682,63 @@ impl VeltUi {
         );
     }
 
+    // One independent thumb per action family. Only controls painted on consecutive
+    // frames animate; returning to a page starts at its actual selection.
+    pub(crate) fn segment_position(
+        &mut self,
+        action: &UiAction,
+        index: Option<usize>,
+    ) -> Option<f32> {
+        let s = self
+            .segments
+            .entry(std::mem::discriminant(action))
+            .or_default();
+        let continuous = self.switch_anim_gen.wrapping_sub(s.last_frame) <= 1;
+        s.last_frame = self.switch_anim_gen;
+        s.select(index, self.motion_enabled && continuous)
+    }
+
+    pub(crate) fn draw_paper_segments(
+        &mut self,
+        track: Rect,
+        items: &[(&str, bool, UiAction)],
+        allow_hover: bool,
+    ) {
+        let Some(first) = items.first() else {
+            return;
+        };
+        let t = self.theme;
+        let w = (track.w - 4.) / items.len() as f32;
+        let rect = |i: f32| Rect::new(track.x + 2. + w * i, track.y + 2., w, track.h - 4.);
+        let selected = items.iter().position(|item| item.1);
+        self.painter.fill_rounded_rect(track, 8., &t.track);
+        if let Some(pos) = self.segment_position(&first.2, selected) {
+            let thumb = rect(pos);
+            let fill = if t.mode == ThemeMode::Dark {
+                fade_color(t.ink, 0.13)
+            } else {
+                t.surface
+            };
+            self.painter.draw_shadow_rounded_rect(thumb, 6., 0.45);
+            self.painter.fill_rounded_rect(thumb, 6., &fill);
+        }
+        for (i, (name, on, action)) in items.iter().enumerate() {
+            let r = rect(i as f32);
+            let hover = allow_hover && r.contains(self.hover_pos.0, self.hover_pos.1);
+            self.painter.draw_text(
+                name,
+                r,
+                FontStyle::Small,
+                TextAlign::Center,
+                if *on || hover { &t.text_1 } else { &t.text_2 },
+            );
+            self.push_hit(r, action.clone());
+            if self.permission_focus.as_ref() == Some(action) && !self.any_overlay_open() {
+                self.painter.stroke_rounded_rect(r, 5.5, 2., &t.focus);
+            }
+        }
+    }
+
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn draw_segmented_two(
@@ -1698,11 +1748,13 @@ impl VeltUi {
         first_label: &str,
         second_label: &str,
         first_active: bool,
-        anim_t: f32,
         first_action: UiAction,
         second_action: UiAction,
     ) {
         let allow_hover = !self.any_overlay_open() && !self.col_menu_open;
+        let anim_t = self
+            .segment_position(&first_action, Some(usize::from(!first_active)))
+            .unwrap_or_default();
         widgets::draw_segmented_two(
             &self.painter,
             &self.theme,

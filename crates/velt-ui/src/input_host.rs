@@ -8,6 +8,11 @@ use super::*;
 
 impl VeltUi {
     pub fn is_text_input_at(&self, x: f32, y: f32) -> bool {
+        if self.palette_open {
+            return self.text_input_layouts[InputSlot::Palette.index()]
+                .hit_rect
+                .contains(x, y);
+        }
         self.text_input_rects.iter().any(|r| r.contains(x, y))
     }
 
@@ -183,6 +188,7 @@ impl VeltUi {
         if changed {
             self.text_inputs.set_field(slot, field);
             if slot == InputSlot::Palette {
+                self.palette_glider = Default::default();
                 self.palette_selected = 0;
             }
             if matches!(
@@ -230,6 +236,9 @@ impl VeltUi {
     }
 
     pub fn reset_palette_input_state(&mut self) {
+        if self.palette_open {
+            self.palette_glider = Default::default();
+        }
         self.text_inputs.field_mut(InputSlot::Palette).reset();
     }
 

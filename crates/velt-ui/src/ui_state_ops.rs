@@ -50,12 +50,20 @@ impl VeltUi {
         if self.active_tab == ActiveTab::Kernel {
             self.plus.clear_kernel_event_hover();
         }
+        if self.active_tab == ActiveTab::MemoryCleaner {
+            self.cleaning.highlight(Instant::now(), None, false);
+        }
         self.set_perf_compact(false);
         if self.active_tab == ActiveTab::Settings || tab == ActiveTab::Settings {
             // Settings sits in the right utility cluster, separate from the primary nav rail.
             self.nav_indicator_y = None;
             self.nav_glider_x = None;
             self.nav_glider_w = None;
+        }
+        if !self.uses_left_nav() {
+            // Slot 6 can be a user count on one page and a service count on the next.
+            self.rolling_figs.fill(RollingNumber::default());
+            self.settings_enter = 1.;
         }
         self.active_tab = tab;
         self.clear_page_failure();

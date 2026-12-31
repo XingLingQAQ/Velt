@@ -15,11 +15,6 @@ impl VeltUi {
             self.palette_progress,
             self.menu_progress,
             self.nav_indicator_y,
-            self.dtab_indicator_x,
-            self.hunter_seg_x,
-            self.cpu_seg_x,
-            self.mem_seg_x,
-            self.history_seg_x,
         );
         let before_b = (
             self.filter_underline_x,
@@ -28,13 +23,12 @@ impl VeltUi {
             self.nav_glider_w,
             self.perf_glider_x,
             self.perf_glider_w,
-            self.settings_glider_x,
-            self.settings_glider_w,
+            self.settings_glider_index,
             self.metric_glider_index,
+            self.svc_tab_glider_x,
+            self.svc_tab_glider_w,
         );
         let before_c = (
-            self.mem_sweep_progress,
-            self.settings_anchor_x,
             self.anim_mem_comp,
             self.tab_fade,
             self.list_scroll.offset,
@@ -63,6 +57,8 @@ impl VeltUi {
         let glide_decay = 1.0 - (-17.5 * dt).exp();
         let stage_decay = 1.0 - (-15.0 * dt).exp();
         let mut active = false;
+        let mark_dirty = !self.uses_left_nav() && !self.perf_compact && self.paper_mark.tick(now);
+        active |= !self.uses_left_nav() && !self.perf_compact && self.paper_mark.pending();
         let service_progress = self.service_progress_animating();
         active |= service_progress;
         active |= self
@@ -143,6 +139,13 @@ impl VeltUi {
         let palette_target = if self.palette_open { 1.0 } else { 0.0 };
         active |= step_toward(&mut self.palette_progress, palette_target, fast_decay);
 
+        // A keyboard step should settle before the next repeat. Never keep the
+        // frame timer awake for a selection that has already faded out.
+        if !self.palette_open && self.palette_progress == 0. {
+            self.palette_glider = Default::default();
+        }
+        let palette_moved = self.palette_glider.tick(dt * 2.);
+        active |= self.palette_glider.pending();
         let menu_target = if self.context_menu.open { 1.0 } else { 0.0 };
         active |= step_toward(&mut self.menu_progress, menu_target, fast_decay);
 
@@ -151,39 +154,47 @@ impl VeltUi {
             active |= step_toward(y, nav_target, fast_decay);
         }
 
-        if let Some(ref mut fx) = self.filter_underline_x {
-            active |= step_toward_px(fx, self.filter_underline_target.0, glide_decay);
+        for (spring, x, width, target) in [
+            (
+                &mut self.gliders.nav,
+                &mut self.nav_glider_x,
+                &mut self.nav_glider_w,
+                self.nav_glider_target,
+            ),
+            (
+                &mut self.gliders.filters,
+                &mut self.filter_underline_x,
+                &mut self.filter_underline_w,
+                self.filter_underline_target,
+            ),
+            (
+                &mut self.gliders.performance,
+                &mut self.perf_glider_x,
+                &mut self.perf_glider_w,
+                self.perf_glider_target,
+            ),
+            (
+                &mut self.gliders.services,
+                &mut self.svc_tab_glider_x,
+                &mut self.svc_tab_glider_w,
+                self.svc_tab_glider_target,
+            ),
+        ] {
+            active |= spring[0].advance(x, target.0, dt, 0.15);
+            active |= spring[1].advance(width, target.1, dt, 0.15);
         }
-        if let Some(ref mut fw) = self.filter_underline_w {
-            active |= step_toward_px(fw, self.filter_underline_target.1, glide_decay);
-        }
-        if let Some(ref mut gx) = self.nav_glider_x {
-            active |= step_toward_px(gx, self.nav_glider_target.0, glide_decay);
-        }
-        if let Some(ref mut gw) = self.nav_glider_w {
-            active |= step_toward_px(gw, self.nav_glider_target.1, glide_decay);
-        }
-        if let Some(ref mut px) = self.perf_glider_x {
-            active |= step_toward_px(px, self.perf_glider_target.0, glide_decay);
-        }
-        if let Some(ref mut pw) = self.perf_glider_w {
-            active |= step_toward_px(pw, self.perf_glider_target.1, glide_decay);
-        }
-        if let Some(ref mut sx) = self.settings_glider_x {
-            active |= step_toward_px(sx, self.settings_glider_target.0, glide_decay);
-        }
-        if let Some(ref mut sw) = self.settings_glider_w {
-            active |= step_toward_px(sw, self.settings_glider_target.1, glide_decay);
-        }
-        if let Some(ref mut tx) = self.svc_tab_glider_x {
-            active |= step_toward_px(tx, self.svc_tab_glider_target.0, glide_decay);
-        }
-        if let Some(ref mut tw) = self.svc_tab_glider_w {
-            active |= step_toward_px(tw, self.svc_tab_glider_target.1, glide_decay);
-        }
-        if let Some(index) = self.metric_glider_index.as_mut() {
-            active |= step_toward(index, self.hero_metric_idx as f32, glide_decay);
-        }
+        active |= self.gliders.settings.advance(
+            &mut self.settings_glider_index,
+            self.settings_category as f32,
+            dt,
+            0.001,
+        );
+        active |= self.gliders.metric.advance(
+            &mut self.metric_glider_index,
+            self.hero_metric_idx as f32,
+            dt,
+            0.001,
+        );
         let mut rolling_changed = false;
         // Matches React `.roll-s { transition: transform 0.6s cubic-bezier(0.2, 0.9, 0.2, 1) }`.
         // Rate 14 settles the odometer (max delta 9 → 0.003) in ~0.57s, so the
@@ -221,84 +232,8 @@ impl VeltUi {
                 self.horizon_morph_rev = self.horizon_morph_rev.wrapping_add(1);
             }
         }
-        let mut mem_anim_changed = false;
-        if self.mem_clean_phase == 1 {
-            self.mem_clean_elapsed += elapsed;
-            self.mem_sweep_progress = if self.motion_enabled {
-                (self.mem_clean_elapsed / 1.12).clamp(0.0, 1.0)
-            } else {
-                1.0
-            };
-            active |= self.motion_enabled || self.mem_clean_report_ready;
-            mem_anim_changed |= self.motion_enabled;
-            if (!self.motion_enabled || self.mem_clean_elapsed >= 1.42)
-                && self.mem_clean_report_ready
-            {
-                mem_anim_changed = true;
-                self.mem_clean_phase = 2;
-                self.mem_clean_elapsed = 0.0;
-                self.mem_btn_label_anim = 0.0;
-                self.mem_prev_used = None;
-            }
-        } else if self.mem_clean_phase == 2 {
-            self.mem_clean_elapsed += elapsed;
-            active = true;
-            mem_anim_changed = self.motion_enabled;
-            if self.mem_clean_elapsed >= 2.18 {
-                mem_anim_changed = true;
-                self.mem_clean_phase = 0;
-                self.mem_clean_elapsed = 0.0;
-                self.mem_sweep_progress = 1.0;
-                self.mem_btn_label_anim = 0.0;
-            }
-        }
-        {
-            let prev_btn = self.mem_btn_label_anim;
-            if step_toward(&mut self.mem_btn_label_anim, 1.0, 1.0 - (-14.0 * dt).exp()) {
-                active = true;
-            }
-            if (self.mem_btn_label_anim - prev_btn).abs() > 1e-4 {
-                mem_anim_changed = true;
-            }
-        }
-        {
-            let prev_log = self.mem_log_enter_anim;
-            if step_toward(&mut self.mem_log_enter_anim, 1.0, stage_decay) {
-                active = true;
-            }
-            if (self.mem_log_enter_anim - prev_log).abs() > 1e-4 {
-                mem_anim_changed = true;
-            }
-        }
-        {
-            let hover_decay = 1.0 - (-16.0 * dt).exp();
-            let dim_target = if self.mem_hover_target.is_some() && self.mem_clean_phase == 0 {
-                1.0
-            } else {
-                0.0
-            };
-            let prev_dim = self.mem_hover_dim;
-            if step_toward(&mut self.mem_hover_dim, dim_target, hover_decay) {
-                active = true;
-            }
-            if (self.mem_hover_dim - prev_dim).abs() > 1e-4 {
-                mem_anim_changed = true;
-            }
-            for i in 0..448 {
-                let target = if self.mem_clean_phase == 0 {
-                    self.mem_cell_lit_target[i] as f32
-                } else {
-                    0.0
-                };
-                let prev = self.mem_cell_lit[i];
-                if step_toward(&mut self.mem_cell_lit[i], target, hover_decay) {
-                    active = true;
-                }
-                if (self.mem_cell_lit[i] - prev).abs() > 1e-4 {
-                    mem_anim_changed = true;
-                }
-            }
-        }
+        let mem_anim_changed = self.cleaning.tick(now, self.motion_enabled);
+        active |= self.cleaning.pending();
         let process_rows_changed = self.process_motion.is_active();
         active |= process_rows_changed;
         let mut expand_changed = self.users_motion.is_active();
@@ -326,10 +261,6 @@ impl VeltUi {
                 self.port_display_cache_key = None;
             }
         }
-        if let Some(ref mut ax) = self.settings_anchor_x {
-            active |= step_toward_px(ax, self.settings_anchor_target, fast_decay);
-        }
-
         for i in 0..3 {
             active |= step_toward(
                 &mut self.anim_mem_comp[i],
@@ -338,7 +269,7 @@ impl VeltUi {
             );
         }
         let mut perf_bars_changed = false;
-        if self.active_metric != self.last_perf_metric {
+        if self.uses_left_nav() && self.active_metric != self.last_perf_metric {
             self.last_perf_metric = self.active_metric;
             if self.perf_glider_x.is_some() || self.is_fluent() {
                 self.perf_body_anim = 0.0;
@@ -413,32 +344,24 @@ impl VeltUi {
             }
         }
 
-        let dtab_target = match state.drawer_tab {
-            DrawerTab::Overview => 0.0,
-            DrawerTab::Scheduling => 1.0,
-            DrawerTab::Modules => 2.0,
-            DrawerTab::ThreadsHandles => 3.0,
-            DrawerTab::Privileges => 4.0,
-        };
-        active |= step_toward(&mut self.dtab_indicator_x, dtab_target, fast_decay);
+        let mut segment_changed = false;
+        for s in self
+            .segments
+            .values_mut()
+            .filter(|s| s.last_frame == self.switch_anim_gen)
+        {
+            segment_changed |= s.tick(dt);
+            active |= s.pending();
+        }
 
-        let hunter_seg_target = if self.hunter_mode == HunterMode::Port {
-            1.0
+        let settings_before = self.settings_enter;
+        if !self.uses_left_nav() {
+            self.tab_fade = (self.tab_fade + dt / 0.30).min(1.);
+            self.settings_enter = (self.settings_enter + dt / 0.26).min(1.);
+            active |= self.tab_fade < 1. || self.settings_enter < 1.;
         } else {
-            0.0
-        };
-        active |= step_toward(&mut self.hunter_seg_x, hunter_seg_target, fast_decay);
-
-        let cpu_seg_target = if self.cpu_grid_mode { 1.0 } else { 0.0 };
-        active |= step_toward(&mut self.cpu_seg_x, cpu_seg_target, fast_decay);
-
-        let mem_seg_target = if self.mem_clean_deep { 1.0 } else { 0.0 };
-        active |= step_toward(&mut self.mem_seg_x, mem_seg_target, fast_decay);
-
-        let hist_seg_target = if self.history_window_7d { 1.0 } else { 0.0 };
-        active |= step_toward(&mut self.history_seg_x, hist_seg_target, fast_decay);
-
-        active |= step_toward(&mut self.tab_fade, 1.0, fast_decay);
+            active |= step_toward(&mut self.tab_fade, 1.0, fast_decay);
+        }
 
         let snap_eps = 0.5 / ((self.painter.dpi().max(96) as f32) / 96.0);
         if (self.list_scroll.offset - self.list_scroll.target).abs() > snap_eps {
@@ -479,11 +402,6 @@ impl VeltUi {
             self.palette_progress,
             self.menu_progress,
             self.nav_indicator_y,
-            self.dtab_indicator_x,
-            self.hunter_seg_x,
-            self.cpu_seg_x,
-            self.mem_seg_x,
-            self.history_seg_x,
         );
         let after_b = (
             self.filter_underline_x,
@@ -492,13 +410,12 @@ impl VeltUi {
             self.nav_glider_w,
             self.perf_glider_x,
             self.perf_glider_w,
-            self.settings_glider_x,
-            self.settings_glider_w,
+            self.settings_glider_index,
             self.metric_glider_index,
+            self.svc_tab_glider_x,
+            self.svc_tab_glider_w,
         );
         let after_c = (
-            self.mem_sweep_progress,
-            self.settings_anchor_x,
             self.anim_mem_comp,
             self.tab_fade,
             self.list_scroll.offset,
@@ -509,6 +426,9 @@ impl VeltUi {
             before_a != after_a
                 || before_b != after_b
                 || before_c != after_c
+                || palette_moved
+                || mark_dirty
+                || settings_before != self.settings_enter
                 || theme_dirty
                 || switch_changed
                 || tooltip_changed
@@ -519,6 +439,7 @@ impl VeltUi {
                 || horizon_changed
                 || perf_bars_changed
                 || mem_anim_changed
+                || segment_changed
                 || expand_changed
                 || process_rows_changed
                 || toast_before != (self.toast_alpha, self.status_toast.is_some()),

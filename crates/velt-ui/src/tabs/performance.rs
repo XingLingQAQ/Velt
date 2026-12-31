@@ -568,25 +568,13 @@ impl VeltUi {
             .map(|i| metric_cell(strip, card_count, i as f32));
         if let Some(ar) = active_rect {
             self.perf_glider_target = (ar.x, ar.w);
-            if self.perf_glider_x.is_none() {
+            if self.perf_glider_x.is_none() || !self.motion_enabled {
                 self.perf_glider_x = Some(ar.x);
                 self.perf_glider_w = Some(ar.w);
             }
             let gx = self.perf_glider_x.unwrap_or(ar.x);
             let gw = self.perf_glider_w.unwrap_or(ar.w);
-            let glider_r = Rect::new(gx, ar.y, gw, ar.h);
-            self.painter.fill_rounded_rect(
-                glider_r,
-                12.0,
-                &fade_color(
-                    t.ink,
-                    if t.mode == ThemeMode::Dark {
-                        0.08
-                    } else {
-                        0.05
-                    },
-                ),
-            );
+            self.draw_metric_rule(Rect::new(gx, ar.y, gw, ar.h));
         }
 
         for (i, (metric, title, val, sub)) in cards.iter().enumerate() {
@@ -597,7 +585,7 @@ impl VeltUi {
                 && cr.contains(self.hover_pos.0, self.hover_pos.1);
             if !active && hovered {
                 self.painter
-                    .fill_rounded_rect(cr, 12.0, &fade_color(t.ink, 0.035));
+                    .fill_rounded_rect(cr, 8.0, &fade_color(t.ink, 0.045));
             }
             if cr.w >= 88.0 && cr.h >= 44.0 {
                 let (vals, max_v) = match metric {
@@ -954,6 +942,14 @@ impl VeltUi {
 
     #[inline(never)]
     pub(crate) fn draw_performance_tab(&mut self, r: Rect, state: &AppState) {
+        // Retarget before painting the new panel, not on a later timer event.
+        if self.active_metric != self.last_perf_metric {
+            self.last_perf_metric = self.active_metric;
+            if self.perf_glider_x.is_some() && self.motion_enabled {
+                self.perf_body_anim = 0.;
+                self.perf_user_bars_initialized = false;
+            }
+        }
         let t = self.theme;
         let has_npu = state
             .latest
@@ -1123,8 +1119,9 @@ impl VeltUi {
         self.perf_nav_scroll.target = 0.0;
         self.perf_nav_scroll.thumb = Rect::default();
 
-        let px = r.x + 26.0;
-        let pw = (r.w - 52.0).max(120.0);
+        let pad = super::paper_gutter(r.w);
+        let px = r.x + pad;
+        let pw = (r.w - pad * 2.0).max(120.0);
 
         if self.active_metric == PerfMetric::History {
             let strip_h = if self.perf_compact { 0.0 } else { 56.0 };
@@ -1747,7 +1744,6 @@ impl VeltUi {
                 p.seg_overall_util,
                 seg2_lbl,
                 false,
-                self.cpu_seg_x,
                 UiAction::SetCpuGrid(false),
                 UiAction::SetCpuGrid(true),
             );
@@ -2094,7 +2090,6 @@ impl VeltUi {
                     p.seg_overall_util,
                     seg2_lbl,
                     true,
-                    self.cpu_seg_x,
                     UiAction::SetCpuGrid(false),
                     UiAction::SetCpuGrid(true),
                 );

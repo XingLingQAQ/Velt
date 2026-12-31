@@ -1219,16 +1219,18 @@ impl AppState {
         })
     }
 
+    /// The titlebar follows new samples even if the process list is frozen.
+    pub fn live_snapshot(&self) -> Option<&SystemSnapshot> {
+        self.deferred_snapshot.as_deref().or(self.latest.as_deref())
+    }
+
     /// Checks the newest received snapshot, even while the displayed view is frozen.
     pub fn contains_process_instance(&self, key: velt_core::ProcessKey) -> bool {
-        self.deferred_snapshot
-            .as_ref()
-            .or(self.latest.as_ref())
-            .is_some_and(|s| {
-                s.processes
-                    .iter()
-                    .any(|p| velt_core::ProcessKey::from(p) == key)
-            })
+        self.live_snapshot().is_some_and(|s| {
+            s.processes
+                .iter()
+                .any(|p| velt_core::ProcessKey::from(p) == key)
+        })
     }
 
     pub fn reveal_anomaly(&mut self, key: velt_core::ProcessKey) -> bool {

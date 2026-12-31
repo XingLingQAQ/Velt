@@ -189,7 +189,7 @@ impl VeltUi {
                     ),
                     ContextMenuItem::header(sp.label_io_prio, true),
                     ContextMenuItem::action(
-                        sp.io_very_low,
+                        IoPriority::VeryLow.label(),
                         "",
                         pid > 4,
                         false,
@@ -197,7 +197,7 @@ impl VeltUi {
                         UiAction::SetProcessIoPriorityPid(pid, create_time, IoPriority::VeryLow),
                     ),
                     ContextMenuItem::action(
-                        sp.prio_idle,
+                        IoPriority::Low.label(),
                         "",
                         pid > 4,
                         false,
@@ -205,7 +205,7 @@ impl VeltUi {
                         UiAction::SetProcessIoPriorityPid(pid, create_time, IoPriority::Low),
                     ),
                     ContextMenuItem::action(
-                        sp.prio_normal,
+                        IoPriority::Normal.label(),
                         "",
                         pid > 4,
                         false,
@@ -213,7 +213,7 @@ impl VeltUi {
                         UiAction::SetProcessIoPriorityPid(pid, create_time, IoPriority::Normal),
                     ),
                     ContextMenuItem::action(
-                        sp.prio_high,
+                        IoPriority::High.label(),
                         "",
                         pid > 4,
                         false,

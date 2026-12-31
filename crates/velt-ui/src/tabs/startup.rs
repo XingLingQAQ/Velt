@@ -33,12 +33,13 @@ impl VeltUi {
         let ss = &velt_core::i18n::strings().ui_startup;
         let is_en = velt_core::i18n::is_en();
 
+        let pad_x = super::paper_gutter(r.w);
         let body = self.draw_page_header(r, "", "", "");
         let title = velt_core::i18n::choose("启动应用 · 已启用 ", "Startup apps · Enabled ");
         let title_w = self.painter.measure_text_width(title, FontStyle::Headline);
         self.painter.draw_text(
             title,
-            Rect::new(r.x + 26.0, r.y + 12.0, title_w + 4.0, 32.0),
+            Rect::new(r.x + pad_x, r.y + 12.0, title_w + 4.0, 32.0),
             FontStyle::Headline,
             TextAlign::Left,
             &t.text_1,
@@ -50,7 +51,7 @@ impl VeltUi {
         self.draw_rolling_text(
             6,
             count,
-            Rect::new(r.x + 26.0 + title_w, r.y + 12.0, 150.0, 32.0),
+            Rect::new(r.x + pad_x + title_w, r.y + 12.0, 150.0, 32.0),
             FontStyle::Headline,
             TextAlign::Left,
             &t.text_1,
@@ -61,7 +62,7 @@ impl VeltUi {
         let csv_w = if is_en { 94.0 } else { 88.0 };
         let btn_h = 28.0;
         let btn_y = (r.y + 16.0).round();
-        let add_r = Rect::new((r.x + r.w - 24.0 - add_w).round(), btn_y, add_w, btn_h);
+        let add_r = Rect::new((r.x + r.w - pad_x - add_w).round(), btn_y, add_w, btn_h);
         let csv_r = Rect::new((add_r.x - 8.0 - csv_w).round(), btn_y, csv_w, btn_h);
         self.draw_outline_btn(
             csv_r,
@@ -74,14 +75,13 @@ impl VeltUi {
         self.painter.draw_text(
             ss.btn_add_startup,
             add_r,
-            FontStyle::Small,
+            FontStyle::PaperCaption,
             TextAlign::Center,
             &t.ink_inv,
         );
         self.push_hit(add_r, UiAction::AddStartupItem);
 
         // ── 3. Editorial Summary Line (`Startup.tsx` lines 64–67) ──
-        let pad_x = 26.0;
         let content_x = body.x + pad_x;
         let content_w = (body.w - pad_x * 2.0).max(120.0);
         let summary_y = body.y + 10.0;
@@ -91,7 +91,7 @@ impl VeltUi {
                 "User and machine Run keys, user Startup folder · Impact not measured",
             ),
             Rect::new(content_x, summary_y, content_w, 20.0),
-            FontStyle::Small,
+            FontStyle::PaperCaption,
             TextAlign::Left,
             &t.text_2,
         );
@@ -126,21 +126,21 @@ impl VeltUi {
             self.painter.draw_text(
                 col_prog,
                 Rect::new(content_x, hdr_y, name_w, hdr_h),
-                FontStyle::Small,
+                FontStyle::PaperCaption,
                 TextAlign::Left,
                 &t.text_3,
             );
             self.painter.draw_text(
                 velt_core::i18n::choose("启动命令", "Command"),
                 Rect::new(tl_x, hdr_y, tl_w, hdr_h),
-                FontStyle::Small,
+                FontStyle::PaperCaption,
                 TextAlign::Left,
                 &t.text_3,
             );
             self.painter.draw_text(
                 ss.col_source,
                 Rect::new(src_x, hdr_y, src_w, hdr_h),
-                FontStyle::Small,
+                FontStyle::PaperCaption,
                 TextAlign::Left,
                 &t.text_3,
             );
@@ -151,7 +151,7 @@ impl VeltUi {
                 content_x + content_w,
                 line_y,
                 1.0,
-                &t.border,
+                &fade_color(t.ink, if t.high_contrast { 1.0 } else { 0.22 }),
             );
         }
 
@@ -207,7 +207,7 @@ impl VeltUi {
             if hovered || self.is_context_startup(&item.id) {
                 self.painter.fill_rounded_rect(
                     rr,
-                    8.0,
+                    6.0,
                     &fade_color(
                         t.ink,
                         if t.mode == ThemeMode::Dark {
@@ -219,27 +219,42 @@ impl VeltUi {
                 );
             }
 
-            // App icon + two-line Name / Command subtitle (55% dimmed when disabled)
+            // Pill toggle switch (`ToggleStartup`)
+            let sw_r = Rect::new(
+                (switch_x + (switch_w - 34.0) * 0.5).round(),
+                (ry + (STARTUP_ROW_H - 18.0) * 0.5).round(),
+                34.0,
+                18.0,
+            );
+            let id_key = self
+                .startup_id_keys
+                .get(idx)
+                .cloned()
+                .unwrap_or_else(|| Arc::from(item.id.as_str()));
+            let enabled_mix = self.draw_pill_switch(
+                sw_r,
+                item.enabled,
+                UiAction::ToggleStartup(Arc::clone(&id_key)),
+            );
+
+            // Keep the row and its switch on the same timeline, including a
+            // quick reversal or a list refresh that moves this item to another row.
             let icon_r = Rect::new(content_x, ry + (STARTUP_ROW_H - 20.0) * 0.5, 20.0, 20.0);
             let exe = exes.get(idx).map_or("", String::as_str);
             self.draw_process_icon(exe, icon_r);
-
-            let name_col = if item.enabled {
-                t.text_1
+            let opacity = if t.high_contrast {
+                1.
             } else {
-                fade_color(t.text_1, 0.55)
+                0.55 + 0.45 * enabled_mix
             };
-            let sub_col = if item.enabled {
-                t.text_3
-            } else {
-                fade_color(t.text_3, 0.55)
-            };
+            let name_col = fade_color(t.text_1, opacity);
+            let sub_col = fade_color(t.text_3, opacity);
             let text_x = content_x + 30.0;
             let text_w = (name_w - 32.0).max(40.0);
             self.painter.draw_text(
                 &item.name,
                 Rect::new(text_x, ry + 8.0, text_w, 20.0),
-                FontStyle::BodyMedium,
+                FontStyle::Body,
                 TextAlign::Left,
                 &name_col,
             );
@@ -261,7 +276,7 @@ impl VeltUi {
             self.painter.draw_text(
                 sub,
                 Rect::new(text_x, ry + 28.0, text_w, 17.0),
-                FontStyle::Small,
+                FontStyle::PaperCaption,
                 TextAlign::Left,
                 &sub_col,
             );
@@ -276,7 +291,7 @@ impl VeltUi {
                 self.painter.draw_text(
                     source,
                     Rect::new(src_x, ry, src_w, STARTUP_ROW_H),
-                    FontStyle::Small,
+                    FontStyle::PaperCaption,
                     TextAlign::Left,
                     &t.text_2,
                 );
@@ -294,11 +309,6 @@ impl VeltUi {
                         self.painter
                             .fill_rounded_rect(tr, 6.0, &fade_color(t.danger, 0.12));
                     }
-                    let id_key = self
-                        .startup_id_keys
-                        .get(idx)
-                        .cloned()
-                        .unwrap_or_else(|| Arc::from(item.id.as_str()));
                     let tc = if tr_hov { t.danger } else { t.text_3 };
                     // Crisp minimal trash glyph
                     let cx = tr.x + tr.w * 0.5;
@@ -313,27 +323,9 @@ impl VeltUi {
                         1.2,
                         &tc,
                     );
-                    self.push_hit(tr, UiAction::RequestDeleteStartup(id_key));
+                    self.push_hit(tr, UiAction::RequestDeleteStartup(Arc::clone(&id_key)));
                 }
             }
-
-            // Pill toggle switch (`ToggleStartup`)
-            let sw_r = Rect::new(
-                (switch_x + (switch_w - 34.0) * 0.5).round(),
-                (ry + (STARTUP_ROW_H - 18.0) * 0.5).round(),
-                34.0,
-                18.0,
-            );
-            let id_key = self
-                .startup_id_keys
-                .get(idx)
-                .cloned()
-                .unwrap_or_else(|| Arc::from(item.id.as_str()));
-            self.draw_pill_switch(
-                sw_r,
-                item.enabled,
-                UiAction::ToggleStartup(Arc::clone(&id_key)),
-            );
 
             let title_start = self.context_titles.len();
             let _ = write!(self.context_titles, "{}", item.name);

@@ -169,6 +169,9 @@ impl WindowHandler for VeltApp {
                 } else {
                     ActiveTab::from_nav_index(settings_copy.default_tab)
                 };
+                if !ui.uses_left_nav() && !self.start_minimized {
+                    ui.trigger_tab_fade();
+                }
                 ui.set_ifeo_registration(query_taskmgr_replacement().ok());
                 ui.is_elevated = is_elevated();
                 if self.pill_shared.borrow().should_open_onboarding() {
@@ -1214,23 +1217,19 @@ impl WindowHandler for VeltApp {
                 }
                 0x0D => {
                     let Some(ui) = &mut self.ui else { return };
-                    let input = ui.palette_input.trim();
-                    if input.is_empty() {
-                        // Suggestions are examples, never an implicit command.
-                        return;
-                    }
-                    let raw = input.to_owned();
-                    let index = ui.palette_selected;
-                    if !input.contains(char::is_whitespace)
-                        && !input.starts_with(':')
-                        && matches!(parse_palette_command(input), PaletteCommand::FuzzyJump(_))
-                        && !ui.palette_suggestions(&self.state).is_empty()
-                    {
-                        self.fill_palette_suggestion(index);
-                    } else if !input.eq_ignore_ascii_case("kill :") {
-                        ui.palette_open = false;
-                        ui.reset_palette_input_state();
-                        self.execute_palette_command(&raw);
+                    use velt_ui::PaletteEnter;
+                    match ui.palette_enter(&self.state) {
+                        PaletteEnter::Idle | PaletteEnter::Incomplete(_) => return,
+                        PaletteEnter::Fill => {
+                            let index = ui.palette_selected;
+                            self.fill_palette_suggestion(index);
+                        }
+                        PaletteEnter::Submit(_) => {
+                            let raw = ui.palette_input.trim().to_owned();
+                            ui.palette_open = false;
+                            ui.reset_palette_input_state();
+                            self.execute_palette_command(&raw);
+                        }
                     }
                 }
                 _ => {}
