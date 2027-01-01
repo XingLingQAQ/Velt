@@ -15,7 +15,7 @@
 [![Rust](https://img.shields.io/badge/Rust-2024%20%2B%20Direct2D-DEA584?style=flat-square)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/License-MIT-16A34A?style=flat-square)](LICENSE)
 
-[Download v0.4.1](https://github.com/XingLingQAQ/Velt/releases/latest) · [Screenshots](#screenshots) · [Editions & Themes](#editions--themes) · [Velt+](#velt-capabilities) · [User Guide](docs/user-guide.md) · [Build from Source](#build-from-source)
+[Download v0.4.2](https://github.com/XingLingQAQ/Velt/releases/latest) · [Screenshots](#screenshots) · [Editions & Themes](#editions--themes) · [Velt+](#velt-capabilities) · [User Guide](docs/user-guide.md) · [Build from Source](#build-from-source)
 
 </div>
 
@@ -147,7 +147,7 @@ Measured on Windows Server 2025 (Intel Xeon Gold 6148 16C / 15.62 GB RAM) with t
 
 ## Download & Install
 
-Grab the latest **`v0.4.1`** release from [GitHub Releases](https://github.com/XingLingQAQ/Velt/releases/latest). Every edition is available for **Windows x64 / ARM64** as an **installer (with uninstaller and Task Manager replacement wizard)** and as a **single-file portable executable**.
+Grab the latest **`v0.4.2`** release from [GitHub Releases](https://github.com/XingLingQAQ/Velt/releases/latest). Every edition is available for **Windows x64 / ARM64** as an **installer (with uninstaller and Task Manager replacement wizard)** and as a **single-file portable executable**.
 
 ### Which edition should I pick?
 
@@ -158,16 +158,16 @@ Grab the latest **`v0.4.1`** release from [GitHub Releases](https://github.com/X
 | WinUI 3 / Fluent 2 interface only | **Velt Fluent** | `-fluent` |
 | Neutral greyscale interface only | **Velt Neutral** | `-neutral` |
 
-Filename format: `velt-v0.4.1-{x64|arm64}-{paper|fluent|neutral|plus}.exe` (portable) or `velt-v0.4.1-{x64|arm64}-{paper|fluent|neutral|plus}-setup.exe` (installer).
+Filename format: `velt-v0.4.2-{x64|arm64}-{paper|fluent|neutral|plus}.exe` (portable) or `velt-v0.4.2-{x64|arm64}-{paper|fluent|neutral|plus}-setup.exe` (installer).
 
-### v0.4.1 Release Assets
+### v0.4.2 Release Assets
 
 | Edition | x64 Installer | x64 Portable | ARM64 Installer | ARM64 Portable |
 | :--- | :--- | :--- | :--- | :--- |
-| **Velt Paper** | `velt-v0.4.1-x64-paper-setup.exe` | `velt-v0.4.1-x64-paper.exe` | `velt-v0.4.1-arm64-paper-setup.exe` | `velt-v0.4.1-arm64-paper.exe` |
-| **Velt Fluent** | `velt-v0.4.1-x64-fluent-setup.exe` | `velt-v0.4.1-x64-fluent.exe` | `velt-v0.4.1-arm64-fluent-setup.exe` | `velt-v0.4.1-arm64-fluent.exe` |
-| **Velt Neutral** | `velt-v0.4.1-x64-neutral-setup.exe` | `velt-v0.4.1-x64-neutral.exe` | `velt-v0.4.1-arm64-neutral-setup.exe` | `velt-v0.4.1-arm64-neutral.exe` |
-| **Velt+** | `velt-v0.4.1-x64-plus-setup.exe` | `velt-v0.4.1-x64-plus.exe` | `velt-v0.4.1-arm64-plus-setup.exe` | `velt-v0.4.1-arm64-plus.exe` |
+| **Velt Paper** | `velt-v0.4.2-x64-paper-setup.exe` | `velt-v0.4.2-x64-paper.exe` | `velt-v0.4.2-arm64-paper-setup.exe` | `velt-v0.4.2-arm64-paper.exe` |
+| **Velt Fluent** | `velt-v0.4.2-x64-fluent-setup.exe` | `velt-v0.4.2-x64-fluent.exe` | `velt-v0.4.2-arm64-fluent-setup.exe` | `velt-v0.4.2-arm64-fluent.exe` |
+| **Velt Neutral** | `velt-v0.4.2-x64-neutral-setup.exe` | `velt-v0.4.2-x64-neutral.exe` | `velt-v0.4.2-arm64-neutral-setup.exe` | `velt-v0.4.2-arm64-neutral.exe` |
+| **Velt+** | `velt-v0.4.2-x64-plus-setup.exe` | `velt-v0.4.2-x64-plus.exe` | `velt-v0.4.2-arm64-plus-setup.exe` | `velt-v0.4.2-arm64-plus.exe` |
 
 - `SHA256SUMS.txt` — SHA-256 checksums for all 16 release executables above.
 
