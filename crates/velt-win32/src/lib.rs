@@ -1181,6 +1181,27 @@ pub fn activate_existing_instance() -> bool {
     )
 }
 
+/// Returns the PID behind Velt's main window, if another instance owns it.
+///
+/// The single-instance mutex tells the launcher that a process exists, but it
+/// does not expose that process's PID. An elevated manual launch needs the PID
+/// to hand over from an already-running standard instance; otherwise Windows
+/// would merely activate the old, non-elevated window and the user would keep
+/// seeing the old permission state.
+pub fn existing_instance_pid() -> Option<u32> {
+    // SAFETY: FindWindowW and GetWindowThreadProcessId only inspect a window
+    // owned by this desktop session; no handles are retained.
+    unsafe {
+        let hwnd = FindWindowW(w!("VeltMainWindowClass"), None).ok()?;
+        if hwnd.0.is_null() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        (pid != 0 && pid != std::process::id()).then_some(pid)
+    }
+}
+
 fn placement_origin(bounds: RECT, work: RECT, monitor: RECT) -> (i32, i32) {
     (
         bounds

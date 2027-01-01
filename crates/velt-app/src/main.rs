@@ -63,17 +63,18 @@ use velt_win32::{
     WindowConfig, WindowHandler, acquire_single_instance_checked, activate_existing_instance,
     apply_pill_region, begin_window_spy, close_and_wait_takeover, close_window,
     compute_taskbar_dock_plan_on, copy_to_clipboard_if_current, create_pill_window,
-    end_window_spy_instance_at_cursor, force_close_window, get_window_bounds, hide_to_tray,
-    init_dpi_awareness, invalidate, is_foreground_fullscreen, is_shift_down, is_window_maximized,
-    launch_native_taskmgr, open_file_location, pick_files_dialog, pick_folder_dialog,
-    pick_open_json_dialog, pick_save_csv_dialog, pick_save_json_dialog, pick_startup_file_dialog,
-    post_deferred_init, post_icon_ready, post_snapshot_ready, query_taskbar_edge_on,
-    read_from_clipboard_checked, relaunch_elevated_with_args, release_capture,
-    restore_and_focus_window, run_elevated_helper_and_wait, run_window, set_animation_timer,
-    set_capture, set_caret_timer, set_pill_click_through, set_pill_opacity, set_pill_visible,
-    set_window_dark_mode, set_window_topmost, show_message_box, show_popup_menu,
-    sync_floating_pill_position, sync_pill_exact_rect, taskbar_monitor_count,
-    toggle_main_window_visibility, toggle_maximize_window, update_tray_icon_metrics,
+    end_window_spy_instance_at_cursor, existing_instance_pid, force_close_window,
+    get_window_bounds, hide_to_tray, init_dpi_awareness, invalidate, is_foreground_fullscreen,
+    is_shift_down, is_window_maximized, launch_native_taskmgr, open_file_location,
+    pick_files_dialog, pick_folder_dialog, pick_open_json_dialog, pick_save_csv_dialog,
+    pick_save_json_dialog, pick_startup_file_dialog, post_deferred_init, post_icon_ready,
+    post_snapshot_ready, query_taskbar_edge_on, read_from_clipboard_checked,
+    relaunch_elevated_with_args, release_capture, restore_and_focus_window,
+    run_elevated_helper_and_wait, run_window, set_animation_timer, set_capture, set_caret_timer,
+    set_pill_click_through, set_pill_opacity, set_pill_visible, set_window_dark_mode,
+    set_window_topmost, show_message_box, show_popup_menu, sync_floating_pill_position,
+    sync_pill_exact_rect, taskbar_monitor_count, toggle_main_window_visibility,
+    toggle_maximize_window, update_tray_icon_metrics,
 };
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
@@ -2129,6 +2130,14 @@ fn handoff_default_permission(
     request(&args)
 }
 
+fn should_takeover_elevated_manual_start(
+    launch: &LaunchArgs,
+    elevated: bool,
+    start_minimized: bool,
+) -> bool {
+    launch == &LaunchArgs::default() && elevated && !start_minimized
+}
+
 fn startup_error_message(
     error: &str,
     owns_binding: bool,
@@ -2357,6 +2366,30 @@ fn main() -> std::process::ExitCode {
     ) {
         Ok(Some(start)) => start,
         Ok(None) => return ExitCode::SUCCESS,
+        Err(LaunchUnavailable::AlreadyRunning)
+            if should_takeover_elevated_manual_start(&launch, is_elevated(), start_minimized) =>
+        {
+            // Windows' "Run as administrator" starts a second process without
+            // our takeover arguments. If a normal Velt instance is already
+            // running, the mutex path below would otherwise activate that old
+            // instance and discard the elevated process. Hand the same
+            // instance over explicitly so the settings page reflects the
+            // process the user actually launched.
+            let Some(old_pid) = existing_instance_pid() else {
+                if activate_existing_instance() {
+                    return ExitCode::SUCCESS;
+                }
+                show_message_box("Velt", s.app.single_instance_not_activated, true);
+                return ExitCode::FAILURE;
+            };
+            let Some(guard) = close_and_wait_takeover(old_pid) else {
+                show_message_box("Velt", s.app.takeover_incomplete, true);
+                return ExitCode::FAILURE;
+            };
+            sync_taskmgr_replacement_if_needed();
+            sync_run_at_startup_if_needed();
+            (guard, false)
+        }
         Err(LaunchUnavailable::AlreadyRunning) => {
             if !start_minimized && !activate_existing_instance() {
                 show_message_box("Velt", s.app.single_instance_not_activated, true);

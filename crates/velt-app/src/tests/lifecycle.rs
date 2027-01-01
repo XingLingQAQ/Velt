@@ -1175,3 +1175,18 @@ fn launch_args_parse_takeover_bounds_and_tab() {
         "--takeover-pid 4242 --tab 0 --minimized"
     );
 }
+
+#[test]
+fn elevated_manual_start_takes_over_a_standard_instance() {
+    let manual = LaunchArgs::default();
+    assert!(should_takeover_elevated_manual_start(&manual, true, false));
+    assert!(!should_takeover_elevated_manual_start(
+        &manual, false, false
+    ));
+    assert!(!should_takeover_elevated_manual_start(&manual, true, true));
+
+    let takeover = parse_launch_args(["--takeover-pid".to_owned(), "42".to_owned()]).unwrap();
+    assert!(!should_takeover_elevated_manual_start(
+        &takeover, true, false
+    ));
+}

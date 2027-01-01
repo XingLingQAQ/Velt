@@ -1,4 +1,4 @@
-//! Current-user, full-path-owned elevated logon task. No shell or stored credentials.
+//! Current-user, Velt-owned elevated logon task. No shell or stored credentials.
 
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -42,7 +42,38 @@ fn arguments_current(args: &str) -> bool {
     args.trim().eq_ignore_ascii_case(ARGUMENTS)
 }
 
-/// Only Enabled/Disabled refer to a correctly configured task owned by this installation.
+/// Returns whether a task action points at a same-directory Velt executable
+/// that can be safely migrated after an update or a portable-file rename.
+///
+/// The task name and arguments are already Velt-specific. Restricting the
+/// path fallback to the two names Velt ships and the current installation
+/// directory keeps another Velt installation or random executable from being
+/// removable just because it lives in the same account.
+fn is_velt_executable(path: &Path, current: &Path) -> bool {
+    let (Some(path_dir), Some(current_dir)) = (path.parent(), current.parent()) else {
+        return false;
+    };
+    if !path_dir
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&current_dir.to_string_lossy())
+    {
+        return false;
+    }
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    name.eq_ignore_ascii_case("velt.exe")
+        || (name.len() > 10
+            && name
+                .get(..6)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("velt-v"))
+            && name
+                .get(name.len() - 4..)
+                .is_some_and(|suffix| suffix.eq_ignore_ascii_case(".exe")))
+}
+
+/// Enabled/Disabled refer to a correctly configured task owned by this Velt
+/// installation or a previous Velt executable that can be migrated in place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskStatus {
     Missing,
@@ -374,8 +405,12 @@ fn paths_match(path: &str, expected: &Path) -> bool {
     path.to_string_lossy().to_ascii_lowercase() == expected.to_string_lossy().to_ascii_lowercase()
 }
 
-fn owns_definition(def: &ITaskDefinition, exe: &Path, sid: &BSTR) -> TaskResult<bool> {
-    let binding = (|| -> Result<Option<BSTR>> {
+/// Reads the executable action only when its arguments are from Velt.
+///
+/// Returning the normalized path lets callers distinguish an exact current
+/// installation from an older Velt executable without repeating COM reads.
+fn definition_executable(def: &ITaskDefinition) -> TaskResult<Option<PathBuf>> {
+    (|| -> Result<Option<PathBuf>> {
         // SAFETY: Live task interfaces populate typed outputs; action index is checked by Count.
         unsafe {
             let actions = def.Actions()?;
@@ -395,18 +430,31 @@ fn owns_definition(def: &ITaskDefinition, exe: &Path, sid: &BSTR) -> TaskResult<
             let mut args = BSTR::new();
             exec.Path(&mut path)?;
             exec.Arguments(&mut args)?;
-            if !paths_match(&path.to_string(), exe) || !arguments_owned(&args.to_string()) {
+            if !arguments_owned(&args.to_string()) {
                 return Ok(None);
             }
+            Ok(validate_executable(Path::new(&path.to_string())).ok())
+        }
+    })()
+    .map_err(TaskQueryError::at(TaskQueryStage::ReadBinding))
+}
+
+fn owns_definition(def: &ITaskDefinition, exe: &Path, sid: &BSTR) -> TaskResult<bool> {
+    let Some(path) = definition_executable(def)? else {
+        return Ok(false);
+    };
+    if !paths_match(&path.to_string_lossy(), exe) && !is_velt_executable(&path, exe) {
+        return Ok(false);
+    }
+    let user = (|| -> Result<BSTR> {
+        // SAFETY: The task definition is live and the principal output is writable.
+        unsafe {
             let mut user = BSTR::new();
             def.Principal()?.UserId(&mut user)?;
-            Ok(Some(user))
+            Ok(user)
         }
     })()
     .map_err(TaskQueryError::at(TaskQueryStage::ReadBinding))?;
-    let Some(user) = binding else {
-        return Ok(false);
-    };
     identities_match(&user.to_string(), &sid.to_string())
         .map_err(TaskQueryError::at(TaskQueryStage::ResolvePrincipal))
 }
@@ -543,8 +591,11 @@ pub fn repair_security(exe: &Path) -> TaskResult<TaskStatus> {
         let status = definition_status(&def, &exe, sid)?;
         if status != TaskStatus::Foreign {
             set_task_security(&task, sid)?;
+            let exact_path = definition_executable(&def)?
+                .as_deref()
+                .is_some_and(|path| paths_match(&path.to_string_lossy(), &exe));
             if matches!(status, TaskStatus::Enabled | TaskStatus::Disabled)
-                && !has_current_arguments(&def)?
+                && (!exact_path || !has_current_arguments(&def)?)
             {
                 let updated = new_definition(service, &exe, sid)
                     .map_err(TaskQueryError::at(TaskQueryStage::WriteDefinition))?;
@@ -615,7 +666,10 @@ pub fn enable(exe: &Path) -> TaskResult<()> {
                 });
             }
             set_task_security(&task, sid)?;
-            if configuration_matches(&def, sid)? && has_current_arguments(&def)? {
+            let exact_path = definition_executable(&def)?
+                .as_deref()
+                .is_some_and(|path| paths_match(&path.to_string_lossy(), &exe));
+            if exact_path && configuration_matches(&def, sid)? && has_current_arguments(&def)? {
                 // SAFETY: Only the task verified for this path and SID is enabled.
                 return unsafe { task.SetEnabled(true.into()) }
                     .map_err(TaskQueryError::at(TaskQueryStage::SetEnabled));
@@ -644,7 +698,8 @@ pub fn enable(exe: &Path) -> TaskResult<()> {
     })
 }
 
-/// Removes only the full-path/current-user task; Foreign is never reported as a successful removal.
+/// Removes only a current-user Velt task; Foreign is never reported as a
+/// successful removal.
 pub fn remove(exe: &Path) -> TaskResult<RemoveOutcome> {
     let exe = validate_executable(exe).map_err(TaskQueryError::at(TaskQueryStage::ValidatePath))?;
     with_scheduler(false, |_, folder, sid| {
@@ -834,6 +889,29 @@ mod tests {
                 }
             })()
             .map_err(TaskQueryError::at(TaskQueryStage::WriteDefinition))?;
+            // A previous portable build in the same task is still a Velt-owned
+            // binding and may be migrated; an unrelated executable is not.
+            // SAFETY: Only the unregistered test definition's live exec action is modified.
+            unsafe {
+                exec.SetPath(&BSTR::from(
+                    "C:/Velt-test-not-installed/velt-v0.4.0-x64.exe",
+                ))
+            }
+            .map_err(TaskQueryError::at(TaskQueryStage::WriteDefinition))?;
+            assert_eq!(definition_status(&def, exe, sid)?, TaskStatus::Disabled);
+            // A Velt executable in another installation directory is not
+            // silently taken over.
+            // SAFETY: Only the unregistered test definition's live exec action is modified.
+            unsafe { exec.SetPath(&BSTR::from("D:/Other-Velt/velt-v0.4.0-x64.exe")) }
+                .map_err(TaskQueryError::at(TaskQueryStage::WriteDefinition))?;
+            assert_eq!(definition_status(&def, exe, sid)?, TaskStatus::Foreign);
+            // SAFETY: Only the unregistered test definition's live exec action is modified.
+            unsafe { exec.SetPath(&BSTR::from("C:/Velt-test-not-installed/other.exe")) }
+                .map_err(TaskQueryError::at(TaskQueryStage::WriteDefinition))?;
+            assert_eq!(definition_status(&def, exe, sid)?, TaskStatus::Foreign);
+            // SAFETY: Only the unregistered test definition's live exec action is modified.
+            unsafe { exec.SetPath(&BSTR::from(exe.to_string_lossy().as_ref())) }
+                .map_err(TaskQueryError::at(TaskQueryStage::WriteDefinition))?;
             // SAFETY: Only the unregistered test definition's live trigger is modified.
             unsafe { trigger.SetUserId(&BSTR::from("S-1-0-0")) }
                 .map_err(TaskQueryError::at(TaskQueryStage::WriteDefinition))?;
