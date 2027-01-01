@@ -23,4 +23,4 @@ cues.json 每项为起止秒、显示字幕、可选朗读文本。score.py 制�
 
 ## 图标来源
 
-Chrome、VS Code、Rust、Docker、Discord、Steam、Node.js、PostgreSQL、Redis 来自 Iconify Logos（https://github.com/gilbarbara/logos），VS Code 去除了不兼容的蒙版。Windows Terminal 来自 https://github.com/microsoft/terminal/blob/main/res/terminal/Terminal.svg ，资源管理器取自本机 explorer.exe。各标志仅用于识别相应软件，权益归各自所有者。
+Chrome、VS Code、Rust、Docker、Discord、Steam、Node.js、PostgreSQL、Redis 来自 Iconify Logos（https://github.com/gilbarbara/logos%EF%BC%89%EF%BC%8CVS Code 去除了不兼容的蒙版。Windows Terminal 来自 https://github.com/microsoft/terminal/blob/main/res/terminal/Terminal.svg ，资源管理器取自本机 explorer.exe。各标志仅用于识别相应软件，权益归各自所有者。
