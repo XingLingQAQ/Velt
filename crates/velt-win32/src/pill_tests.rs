@@ -1238,3 +1238,239 @@ fn animated_clip_keeps_hwnd_fixed_and_ignores_input_until_settled() {
     }
     assert_eq!(paints.get(), painted);
 }
+
+struct StackingWindow(HWND);
+
+impl StackingWindow {
+    fn new(x: i32) -> windows_core::Result<Self> {
+        let hwnd = create_pill_window(60, 24, Some((x, 40)), 100, DpiHandler(Default::default()))?;
+        set_pill_visible(hwnd, true);
+        Ok(Self(hwnd))
+    }
+
+    fn raise(&self) -> windows_core::Result<()> {
+        // SAFETY: Only raises a temporary non-activating test window.
+        unsafe {
+            SetWindowPos(
+                self.0,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+        }
+    }
+}
+
+impl Drop for StackingWindow {
+    fn drop(&mut self) {
+        destroy_pill_window(self.0);
+    }
+}
+
+#[test]
+fn pill_retries_after_end_paint_without_another_sample() -> windows_core::Result<()> {
+    use windows::Win32::Graphics::Gdi::UpdateWindow;
+    struct RetryOnce(Rc<Cell<u32>>);
+    impl PillHandler for RetryOnce {
+        fn on_pill_paint(&mut self, _: HWND) {
+            self.0.set(self.0.get() + 1);
+        }
+        fn take_pill_retry_paint(&mut self) -> bool {
+            self.0.get() == 1
+        }
+        fn on_pill_dpi_changed(&mut self, _: HWND, _: u32) {}
+        fn on_pill_double_click(&mut self) {}
+        fn on_pill_moved(&mut self, _: i32, _: i32) {}
+        fn on_pill_right_click(&mut self, _: HWND) {}
+        fn is_pill_locked(&self) -> bool {
+            true
+        }
+    }
+    let paints = Rc::new(Cell::new(0));
+    let pill = StackingWindow(create_pill_window(
+        60,
+        24,
+        None,
+        100,
+        RetryOnce(paints.clone()),
+    )?);
+    set_pill_visible(pill.0, true);
+    crate::invalidate(pill.0);
+    // SAFETY: Dispatch paints synchronously to our own non-activating test window.
+    unsafe {
+        for _ in 0..3 {
+            let _ = UpdateWindow(pill.0);
+        }
+    }
+    assert_eq!(paints.get(), 2);
+    Ok(())
+}
+
+#[test]
+fn ensure_above_taskbar_inserts_just_above_reference_without_covering_higher_topmost()
+-> windows_core::Result<()> {
+    let readout = StackingWindow::new(20)?;
+    let tray = StackingWindow::new(100)?;
+    let menu = StackingWindow::new(180)?;
+    readout.raise()?;
+    tray.raise()?;
+    menu.raise()?;
+    sync_taskbar_pill_rect(readout.0, 24, 40, 60, 24);
+    assert!(!is_window_above(readout.0, tray.0));
+    assert!(is_window_above(menu.0, tray.0));
+
+    assert!(ensure_above_taskbar(readout.0, tray.0));
+    assert!(is_window_above(readout.0, tray.0));
+    assert!(
+        is_window_above(menu.0, readout.0),
+        "readout must stay below higher topmost popups/menus"
+    );
+    // Already above tray: second call is a no-op.
+    assert!(!ensure_above_taskbar(readout.0, tray.0));
+
+    // Hidden readout must not be touched.
+    set_pill_visible(readout.0, false);
+    assert!(!ensure_above_taskbar(readout.0, tray.0));
+    Ok(())
+}
+
+#[test]
+fn taskbar_topmost_guard_rebinds_when_a_secondary_returns_and_the_fallback_is_still_live()
+-> windows_core::Result<()> {
+    let readout = StackingWindow::new(20)?;
+    let primary = StackingWindow::new(100)?;
+    let secondary = StackingWindow::new(180)?;
+    let mut guard = TaskbarTopmostGuard::default();
+    guard.sync(readout.0, primary.0);
+    let foreground = guard.foreground.as_ref().unwrap().0;
+    let capture = guard.capture.as_ref().unwrap().1.0;
+    assert_eq!(TASKBAR_PAIR.get(), Some((readout.0, primary.0)));
+
+    // Both trays remain valid and belong to the same process, just like Explorer.
+    guard.sync(readout.0, secondary.0);
+    assert_eq!(TASKBAR_PAIR.get(), Some((readout.0, secondary.0)));
+    assert_eq!(guard.foreground.as_ref().unwrap().0, foreground);
+    assert_eq!(guard.capture.as_ref().unwrap().1.0, capture);
+    for event in [EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_CAPTUREEND] {
+        readout.raise()?;
+        secondary.raise()?;
+        primary.raise()?;
+        // SAFETY: Invoke the real callback on its installing thread with test-owned windows.
+        unsafe {
+            let hook = if event == EVENT_SYSTEM_FOREGROUND {
+                foreground
+            } else {
+                capture
+            };
+            taskbar_topmost_win_event_proc(hook, event, secondary.0, 0, 0, 0, 0);
+        }
+        assert!(is_window_above(readout.0, secondary.0));
+        assert!(is_window_above(primary.0, readout.0));
+    }
+    guard.clear();
+    assert!(guard.foreground.is_none() && guard.capture.is_none());
+    assert!(TASKBAR_PAIR.get().is_none());
+    guard.sync(readout.0, primary.0);
+    drop(guard);
+    assert!(TASKBAR_PAIR.get().is_none());
+    Ok(())
+}
+
+#[test]
+fn taskbar_monitor_selection_keeps_primary_pinned_and_never_falls_back_to_secondary() {
+    let primary_hwnd = HWND(0x1010 as *mut c_void);
+    let left_secondary_hwnd = HWND(0x2020 as *mut c_void);
+    let right_secondary_hwnd = HWND(0x3030 as *mut c_void);
+
+    // Secondary monitor sits at negative X to the left of primary (common multi-monitor layout).
+    let mut entries = vec![
+        TaskbarWindowEntry {
+            hwnd: right_secondary_hwnd,
+            is_shell_tray: false,
+            primary_monitor: false,
+            left: 2560,
+            top: 0,
+        },
+        TaskbarWindowEntry {
+            hwnd: left_secondary_hwnd,
+            is_shell_tray: false,
+            primary_monitor: false,
+            left: -1920,
+            top: 148,
+        },
+        TaskbarWindowEntry {
+            hwnd: primary_hwnd,
+            is_shell_tray: true,
+            primary_monitor: true,
+            left: 0,
+            top: 0,
+        },
+    ];
+    assert_eq!(select_taskbar_window(&mut entries, 0), Some(primary_hwnd));
+    assert_eq!(
+        select_taskbar_window(&mut entries, 1),
+        Some(left_secondary_hwnd)
+    );
+    assert_eq!(
+        select_taskbar_window(&mut entries, 2),
+        Some(right_secondary_hwnd)
+    );
+    // Out-of-range secondary index falls back to primary (e.g. monitor unplugged).
+    assert_eq!(select_taskbar_window(&mut entries, 3), Some(primary_hwnd));
+
+    // If the primary taskbar is temporarily missing, monitor 0 must NOT jump to secondary.
+    let mut secondary_only = vec![TaskbarWindowEntry {
+        hwnd: left_secondary_hwnd,
+        is_shell_tray: false,
+        primary_monitor: false,
+        left: -1920,
+        top: 148,
+    }];
+    assert_eq!(select_taskbar_window(&mut secondary_only, 0), None);
+    assert_eq!(
+        select_taskbar_window(&mut secondary_only, 1),
+        Some(left_secondary_hwnd)
+    );
+
+    // Slot 0 stays reserved when Start temporarily hides the primary taskbar.
+    let mut no_primary: Vec<_> = entries
+        .iter()
+        .copied()
+        .filter(|e| !e.is_primary())
+        .collect();
+    assert_eq!(taskbar_slot_count(&entries), 3);
+    assert_eq!(taskbar_slot_count(&no_primary), 3);
+    assert_eq!(taskbar_slot_count(&[]), 1);
+    assert_eq!(select_taskbar_window(&mut no_primary, 0), None);
+    assert_eq!(
+        select_taskbar_window(&mut no_primary, 1),
+        Some(left_secondary_hwnd)
+    );
+    assert_eq!(
+        select_taskbar_window(&mut no_primary, 2),
+        Some(right_secondary_hwnd)
+    );
+    assert_eq!(select_taskbar_window(&mut no_primary, 3), None);
+
+    // Shell_TrayWnd always beats Shell_SecondaryTrayWnd even if primary_monitor flags collide.
+    let mut colliding = vec![
+        TaskbarWindowEntry {
+            hwnd: left_secondary_hwnd,
+            is_shell_tray: false,
+            primary_monitor: true,
+            left: -1920,
+            top: 0,
+        },
+        TaskbarWindowEntry {
+            hwnd: primary_hwnd,
+            is_shell_tray: true,
+            primary_monitor: true,
+            left: 0,
+            top: 0,
+        },
+    ];
+    assert_eq!(select_taskbar_window(&mut colliding, 0), Some(primary_hwnd));
+}

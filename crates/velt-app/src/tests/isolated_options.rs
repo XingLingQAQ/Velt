@@ -480,22 +480,24 @@ fn taskbar_visibility_follows_the_new_dock_without_hiding_the_floating_pill()
         let single = Some(TaskbarDockLayout::Single {
             rect: (200, 100, 180, 36),
         });
-        sync_taskbar_rect(&shared, single, |widget| {
+        assert!(sync_taskbar_rect(&shared, single, 1.0, |widget| {
             assert_eq!(widget, sh);
             assert_eq!(rect(widget).unwrap().left, 200);
             false
-        });
+        }));
         assert!(visible(ph) && visible(sh));
         assert_eq!(rect(sh)?.left, 200);
         let before_tb = rect(sh)?;
 
-        sync_taskbar_rect(&shared, None, |_| panic!("no dock to check"));
+        assert!(!sync_taskbar_rect(&shared, None, 1.0, |_| panic!(
+            "no dock to check"
+        )));
         assert!(visible(ph) && !visible(sh));
         assert_eq!(rect(sh)?, before_tb);
         assert_eq!(app.ensure_pill_created(), Some(ph));
         assert_eq!(app.ensure_taskbar_created(), Some(sh));
 
-        sync_taskbar_rect(&shared, single, |_| true);
+        assert!(!sync_taskbar_rect(&shared, single, 1.0, |_| true));
         assert!(visible(ph) && !visible(sh));
         let st = shared.borrow();
         assert_eq!(st.settings.taskbar_display_side, side);
@@ -515,6 +517,7 @@ fn taskbar_visibility_follows_the_new_dock_without_hiding_the_floating_pill()
         Some(TaskbarDockLayout::Single {
             rect: (240, 100, 180, 36),
         }),
+        1.0,
         |widget| {
             assert_eq!(rect(widget).unwrap().left, 240);
             false

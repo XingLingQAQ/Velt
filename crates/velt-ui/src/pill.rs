@@ -3385,6 +3385,11 @@ fn draw_native_taskbar_face(
 }
 
 impl FloatingPillView {
+    /// Request a new paint after EndPaint validates the failed frame.
+    pub fn take_retry_paint(&self) -> bool {
+        self.painter.take_retry_paint()
+    }
+
     /// The native window stays inside the Explorer dock plan throughout the motion.
     pub fn paint_taskbar(&mut self, hwnd: HWND, cfg: &TaskbarDisplayConfig, metrics: PillMetrics) {
         let _ = self.paint_taskbar_with_motion(hwnd, cfg, metrics, None);

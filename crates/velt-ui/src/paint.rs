@@ -3,6 +3,11 @@
 use super::*;
 
 impl VeltUi {
+    /// Request a new paint after EndPaint validates the failed frame.
+    pub fn take_retry_paint(&self) -> bool {
+        self.painter.take_retry_paint()
+    }
+
     pub fn paint(&mut self, hwnd: HWND, state: &AppState) {
         self.release_inactive_tab_data();
         if self.perf_compact

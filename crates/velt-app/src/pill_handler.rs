@@ -66,6 +66,12 @@ impl PillHandler for AppPillHandler {
         }
     }
 
+    fn take_pill_retry_paint(&mut self) -> bool {
+        self.view
+            .as_ref()
+            .is_some_and(FloatingPillView::take_retry_paint)
+    }
+
     fn on_pill_dpi_changed(&mut self, hwnd: HWND, dpi: u32) {
         if let Some(view) = &mut self.view {
             view.set_dpi(dpi);
@@ -391,15 +397,13 @@ impl PillHandler for AppPillHandler {
                 }
             }
             23 => {
-                let (main_hwnd, th) = {
+                let main_hwnd = {
                     let mut st = self.shared.borrow_mut();
                     st.settings.taskbar_display_enabled = false;
                     st.save_settings();
-                    (st.main_hwnd, st.taskbar_hwnd)
+                    st.main_hwnd
                 };
-                if let Some(t) = th {
-                    set_pill_visible(t, false);
-                }
+                sync_taskbar_display_layout(&self.shared);
                 if let Some(mh) = main_hwnd {
                     invalidate(mh);
                 }

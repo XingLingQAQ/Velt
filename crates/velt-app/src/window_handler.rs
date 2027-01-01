@@ -312,6 +312,10 @@ impl WindowHandler for VeltApp {
         self.queue_initialization(hwnd);
     }
 
+    fn take_retry_paint(&mut self) -> bool {
+        self.ui.as_ref().is_some_and(VeltUi::take_retry_paint)
+    }
+
     fn on_deferred_init(&mut self, hwnd: HWND) {
         if self.instance_guard.is_none() || !self.deferred_start.run_once() {
             return;
@@ -2448,10 +2452,14 @@ impl WindowHandler for VeltApp {
         }
         let (fs_throttle, fs_silence, base_interval_ms, fs_active) = {
             let st = self.pill_shared.borrow();
-            let peer = st.pill_hwnd.unwrap_or(hwnd);
+            let excluded = [
+                hwnd,
+                st.pill_hwnd.unwrap_or(hwnd),
+                st.taskbar_hwnd.unwrap_or(hwnd),
+            ];
             let fs = (st.settings.fullscreen_throttle_sampling
                 || st.settings.fullscreen_silence_alerts)
-                && is_foreground_fullscreen(hwnd, peer);
+                && is_foreground_fullscreen_any(&excluded);
             (
                 st.settings.fullscreen_throttle_sampling,
                 st.settings.fullscreen_silence_alerts,

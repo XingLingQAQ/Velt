@@ -6,6 +6,30 @@ use super::*;
 use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
 
 #[test]
+fn failed_end_draw_requests_one_repaint_until_a_successful_frame() -> windows_core::Result<()> {
+    let mut painter = Painter::new(96, 100)?;
+    let failure = || {
+        Err(windows_core::Error::from_hresult(
+            windows::Win32::Foundation::E_FAIL,
+        ))
+    };
+    assert!(!painter.take_retry_paint());
+    painter.finish_draw(failure());
+    assert!(painter.take_retry_paint());
+    assert!(!painter.take_retry_paint());
+    painter.finish_draw(failure());
+    assert!(
+        !painter.take_retry_paint(),
+        "a persistent device failure must not spin"
+    );
+    painter.finish_draw(Ok(()));
+    assert!(!painter.take_retry_paint());
+    painter.finish_draw(failure());
+    assert!(painter.take_retry_paint());
+    Ok(())
+}
+
+#[test]
 fn widths_survive_paper_to_sidebar_style_changes() -> windows_core::Result<()> {
     let mut painter = Painter::new(96, 100)?;
     for scale in [100, 110, 95] {

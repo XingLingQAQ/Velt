@@ -166,6 +166,7 @@ impl VeltApp {
                     cpu_spark: [0.0; 16],
                     pill_hwnd: None,
                     taskbar_hwnd: None,
+                    taskbar_topmost_guard: TaskbarTopmostGuard::default(),
                     taskbar_vertical: false,
                     taskbar_dark,
                     main_hwnd: None,

@@ -418,6 +418,13 @@ struct VectorCanvas<'a> {
     round_style: Option<&'a ID2D1StrokeStyle>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DrawRetry {
+    Ready,
+    Pending,
+    Spent,
+}
+
 pub struct Painter {
     charts: RefCell<Vec<Option<ChartGeometry>>>,
     pixel_size: (u32, u32),
@@ -442,6 +449,7 @@ pub struct Painter {
     clip_depth: Rc<Cell<u32>>,
     opacity_depth: Rc<Cell<u32>>,
     measure_only: Cell<bool>,
+    draw_retry: Cell<DrawRetry>,
     opacity_layer: RefCell<Option<ID2D1Layer>>,
     backend: RenderBackend,
     render_pref: RenderPreference,
@@ -938,6 +946,7 @@ impl Painter {
                 clip_depth: Rc::new(Cell::new(0)),
                 opacity_depth: Rc::new(Cell::new(0)),
                 measure_only: Cell::new(false),
+                draw_retry: Cell::new(DrawRetry::Ready),
                 opacity_layer: RefCell::new(None),
                 backend: RenderBackend::Hardware,
                 render_pref: RenderPreference::Auto,
@@ -1300,6 +1309,26 @@ impl Painter {
         Ok(())
     }
 
+    /// Consume one deferred repaint. Only a successful frame can rearm it.
+    pub fn take_retry_paint(&self) -> bool {
+        if self.draw_retry.get() != DrawRetry::Pending {
+            return false;
+        }
+        self.draw_retry.set(DrawRetry::Spent);
+        true
+    }
+
+    fn finish_draw(&mut self, result: windows_core::Result<()>) {
+        if result.is_ok() {
+            self.draw_retry.set(DrawRetry::Ready);
+        } else {
+            self.discard_resources();
+            if self.draw_retry.get() == DrawRetry::Ready {
+                self.draw_retry.set(DrawRetry::Pending);
+            }
+        }
+    }
+
     pub fn end(&mut self) {
         debug_assert_eq!(
             self.opacity_depth.get(),
@@ -1313,10 +1342,8 @@ impl Painter {
         );
         if let Some(target) = &self.target {
             // SAFETY: target is a live ID2D1HwndRenderTarget with an active BeginDraw frame.
-            let res = unsafe { target.EndDraw(None, None) };
-            if res.is_err() {
-                self.discard_resources();
-            }
+            let result = unsafe { target.EndDraw(None, None) };
+            self.finish_draw(result);
         }
     }
 

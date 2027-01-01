@@ -59,22 +59,23 @@ use velt_ui::{
 };
 use velt_win32::{
     CursorKind, PillHandler, PopupMenuHandler, SingleInstanceGuard, TaskbarDockLayout,
-    TaskbarDockSide as Win32DockSide, TrayIconStyle, TrayMenuCmd, TrayMenuState, WindowBounds,
-    WindowConfig, WindowHandler, acquire_single_instance_checked, activate_existing_instance,
-    apply_pill_region, begin_window_spy, close_and_wait_takeover, close_window,
-    compute_taskbar_dock_plan_on, copy_to_clipboard_if_current, create_pill_window,
-    end_window_spy_instance_at_cursor, existing_instance_pid, force_close_window,
-    get_window_bounds, hide_to_tray, init_dpi_awareness, invalidate, is_foreground_fullscreen,
-    is_shift_down, is_window_maximized, launch_native_taskmgr, open_file_location,
-    pick_files_dialog, pick_folder_dialog, pick_open_json_dialog, pick_save_csv_dialog,
-    pick_save_json_dialog, pick_startup_file_dialog, post_deferred_init, post_icon_ready,
-    post_snapshot_ready, query_taskbar_edge_on, read_from_clipboard_checked,
-    relaunch_elevated_with_args, release_capture, restore_and_focus_window,
-    run_elevated_helper_and_wait, run_window, set_animation_timer, set_capture, set_caret_timer,
-    set_pill_click_through, set_pill_opacity, set_pill_visible, set_window_dark_mode,
-    set_window_topmost, show_message_box, show_popup_menu, sync_floating_pill_position,
-    sync_pill_exact_rect, taskbar_monitor_count, toggle_main_window_visibility,
-    toggle_maximize_window, update_tray_icon_metrics,
+    TaskbarDockSide as Win32DockSide, TaskbarTarget, TaskbarTopmostGuard, TrayIconStyle,
+    TrayMenuCmd, TrayMenuState, WindowBounds, WindowConfig, WindowHandler,
+    acquire_single_instance_checked, activate_existing_instance, apply_pill_region,
+    begin_window_spy, close_and_wait_takeover, close_window, compute_taskbar_dock_layout,
+    copy_to_clipboard_if_current, create_pill_window, end_window_spy_instance_at_cursor,
+    ensure_above_taskbar, existing_instance_pid, force_close_window, get_window_bounds,
+    hide_to_tray, init_dpi_awareness, invalidate, is_foreground_fullscreen_any, is_shift_down,
+    is_window_maximized, launch_native_taskmgr, open_file_location, pick_files_dialog,
+    pick_folder_dialog, pick_open_json_dialog, pick_save_csv_dialog, pick_save_json_dialog,
+    pick_startup_file_dialog, post_deferred_init, post_icon_ready, post_snapshot_ready,
+    read_from_clipboard_checked, relaunch_elevated_with_args, release_capture,
+    restore_and_focus_window, run_elevated_helper_and_wait, run_window, set_animation_timer,
+    set_capture, set_caret_timer, set_pill_click_through, set_pill_opacity, set_pill_visible,
+    set_window_dark_mode, set_window_topmost, show_message_box, show_popup_menu,
+    sync_floating_pill_position, sync_pill_exact_rect, sync_taskbar_pill_rect,
+    taskbar_monitor_count, toggle_main_window_visibility, toggle_maximize_window,
+    update_tray_icon_metrics,
 };
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
@@ -234,6 +235,7 @@ struct PillShared {
     cpu_spark: [f32; 16],
     pill_hwnd: Option<HWND>,
     taskbar_hwnd: Option<HWND>,
+    taskbar_topmost_guard: TaskbarTopmostGuard,
     taskbar_vertical: bool,
     taskbar_dark: bool,
     main_hwnd: Option<HWND>,
@@ -554,7 +556,7 @@ fn sync_widget_window(
     hwnd: HWND,
     layout: impl FnOnce(),
     fullscreen_covers: impl FnOnce(HWND) -> bool,
-) {
+) -> bool {
     // SAFETY: the widget is owned by this UI thread. Leave ordinary hidden
     // windows hidden until the destination monitor has been checked.
     if unsafe { IsIconic(hwnd).as_bool() } {
@@ -566,6 +568,7 @@ fn sync_widget_window(
     if visible {
         invalidate(hwnd);
     }
+    visible
 }
 
 fn sync_floating_pill_layout(shared: &Rc<RefCell<PillShared>>) {
@@ -694,6 +697,7 @@ fn sync_taskbar_display_layout(shared: &Rc<RefCell<PillShared>>) {
         )
     };
     let Some(th) = th else {
+        shared.borrow_mut().taskbar_topmost_guard.clear();
         return;
     };
     if !enabled {
@@ -701,18 +705,24 @@ fn sync_taskbar_display_layout(shared: &Rc<RefCell<PillShared>>) {
         st.taskbar_vertical = false;
         st.taskbar_transition = None;
         st.taskbar_frame = None;
+        st.taskbar_topmost_guard.clear();
         drop(st);
         set_pill_visible(th, false);
         return;
     }
-    let is_vertical = query_taskbar_edge_on(monitor).is_vertical();
+    let Some(tray) = TaskbarTarget::resolve(monitor) else {
+        shared.borrow_mut().taskbar_topmost_guard.clear();
+        set_pill_visible(th, false);
+        return;
+    };
+    let is_vertical = tray.geometry.is_vertical();
     let tb_cfg = {
         let mut st = shared.borrow_mut();
         st.taskbar_vertical = is_vertical;
         taskbar_cfg_from_settings(&st.settings, is_vertical, st.taskbar_dark)
     };
     set_pill_click_through(th, false);
-    let scale = velt_win32::query_taskbar_dpi_on(monitor) as f32 / 96.0;
+    let scale = tray.dpi as f32 / 96.0;
     // The widget asks Explorer's dock planner for room for both readout layouts.
     // Constrained slots still use the regular fit-to-slot layout.
     let target = taskbar_dimensions_for_theme(&theme, &tb_cfg, has_gpu, has_disk);
@@ -726,35 +736,39 @@ fn sync_taskbar_display_layout(shared: &Rc<RefCell<PillShared>>) {
         TaskbarDockSide::Center => Win32DockSide::Center,
         TaskbarDockSide::Right => Win32DockSide::Right,
     };
-    let plan = compute_taskbar_dock_plan_on(monitor, tw, th_px, None, win32_side);
-    sync_taskbar_rect(shared, plan, |widget| {
+    let plan = compute_taskbar_dock_layout(&tray.geometry, tw, th_px, None, win32_side);
+    let visible = sync_taskbar_rect(shared, plan, scale, |widget| {
         auto_hide && main_hwnd.is_some_and(|mh| velt_win32::fullscreen_covers_pill(mh, widget))
     });
+    if visible {
+        shared
+            .borrow_mut()
+            .taskbar_topmost_guard
+            .sync(th, tray.hwnd);
+        ensure_above_taskbar(th, tray.hwnd);
+    } else {
+        shared.borrow_mut().taskbar_topmost_guard.clear();
+    }
 }
 
 fn sync_taskbar_rect(
     shared: &Rc<RefCell<PillShared>>,
     plan: Option<TaskbarDockLayout>,
+    scale: f32,
     fullscreen_covers: impl FnOnce(HWND) -> bool,
-) {
-    let (th, vertical, monitor) = {
+) -> bool {
+    let (th, vertical) = {
         let st = shared.borrow();
-        (
-            st.taskbar_hwnd,
-            st.taskbar_vertical,
-            st.settings.taskbar_display_monitor,
-        )
+        (st.taskbar_hwnd, st.taskbar_vertical)
     };
     let Some(th) = th else {
-        return;
+        return false;
     };
     match plan {
         Some(TaskbarDockLayout::Single { rect: (x, y, w, h) })
         | Some(TaskbarDockLayout::Split {
             left: (x, y, w, h), ..
         }) => {
-            let dpi = velt_win32::query_taskbar_dpi_on(monitor).max(96);
-            let scale = dpi as f32 / 96.0;
             let radius = if vertical {
                 (10.0 * scale).round() as i32
             } else {
@@ -763,14 +777,15 @@ fn sync_taskbar_rect(
             sync_widget_window(
                 th,
                 || {
-                    sync_pill_exact_rect(th, x, y, w, h, true);
+                    sync_taskbar_pill_rect(th, x, y, w, h);
                     apply_pill_region(th, w, h, radius);
                 },
                 fullscreen_covers,
-            );
+            )
         }
         None => {
             set_pill_visible(th, false);
+            false
         }
     }
 }
@@ -1337,6 +1352,7 @@ fn drain_after_close(
 
 impl Drop for VeltApp {
     fn drop(&mut self) {
+        self.pill_shared.borrow_mut().taskbar_topmost_guard.clear();
         #[cfg(feature = "plus")]
         {
             if let Some(queue) = &self.plus_delivery_queue {

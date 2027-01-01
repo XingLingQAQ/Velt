@@ -133,7 +133,8 @@ plus = ["theme-all", "velt-core/plus", "velt-ui/plus"]
 
 - **浮窗**：尺寸按 `theme` + `PillDisplayConfig` 通过 `pill_dimensions_for_theme` 静态分派；主题专属尺寸函数位于 `themes/fluent/widgets.rs`、`themes/neutral/widgets.rs`，Paper 保持原固定尺寸基线。
 - **任务栏**：`taskbar_dimensions_for_theme` 适配三套主题的单行/双行/分区双段与竖向布局；UIA 缓存 + `ToolbarWindow32` 自定义工具栏识别共同生成占用区间。
-- **多显示器**：`velt-win32/src/pill.rs` 枚举 `Shell_TrayWnd` 与 `Shell_SecondaryTrayWnd`，按主显示器优先排序，提供 `query_taskbar_geometry_on`、`query_taskbar_edge_on`、`query_taskbar_dpi_on`、`compute_taskbar_dock_plan_on`；设置项 `taskbar_display_monitor` 持久化，失效索引回退主显示器。
+- **多显示器**：`TaskbarTarget::resolve` 按窗口类查找任务栏。编号 0 始终保留给主任务栏，副屏按屏幕坐标从 1 开始编号。副屏编号失效时临时回退主屏，不覆盖 `taskbar_display_monitor`；主任务栏暂缺时不将副屏挪到 0。每次布局从同一窗口取得方向、DPI 和停靠区域。
+- **切窗与重绘**：`TaskbarTopmostGuard` 监听前台窗口和 Explorer 鼠标捕获变化，只在读数被目标任务栏盖住时调整相对层级。隐藏读数或退出时释放监听。Direct2D 绘制失败后，在 `EndPaint` 之后请求一次补绘，直到成功绘制才允许再次重试。
 - **自定义工具栏/窄槽**：无 UIA 结果时使用工具栏占用/空占用几何；若所有空闲槽均小于 48px，降级使用最宽 ≥24px 槽位，避免状态栏直接消失。
 
 ## 7. 最近 Issue 修复落点

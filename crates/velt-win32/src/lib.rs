@@ -15,14 +15,16 @@ pub use hotkey::{
 mod pill;
 mod popup_menu;
 pub use pill::{
-    PillHandler, TaskbarDockLayout, TaskbarDockSide, TaskbarEdge, apply_animated_pill_region,
-    apply_pill_region, compute_taskbar_dock_layout, compute_taskbar_dock_plan,
-    compute_taskbar_dock_plan_on, compute_taskbar_dock_rect, create_pill_window,
-    destroy_pill_window, fullscreen_covers_pill, is_foreground_fullscreen, pill_is_dragging,
-    pill_work_area, query_taskbar_dpi, query_taskbar_dpi_on, query_taskbar_edge,
+    PillHandler, TaskbarDockLayout, TaskbarDockSide, TaskbarEdge, TaskbarTarget,
+    TaskbarTopmostGuard, apply_animated_pill_region, apply_pill_region,
+    compute_taskbar_dock_layout, compute_taskbar_dock_plan, compute_taskbar_dock_plan_on,
+    compute_taskbar_dock_rect, create_pill_window, destroy_pill_window, ensure_above_taskbar,
+    fullscreen_covers_pill, is_foreground_fullscreen, is_foreground_fullscreen_any,
+    pill_is_dragging, pill_work_area, query_taskbar_dpi, query_taskbar_dpi_on, query_taskbar_edge,
     query_taskbar_edge_on, query_taskbar_geometry, query_taskbar_geometry_on, resize_pill_window,
     set_pill_click_through, set_pill_opacity, set_pill_visible, sync_floating_pill_position,
-    sync_pill_exact_rect, taskbar_monitor_count, toggle_main_window_visibility,
+    sync_pill_exact_rect, sync_taskbar_pill_rect, taskbar_monitor_count,
+    toggle_main_window_visibility,
 };
 pub use popup_menu::{PopupMenuHandler, show_popup_menu, show_tray_popup_menu};
 use velt_core::{Fixed, HotkeyConfig, to_wide_null as to_wide};
@@ -219,6 +221,10 @@ pub trait WindowHandler: 'static {
     }
     fn on_create(&mut self, hwnd: HWND, dpi: u32);
     fn on_paint(&mut self, hwnd: HWND);
+    /// A failed frame can request a follow-up after the current WM_PAINT ends.
+    fn take_retry_paint(&mut self) -> bool {
+        false
+    }
     fn on_resize(&mut self, hwnd: HWND, width: u32, height: u32);
     fn on_dpi_changed(&mut self, hwnd: HWND, dpi: u32);
     fn on_mouse_move(&mut self, hwnd: HWND, x: f32, y: f32);
@@ -2705,8 +2711,11 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             // SAFETY: only a visible, restored window needs a render target.
             if unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
                 && state
-                    .try_with_handler(|handler| handler.on_paint(hwnd))
-                    .is_none()
+                    .try_with_handler(|handler| {
+                        handler.on_paint(hwnd);
+                        handler.take_retry_paint()
+                    })
+                    .unwrap_or(true)
             {
                 state.deferred_repaint.set(true);
             }
